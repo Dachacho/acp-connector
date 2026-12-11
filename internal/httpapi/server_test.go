@@ -1,0 +1,843 @@
+package httpapi
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Dachacho/acp-connector/internal/mcp"
+	"github.com/Dachacho/acp-connector/internal/provider"
+	"github.com/Dachacho/acp-connector/internal/store"
+)
+
+// --- fake provider ------------------------------------------------------
+
+type fakeProvider struct {
+	name   string
+	models []provider.ModelInfo
+
+	mu     sync.Mutex
+	calls  []provider.SendParams
+	cancel []string
+	send   func(context.Context, provider.SendParams, func(provider.StreamEvent)) (string, string, []string, error)
+}
+
+func newFakeProvider(name string, models []provider.ModelInfo) *fakeProvider {
+	return &fakeProvider{name: name, models: models}
+}
+
+func (f *fakeProvider) Name() string { return f.name }
+
+func (f *fakeProvider) Models(context.Context, string) ([]provider.ModelInfo, error) {
+	return f.models, nil
+}
+
+func (f *fakeProvider) Send(ctx context.Context, p provider.SendParams, emit func(provider.StreamEvent)) (string, string, []string, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, p)
+	send := f.send
+	f.mu.Unlock()
+
+	if send != nil {
+		return send(ctx, p, emit)
+	}
+
+	emit(provider.StreamEvent{Type: provider.EventTextDelta, ThreadID: p.ThreadID, Text: "hello "})
+	emit(provider.StreamEvent{Type: provider.EventTextDelta, ThreadID: p.ThreadID, Text: "world"})
+	return f.name + "-session", "hello world", []string{"read: ok"}, nil
+}
+
+func (f *fakeProvider) Cancel(_ context.Context, sessionID string) error {
+	f.mu.Lock()
+	f.cancel = append(f.cancel, sessionID)
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeProvider) Close() error { return nil }
+
+func (f *fakeProvider) setSend(fn func(context.Context, provider.SendParams, func(provider.StreamEvent)) (string, string, []string, error)) {
+	f.mu.Lock()
+	f.send = fn
+	f.mu.Unlock()
+}
+
+func (f *fakeProvider) lastCall(t *testing.T) provider.SendParams {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.calls) == 0 {
+		t.Fatal("fake provider received no Send calls")
+	}
+	return f.calls[len(f.calls)-1]
+}
+
+func (f *fakeProvider) cancelled() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.cancel...)
+}
+
+// --- test environment ---------------------------------------------------
+
+type testEnv struct {
+	server   *Server
+	ts       *httptest.Server
+	store    *store.Store
+	opencode *fakeProvider
+	acp      *fakeProvider
+	token    string
+}
+
+func newTestEnv(t *testing.T, token string) *testEnv {
+	t.Helper()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+
+	opencode := newFakeProvider(store.ProviderOpenCode, []provider.ModelInfo{
+		{Provider: store.ProviderOpenCode, ID: store.DefaultOpenCodeModel, Label: "DeepSeek V4.1 Flash"},
+	})
+	acp := newFakeProvider(store.ProviderACP, []provider.ModelInfo{
+		{Provider: store.ProviderACP, ID: store.DefaultACPModel, Label: "Gemini 4 Neon"},
+	})
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+
+	srv := New(Config{
+		Store: st,
+		Providers: map[string]provider.Provider{
+			store.ProviderOpenCode: opencode,
+			store.ProviderACP:      acp,
+		},
+		Token:        token,
+		MCPBaseURL:   "http://" + listener.Addr().String(),
+		WorktreeRoot: t.TempDir(),
+	})
+
+	ts := httptest.NewUnstartedServer(srv)
+	_ = ts.Listener.Close()
+	ts.Listener = listener
+	ts.Start()
+
+	t.Cleanup(func() {
+		srv.Close()
+		ts.Close()
+		_ = st.Close()
+	})
+
+	return &testEnv{server: srv, ts: ts, store: st, opencode: opencode, acp: acp, token: token}
+}
+
+func (e *testEnv) do(t *testing.T, method, path string, body any, token string) *http.Response {
+	t.Helper()
+	var reader io.Reader
+	if body != nil {
+		data, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal request: %v", err)
+		}
+		reader = bytes.NewReader(data)
+	}
+	req, err := http.NewRequest(method, e.ts.URL+path, reader)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	return resp
+}
+
+func decodeResponse[T any](t *testing.T, resp *http.Response) T {
+	t.Helper()
+	defer resp.Body.Close()
+	var out T
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	return out
+}
+
+func (e *testEnv) createThread(t *testing.T, body map[string]any) store.Thread {
+	t.Helper()
+	resp := e.do(t, http.MethodPost, "/api/threads", body, e.token)
+	if resp.StatusCode != http.StatusCreated {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("create thread status = %d: %s", resp.StatusCode, payload)
+	}
+	out := decodeResponse[struct {
+		Thread store.Thread `json:"thread"`
+	}](t, resp)
+	return out.Thread
+}
+
+func (e *testEnv) openSSE(t *testing.T, threadID string) (*bufio.Scanner, func()) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	target := fmt.Sprintf("%s/api/threads/%s/events", e.ts.URL, url.PathEscape(threadID))
+	if e.token != "" {
+		target += "?token=" + url.QueryEscape(e.token)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		cancel()
+		t.Fatalf("new sse request: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		cancel()
+		t.Fatalf("open sse: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		cancel()
+		t.Fatalf("sse status = %d: %s", resp.StatusCode, payload)
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 4096), 1<<20)
+	for scanner.Scan() {
+		if strings.HasPrefix(scanner.Text(), ": connected") {
+			return scanner, func() {
+				cancel()
+				_ = resp.Body.Close()
+			}
+		}
+	}
+	err = scanner.Err()
+	cancel()
+	_ = resp.Body.Close()
+	t.Fatalf("sse closed before connected: %v", err)
+	return nil, nil
+}
+
+func readUntil(t *testing.T, scanner *bufio.Scanner, stop func(provider.StreamEvent) bool) []provider.StreamEvent {
+	t.Helper()
+	events := make([]provider.StreamEvent, 0, 8)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		var event provider.StreamEvent
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &event); err != nil {
+			t.Fatalf("decode sse event %q: %v", line, err)
+		}
+		events = append(events, event)
+		if stop(event) {
+			return events
+		}
+	}
+	t.Fatalf("sse stream ended before expected event: %v", scanner.Err())
+	return nil
+}
+
+func isDone(event provider.StreamEvent) bool {
+	return event.Type == provider.EventDone || event.Type == provider.EventError
+}
+
+// --- tests --------------------------------------------------------------
+
+func TestStaticAssets(t *testing.T) {
+	env := newTestEnv(t, "")
+
+	tests := []struct {
+		path        string
+		contentType string
+		want        string
+	}{
+		{path: "/", contentType: "text/html", want: "<!DOCTYPE html>"},
+		{path: "/app.js", contentType: "text/javascript", want: "EventSource"},
+		{path: "/style.css", contentType: "text/css", want: ":root"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.path, func(t *testing.T) {
+			resp := env.do(t, http.MethodGet, tc.path, nil, "")
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+			if got := resp.Header.Get("Content-Type"); !strings.Contains(got, tc.contentType) {
+				t.Errorf("content-type = %q, want %q", got, tc.contentType)
+			}
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatalf("read body: %v", err)
+			}
+			if !strings.Contains(string(body), tc.want) {
+				t.Errorf("body missing %q", tc.want)
+			}
+		})
+	}
+}
+
+func TestHealthAndModels(t *testing.T) {
+	env := newTestEnv(t, "")
+
+	health := decodeResponse[struct {
+		OK        bool             `json:"ok"`
+		RSSMB     float64          `json:"rssMB"`
+		Providers []providerHealth `json:"providers"`
+	}](t, env.do(t, http.MethodGet, "/api/health", nil, ""))
+	if !health.OK {
+		t.Error("health.ok = false, want true")
+	}
+	if health.RSSMB <= 0 {
+		t.Errorf("health.rssMB = %v, want > 0", health.RSSMB)
+	}
+	if len(health.Providers) != 2 {
+		t.Fatalf("providers = %v, want 2", health.Providers)
+	}
+	if health.Providers[0].Name != store.ProviderACP || !health.Providers[0].OK {
+		t.Errorf("first provider = %+v, want acp ok", health.Providers[0])
+	}
+
+	models := decodeResponse[struct {
+		Models []provider.ModelInfo `json:"models"`
+	}](t, env.do(t, http.MethodGet, "/api/models", nil, ""))
+	if len(models.Models) != 2 {
+		t.Fatalf("models = %+v, want 2", models.Models)
+	}
+	seen := map[string]bool{}
+	for _, model := range models.Models {
+		seen[model.Provider] = true
+	}
+	if !seen[store.ProviderACP] || !seen[store.ProviderOpenCode] {
+		t.Errorf("models missing a provider: %+v", models.Models)
+	}
+}
+
+func TestThreadCRUD(t *testing.T) {
+	env := newTestEnv(t, "")
+	cwd := t.TempDir()
+
+	thread := env.createThread(t, map[string]any{
+		"title":    "First",
+		"cwd":      cwd,
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+	if thread.Title != "First" || thread.CWD != cwd {
+		t.Fatalf("created thread = %+v", thread)
+	}
+
+	list := decodeResponse[struct {
+		Threads []store.Thread `json:"threads"`
+	}](t, env.do(t, http.MethodGet, "/api/threads", nil, ""))
+	if len(list.Threads) != 1 || list.Threads[0].ID != thread.ID {
+		t.Fatalf("thread list = %+v", list.Threads)
+	}
+
+	detail := decodeResponse[struct {
+		Thread   store.Thread    `json:"thread"`
+		Messages []store.Message `json:"messages"`
+		Children []store.Thread  `json:"children"`
+	}](t, env.do(t, http.MethodGet, "/api/threads/"+thread.ID, nil, ""))
+	if detail.Thread.ID != thread.ID || len(detail.Messages) != 0 || len(detail.Children) != 0 {
+		t.Fatalf("thread detail = %+v", detail)
+	}
+
+	t.Run("patch snake_case", func(t *testing.T) {
+		resp := env.do(t, http.MethodPatch, "/api/threads/"+thread.ID, map[string]any{
+			"title":           "Renamed",
+			"active_provider": store.ProviderACP,
+			"active_model":    store.DefaultACPModel,
+		}, "")
+		patched := decodeResponse[struct {
+			Thread store.Thread `json:"thread"`
+		}](t, resp)
+		if patched.Thread.Title != "Renamed" || patched.Thread.ActiveProvider != store.ProviderACP {
+			t.Fatalf("patched = %+v", patched.Thread)
+		}
+	})
+
+	t.Run("patch camelCase", func(t *testing.T) {
+		resp := env.do(t, http.MethodPatch, "/api/threads/"+thread.ID, map[string]any{
+			"activeProvider": store.ProviderOpenCode,
+			"activeModel":    "opencode-go/deepseek-v4-pro",
+		}, "")
+		patched := decodeResponse[struct {
+			Thread store.Thread `json:"thread"`
+		}](t, resp)
+		if patched.Thread.ActiveProvider != store.ProviderOpenCode ||
+			patched.Thread.ActiveModel != "opencode-go/deepseek-v4-pro" {
+			t.Fatalf("patched = %+v", patched.Thread)
+		}
+	})
+
+	resp := env.do(t, http.MethodDelete, "/api/threads/"+thread.ID, nil, "")
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete status = %d, want 204", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = env.do(t, http.MethodGet, "/api/threads/"+thread.ID, nil, "")
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("get deleted status = %d, want 404", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+func TestMidThreadProviderSwitchAndHandoff(t *testing.T) {
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"title":    "Handoff",
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+
+	scanner, closeSSE := env.openSSE(t, thread.ID)
+	defer closeSSE()
+
+	// First turn: OpenCode.
+	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{
+		"content":  "first question",
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	}, "")
+	if resp.StatusCode != http.StatusAccepted {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("send status = %d: %s", resp.StatusCode, payload)
+	}
+	resp.Body.Close()
+
+	first := readUntil(t, scanner, isDone)
+	if first[len(first)-1].Type != provider.EventDone {
+		t.Fatalf("first turn ended with %+v", first[len(first)-1])
+	}
+	var sawText bool
+	for _, event := range first {
+		if event.Type == provider.EventTextDelta && event.Text != "" {
+			sawText = true
+		}
+	}
+	if !sawText {
+		t.Fatal("no text_delta streamed on first turn")
+	}
+	if got := env.opencode.lastCall(t).Prompt; got != "first question" {
+		t.Fatalf("first prompt = %q, want first question", got)
+	}
+
+	// Second turn: switch to ACP mid-thread. The transcript crosses providers.
+	resp = env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{
+		"content":  "second question",
+		"provider": store.ProviderACP,
+		"model":    store.DefaultACPModel,
+	}, "")
+	if resp.StatusCode != http.StatusAccepted {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("send status = %d: %s", resp.StatusCode, payload)
+	}
+	resp.Body.Close()
+
+	second := readUntil(t, scanner, isDone)
+	if second[len(second)-1].Type != provider.EventDone {
+		t.Fatalf("second turn ended with %+v", second[len(second)-1])
+	}
+
+	call := env.acp.lastCall(t)
+	if !strings.HasPrefix(call.Prompt, "<context_handoff>") {
+		t.Fatalf("acp prompt does not start with handoff:\n%s", call.Prompt)
+	}
+	for _, want := range []string{"first question", "hello world", "read: ok", "second question"} {
+		if !strings.Contains(call.Prompt, want) {
+			t.Errorf("handoff prompt missing %q:\n%s", want, call.Prompt)
+		}
+	}
+	if call.Prompt[len(call.Prompt)-len("second question"):] != "second question" {
+		t.Errorf("handoff prompt does not end with the new user turn:\n%s", call.Prompt)
+	}
+	if !strings.Contains(call.MCPURL, "/mcp?thread_id="+thread.ID) {
+		t.Errorf("acp MCPURL = %q, want thread scoped /mcp", call.MCPURL)
+	}
+
+	stored, err := env.store.GetThread(thread.ID)
+	if err != nil {
+		t.Fatalf("get thread: %v", err)
+	}
+	if stored.ActiveProvider != store.ProviderACP {
+		t.Errorf("active provider = %q, want acp", stored.ActiveProvider)
+	}
+
+	messages, err := env.store.ListMessages(thread.ID)
+	if err != nil {
+		t.Fatalf("list messages: %v", err)
+	}
+	roles := make([]string, 0, len(messages))
+	for _, message := range messages {
+		roles = append(roles, message.Role)
+	}
+	wantRoles := []string{
+		store.RoleUser, store.RoleAssistant, store.RoleToolSummary,
+		store.RoleUser, store.RoleAssistant, store.RoleToolSummary,
+	}
+	if strings.Join(roles, ",") != strings.Join(wantRoles, ",") {
+		t.Fatalf("message roles = %v, want %v", roles, wantRoles)
+	}
+}
+
+func TestCancelTurn(t *testing.T) {
+	env := newTestEnv(t, "")
+	started := make(chan struct{})
+	env.opencode.setSend(func(ctx context.Context, p provider.SendParams, emit func(provider.StreamEvent)) (string, string, []string, error) {
+		emit(provider.StreamEvent{Type: provider.EventTextDelta, ThreadID: p.ThreadID, Text: "working"})
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return "oc-cancel", "", nil, ctx.Err()
+	})
+
+	thread := env.createThread(t, map[string]any{
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+
+	scanner, closeSSE := env.openSSE(t, thread.ID)
+	defer closeSSE()
+
+	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{
+		"content": "keep going",
+	}, "")
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("send status = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Wait for the provider to actually start before cancelling.
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("fake provider never started")
+	}
+
+	resp = env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/cancel", nil, "")
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("cancel status = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	events := readUntil(t, scanner, isDone)
+	last := events[len(events)-1]
+	if last.Status != "cancelled" {
+		t.Fatalf("terminal event = %+v, want cancelled", last)
+	}
+
+	// handleCancelTurn publishes an immediate cancelled event; the turn
+	// goroutine publishes a second one after it marks the thread idle.
+	dones := 0
+	for _, event := range events {
+		if event.Type == provider.EventDone {
+			dones++
+		}
+	}
+	if dones < 2 {
+		readUntil(t, scanner, func(event provider.StreamEvent) bool {
+			if event.Type == provider.EventDone {
+				dones++
+			}
+			return dones >= 2
+		})
+	}
+
+	if len(env.opencode.cancelled()) == 0 {
+		t.Fatal("provider.Cancel was not called")
+	}
+
+	stored, err := env.store.GetThread(thread.ID)
+	if err != nil {
+		t.Fatalf("get thread: %v", err)
+	}
+	if stored.Status != store.StatusIdle {
+		t.Errorf("thread status = %q, want idle", stored.Status)
+	}
+}
+
+func TestAuthMiddleware(t *testing.T) {
+	env := newTestEnv(t, "supersecret")
+
+	resp := env.do(t, http.MethodGet, "/api/health", nil, "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthorized health = %d, want 401", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = env.do(t, http.MethodGet, "/api/health", nil, "wrong")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong token health = %d, want 401", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = env.do(t, http.MethodGet, "/api/health", nil, "supersecret")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("bearer health = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = env.do(t, http.MethodGet, "/api/health?token=supersecret", nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("query token health = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Static assets stay public.
+	resp = env.do(t, http.MethodGet, "/", nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("static status = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// MCP stays open for local ACP agents.
+	resp = env.do(t, http.MethodPost, "/mcp", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+	}, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("mcp initialize = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// EventSource authenticates with ?token.
+	thread := env.createThread(t, map[string]any{
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+	_, closeSSE := env.openSSE(t, thread.ID)
+	closeSSE()
+}
+
+func TestMCPDelegateTask(t *testing.T) {
+	env := newTestEnv(t, "")
+	parent := env.createThread(t, map[string]any{
+		"title":    "Parent",
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+
+	call := func(t *testing.T, arguments map[string]any) map[string]any {
+		t.Helper()
+		resp := env.do(t, http.MethodPost, "/mcp?thread_id="+parent.ID, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "delegate_task",
+				"arguments": arguments,
+			},
+		}, "")
+		return decodeResponse[map[string]any](t, resp)
+	}
+
+	body := call(t, map[string]any{
+		"title": "Child",
+		"task":  "do the work",
+		"wait":  true,
+	})
+	status := toolStatus(t, body)
+	if status.Status != "done" {
+		t.Fatalf("delegate status = %+v, want done", status)
+	}
+	if status.Summary != "hello world" {
+		t.Errorf("delegate summary = %q, want hello world", status.Summary)
+	}
+	if status.ChildThreadID == "" || status.TaskID == "" {
+		t.Fatalf("delegate ids missing: %+v", status)
+	}
+
+	child, err := env.store.GetThread(status.ChildThreadID)
+	if err != nil {
+		t.Fatalf("get child thread: %v", err)
+	}
+	if child.ParentThreadID == nil || *child.ParentThreadID != parent.ID {
+		t.Fatalf("child parent = %v, want %s", child.ParentThreadID, parent.ID)
+	}
+
+	messages, err := env.store.ListMessages(child.ID)
+	if err != nil {
+		t.Fatalf("child messages: %v", err)
+	}
+	if len(messages) < 3 || messages[0].Content != "do the work" || messages[1].Role != store.RoleAssistant {
+		t.Fatalf("child transcript = %+v", messages)
+	}
+
+	// task_result returns the finished task even after wait returned.
+	body = decodeResponse[map[string]any](t, env.do(t, http.MethodPost, "/mcp?thread_id="+parent.ID, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "task_result",
+			"arguments": map[string]any{"taskId": status.TaskID},
+		},
+	}, ""))
+	if got := toolStatus(t, body); got.Status != "done" || got.Summary != "hello world" {
+		t.Fatalf("task_result = %+v", got)
+	}
+
+	// A non-waiting task can be cancelled mid-run.
+	returned := make(chan struct{})
+	env.opencode.setSend(func(ctx context.Context, p provider.SendParams, emit func(provider.StreamEvent)) (string, string, []string, error) {
+		emit(provider.StreamEvent{Type: provider.EventTextDelta, ThreadID: p.ThreadID, Text: "still going"})
+		<-ctx.Done()
+		close(returned)
+		return "oc-slow", "", nil, ctx.Err()
+	})
+
+	body = call(t, map[string]any{
+		"title": "Slow child",
+		"task":  "loop forever",
+		"wait":  false,
+	})
+	running := toolStatus(t, body)
+	if running.Status != "running" {
+		t.Fatalf("non-waiting delegate = %+v, want running", running)
+	}
+
+	body = decodeResponse[map[string]any](t, env.do(t, http.MethodPost, "/mcp?thread_id="+parent.ID, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "cancel_task",
+			"arguments": map[string]any{"taskId": running.TaskID},
+		},
+	}, ""))
+	if got := toolStatus(t, body); got.Status != "cancelled" {
+		t.Fatalf("cancel_task = %+v, want cancelled", got)
+	}
+
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled child provider did not return")
+	}
+
+	body = decodeResponse[map[string]any](t, env.do(t, http.MethodPost, "/mcp?thread_id="+parent.ID, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "task_result",
+			"arguments": map[string]any{"taskId": running.TaskID},
+		},
+	}, ""))
+	if got := toolStatus(t, body); got.Status != "cancelled" {
+		t.Fatalf("task_result after cancel = %+v, want cancelled", got)
+	}
+}
+
+func toolStatus(t *testing.T, body map[string]any) mcp.DelegateStatus {
+	t.Helper()
+	result, ok := body["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("mcp response error: %v", body["error"])
+	}
+	content, ok := result["content"].([]any)
+	if !ok || len(content) == 0 {
+		t.Fatalf("mcp content = %v", result["content"])
+	}
+	first, ok := content[0].(map[string]any)
+	if !ok {
+		t.Fatalf("mcp content[0] = %v", content[0])
+	}
+	text, _ := first["text"].(string)
+	var status mcp.DelegateStatus
+	if err := json.Unmarshal([]byte(text), &status); err != nil {
+		t.Fatalf("decode tool status %q: %v", text, err)
+	}
+	return status
+}
+
+func TestCreateThreadWorktree(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	repo := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	run("init", "-b", "main")
+	run("config", "user.email", "test@example.com")
+	run("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("# test\n"), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	run("add", "README.md")
+	run("commit", "-m", "initial")
+
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"title":          "Worktree",
+		"cwd":            repo,
+		"provider":       store.ProviderOpenCode,
+		"model":          store.DefaultOpenCodeModel,
+		"createWorktree": true,
+		"branch":         "feature/demo",
+	})
+
+	if thread.WorktreeBranch == nil || *thread.WorktreeBranch != "feature/demo" {
+		t.Fatalf("worktree branch = %v, want feature/demo", thread.WorktreeBranch)
+	}
+	if thread.CWD == repo {
+		t.Fatalf("worktree cwd = %q, want a new worktree", thread.CWD)
+	}
+	if info, err := os.Stat(thread.CWD); err != nil || !info.IsDir() {
+		t.Fatalf("worktree cwd missing: %v", err)
+	}
+
+	resp := env.do(t, http.MethodGet, "/api/threads/"+thread.ID+"/diff", nil, "")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		payload, _ := io.ReadAll(resp.Body)
+		t.Fatalf("diff status = %d: %s", resp.StatusCode, payload)
+	}
+	diff := decodeResponse[struct {
+		Status string `json:"status"`
+		Diff   string `json:"diff"`
+	}](t, resp)
+	if diff.Status != "" || diff.Diff != "" {
+		t.Errorf("fresh worktree diff = %+v, want clean", diff)
+	}
+}

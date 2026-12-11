@@ -1,0 +1,317 @@
+// Command server runs the acp-connector daemon: SQLite store, OpenCode and
+// Antigravity ACP providers, REST/SSE API, embedded web UI, and delegation MCP.
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/Dachacho/acp-connector/internal/httpapi"
+	"github.com/Dachacho/acp-connector/internal/provider"
+	"github.com/Dachacho/acp-connector/internal/store"
+)
+
+const (
+	defaultAddr          = "127.0.0.1:7337"
+	defaultOpenCodeURL   = "http://127.0.0.1:4096"
+	openCodeStartTimeout = 12 * time.Second
+	shutdownTimeout      = 5 * time.Second
+)
+
+type config struct {
+	Addr             string
+	DB               string
+	OpenCodeURL      string
+	OpenCodePassword string
+	AutoOpenCode     bool
+	ACPBin           string
+	ACPIdleTimeout   time.Duration
+	Token            string
+}
+
+func main() {
+	if err := run(); err != nil {
+		log.Fatalf("acp-connector: %v", err)
+	}
+}
+
+func run() error {
+	cfg := parseConfig()
+
+	if err := os.MkdirAll(filepath.Dir(cfg.DB), 0o755); err != nil {
+		return fmt.Errorf("create database directory: %w", err)
+	}
+	st, err := store.Open(cfg.DB)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	logger := log.New(os.Stderr, "acp-connector: ", log.LstdFlags)
+
+	password, stopOpenCode := ensureOpenCode(cfg.OpenCodeURL, cfg.OpenCodePassword, cfg.AutoOpenCode, logger)
+	defer stopOpenCode()
+
+	opencode := provider.NewOpenCode(provider.OpenCodeConfig{
+		BaseURL:  cfg.OpenCodeURL,
+		Password: password,
+	})
+	defer opencode.Close()
+
+	acp := provider.NewACP(provider.ACPConfig{
+		Binary:      cfg.ACPBin,
+		IdleTimeout: cfg.ACPIdleTimeout,
+		OnReap: func() {
+			if err := st.ClearACPSessions(); err != nil {
+				logger.Printf("clear acp sessions after reap: %v", err)
+			}
+		},
+	})
+	defer acp.Close()
+
+	api := httpapi.New(httpapi.Config{
+		Store: st,
+		Providers: map[string]provider.Provider{
+			store.ProviderOpenCode: opencode,
+			store.ProviderACP:      acp,
+		},
+		Token:      cfg.Token,
+		MCPBaseURL: "http://" + cfg.Addr,
+		Logger:     logger,
+	})
+	defer api.Close()
+
+	if acpBinary := cfg.ACPBin; acpBinary != "" {
+		logger.Printf("acp binary: %s", acpBinary)
+	} else {
+		logger.Printf("acp binary: not found (ACP provider disabled until installed)")
+	}
+
+	server := &http.Server{
+		Addr:              cfg.Addr,
+		Handler:           api,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	serveErr := make(chan error, 1)
+	go func() {
+		logger.Printf("listening on http://%s (db %s)", cfg.Addr, cfg.DB)
+		serveErr <- server.ListenAndServe()
+	}()
+
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(signals)
+
+	select {
+	case sig := <-signals:
+		logger.Printf("received %s, shutting down", sig)
+	case err := <-serveErr:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	}
+
+	api.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	if err := server.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Printf("http shutdown: %v", err)
+		_ = server.Close()
+	}
+	return nil
+}
+
+func parseConfig() config {
+	home, _ := os.UserHomeDir()
+	cfg := config{
+		Addr:             envOr("ACP_CONNECTOR_ADDR", defaultAddr),
+		DB:               envOr("ACP_CONNECTOR_DB", filepath.Join(home, ".local", "share", "acp-connector", "state.db")),
+		OpenCodeURL:      envOr("OPENCODE_URL", defaultOpenCodeURL),
+		OpenCodePassword: os.Getenv("OPENCODE_PASSWORD"),
+		AutoOpenCode:     envBool("ACP_CONNECTOR_AUTO_OPENCODE", true),
+		ACPBin:           os.Getenv("ACP_BIN"),
+		ACPIdleTimeout:   10 * time.Minute,
+		Token:            os.Getenv("ACP_CONNECTOR_TOKEN"),
+	}
+
+	flag.StringVar(&cfg.Addr, "addr", cfg.Addr, "listen address (ACP_CONNECTOR_ADDR)")
+	flag.StringVar(&cfg.DB, "db", cfg.DB, "SQLite database path (ACP_CONNECTOR_DB)")
+	flag.StringVar(&cfg.OpenCodeURL, "opencode-url", cfg.OpenCodeURL, "OpenCode server URL (OPENCODE_URL)")
+	flag.StringVar(&cfg.OpenCodePassword, "opencode-password", cfg.OpenCodePassword, "OpenCode basic-auth password (OPENCODE_PASSWORD)")
+	flag.BoolVar(&cfg.AutoOpenCode, "auto-opencode", cfg.AutoOpenCode, "spawn `opencode serve` when unreachable")
+	flag.StringVar(&cfg.ACPBin, "acp-bin", cfg.ACPBin, "antigravity/agy binary (ACP_BIN; auto-detected when empty)")
+	flag.DurationVar(&cfg.ACPIdleTimeout, "acp-idle-timeout", cfg.ACPIdleTimeout, "kill idle ACP child after this long")
+	flag.StringVar(&cfg.Token, "token", cfg.Token, "optional bearer token for /api/* (ACP_CONNECTOR_TOKEN)")
+	flag.Parse()
+
+	cfg.Addr = strings.TrimSpace(cfg.Addr)
+	cfg.DB = expandHome(strings.TrimSpace(cfg.DB))
+	cfg.OpenCodeURL = strings.TrimRight(strings.TrimSpace(cfg.OpenCodeURL), "/")
+	cfg.ACPBin = strings.TrimSpace(cfg.ACPBin)
+	if cfg.ACPBin == "" {
+		cfg.ACPBin = provider.DetectACPBinary()
+	}
+	if cfg.ACPIdleTimeout <= 0 {
+		cfg.ACPIdleTimeout = 10 * time.Minute
+	}
+	return cfg
+}
+
+// ensureOpenCode returns the password the OpenCode provider must use and a
+// stop function for a child it launched. When OpenCode already answers, nothing
+// is spawned.
+func ensureOpenCode(baseURL, password string, auto bool, logger *log.Logger) (string, func()) {
+	noop := func() {}
+	if openCodeReachable(baseURL, password, logger) {
+		return password, noop
+	}
+	if !auto {
+		logger.Printf("opencode unreachable at %s (auto-opencode disabled)", baseURL)
+		return password, noop
+	}
+
+	binary, err := exec.LookPath("opencode")
+	if err != nil {
+		logger.Printf("auto-opencode: opencode not found on PATH: %v", err)
+		return password, noop
+	}
+
+	port := portOf(baseURL)
+	generated := randomToken()
+	cmd := exec.Command(binary, "serve", "--hostname", "127.0.0.1", "--port", strconv.Itoa(port))
+	cmd.Env = append(os.Environ(), "OPENCODE_PASSWORD="+generated)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		logger.Printf("auto-opencode: start: %v", err)
+		return password, noop
+	}
+	logger.Printf("auto-opencode: started pid %d on port %d", cmd.Process.Pid, port)
+
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			if cmd.Process != nil {
+				_ = cmd.Process.Signal(syscall.SIGTERM)
+			}
+			done := make(chan struct{})
+			go func() {
+				_ = cmd.Wait()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
+				<-done
+			}
+		})
+	}
+
+	deadline := time.Now().Add(openCodeStartTimeout)
+	ticker := time.NewTicker(150 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if openCodeReachable(baseURL, generated, logger) {
+			return generated, stop
+		}
+		if time.Now().After(deadline) {
+			logger.Printf("auto-opencode: timed out waiting for %s", baseURL)
+			stop()
+			return password, noop
+		}
+		<-ticker.C
+	}
+}
+
+func openCodeReachable(baseURL, password string, logger *log.Logger) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/info", nil)
+	if err != nil {
+		return false
+	}
+	if password != "" {
+		req.SetBasicAuth("opencode", password)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		logger.Printf("opencode reachable at %s but rejected credentials", baseURL)
+	}
+	return true
+}
+
+func portOf(baseURL string) int {
+	parsed, err := url.Parse(baseURL)
+	if err == nil {
+		if port, err := strconv.Atoi(parsed.Port()); err == nil && port > 0 {
+			return port
+		}
+	}
+	return 4096
+}
+
+func randomToken() string {
+	var raw [24]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(raw[:])
+}
+
+func envOr(key, fallback string) string {
+	if value, ok := os.LookupEnv(key); ok && strings.TrimSpace(value) != "" {
+		return value
+	}
+	return fallback
+}
+
+func envBool(key string, fallback bool) bool {
+	value, ok := os.LookupEnv(key)
+	if !ok {
+		return fallback
+	}
+	parsed, err := strconv.ParseBool(strings.TrimSpace(value))
+	if err != nil {
+		return fallback
+	}
+	return parsed
+}
+
+func expandHome(path string) string {
+	if path == "~" || strings.HasPrefix(path, "~/") {
+		home, err := os.UserHomeDir()
+		if err == nil && home != "" {
+			if path == "~" {
+				return home
+			}
+			return filepath.Join(home, path[2:])
+		}
+	}
+	return path
+}
