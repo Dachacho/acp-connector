@@ -3,9 +3,11 @@
 const TOKEN_KEY = 'acp-connector.token';
 const LAST_CWD_KEY = 'acp-connector.cwd';
 const HEALTH_MS = 15000;
-const STREAM_TYPES = ['text_delta', 'thought_delta', 'tool_start', 'tool_end', 'subagent_update', 'done', 'error'];
+const STREAM_TYPES = ['text_delta', 'thought_delta', 'tool_start', 'tool_end', 'subagent_update', 'thread_updated', 'done', 'error'];
 const PROVIDER_ORDER = ['acp', 'opencode'];
 const PROVIDER_LABELS = { acp: 'Gemini', opencode: 'DeepSeek' };
+const IS_MAC = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
+const NEW_THREAD_HINT = IS_MAC ? '⌘N' : 'Ctrl+N';
 const FALLBACK_MODELS = [
   { provider: 'acp', id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
   { provider: 'opencode', id: 'opencode-go/deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash' },
@@ -17,11 +19,15 @@ const FALLBACK_MODELS = [
 const state = {
   models: [],
   threads: [],
+  projects: [],
+  projectsLoaded: false,
   selection: { provider: '', model: '' },
   currentThreadId: null,
   currentThread: null,
+  loadingId: null,
   messages: [],
   detailLoaded: false,
+  creating: false,
   running: false,
   cancelling: false,
   turn: null,
@@ -257,6 +263,45 @@ function normalizeThreadDetail(raw, fallbackId) {
   };
 }
 
+function normalizeProjects(raw) {
+  const arr = Array.isArray(raw)
+    ? raw
+    : (raw && (Array.isArray(raw.projects) ? raw.projects : (Array.isArray(raw.data) ? raw.data : []))) || [];
+  const seen = new Set();
+  const out = [];
+  for (const item of arr) {
+    if (!item || typeof item !== 'object') continue;
+    const path = String(pick(item, 'path', 'dir', 'cwd') || '').trim().replace(/\/+$/, '');
+    if (!path || seen.has(path)) continue;
+    seen.add(path);
+    out.push({
+      path,
+      name: String(pick(item, 'name', 'label') || basename(path) || path),
+      recent: Boolean(pick(item, 'recent', 'isRecent', 'is_recent')),
+      isGit: Boolean(pick(item, 'isGit', 'is_git', 'git')),
+    });
+  }
+  return out;
+}
+
+/* Fallback when /api/projects is unavailable: derive folders from threads. */
+function projectsFromThreads() {
+  const seen = new Set();
+  const out = [];
+  for (const thread of state.threads) {
+    const path = String(thread.cwd || '').replace(/\/+$/, '');
+    if (!path || seen.has(path)) continue;
+    seen.add(path);
+    out.push({ path, name: basename(path) || path, recent: true, isGit: false });
+    if (out.length >= 8) break;
+  }
+  const stored = readStored(LAST_CWD_KEY).replace(/\/+$/, '');
+  if (stored && !seen.has(stored)) {
+    out.unshift({ path: stored, name: basename(stored) || stored, recent: true, isGit: false });
+  }
+  return out;
+}
+
 function normalizeModels(raw) {
   let list = [];
   if (Array.isArray(raw)) {
@@ -318,6 +363,12 @@ function parseModelKey(value) {
   const idx = String(value || '').indexOf('::');
   if (idx < 0) return null;
   return { provider: value.slice(0, idx), model: value.slice(idx + 2) };
+}
+
+function modelLabel(provider, id) {
+  if (!id) return '';
+  const found = state.models.find((model) => model.provider === provider && model.id === id);
+  return found?.label || id;
 }
 
 function providerGroups() {
@@ -713,14 +764,17 @@ function populateModelSelect(select, selected) {
 }
 
 function renderHeaderModelSelect() {
+  const chip = dom.modelSelect?.closest('.model-chip') || null;
   if (state.currentThreadId && state.selection.model) {
     populateModelSelect(dom.modelSelect, state.selection);
+    if (chip) chip.dataset.provider = state.selection.provider || '';
   } else {
     dom.modelSelect.replaceChildren();
     const option = el('option', '', 'No thread');
     option.value = '';
     dom.modelSelect.appendChild(option);
     dom.modelSelect.disabled = true;
+    if (chip) delete chip.dataset.provider;
   }
 }
 
@@ -866,45 +920,75 @@ async function loadModels() {
 
 /* --------------------------------------------------------------- threads */
 
+function threadGroups() {
+  const groups = new Map();
+  for (const thread of state.threads) {
+    const path = String(thread.cwd || '').replace(/\/+$/, '');
+    if (!groups.has(path)) groups.set(path, []);
+    groups.get(path).push(thread);
+  }
+  return [...groups.entries()].map(([path, threads]) => {
+    const known = state.projects.find((project) => project.path === path);
+    return [path ? (known?.name || basename(path) || path) : 'No project', threads];
+  });
+}
+
+function threadRow(thread) {
+  const row = el('li', `thread-row${thread.id === state.currentThreadId ? ' is-active' : ''}`);
+  const open = el('div', 'thread-open');
+  open.dataset.id = thread.id;
+  open.setAttribute('role', 'button');
+  open.setAttribute('tabindex', '0');
+  open.title = thread.cwd ? `Double-click to rename · ${thread.cwd}` : 'Double-click to rename';
+
+  const top = el('div', 'thread-top');
+  top.appendChild(el('span', `prov-dot prov-${thread.provider || 'unknown'}`));
+  top.appendChild(el('span', 'thread-title', thread.title));
+  if (thread.status === 'running') top.appendChild(el('span', 'status-dot is-running'));
+  else if (thread.status === 'error') top.appendChild(el('span', 'status-dot is-error'));
+  open.appendChild(top);
+
+  const sub = el('div', 'thread-sub');
+  sub.appendChild(el('span', '', providerLabel(thread.provider)));
+  if (thread.updatedAt) {
+    sub.appendChild(el('span', '', '·'));
+    sub.appendChild(el('span', '', relativeTime(thread.updatedAt)));
+  }
+  if (thread.childCount > 0) {
+    sub.appendChild(el('span', 'tasks', `· ${thread.childCount} task${thread.childCount === 1 ? '' : 's'}`));
+  }
+  open.appendChild(sub);
+  row.appendChild(open);
+
+  const del = el('button', 'thread-del');
+  del.type = 'button';
+  del.dataset.action = 'delete';
+  del.dataset.id = thread.id;
+  del.title = `Delete ${thread.title}`;
+  del.setAttribute('aria-label', `Delete thread ${thread.title}`);
+  del.appendChild(svgIcon('trash'));
+  row.appendChild(del);
+  return row;
+}
+
 function renderThreads() {
   dom.threadList.replaceChildren();
   let activeRow = null;
 
-  for (const thread of state.threads) {
-    const row = el('li', `thread-row${thread.id === state.currentThreadId ? ' is-active' : ''}`);
-    const open = el('button', 'thread-open');
-    open.type = 'button';
-    open.dataset.id = thread.id;
-    open.title = thread.title;
+  for (const [name, threads] of threadGroups()) {
+    const head = el('li', 'thread-group-head');
+    head.setAttribute('role', 'presentation');
+    const folder = el('span', 'folder', name);
+    folder.title = threads[0]?.cwd || name;
+    head.appendChild(folder);
+    head.appendChild(el('span', 'g-count', String(threads.length)));
+    dom.threadList.appendChild(head);
 
-    const top = el('div', 'thread-top');
-    top.appendChild(el('span', `prov-dot prov-${thread.provider || 'unknown'}`));
-    top.appendChild(el('span', 'thread-title', thread.title));
-    if (thread.status === 'running') top.appendChild(el('span', 'status-dot is-running'));
-    else if (thread.status === 'error') top.appendChild(el('span', 'status-dot is-error'));
-    open.appendChild(top);
-
-    const sub = el('div', 'thread-sub');
-    sub.appendChild(el('span', '', providerLabel(thread.provider)));
-    if (thread.updatedAt) sub.appendChild(el('span', '', '·'));
-    if (thread.updatedAt) sub.appendChild(el('span', '', relativeTime(thread.updatedAt)));
-    if (thread.childCount > 0) {
-      sub.appendChild(el('span', 'tasks', `· ${thread.childCount} task${thread.childCount === 1 ? '' : 's'}`));
+    for (const thread of threads) {
+      const row = threadRow(thread);
+      if (thread.id === state.currentThreadId) activeRow = row;
+      dom.threadList.appendChild(row);
     }
-    open.appendChild(sub);
-    row.appendChild(open);
-
-    const del = el('button', 'thread-del');
-    del.type = 'button';
-    del.dataset.action = 'delete';
-    del.dataset.id = thread.id;
-    del.title = `Delete ${thread.title}`;
-    del.setAttribute('aria-label', `Delete thread ${thread.title}`);
-    del.appendChild(svgIcon('trash'));
-    row.appendChild(del);
-
-    if (thread.id === state.currentThreadId) activeRow = row;
-    dom.threadList.appendChild(row);
   }
 
   dom.threadEmpty.hidden = state.threads.length > 0;
@@ -918,10 +1002,30 @@ async function loadThreads() {
   try {
     const raw = await api('/api/threads');
     state.threads = normalizeThreads(raw);
+    if (!state.projectsLoaded) state.projects = projectsFromThreads();
     renderThreads();
   } catch {
     /* the connection badge already reflects trouble */
   }
+}
+
+async function loadProjects() {
+  let projects = [];
+  try {
+    projects = normalizeProjects(await api('/api/projects'));
+    state.projectsLoaded = projects.length > 0;
+  } catch {
+    state.projectsLoaded = false;
+  }
+  if (!projects.length) projects = projectsFromThreads();
+  projects.sort((a, b) => Number(b.recent) - Number(a.recent));
+  state.projects = projects;
+  renderProjectSurfaces();
+}
+
+function renderProjectSurfaces() {
+  if (dom.newThreadDialog?.open) renderProjectPicker();
+  if (!state.currentThreadId) renderEmptyState();
 }
 
 async function deleteThread(id) {
@@ -945,12 +1049,17 @@ function renderThreadMeta() {
   const thread = state.currentThread;
   if (!thread) {
     dom.threadTitle.textContent = 'Select a thread';
+    dom.threadTitle.classList.remove('is-renamable');
     dom.threadMeta.replaceChildren();
     document.title = 'acp-connector';
     return;
   }
 
-  dom.threadTitle.textContent = thread.title;
+  if (!dom.threadTitle.querySelector('input')) {
+    dom.threadTitle.textContent = thread.title;
+    dom.threadTitle.classList.add('is-renamable');
+    dom.threadTitle.title = 'Double-click to rename';
+  }
   document.title = `${thread.title} · acp-connector`;
 
   const provider = state.selection.provider || thread.provider;
@@ -962,7 +1071,7 @@ function renderThreadMeta() {
 
   if (model) {
     parts.push(el('span', 'sep', '·'));
-    parts.push(el('span', 'meta-item', model));
+    parts.push(el('span', 'meta-item', modelLabel(provider, model)));
   }
 
   if (thread.status === 'running') {
@@ -990,23 +1099,157 @@ function renderThreadMeta() {
   dom.threadMeta.replaceChildren(...parts);
 }
 
-function renderHero() {
-  const hero = el('div', 'hero');
-  hero.appendChild(el('span', 'hero-mark'));
-  hero.appendChild(el('h2', '', 'One tiny daemon. Two agents.'));
-  const copy = el('p');
-  copy.appendChild(document.createTextNode('Stream Gemini 4 Neon and DeepSeek side by side, switch providers mid-thread, and let Gemini fan out to DeepSeek workers. '));
-  copy.appendChild(el('code', '', '~20 MB'));
-  copy.appendChild(document.createTextNode(' of RAM, no build step.'));
-  hero.appendChild(copy);
+function titleFromResponse(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return '';
+  const inner = raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data) ? raw.data : null;
+  const thread = raw.thread || (inner && inner.thread) || null;
+  return String(pick(raw, 'title') || (thread && pick(thread, 'title')) || (inner && pick(inner, 'title')) || '').trim();
+}
 
+function threadIdFromResponse(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return '';
+  const inner = raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data) ? raw.data : null;
+  const thread = raw.thread || (inner && inner.thread) || inner || raw;
+  return String(pick(thread, 'id', 'threadId') || pick(raw, 'threadId', 'id') || '').trim();
+}
+
+function applyThreadTitle(id, rawTitle) {
+  const title = typeof rawTitle === 'string' ? rawTitle.trim() : '';
+  if (!id || !title) return;
+  const listed = state.threads.find((thread) => thread.id === id);
+  if (listed) listed.title = title;
+  if (state.currentThread && state.currentThread.id === id) state.currentThread.title = title;
+  renderThreads();
+  if (state.currentThreadId === id) renderThreadMeta();
+}
+
+async function renameThread(id, rawTitle) {
+  const title = String(rawTitle || '').trim().slice(0, 160);
+  if (!id || !title) return false;
+  const previous = state.threads.find((thread) => thread.id === id)?.title || '';
+  if (previous === title) return true;
+  applyThreadTitle(id, title);
+  try {
+    const raw = await api(`/api/threads/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: { title },
+    });
+    const next = pick(raw?.thread || raw || {}, 'title');
+    if (next) applyThreadTitle(id, next);
+    return true;
+  } catch (err) {
+    if (previous) applyThreadTitle(id, previous);
+    toast(err.message || 'Could not rename thread.', 'error');
+    return false;
+  }
+}
+
+function startHeaderRename() {
+  const thread = state.currentThread;
+  if (!thread || dom.threadTitle.querySelector('input')) return;
+  const input = el('input', 'header-rename');
+  input.value = thread.title;
+  input.setAttribute('aria-label', 'Thread title');
+  dom.threadTitle.textContent = '';
+  dom.threadTitle.appendChild(input);
+  input.focus();
+  input.select();
+
+  let done = false;
+  const finish = async (commit) => {
+    if (done) return;
+    done = true;
+    const value = input.value.trim();
+    input.remove();
+    renderThreadMeta();
+    if (commit && value && value !== thread.title) await renameThread(thread.id, value);
+  };
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') { event.preventDefault(); finish(true); }
+    else if (event.key === 'Escape') { event.preventDefault(); finish(false); }
+  });
+  input.addEventListener('blur', () => finish(true));
+}
+
+function startSidebarRename(id) {
+  const thread = state.threads.find((item) => item.id === id);
+  if (!thread) return;
+  const row = [...dom.threadList.querySelectorAll('.thread-row')]
+    .find((item) => item.querySelector('.thread-open')?.dataset.id === id);
+  const titleEl = row?.querySelector('.thread-title');
+  if (!row || !titleEl || row.querySelector('.thread-rename')) return;
+
+  const input = el('input', 'thread-rename');
+  input.value = thread.title;
+  input.setAttribute('aria-label', 'Thread title');
+  titleEl.replaceWith(input);
+  input.focus();
+  input.select();
+
+  let done = false;
+  input.addEventListener('click', (event) => event.stopPropagation());
+  input.addEventListener('dblclick', (event) => event.stopPropagation());
+  input.addEventListener('keydown', (event) => {
+    event.stopPropagation();
+    if (event.key === 'Enter') { event.preventDefault(); input.blur(); }
+    else if (event.key === 'Escape') { event.preventDefault(); done = true; renderThreads(); }
+  });
+  input.addEventListener('blur', async () => {
+    if (done) return;
+    done = true;
+    const value = input.value.trim();
+    if (value && value !== thread.title) await renameThread(id, value);
+    else renderThreads();
+  });
+}
+
+function projectCard(project, onPick) {
+  const card = el('button', 'project-card');
+  card.type = 'button';
+  card.title = project.path;
+  const top = el('div', 'pc-top');
+  top.appendChild(el('span', 'pc-icon', (project.name || '?').slice(0, 1).toUpperCase()));
+  top.appendChild(el('span', 'pc-name', project.name || project.path));
+  if (project.isGit) top.appendChild(el('span', 'pc-badge', 'git'));
+  card.appendChild(top);
+  card.appendChild(el('span', 'pc-path', project.path));
+  card.addEventListener('click', () => onPick(project.path));
+  return card;
+}
+
+function renderEmptyState() {
+  const wrap = el('div', 'empty-state');
+  wrap.appendChild(el('span', 'empty-mark'));
+  wrap.appendChild(el('h2', '', 'Start something.'));
+
+  const copy = el('p');
+  if (state.projects.length) {
+    copy.appendChild(document.createTextNode('Pick a project below, or open a thread from the sidebar. '));
+    copy.appendChild(el('code', '', NEW_THREAD_HINT));
+    copy.appendChild(document.createTextNode(' creates a new one.'));
+  } else {
+    copy.appendChild(document.createTextNode('Open a new thread and point it at any folder. '));
+    copy.appendChild(el('code', '', NEW_THREAD_HINT));
+    copy.appendChild(document.createTextNode(' works from anywhere.'));
+  }
+  wrap.appendChild(copy);
+
+  const projects = state.projects.slice(0, 4);
+  if (projects.length) {
+    const grid = el('div', 'quick-grid');
+    for (const project of projects) grid.appendChild(projectCard(project, quickCreate));
+    wrap.appendChild(grid);
+  }
+
+  const actions = el('div', 'quick-actions');
   const button = el('button', 'btn btn-primary');
   button.type = 'button';
   button.textContent = 'New thread';
   button.addEventListener('click', openNewThread);
-  hero.appendChild(button);
+  actions.appendChild(button);
+  wrap.appendChild(actions);
 
-  dom.messagesInner.replaceChildren(hero);
+  dom.messagesInner.replaceChildren(wrap);
 }
 
 function renderEmptyConversation() {
@@ -1044,7 +1287,7 @@ function renderMessage(message) {
   meta.appendChild(el('span', `who prov-${provider}`, providerLabel(provider)));
   if (message.model) {
     meta.appendChild(el('span', 'sep', '·'));
-    meta.appendChild(el('span', 'model', message.model));
+    meta.appendChild(el('span', 'model', modelLabel(provider, message.model)));
   }
   if (message.createdAt) meta.appendChild(el('span', 'time', formatClock(message.createdAt)));
   article.appendChild(meta);
@@ -1100,6 +1343,7 @@ function setRunningUI() {
   dom.cancelBtn.disabled = state.cancelling;
   dom.sendBtn.disabled = !hasThread || state.running || !dom.prompt.value.trim();
   dom.prompt.disabled = !hasThread;
+  if (dom.composerDiffBtn) dom.composerDiffBtn.disabled = !hasThread;
   if (dom.cancelBtnText) dom.cancelBtnText.textContent = state.cancelling ? 'Stopping…' : 'Stop';
 }
 
@@ -1107,6 +1351,7 @@ function clearThread() {
   closeEvents();
   state.currentThreadId = null;
   state.currentThread = null;
+  state.loadingId = null;
   state.messages = [];
   state.detailLoaded = false;
   state.running = false;
@@ -1115,6 +1360,7 @@ function clearThread() {
   state.selection = { provider: '', model: '' };
 
   dom.threadTitle.textContent = 'Select a thread';
+  dom.threadTitle.classList.remove('is-renamable');
   dom.threadMeta.replaceChildren();
   dom.diffBtn.disabled = true;
   dom.modelSelect.replaceChildren();
@@ -1122,6 +1368,7 @@ function clearThread() {
   option.value = '';
   dom.modelSelect.appendChild(option);
   dom.modelSelect.disabled = true;
+  if (dom.modelChip) delete dom.modelChip.dataset.provider;
   dom.prompt.value = '';
   dom.prompt.placeholder = 'Select or create a thread to start…';
   autosize();
@@ -1129,7 +1376,7 @@ function clearThread() {
   dom.subagentBar.hidden = true;
   dom.subagentBar.replaceChildren();
   dom.diffCwd.textContent = '';
-  renderHero();
+  renderEmptyState();
   setConn(state.health ? 'live' : 'idle', state.health ? 'online' : 'connecting');
   document.title = 'acp-connector';
   renderThreads();
@@ -1140,13 +1387,14 @@ function clearThread() {
 
 async function selectThread(id) {
   if (!id) return;
-  if (state.currentThreadId === id && state.detailLoaded) {
+  if (state.currentThreadId === id && (state.detailLoaded || state.loadingId === id)) {
     closeSidebar();
     return;
   }
 
   const listThread = state.threads.find((thread) => thread.id === id);
   state.currentThreadId = id;
+  state.loadingId = id;
   state.currentThread = listThread || null;
   state.messages = [];
   state.detailLoaded = false;
@@ -1183,6 +1431,7 @@ async function selectThread(id) {
   }
 
   if (state.currentThreadId !== id) return;
+  state.loadingId = null;
   if (loaded) connectEvents(id);
   else setConn(state.esOpen ? 'live' : 'offline', state.esOpen ? 'stream live' : 'offline');
 }
@@ -1236,7 +1485,7 @@ function createAssistantTurn(selection) {
   meta.appendChild(el('span', `who prov-${provider}`, providerLabel(provider)));
   if (selection?.model) {
     meta.appendChild(el('span', 'sep', '·'));
-    meta.appendChild(el('span', 'model', selection.model));
+    meta.appendChild(el('span', 'model', modelLabel(provider, selection.model)));
   }
   meta.appendChild(el('span', 'stream-dot'));
   meta.appendChild(el('span', 'time', formatClock(Date.now())));
@@ -1246,7 +1495,7 @@ function createAssistantTurn(selection) {
   thought.hidden = true;
   const summary = el('summary');
   summary.appendChild(el('span', 'chev'));
-  summary.appendChild(el('span', 'thought-label', 'Thinking'));
+  summary.appendChild(el('span', 'thought-label', 'Thinking…'));
   const thoughtBody = el('div', 'thought-body');
   thought.append(summary, thoughtBody);
   root.appendChild(thought);
@@ -1490,7 +1739,7 @@ function finishTurn(turn) {
       turn.thought.remove();
     } else {
       const label = turn.thought.querySelector('.thought-label');
-      if (label) label.textContent = 'Thought process';
+      if (label) label.textContent = 'Thought';
       turn.thought.open = false;
     }
   }
@@ -1512,7 +1761,15 @@ function endRunning() {
   if (state.currentThread) state.currentThread.status = 'idle';
   setRunningUI();
   renderThreadMeta();
-  loadThreads();
+  loadThreads().then(() => {
+    const listed = state.threads.find((thread) => thread.id === state.currentThreadId);
+    if (!listed) return;
+    if (state.currentThread && listed.title !== state.currentThread.title) {
+      applyThreadTitle(listed.id, listed.title);
+    }
+    if (state.currentThread) state.currentThread.status = listed.status;
+    renderThreadMeta();
+  }).catch(() => { /* non-fatal */ });
 }
 
 function handleStreamEvent(event) {
@@ -1520,8 +1777,13 @@ function handleStreamEvent(event) {
   const type = String(event.type || '');
   if (!STREAM_TYPES.includes(type)) return;
 
-  if (type !== 'subagent_update' && event.threadId && state.currentThreadId
-    && event.threadId !== state.currentThreadId) {
+  if (type !== 'subagent_update' && type !== 'thread_updated'
+    && event.threadId && state.currentThreadId && event.threadId !== state.currentThreadId) {
+    return;
+  }
+
+  if (type === 'thread_updated') {
+    applyThreadTitle(event.threadId || state.currentThreadId, event.summary || event.title);
     return;
   }
 
@@ -1632,7 +1894,7 @@ function autosize() {
   const input = dom.prompt;
   if (!input) return;
   input.style.height = 'auto';
-  const next = Math.min(input.scrollHeight || 40, 200);
+  const next = Math.min(input.scrollHeight || 48, 220);
   input.style.height = `${next}px`;
 }
 
@@ -1669,10 +1931,12 @@ async function sendMessage() {
   renderThreadMeta();
 
   try {
-    await api(`/api/threads/${encodeURIComponent(threadId)}/messages`, {
+    const raw = await api(`/api/threads/${encodeURIComponent(threadId)}/messages`, {
       method: 'POST',
       body: { content, provider: selection.provider, model: selection.model },
     });
+    const updatedTitle = titleFromResponse(raw);
+    if (updatedTitle) applyThreadTitle(threadId, updatedTitle);
   } catch (err) {
     if (state.currentThreadId !== threadId) return;
     turn.flow.appendChild(el('div', 'error-note', err.message || 'Could not send message.'));
@@ -1716,10 +1980,60 @@ function toggleBranchField() {
   if (!enabled) dom.ntBranch.value = '';
 }
 
-function openNewThread() {
+function syncProjectSelection() {
+  if (!dom.ntProjects) return;
+  const current = (dom.ntCwd.value || '').trim().replace(/\/+$/, '');
+  for (const card of dom.ntProjects.children) {
+    card.classList.toggle('is-selected', card.dataset.path === current);
+  }
+}
+
+function renderProjectPicker() {
+  if (!dom.ntProjects) return;
+  dom.ntProjects.replaceChildren();
+  const projects = state.projects.slice(0, 8);
+  if (dom.ntProjectsField) dom.ntProjectsField.hidden = projects.length === 0;
+
+  const current = (dom.ntCwd.value || '').trim().replace(/\/+$/, '');
+  for (const project of projects) {
+    const card = projectCard(project, (path) => {
+      dom.ntCwd.value = path;
+      syncProjectSelection();
+      dom.ntCwd.focus();
+    });
+    card.dataset.path = project.path;
+    if (project.path === current) card.classList.add('is-selected');
+    dom.ntProjects.appendChild(card);
+  }
+}
+
+async function pickFolder() {
+  if (!dom.browseCwdBtn) return;
+  const label = dom.browseCwdBtn.querySelector('span');
+  dom.browseCwdBtn.disabled = true;
+  if (label) label.textContent = 'Opening…';
+  try {
+    const data = await api('/api/pick-folder', { method: 'POST' });
+    if (data && typeof data === 'object' && !data.cancelled && data.path) {
+      dom.ntCwd.value = String(data.path);
+      syncProjectSelection();
+    }
+  } catch (err) {
+    if (err?.status === 404 || err?.status === 501) {
+      toast('Folder picker unavailable — type a path instead.', 'error');
+    } else {
+      toast(err.message || 'Could not open the folder picker.', 'error');
+    }
+  } finally {
+    dom.browseCwdBtn.disabled = false;
+    if (label) label.textContent = 'Browse…';
+  }
+}
+
+function openNewThread(prefill) {
   showFormError('');
-  dom.ntTitle.value = '';
-  dom.ntCwd.value = readStored(LAST_CWD_KEY) || '';
+  const startDir = typeof prefill === 'string' ? prefill : '';
+  dom.ntCwd.value = startDir || readStored(LAST_CWD_KEY) || '';
   dom.ntWorktree.checked = false;
   dom.ntBranch.value = '';
   toggleBranchField();
@@ -1727,6 +2041,7 @@ function openNewThread() {
   const preferred = state.selection.provider || firstSelection().provider;
   fillProviderSelect(dom.ntProvider, preferred);
   fillModalModels();
+  renderProjectPicker();
 
   if (!dom.newThreadDialog.open) dom.newThreadDialog.showModal();
   setTimeout(() => {
@@ -1736,6 +2051,30 @@ function openNewThread() {
 
 function closeNewThread() {
   if (dom.newThreadDialog.open) dom.newThreadDialog.close();
+}
+
+async function quickCreate(cwd) {
+  const path = String(cwd || '').trim().replace(/\/+$/, '');
+  if (!path || state.creating) return;
+  let selection = state.selection;
+  if (!selection.provider || !selection.model) selection = firstSelection();
+
+  state.creating = true;
+  try {
+    const raw = await api('/api/threads', {
+      method: 'POST',
+      body: { title: '', cwd: path, provider: selection.provider, model: selection.model },
+    });
+    const id = threadIdFromResponse(raw);
+    if (!id) throw new Error('Server did not return a thread id.');
+    writeStored(LAST_CWD_KEY, path);
+    await loadThreads();
+    await selectThread(id);
+  } catch (err) {
+    toast(err.message || 'Could not create thread.', 'error');
+  } finally {
+    state.creating = false;
+  }
 }
 
 async function createThread(event) {
@@ -1754,10 +2093,9 @@ async function createThread(event) {
     return showFormError('Branch names may only contain letters, numbers, ., _, - and /.');
   }
 
-  const payload = { cwd, provider, model, createWorktree: worktree };
+  // An empty title lets the backend auto-name the thread from the first message.
+  const payload = { title: '', cwd, provider, model, createWorktree: worktree };
   if (worktree && branch) payload.branch = branch;
-  const title = dom.ntTitle.value.trim();
-  if (title) payload.title = title;
 
   const button = dom.createThreadBtn;
   const original = button.textContent;
@@ -1766,16 +2104,13 @@ async function createThread(event) {
 
   try {
     const raw = await api('/api/threads', { method: 'POST', body: payload });
-    const data = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-    const inner = data.data && typeof data.data === 'object' && !Array.isArray(data.data) ? data.data : null;
-    const created = data.thread || inner?.thread || inner || data;
-    const id = created?.id || data.threadId || data.id;
+    const id = threadIdFromResponse(raw);
     if (!id) throw new Error('Server did not return a thread id.');
 
     writeStored(LAST_CWD_KEY, cwd);
     closeNewThread();
     await loadThreads();
-    await selectThread(String(id));
+    await selectThread(id);
     toast(worktree ? `Thread created on ${branch || 'a new worktree'}` : 'Thread created');
   } catch (err) {
     showFormError(err.message || 'Could not create thread.');
@@ -1971,15 +2306,17 @@ function cacheDom() {
     'threadList', 'threadCount', 'threadEmpty', 'rssBadge', 'rssText', 'providerChips',
     'connState', 'threadTitle', 'threadMeta', 'modelSelect', 'diffBtn', 'cancelBtn',
     'messages', 'messagesInner', 'subagentBar', 'composer', 'promptInput', 'sendBtn',
-    'tokenBtn', 'newThreadDialog', 'newThreadForm', 'ntTitle', 'ntCwd', 'ntProvider',
-    'ntModel', 'ntWorktree', 'ntBranch', 'ntBranchField', 'ntError', 'createThreadBtn',
-    'closeNewThreadBtn', 'cancelNewThreadBtn', 'diffDrawer', 'diffBody', 'diffCwd',
-    'drawerBackdrop', 'refreshDiffBtn', 'closeDiffBtn', 'toasts',
+    'composerDiffBtn', 'tokenBtn', 'newThreadDialog', 'newThreadForm', 'ntProjects',
+    'ntProjectsField', 'ntCwd', 'browseCwdBtn', 'ntProvider', 'ntModel', 'ntWorktree',
+    'ntBranch', 'ntBranchField', 'ntError', 'createThreadBtn', 'closeNewThreadBtn',
+    'cancelNewThreadBtn', 'diffDrawer', 'diffBody', 'diffCwd', 'drawerBackdrop',
+    'refreshDiffBtn', 'closeDiffBtn', 'toasts',
   ];
   dom = {};
   for (const id of ids) dom[id] = document.getElementById(id);
   dom.prompt = dom.promptInput;
   dom.cancelBtnText = dom.cancelBtn?.querySelector('span') || null;
+  dom.modelChip = dom.modelSelect?.closest('.model-chip') || null;
 }
 
 function wireEvents() {
@@ -1996,6 +2333,7 @@ function wireEvents() {
   dom.threadList.addEventListener('click', (event) => {
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
+    if (target.closest('.thread-rename')) return;
     const remove = target.closest('[data-action="delete"]');
     if (remove) {
       event.stopPropagation();
@@ -2004,6 +2342,30 @@ function wireEvents() {
     }
     const open = target.closest('.thread-open');
     if (open) selectThread(open.dataset.id);
+  });
+
+  dom.threadList.addEventListener('dblclick', (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    const title = target?.closest('.thread-title');
+    if (!title) return;
+    const row = title.closest('.thread-row');
+    const id = row?.querySelector('.thread-open')?.dataset.id;
+    if (!id) return;
+    event.preventDefault();
+    startSidebarRename(id);
+  });
+
+  dom.threadList.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    const target = event.target instanceof Element ? event.target : null;
+    const open = target?.closest('.thread-open');
+    if (!open || target.closest('.thread-rename')) return;
+    event.preventDefault();
+    selectThread(open.dataset.id);
+  });
+
+  dom.threadTitle.addEventListener('dblclick', () => {
+    if (state.currentThreadId) startHeaderRename();
   });
 
   dom.modelSelect.addEventListener('change', changeModel);
@@ -2029,6 +2391,7 @@ function wireEvents() {
 
   dom.cancelBtn.addEventListener('click', cancelTurn);
   dom.diffBtn.addEventListener('click', openDiff);
+  dom.composerDiffBtn?.addEventListener('click', openDiff);
   dom.closeDiffBtn.addEventListener('click', closeDiff);
   dom.refreshDiffBtn.addEventListener('click', loadDiff);
   dom.drawerBackdrop.addEventListener('click', closeDiff);
@@ -2038,11 +2401,19 @@ function wireEvents() {
   dom.newThreadForm.addEventListener('submit', createThread);
   dom.ntWorktree.addEventListener('change', toggleBranchField);
   dom.ntProvider.addEventListener('change', fillModalModels);
+  dom.ntCwd.addEventListener('input', syncProjectSelection);
+  dom.browseCwdBtn?.addEventListener('click', pickFolder);
   dom.newThreadDialog.addEventListener('click', (event) => {
     if (event.target === dom.newThreadDialog) closeNewThread();
   });
 
   document.addEventListener('keydown', (event) => {
+    if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey
+      && String(event.key).toLowerCase() === 'n') {
+      event.preventDefault();
+      openNewThread();
+      return;
+    }
     if (event.key !== 'Escape') return;
     if (dom.diffDrawer.classList.contains('is-open')) {
       closeDiff();
@@ -2069,6 +2440,7 @@ async function changeModel() {
   const selection = parseModelKey(dom.modelSelect.value);
   if (!selection) return;
   state.selection = selection;
+  if (dom.modelChip) dom.modelChip.dataset.provider = selection.provider;
   renderThreadMeta();
 
   const threadId = state.currentThreadId;
@@ -2136,8 +2508,10 @@ function threadIdFromHash() {
 async function boot() {
   cacheDom();
   wireEvents();
+  const newKbd = dom.newThreadBtn?.querySelector('.new-kbd');
+  if (newKbd) newKbd.textContent = NEW_THREAD_HINT;
   autosize();
-  renderHero();
+  renderEmptyState();
 
   await Promise.allSettled([loadHealth(), loadModels()]);
   {
@@ -2150,6 +2524,7 @@ async function boot() {
   }
 
   await loadThreads();
+  await loadProjects();
   startHealthTimer();
 
   const requested = threadIdFromHash();

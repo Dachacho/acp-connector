@@ -143,6 +143,26 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The first user message names a placeholder thread (and the sidebar hears
+	// about it over SSE). Later messages never overwrite a real title.
+	newTitle := ""
+	if isPlaceholderTitle(thread.Title) {
+		if derived := deriveTitle(content); derived != "" {
+			updated, updateErr := s.store.UpdateThread(id, store.UpdateThreadParams{Title: &derived})
+			if updateErr != nil {
+				s.logger.Printf("auto title: %v", updateErr)
+			} else {
+				thread = updated
+				newTitle = derived
+				s.hubFor(id).publish(provider.StreamEvent{
+					Type:     provider.EventType("thread_updated"),
+					ThreadID: id,
+					Summary:  derived,
+				})
+			}
+		}
+	}
+
 	// Mid-thread provider/model switches persist before the handoff is built.
 	if providerName != thread.ActiveProvider || model != thread.ActiveModel {
 		updated, updateErr := s.store.UpdateThread(id, store.UpdateThreadParams{
@@ -186,10 +206,14 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 
 	go s.runTurn(ctx, turn, thread, providerName, model, prompt, userMsg.Seq)
 
-	writeJSON(w, http.StatusAccepted, map[string]any{
+	response := map[string]any{
 		"message": userMsg,
 		"status":  "running",
-	})
+	}
+	if newTitle != "" {
+		response["title"] = newTitle
+	}
+	writeJSON(w, http.StatusAccepted, response)
 }
 
 func (s *Server) beginTurn(threadID string) (context.Context, *turnState, bool) {
@@ -251,10 +275,14 @@ func (s *Server) runTurn(
 	if err != nil {
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 			_ = s.store.SetThreadStatus(thread.ID, store.StatusIdle)
+			// Release the turn before announcing completion so a follow-up
+			// message is accepted the moment the client sees "done".
+			s.endTurn(thread.ID, turn)
 			h.publish(provider.StreamEvent{Type: provider.EventDone, ThreadID: thread.ID, Status: "cancelled"})
 			return
 		}
 		_ = s.store.SetThreadStatus(thread.ID, store.StatusError)
+		s.endTurn(thread.ID, turn)
 		h.publish(provider.StreamEvent{Type: provider.EventError, ThreadID: thread.ID, Error: err.Error()})
 		return
 	}
@@ -296,6 +324,7 @@ func (s *Server) runTurn(
 		_ = s.store.SetSyncedSeq(thread.ID, providerName, lastSeq)
 	}
 	_ = s.store.SetThreadStatus(thread.ID, store.StatusIdle)
+	s.endTurn(thread.ID, turn)
 	h.publish(provider.StreamEvent{Type: provider.EventDone, ThreadID: thread.ID, Status: "done"})
 }
 

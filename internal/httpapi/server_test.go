@@ -105,6 +105,13 @@ type testEnv struct {
 
 func newTestEnv(t *testing.T, token string) *testEnv {
 	t.Helper()
+	return newTestEnvWith(t, token, nil)
+}
+
+// newTestEnvWith allows tests to override Config fields (project roots, folder
+// picker) before the server starts, keeping handler reads race-free.
+func newTestEnvWith(t *testing.T, token string, configure func(*Config)) *testEnv {
+	t.Helper()
 
 	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
 	if err != nil {
@@ -123,7 +130,7 @@ func newTestEnv(t *testing.T, token string) *testEnv {
 		t.Fatalf("listen: %v", err)
 	}
 
-	srv := New(Config{
+	cfg := Config{
 		Store: st,
 		Providers: map[string]provider.Provider{
 			store.ProviderOpenCode: opencode,
@@ -132,7 +139,12 @@ func newTestEnv(t *testing.T, token string) *testEnv {
 		Token:        token,
 		MCPBaseURL:   "http://" + listener.Addr().String(),
 		WorktreeRoot: t.TempDir(),
-	})
+	}
+	if configure != nil {
+		configure(&cfg)
+	}
+
+	srv := New(cfg)
 
 	ts := httptest.NewUnstartedServer(srv)
 	_ = ts.Listener.Close()
@@ -839,5 +851,290 @@ func TestCreateThreadWorktree(t *testing.T) {
 	}](t, resp)
 	if diff.Status != "" || diff.Diff != "" {
 		t.Errorf("fresh worktree diff = %+v, want clean", diff)
+	}
+}
+
+// --- projects, folder picker, auto titles -------------------------------
+
+func writeFakeRepo(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+}
+
+func TestListProjects(t *testing.T) {
+	root := t.TempDir()
+	recentRepo := filepath.Join(root, "alpha")
+	nestedRepo := filepath.Join(root, "group", "beta")
+	plainDir := filepath.Join(root, "plain")
+	hiddenRepo := filepath.Join(root, ".hidden", "secret")
+	moduleRepo := filepath.Join(root, "node_modules", "dep")
+	for _, dir := range []string{recentRepo, nestedRepo, plainDir, hiddenRepo, moduleRepo} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	for _, dir := range []string{recentRepo, nestedRepo, hiddenRepo, moduleRepo} {
+		writeFakeRepo(t, dir)
+	}
+
+	env := newTestEnvWith(t, "", func(cfg *Config) {
+		cfg.ProjectRoots = []string{root}
+	})
+	otherCWD := t.TempDir()
+	// Two threads: one inside a discovered repo (deduped, stays recent) and one
+	// outside every scan root.
+	env.createThread(t, map[string]any{
+		"cwd": recentRepo, "provider": store.ProviderOpenCode, "model": store.DefaultOpenCodeModel,
+	})
+	env.createThread(t, map[string]any{
+		"cwd": otherCWD, "provider": store.ProviderOpenCode, "model": store.DefaultOpenCodeModel,
+	})
+
+	out := decodeResponse[struct {
+		Projects []projectEntry `json:"projects"`
+	}](t, env.do(t, http.MethodGet, "/api/projects", nil, ""))
+
+	if len(out.Projects) != 3 {
+		t.Fatalf("projects = %+v, want 3 entries", out.Projects)
+	}
+
+	seen := make(map[string]int, len(out.Projects))
+	for _, project := range out.Projects {
+		seen[project.Path]++
+	}
+	if seen[recentRepo] != 1 {
+		t.Errorf("recent repo appears %d times, want 1", seen[recentRepo])
+	}
+	for _, unwanted := range []string{plainDir, hiddenRepo, moduleRepo} {
+		if seen[unwanted] != 0 {
+			t.Errorf("projects include unwanted path %q", unwanted)
+		}
+	}
+
+	byPath := make(map[string]projectEntry, len(out.Projects))
+	for _, project := range out.Projects {
+		byPath[project.Path] = project
+	}
+	if got := byPath[recentRepo]; !got.Recent || !got.IsGit || got.Name != "alpha" {
+		t.Errorf("recent repo = %+v, want recent git alpha", got)
+	}
+	if got := byPath[otherCWD]; !got.Recent || got.IsGit {
+		t.Errorf("thread cwd = %+v, want recent non-git", got)
+	}
+	if got := byPath[nestedRepo]; got.Recent || !got.IsGit || got.Name != "beta" {
+		t.Errorf("nested repo = %+v, want discovered git beta", got)
+	}
+
+	// Recent entries are listed before auto-discovered ones.
+	for i := 0; i < 2; i++ {
+		if !out.Projects[i].Recent {
+			t.Errorf("projects[%d] = %+v, want recent entry first", i, out.Projects[i])
+		}
+	}
+}
+
+func TestPickFolder(t *testing.T) {
+	t.Run("selected", func(t *testing.T) {
+		chosen := t.TempDir()
+		env := newTestEnvWith(t, "", func(cfg *Config) {
+			cfg.PickFolder = func(context.Context) (string, bool, error) {
+				return chosen + "/", false, nil
+			}
+		})
+
+		resp := env.do(t, http.MethodPost, "/api/pick-folder", map[string]any{}, "")
+		if resp.StatusCode != http.StatusOK {
+			payload, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			t.Fatalf("pick-folder status = %d: %s", resp.StatusCode, payload)
+		}
+		out := decodeResponse[struct {
+			Path      string `json:"path"`
+			Cancelled bool   `json:"cancelled"`
+		}](t, resp)
+		if out.Cancelled || out.Path != chosen {
+			t.Fatalf("pick-folder = %+v, want path %q", out, chosen)
+		}
+	})
+
+	t.Run("cancelled", func(t *testing.T) {
+		env := newTestEnvWith(t, "", func(cfg *Config) {
+			cfg.PickFolder = func(context.Context) (string, bool, error) {
+				return "", true, nil
+			}
+		})
+
+		resp := env.do(t, http.MethodPost, "/api/pick-folder", map[string]any{}, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("cancelled pick-folder status = %d, want 200", resp.StatusCode)
+		}
+		out := decodeResponse[struct {
+			Cancelled bool `json:"cancelled"`
+		}](t, resp)
+		if !out.Cancelled {
+			t.Fatal("cancelled = false, want true")
+		}
+	})
+
+	t.Run("error", func(t *testing.T) {
+		env := newTestEnvWith(t, "", func(cfg *Config) {
+			cfg.PickFolder = func(context.Context) (string, bool, error) {
+				return "", false, fmt.Errorf("osascript exploded")
+			}
+		})
+
+		resp := env.do(t, http.MethodPost, "/api/pick-folder", map[string]any{}, "")
+		if resp.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("failed pick-folder status = %d, want 500", resp.StatusCode)
+		}
+		out := decodeResponse[struct {
+			Error string `json:"error"`
+		}](t, resp)
+		if !strings.Contains(out.Error, "osascript exploded") {
+			t.Fatalf("error = %q, want osascript exploded", out.Error)
+		}
+	})
+}
+
+func TestCleanPickedPath(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{in: "/Users/me/Project/", want: "/Users/me/Project"},
+		{in: "  /Users/me/Project// ", want: "/Users/me/Project"},
+		{in: "/", want: "/"},
+		{in: "", want: ""},
+	}
+	for _, tc := range tests {
+		if got := cleanPickedPath(tc.in); got != tc.want {
+			t.Errorf("cleanPickedPath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestDeriveTitle(t *testing.T) {
+	long := strings.TrimSpace(strings.Repeat("word ", 20))
+	tests := []struct {
+		name    string
+		message string
+		want    string
+	}{
+		{name: "collapses whitespace", message: "  fix   the\n\n\tlogin  ", want: "fix the login"},
+		{name: "strips leading markdown", message: "## **Heads up**\nbody follows", want: "Heads up** body follows"},
+		{name: "strips bullets", message: "- first task", want: "first task"},
+		{name: "empty", message: "   \n\t ", want: ""},
+		{
+			name:    "truncates at a word boundary",
+			message: long,
+			want:    strings.TrimSpace(strings.Repeat("word ", 9)) + "…",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := deriveTitle(tc.message)
+			if got != tc.want {
+				t.Fatalf("deriveTitle(%q) = %q, want %q", tc.message, got, tc.want)
+			}
+			if len([]rune(got)) > maxAutoTitleRunes+1 {
+				t.Errorf("title %q exceeds budget", got)
+			}
+		})
+	}
+}
+
+func TestIsPlaceholderTitle(t *testing.T) {
+	for _, title := range []string{"", "  ", "New thread", "New Thread", "untitled", "Untitled"} {
+		if !isPlaceholderTitle(title) {
+			t.Errorf("isPlaceholderTitle(%q) = false, want true", title)
+		}
+	}
+	for _, title := range []string{"Fix login", "Untitled draft", "new thread notes"} {
+		if isPlaceholderTitle(title) {
+			t.Errorf("isPlaceholderTitle(%q) = true, want false", title)
+		}
+	}
+}
+
+func TestAutoThreadTitleOnFirstMessage(t *testing.T) {
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"cwd": t.TempDir(), "provider": store.ProviderOpenCode, "model": store.DefaultOpenCodeModel,
+	})
+	if thread.Title != placeholderTitle {
+		t.Fatalf("empty create title = %q, want %q", thread.Title, placeholderTitle)
+	}
+
+	scanner, closeSSE := env.openSSE(t, thread.ID)
+	defer closeSSE()
+
+	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{
+		"content": "##   Fix the\n\n  login   bug",
+	}, "")
+	if resp.StatusCode != http.StatusAccepted {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("send status = %d: %s", resp.StatusCode, payload)
+	}
+	sent := decodeResponse[struct {
+		Message store.Message `json:"message"`
+		Title   string        `json:"title"`
+	}](t, resp)
+	const wantTitle = "Fix the login bug"
+	if sent.Title != wantTitle {
+		t.Fatalf("response title = %q, want %q", sent.Title, wantTitle)
+	}
+
+	events := readUntil(t, scanner, isDone)
+	var updated []provider.StreamEvent
+	for _, event := range events {
+		if string(event.Type) == "thread_updated" {
+			updated = append(updated, event)
+		}
+	}
+	if len(updated) != 1 {
+		t.Fatalf("thread_updated events = %d, want 1: %+v", len(updated), events)
+	}
+	if updated[0].Summary != wantTitle || updated[0].ThreadID != thread.ID {
+		t.Fatalf("thread_updated = %+v, want %q for %s", updated[0], wantTitle, thread.ID)
+	}
+
+	stored, err := env.store.GetThread(thread.ID)
+	if err != nil {
+		t.Fatalf("get thread: %v", err)
+	}
+	if stored.Title != wantTitle {
+		t.Fatalf("stored title = %q, want %q", stored.Title, wantTitle)
+	}
+
+	// A follow-up message must keep the established title.
+	resp = env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{
+		"content": "a totally different follow-up question",
+	}, "")
+	if resp.StatusCode != http.StatusAccepted {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("second send status = %d: %s", resp.StatusCode, payload)
+	}
+	second := decodeResponse[struct {
+		Title string `json:"title"`
+	}](t, resp)
+	if second.Title != "" {
+		t.Fatalf("second response title = %q, want empty", second.Title)
+	}
+
+	for _, event := range readUntil(t, scanner, isDone) {
+		if string(event.Type) == "thread_updated" {
+			t.Fatalf("unexpected thread_updated on follow-up: %+v", event)
+		}
+	}
+	stored, err = env.store.GetThread(thread.ID)
+	if err != nil {
+		t.Fatalf("get thread: %v", err)
+	}
+	if stored.Title != wantTitle {
+		t.Fatalf("title after follow-up = %q, want %q", stored.Title, wantTitle)
 	}
 }

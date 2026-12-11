@@ -44,7 +44,13 @@ type Config struct {
 	MCPBaseURL string
 	// WorktreeRoot overrides where `git worktree add` destinations are placed.
 	WorktreeRoot string
-	Logger       *log.Logger
+	// ProjectRoots overrides the directories scanned by GET /api/projects.
+	// Defaults to ~/Desktop, ~/Projects, ~/Developer, ~/code, ~/src, ~/workspace.
+	ProjectRoots []string
+	// PickFolder overrides the native folder picker used by
+	// POST /api/pick-folder. Tests inject a stub so no GUI dialog opens.
+	PickFolder FolderPicker
+	Logger     *log.Logger
 }
 
 // Server implements http.Handler and mcp.Delegator.
@@ -56,6 +62,9 @@ type Server struct {
 	worktrees string
 	logger    *log.Logger
 	mux       *http.ServeMux
+
+	projectRoots []string
+	pickFolder   FolderPicker
 
 	mu    sync.Mutex
 	hubs  map[string]*hub
@@ -90,14 +99,39 @@ func New(cfg Config) *Server {
 		turns:     make(map[string]*turnState),
 		tasks:     make(map[string]*delegateTask),
 	}
+	s.projectRoots = projectRoots(cfg.ProjectRoots)
+	switch {
+	case cfg.PickFolder != nil:
+		s.pickFolder = cfg.PickFolder
+	case runtime.GOOS == "darwin":
+		s.pickFolder = darwinFolderPicker
+	}
 	s.routes()
 	return s
+}
+
+// projectRoots returns the explicit roots or the home-relative defaults.
+func projectRoots(configured []string) []string {
+	if configured != nil {
+		return configured
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	roots := make([]string, 0, len(defaultProjectRootNames))
+	for _, name := range defaultProjectRootNames {
+		roots = append(roots, filepath.Join(home, name))
+	}
+	return roots
 }
 
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /", s.handleStatic)
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
 	s.mux.HandleFunc("GET /api/models", s.handleModels)
+	s.mux.HandleFunc("GET /api/projects", s.handleListProjects)
+	s.mux.HandleFunc("POST /api/pick-folder", s.handlePickFolder)
 	s.mux.HandleFunc("GET /api/threads", s.handleListThreads)
 	s.mux.HandleFunc("POST /api/threads", s.handleCreateThread)
 	s.mux.HandleFunc("GET /api/threads/{id}", s.handleGetThread)
@@ -362,7 +396,7 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 	}
 
 	thread, err := s.store.CreateThread(store.CreateThreadParams{
-		Title:          strings.TrimSpace(req.Title),
+		Title:          firstNonEmpty(req.Title, placeholderTitle),
 		CWD:            cwd,
 		WorktreeBranch: worktreeBranch,
 		ParentThreadID: parent,

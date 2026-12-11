@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark">
-  <meta name="theme-color" content="#0a0c10">
-  <meta name="description" content="acp-connector — Gemini 4 Neon + DeepSeek in one tiny daemon">
+  <meta name="theme-color" content="#0b0c0e">
+  <meta name="description" content="acp-connector — Gemini and DeepSeek in one tiny daemon">
   <title>acp-connector</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230a0c10'/%3E%3Ccircle cx='16' cy='16' r='6' fill='%235eead4'/%3E%3C/svg%3E">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0c0e'/%3E%3Ccircle cx='16' cy='16' r='6' fill='%236e8bff'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -25,17 +25,16 @@
             <span class="brand-sub">gemini + deepseek</span>
           </span>
         </div>
-      </div>
-
-      <div class="sidebar-actions">
-        <button class="btn btn-primary btn-new" id="newThreadBtn" type="button">
-          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
-          <span>New thread</span>
-        </button>
         <button class="icon-btn" id="refreshThreadsBtn" type="button" title="Refresh threads" aria-label="Refresh threads">
           <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
         </button>
       </div>
+
+      <button class="new-thread" id="newThreadBtn" type="button">
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+        <span>New thread</span>
+        <kbd class="new-kbd" aria-hidden="true">⌘N</kbd>
+      </button>
 
       <div class="thread-list-wrap">
         <div class="list-label"><span>Threads</span><span class="count" id="threadCount"></span></div>
@@ -68,24 +67,14 @@
         </button>
 
         <div class="thread-heading">
-          <h1 id="threadTitle" title="acp-connector">Select a thread</h1>
+          <h1 id="threadTitle" title="acp-connector" spellcheck="false">Select a thread</h1>
           <div class="thread-meta" id="threadMeta"></div>
         </div>
 
         <div class="topbar-controls">
-          <label class="model-picker" title="Unified model — switches provider mid-thread">
-            <span class="sr-only">Model</span>
-            <select id="modelSelect" disabled>
-              <option value="">No thread</option>
-            </select>
-          </label>
           <button class="btn btn-ghost diff-btn" id="diffBtn" type="button" disabled title="Git status and diff for this thread">
             <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 17h6"/></svg>
             <span class="btn-label">Diff</span>
-          </button>
-          <button class="btn btn-danger" id="cancelBtn" type="button" hidden>
-            <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor"/></svg>
-            <span>Stop</span>
           </button>
         </div>
       </header>
@@ -97,14 +86,33 @@
       <div class="subagent-bar" id="subagentBar" hidden aria-label="Delegated tasks"></div>
 
       <form class="composer" id="composer" autocomplete="off">
-        <div class="composer-box">
+        <div class="composer-shell" id="composerShell">
           <textarea id="promptInput" rows="1" placeholder="Select or create a thread to start…" disabled aria-label="Message"></textarea>
-          <div class="composer-bar">
-            <span class="composer-hint"><kbd>Enter</kbd> send <span class="sep">·</span> <kbd>Shift</kbd>+<kbd>Enter</kbd> newline</span>
-            <button class="btn btn-primary send-btn" id="sendBtn" type="submit" disabled>
-              <span>Send</span>
-              <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
-            </button>
+          <div class="composer-tools">
+            <div class="composer-left">
+              <label class="model-chip" title="Unified model — switches provider mid-thread">
+                <span class="model-dot" aria-hidden="true"></span>
+                <span class="sr-only">Model</span>
+                <select id="modelSelect" disabled>
+                  <option value="">No thread</option>
+                </select>
+                <svg class="chip-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+              </label>
+              <button class="chip-btn" id="composerDiffBtn" type="button" disabled title="Toggle git diff">
+                <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v18M16 3v18" stroke-dasharray="2 3"/><path d="M3 8h18M3 16h18" stroke-dasharray="2 3"/></svg>
+                <span>Diff</span>
+              </button>
+            </div>
+            <div class="composer-right">
+              <span class="composer-hint"><kbd>↵</kbd> send <span class="sep">·</span> <kbd>⇧↵</kbd> newline</span>
+              <button class="btn-stop" id="cancelBtn" type="button" hidden>
+                <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg>
+                <span>Stop</span>
+              </button>
+              <button class="btn-send" id="sendBtn" type="submit" disabled aria-label="Send message">
+                <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+              </button>
+            </div>
           </div>
         </div>
       </form>
@@ -114,22 +122,31 @@
   <dialog class="modal" id="newThreadDialog" aria-labelledby="newThreadTitle">
     <div class="modal-card">
       <header class="modal-head">
-        <h2 id="newThreadTitle">New thread</h2>
+        <div class="modal-head-text">
+          <h2 id="newThreadTitle">New thread</h2>
+          <p class="modal-sub">Pick a project or point at any folder.</p>
+        </div>
         <button class="icon-btn" id="closeNewThreadBtn" type="button" aria-label="Close">
           <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
         </button>
       </header>
 
       <form id="newThreadForm" class="modal-body">
-        <label class="field">
-          <span class="field-label">Title <span class="optional">optional</span></span>
-          <input id="ntTitle" name="title" type="text" placeholder="Fix auth redirect" maxlength="120" autocomplete="off">
-        </label>
+        <div class="field" id="ntProjectsField">
+          <span class="field-label">Projects</span>
+          <div class="project-picker" id="ntProjects"></div>
+        </div>
 
-        <label class="field">
+        <div class="field">
           <span class="field-label">Working directory</span>
-          <input id="ntCwd" name="cwd" type="text" placeholder="/Users/you/project" required spellcheck="false" autocapitalize="off" autocomplete="off">
-        </label>
+          <div class="cwd-row">
+            <input id="ntCwd" name="cwd" type="text" placeholder="/Users/you/project" required spellcheck="false" autocapitalize="off" autocomplete="off">
+            <button class="btn btn-ghost browse-btn" id="browseCwdBtn" type="button" title="Choose a folder in Finder">
+              <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+              <span>Browse…</span>
+            </button>
+          </div>
+        </div>
 
         <div class="field-row">
           <label class="field">
@@ -158,8 +175,11 @@
         <p class="form-error" id="ntError" role="alert" hidden></p>
 
         <footer class="modal-foot">
-          <button class="btn btn-ghost" id="cancelNewThreadBtn" type="button">Cancel</button>
-          <button class="btn btn-primary" id="createThreadBtn" type="submit">Create thread</button>
+          <span class="modal-hint">Titles are generated from your first message.</span>
+          <div class="modal-actions">
+            <button class="btn btn-ghost" id="cancelNewThreadBtn" type="button">Cancel</button>
+            <button class="btn btn-primary" id="createThreadBtn" type="submit">Create thread</button>
+          </div>
         </footer>
       </form>
     </div>
