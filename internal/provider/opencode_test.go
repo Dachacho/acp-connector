@@ -305,6 +305,267 @@ func TestOpenCodeSendCancelsOnContextDone(t *testing.T) {
 	}
 }
 
+func TestOpenCodeModelsDiscoversEveryApiModel(t *testing.T) {
+	const password = "pw"
+	cwd := t.TempDir()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ocRequireAuth(t, w, r, password) {
+			return
+		}
+		switch r.URL.Path {
+		case "/api/provider":
+			// The live v2 server lists providers without an embedded models map.
+			ocWriteJSON(w, map[string]any{
+				"data": []map[string]any{
+					{"id": "opencode-go", "name": "OpenCode Go", "activation": "enabled"},
+					{"id": "opencode", "name": "OpenCode API", "activation": "enabled"},
+				},
+			})
+		case "/api/model":
+			if got := r.URL.Query().Get("location[directory]"); got != cwd {
+				t.Errorf("location[directory] = %q, want %q", got, cwd)
+			}
+			ocWriteJSON(w, map[string]any{
+				"data": []map[string]any{
+					{"id": "muse-ember-1.1-free", "modelID": "muse-ember-1.1-free", "providerID": "opencode", "type": "chat", "name": "Muse Ember 1.1 Free", "enabled": true},
+					{"id": "deepseek-v4.1-flash", "modelID": "deepseek-v4.1-flash", "providerID": "opencode-go", "type": "chat", "name": "DeepSeek V4.1 Flash 1017", "enabled": true},
+					{"id": "muse-ember-1.1-free", "modelID": "muse-ember-1.1-free", "providerID": "opencode-go", "type": "chat", "name": "Muse Ember 1.1 Free", "enabled": true},
+					{"id": "deepseek-v4-pro", "modelID": "deepseek-v4-pro", "providerID": "opencode-go", "type": "chat", "name": "DeepSeek V4 Pro", "enabled": true},
+					{"id": "flint-v1.1-free", "modelID": "flint-v1.1-free", "providerID": "opencode", "type": "chat", "name": "Flint 1.1 Free", "enabled": true},
+					{"id": "gemini-embedding-2", "modelID": "gemini-embedding-2", "providerID": "opencode-go", "type": "embedding", "name": "Gemini Embedding 2", "enabled": true},
+					{"id": "retired-model", "modelID": "retired-model", "providerID": "opencode-go", "type": "chat", "name": "Retired", "enabled": false},
+				},
+			})
+		case "/api/model/default":
+			ocWriteJSON(w, map[string]any{
+				"data": map[string]any{"providerID": "opencode-go", "id": "deepseek-v4.1-flash"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := NewOpenCode(OpenCodeConfig{BaseURL: srv.URL, Password: password})
+	defer p.Close()
+
+	models, err := p.Models(context.Background(), cwd)
+	if err != nil {
+		t.Fatalf("Models: %v", err)
+	}
+	if len(models) != 5 {
+		t.Fatalf("Models len = %d (%#v), want 5 chat models", len(models), models)
+	}
+
+	// opencode-go first, then opencode; each group alphabetical by label.
+	gotIDs := make([]string, 0, len(models))
+	for _, model := range models {
+		gotIDs = append(gotIDs, model.ID)
+		if model.Provider != "opencode" {
+			t.Errorf("model %q provider = %q, want opencode", model.ID, model.Provider)
+		}
+	}
+	// Five models: the duplicate "Muse Ember 1.1 Free" exists in both upstreams,
+	// so both rows get a provider prefix while unique labels stay short.
+	wantOrder := strings.Join([]string{
+		"opencode-go/deepseek-v4.1-flash",
+		"opencode-go/deepseek-v4-pro",
+		"opencode-go/muse-ember-1.1-free",
+		"opencode/flint-v1.1-free",
+		"opencode/muse-ember-1.1-free",
+	}, ",")
+	if got := strings.Join(gotIDs, ","); got != wantOrder {
+		t.Fatalf("model order = %s, want %s", got, wantOrder)
+	}
+
+	if models[0].Label != "DeepSeek V4.1 Flash 1017" {
+		t.Errorf("default label = %q, want the API display name", models[0].Label)
+	}
+	if models[2].Label != "OpenCode Go · Muse Ember 1.1 Free" {
+		t.Errorf("duplicate go label = %q", models[2].Label)
+	}
+	if models[3].Label != "Flint 1.1 Free" {
+		t.Errorf("unique label = %q, want unprefixed", models[3].Label)
+	}
+	if models[4].Label != "OpenCode API · Muse Ember 1.1 Free" {
+		t.Errorf("duplicate api label = %q", models[4].Label)
+	}
+	for _, model := range models {
+		if strings.Contains(model.ID, "embedding") || strings.Contains(model.ID, "retired") {
+			t.Errorf("non-chat/disabled model leaked into list: %+v", model)
+		}
+	}
+}
+
+func TestOpenCodeModelsRetriesWithoutLocation(t *testing.T) {
+	const password = "pw"
+	cwd := t.TempDir()
+	var scoped, global bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ocRequireAuth(t, w, r, password) {
+			return
+		}
+		switch r.URL.Path {
+		case "/api/provider":
+			ocWriteJSON(w, map[string]any{"data": []map[string]any{
+				{"id": "opencode-go", "name": "OpenCode Go"},
+			}})
+		case "/api/model":
+			// A directory the server has not indexed answers with data: [].
+			if r.URL.Query().Get("location[directory]") != "" {
+				scoped = true
+				ocWriteJSON(w, map[string]any{"data": []map[string]any{}})
+				return
+			}
+			global = true
+			ocWriteJSON(w, map[string]any{"data": []map[string]any{
+				{"id": "deepseek-v4.1-flash", "modelID": "deepseek-v4.1-flash", "providerID": "opencode-go", "type": "chat", "name": "DeepSeek V4.1 Flash 1017"},
+				{"id": "glm-5.4", "modelID": "glm-5.4", "providerID": "opencode-go", "type": "chat", "name": "GLM-5.4"},
+			}})
+		case "/api/model/default":
+			ocWriteJSON(w, map[string]any{"data": map[string]any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := NewOpenCode(OpenCodeConfig{BaseURL: srv.URL, Password: password})
+	defer p.Close()
+
+	models, err := p.Models(context.Background(), cwd)
+	if err != nil {
+		t.Fatalf("Models: %v", err)
+	}
+	if !scoped || !global {
+		t.Fatalf("scoped=%v global=%v, want both requests attempted", scoped, global)
+	}
+	if len(models) != 2 {
+		t.Fatalf("models = %#v, want the global catalog", models)
+	}
+}
+
+func TestOpenCodeTurnsStreamConcurrently(t *testing.T) {
+	const (
+		password = "pw"
+		sessA    = "ses_concurrent_a"
+		sessB    = "ses_concurrent_b"
+	)
+
+	events := make(chan string, 32)
+	prompted := make(chan string, 2)
+	bothPrompts := make(chan struct{})
+	barrierTimedOut := make(chan struct{})
+	var timeoutOnce sync.Once
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ocRequireAuth(t, w, r, password) {
+			return
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/"+sessA+"/prompt":
+			ocWriteJSON(w, map[string]any{"data": map[string]any{"id": "msg_a"}})
+			prompted <- sessA
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/"+sessB+"/prompt":
+			ocWriteJSON(w, map[string]any{"data": map[string]any{"id": "msg_b"}})
+			prompted <- sessB
+		case r.Method == http.MethodGet && r.URL.Path == "/api/event":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				t.Error("response writer is not a flusher")
+				return
+			}
+			flusher.Flush()
+			for {
+				select {
+				case ev := <-events:
+					if _, err := fmt.Fprintf(w, "data: %s\n\n", ev); err != nil {
+						return
+					}
+					flusher.Flush()
+				case <-r.Context().Done():
+					return
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Emit terminal events only after both prompts are in flight. A shared
+	// mutex around Send would delay the second prompt until the first turn
+	// finished, so this barrier would never release.
+	go func() {
+		for i := 0; i < 2; i++ {
+			select {
+			case <-prompted:
+			case <-time.After(5 * time.Second):
+				timeoutOnce.Do(func() { close(barrierTimedOut) })
+				return
+			}
+		}
+		close(bothPrompts)
+		events <- ocSSE("session.text.delta", sessA, map[string]any{
+			"assistantMessageID": "msg_a", "ordinal": 0, "delta": "alpha",
+		})
+		events <- ocSSE("session.execution.succeeded", sessA, nil)
+		events <- ocSSE("session.text.delta", sessB, map[string]any{
+			"assistantMessageID": "msg_b", "ordinal": 0, "delta": "beta",
+		})
+		events <- ocSSE("session.execution.succeeded", sessB, nil)
+	}()
+
+	p := NewOpenCode(OpenCodeConfig{BaseURL: srv.URL, Password: password})
+	defer p.Close()
+
+	cwd := t.TempDir()
+	type sendResult struct {
+		sessionID string
+		text      string
+		err       error
+	}
+	results := make(chan sendResult, 2)
+	for _, sessionID := range []string{sessA, sessB} {
+		sessionID := sessionID
+		go func() {
+			session, text, _, err := p.Send(context.Background(), SendParams{
+				ThreadID:  sessionID,
+				SessionID: sessionID,
+				CWD:       cwd,
+				Prompt:    "say hi",
+			}, func(StreamEvent) {})
+			results <- sendResult{sessionID: session, text: text, err: err}
+		}()
+	}
+
+	select {
+	case <-bothPrompts:
+	case <-barrierTimedOut:
+		t.Fatal("second prompt was not posted before the first turn completed (turns are serialized)")
+	}
+
+	texts := make(map[string]string, 2)
+	for i := 0; i < 2; i++ {
+		select {
+		case res := <-results:
+			if res.err != nil {
+				t.Fatalf("Send %s: %v", res.sessionID, res.err)
+			}
+			texts[res.sessionID] = res.text
+		case <-time.After(5 * time.Second):
+			t.Fatal("Send did not return")
+		}
+	}
+	if texts[sessA] != "alpha" || texts[sessB] != "beta" {
+		t.Fatalf("texts = %#v, want alpha/beta", texts)
+	}
+}
+
 func TestOpenCodeModelsFromProviderAndFallback(t *testing.T) {
 	const password = "pw"
 	cwd := t.TempDir()

@@ -2,10 +2,14 @@
 
 const TOKEN_KEY = 'acp-connector.token';
 const LAST_CWD_KEY = 'acp-connector.cwd';
+const RECENT_KEY = 'acp-connector.recentModels';
+const PINNED_KEY = 'acp-connector.pinnedModels';
 const HEALTH_MS = 15000;
+const RECENT_LIMIT = 5;
 const STREAM_TYPES = ['text_delta', 'thought_delta', 'tool_start', 'tool_end', 'subagent_update', 'thread_updated', 'done', 'error'];
 const PROVIDER_ORDER = ['acp', 'opencode'];
 const PROVIDER_LABELS = { acp: 'Gemini', opencode: 'DeepSeek' };
+const PROVIDER_SECTIONS = { acp: 'Antigravity (ACP)', opencode: 'OpenCode' };
 const IS_MAC = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
 const NEW_THREAD_HINT = IS_MAC ? '⌘N' : 'Ctrl+N';
 const FALLBACK_MODELS = [
@@ -13,6 +17,17 @@ const FALLBACK_MODELS = [
   { provider: 'opencode', id: 'opencode-go/deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash' },
   { provider: 'opencode', id: 'opencode-go/deepseek-v4-pro', label: 'DeepSeek V4 Pro' },
 ];
+
+/* Effort variants collapse into one row: "gemini-4-neon-high" and
+   "Gemini 4 Neon (High)" both mean effort=High on model gemini-4-neon. */
+const EFFORTS = [
+  { key: 'xhigh', re: /(?:[-_.\s]|\(|\b)(?:xhigh|x-high|extra-high)\)?$/i },
+  { key: 'high', re: /(?:[-_.\s]|\(|\b)high\)?$/i },
+  { key: 'medium', re: /(?:[-_.\s]|\(|\b)(?:medium|med)\)?$/i },
+  { key: 'low', re: /(?:[-_.\s]|\(|\b)low\)?$/i },
+];
+const EFFORT_ORDER = ['default', 'low', 'medium', 'high', 'xhigh'];
+const EFFORT_LABELS = { low: 'Low', medium: 'Med', high: 'High', xhigh: 'XHigh' };
 
 /* ------------------------------------------------------------------ state */
 
@@ -25,26 +40,37 @@ const state = {
   currentThreadId: null,
   currentThread: null,
   loadingId: null,
+  loadPromise: null,
   messages: [],
   detailLoaded: false,
   creating: false,
-  running: false,
-  cancelling: false,
+  /* Running turns are tracked per thread: switching threads while another one
+     streams must never lock the composer. */
+  runningThreads: new Set(),
+  cancelling: new Set(),
+  streams: new Map(), // threadId -> { es, open, reconnected }
+  activeStreamId: null,
+  /* child thread lookup for subagent cards: parentId -> Map(title -> childId) */
+  subagentChildren: new Map(),
+  subagentDetails: new Map(), // childId -> { messages, thread, error, loading }
   turn: null,
-  es: null,
+  drafts: new Map(),
   esOpen: false,
   conn: 'idle',
   health: null,
   healthTimer: 0,
   token: readStored(TOKEN_KEY),
   tokenPrompted: false,
-  reconnected: false,
+  recentModels: readList(RECENT_KEY),
+  pinnedModels: readList(PINNED_KEY),
 };
 
 let dom = {};
 let composing = false;
 let drawerTimer = 0;
+let threadsRefreshTimer = 0;
 let turnSeq = 0;
+let modelPick = { open: false, query: '', active: -1, rows: [] };
 
 /* -------------------------------------------------------------- dom utils */
 
@@ -83,6 +109,15 @@ function readStored(key) {
 }
 function writeStored(key, value) {
   try { if (value) localStorage.setItem(key, value); else localStorage.removeItem(key); } catch { /* ignore */ }
+}
+function readList(key) {
+  try {
+    const raw = JSON.parse(localStorage.getItem(key) || '[]');
+    return Array.isArray(raw) ? raw.filter((item) => typeof item === 'string' && item) : [];
+  } catch { return []; }
+}
+function writeList(key, list) {
+  try { localStorage.setItem(key, JSON.stringify(list || [])); } catch { /* ignore */ }
 }
 
 /* ------------------------------------------------------------------ api */
@@ -355,29 +390,10 @@ function providerLabel(provider) {
   return key.charAt(0).toUpperCase() + key.slice(1);
 }
 
-function modelKey(provider, id) {
-  return `${provider}::${id}`;
-}
-
-function parseModelKey(value) {
-  const idx = String(value || '').indexOf('::');
-  if (idx < 0) return null;
-  return { provider: value.slice(0, idx), model: value.slice(idx + 2) };
-}
-
 function modelLabel(provider, id) {
   if (!id) return '';
   const found = state.models.find((model) => model.provider === provider && model.id === id);
   return found?.label || id;
-}
-
-function providerGroups() {
-  const groups = new Map();
-  for (const model of state.models) {
-    if (!groups.has(model.provider)) groups.set(model.provider, []);
-    groups.get(model.provider).push(model);
-  }
-  return [...groups.entries()];
 }
 
 function firstSelection() {
@@ -721,60 +737,437 @@ function renderMarkdownInto(container, text) {
 
 /* ---------------------------------------------------------- model pickers */
 
-function populateModelSelect(select, selected) {
-  select.replaceChildren();
-  const groups = providerGroups();
-  if (!groups.length) {
-    const option = el('option', '', 'No models available');
-    option.value = '';
-    select.appendChild(option);
-    select.disabled = true;
+function prettifyModelId(id) {
+  const tail = String(id || '').split('/').filter(Boolean).pop() || '';
+  return tail
+    .replace(/[-_.]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\b([a-z])/g, (m) => m.toUpperCase());
+}
+
+function effortFor(text) {
+  const value = String(text || '');
+  for (const effort of EFFORTS) {
+    if (effort.re.test(value)) return effort.key;
+  }
+  return 'default';
+}
+
+function stripEffort(text) {
+  let out = String(text || '');
+  for (let pass = 0; pass < 2; pass++) {
+    let changed = false;
+    for (const effort of EFFORTS) {
+      if (!effort.re.test(out)) continue;
+      const next = out.replace(effort.re, '').replace(/[\s\-_.:]+$/, '').replace(/\(\s*$/, '').trim();
+      if (next && next !== out) {
+        out = next;
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) break;
+  }
+  return out || String(text || '');
+}
+
+function effortRank(key) {
+  const idx = EFFORT_ORDER.indexOf(key);
+  return idx < 0 ? 99 : idx;
+}
+
+/* Collapse `-low|-medium|-high|-xhigh` / `(Low)|(High)` variants into one row. */
+function modelGroups() {
+  const groups = new Map();
+  for (const model of state.models) {
+    const idEffort = effortFor(model.id);
+    const labelEffort = effortFor(model.label);
+    const effort = idEffort !== 'default' ? idEffort : labelEffort;
+    const baseId = idEffort !== 'default' ? stripEffort(model.id) : model.id;
+    const key = `${model.provider}::${baseId}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = {
+        key,
+        provider: model.provider,
+        baseId,
+        name: '',
+        variants: new Map(),
+      };
+      groups.set(key, group);
+    }
+    if (!group.variants.has(effort)) group.variants.set(effort, model);
+    let label = model.label === model.id ? prettifyModelId(baseId) : model.label;
+    if (labelEffort !== 'default') label = stripEffort(model.label);
+    if (label) {
+      const current = group.name;
+      if (!current || label.length < current.length) group.name = label;
+    }
+  }
+
+  const out = [];
+  for (const group of groups.values()) {
+    group.name = group.name || prettifyModelId(group.baseId) || group.baseId;
+    group.efforts = [...group.variants.keys()].sort((a, b) => effortRank(a) - effortRank(b));
+    group.haystack = [
+      group.name,
+      group.baseId,
+      group.provider,
+      PROVIDER_SECTIONS[group.provider] || '',
+      providerLabel(group.provider),
+      ...group.variants.values().flatMap((model) => [model.id, model.label]),
+    ].join(' ').toLowerCase();
+    out.push(group);
+  }
+
+  const providerRank = (provider) => {
+    const idx = PROVIDER_ORDER.indexOf(provider);
+    return idx < 0 ? 99 : idx;
+  };
+  out.sort((a, b) => providerRank(a.provider) - providerRank(b.provider) || a.name.localeCompare(b.name));
+  return out;
+}
+
+function groupForSelection(selection, groups) {
+  if (!selection?.provider || !selection?.model) return null;
+  for (const group of groups) {
+    if (group.provider !== selection.provider) continue;
+    for (const model of group.variants.values()) {
+      if (model.id === selection.model) return group;
+    }
+  }
+  return null;
+}
+
+function groupDefaultModel(group, current) {
+  if (current && group.variants.has(current)) return group.variants.get(current);
+  if (group.variants.has('default')) return group.variants.get('default');
+  const ranked = [...group.efforts].reverse().filter((key) => key !== 'default');
+  for (const key of ranked) {
+    const model = group.variants.get(key);
+    if (model) return model;
+  }
+  return group.variants.values().next().value || null;
+}
+
+function modelEffortBadge(provider, id) {
+  const group = groupForSelection({ provider, model: id }, modelGroups());
+  if (!group) return '';
+  const entry = [...group.variants.entries()].find(([, model]) => model.id === id);
+  if (!entry || entry[0] === 'default') return '';
+  return EFFORT_LABELS[entry[0]] || '';
+}
+
+function renderModelPill() {
+  if (!dom.modelPillBtn) return;
+  const hasThread = Boolean(state.currentThreadId);
+  const provider = state.selection.provider || '';
+  const model = state.selection.model || '';
+  dom.modelPillBtn.disabled = !hasThread;
+  dom.modelPillBtn.dataset.provider = provider;
+  dom.modelPillDot.className = `model-dot prov-${provider || 'unknown'}`;
+
+  if (!hasThread) {
+    dom.modelPillLabel.textContent = 'No thread';
+    dom.modelPillEffort.hidden = true;
+    dom.modelPillBtn.title = 'Select a thread to pick a model';
+    return;
+  }
+  if (!model) {
+    dom.modelPillLabel.textContent = 'No models';
+    dom.modelPillEffort.hidden = true;
+    return;
+  }
+  const group = groupForSelection({ provider, model }, modelGroups());
+  dom.modelPillLabel.textContent = group ? group.name : modelLabel(provider, model);
+  const badge = modelEffortBadge(provider, model);
+  dom.modelPillEffort.textContent = badge;
+  dom.modelPillEffort.hidden = !badge;
+  dom.modelPillBtn.title = `${providerLabel(provider)} · ${model}`;
+}
+
+function rememberRecent(group) {
+  if (!group) return;
+  const key = group.key;
+  state.recentModels = [key, ...state.recentModels.filter((item) => item !== key)].slice(0, RECENT_LIMIT);
+  writeList(RECENT_KEY, state.recentModels);
+}
+
+function togglePin(group) {
+  if (!group) return;
+  const key = group.key;
+  const pinned = state.pinnedModels.includes(key);
+  state.pinnedModels = pinned
+    ? state.pinnedModels.filter((item) => item !== key)
+    : [key, ...state.pinnedModels].slice(0, 12);
+  writeList(PINNED_KEY, state.pinnedModels);
+  renderModelList();
+  toast(pinned ? `Unpinned ${group.name}` : `Pinned ${group.name}`, 'info', 1600);
+}
+
+function modelRow(group, index) {
+  const selectedGroup = Boolean(groupForSelection(state.selection, [group]));
+  const currentEffort = selectedGroup ? activeGroupEffort(group) : '';
+  const row = el('div', `model-row${selectedGroup ? ' is-selected' : ''}`);
+  row.dataset.index = String(index);
+  row.setAttribute('role', 'option');
+  row.setAttribute('tabindex', '-1');
+  row.setAttribute('aria-selected', selectedGroup ? 'true' : 'false');
+
+  const dot = el('span', `model-dot prov-${group.provider || 'unknown'}`);
+  row.appendChild(dot);
+
+  const main = el('span', 'model-row-main');
+  main.appendChild(el('span', 'model-row-name', group.name));
+  main.appendChild(el('span', 'model-row-meta', `${providerLabel(group.provider)} · ${group.baseId}`));
+  row.appendChild(main);
+
+  if (group.efforts.filter((key) => key !== 'default').length > 1) {
+    const strip = el('span', 'model-efforts');
+    strip.setAttribute('role', 'group');
+    strip.setAttribute('aria-label', 'Effort');
+    for (const key of group.efforts) {
+      if (key === 'default') continue;
+      const model = group.variants.get(key);
+      if (!model) continue;
+      const pill = el('button', `effort-pill${currentEffort === key ? ' is-on' : ''}`, EFFORT_LABELS[key] || key);
+      pill.type = 'button';
+      pill.dataset.effort = key;
+      pill.title = `${group.name} · ${EFFORT_LABELS[key] || key}`;
+      pill.addEventListener('click', (event) => {
+        event.stopPropagation();
+        chooseModel(model, group);
+      });
+      strip.appendChild(pill);
+    }
+    row.appendChild(strip);
+  } else {
+    const only = group.efforts.find((key) => key !== 'default');
+    row.appendChild(el('span', 'model-effort-static', only ? EFFORT_LABELS[only] : ''));
+  }
+
+  const pin = el('button', `model-pin${state.pinnedModels.includes(group.key) ? ' is-on' : ''}`);
+  pin.type = 'button';
+  pin.title = state.pinnedModels.includes(group.key) ? 'Unpin model' : 'Pin to top';
+  pin.setAttribute('aria-label', pin.title);
+  pin.textContent = state.pinnedModels.includes(group.key) ? '★' : '☆';
+  pin.addEventListener('click', (event) => {
+    event.stopPropagation();
+    togglePin(group);
+  });
+  row.appendChild(pin);
+
+  row.addEventListener('click', () => {
+    const active = groupDefaultModel(group, currentEffort);
+    if (active) chooseModel(active, group);
+  });
+  row.addEventListener('mouseenter', () => setModelPickActive(index, false));
+  return row;
+}
+
+function appendModelSection(list, title, groups, cursor) {
+  if (!groups.length) return;
+  const box = el('div', 'model-group');
+  box.appendChild(el('div', 'model-group-head', title));
+  for (const group of groups) box.appendChild(modelRow(group, cursor.index++));
+  list.appendChild(box);
+}
+
+function renderModelList() {
+  if (!dom.modelList) return;
+  const query = modelPick.query.trim().toLowerCase();
+  const all = modelGroups();
+  const matches = query ? all.filter((group) => group.haystack.includes(query)) : all.slice();
+
+  const byKey = new Map(all.map((group) => [group.key, group]));
+  const pinned = state.pinnedModels.map((key) => byKey.get(key)).filter(Boolean);
+  const recent = state.recentModels
+    .map((key) => byKey.get(key))
+    .filter((group) => group && !pinned.includes(group));
+
+  const ordered = [];
+  if (!query) {
+    for (const group of pinned) if (matches.includes(group)) ordered.push(group);
+    for (const group of recent) if (matches.includes(group) && !ordered.includes(group)) ordered.push(group);
+  }
+  const rest = matches.filter((group) => !ordered.includes(group));
+  for (const group of rest) ordered.push(group);
+
+  dom.modelList.replaceChildren();
+  modelPick.rows = [];
+
+  if (!state.currentThreadId) {
+    dom.modelList.appendChild(el('div', 'model-empty', 'Select a thread to choose a model.'));
+    if (dom.modelCount) dom.modelCount.textContent = '';
+    return;
+  }
+  if (!all.length) {
+    dom.modelList.appendChild(el('div', 'model-empty', 'No models available.'));
+    if (dom.modelCount) dom.modelCount.textContent = '';
+    return;
+  }
+  if (!ordered.length) {
+    dom.modelList.appendChild(el('div', 'model-empty', `No models match “${modelPick.query.trim()}”.`));
+    if (dom.modelCount) dom.modelCount.textContent = '0 models';
     return;
   }
 
-  for (const [provider, models] of groups) {
-    const group = document.createElement('optgroup');
-    group.label = providerLabel(provider);
-    for (const model of models) {
-      const option = el('option', '', model.label);
-      option.value = modelKey(model.provider, model.id);
-      group.appendChild(option);
-    }
-    select.appendChild(group);
+  const cursor = { index: 0 };
+  if (!query && pinned.length) appendModelSection(dom.modelList, 'Pinned', pinned, cursor);
+  if (!query && recent.length) appendModelSection(dom.modelList, 'Recent', recent, cursor);
+
+  const sections = new Map();
+  for (const group of rest) {
+    if (!sections.has(group.provider)) sections.set(group.provider, []);
+    sections.get(group.provider).push(group);
+  }
+  for (const [provider, groups] of sections) {
+    appendModelSection(dom.modelList, PROVIDER_SECTIONS[provider] || providerLabel(provider), groups, cursor);
   }
 
-  const wantProvider = selected?.provider || '';
-  const wantModel = selected?.model || '';
-  if (wantProvider && wantModel) {
-    const key = modelKey(wantProvider, wantModel);
-    const exists = [...select.options].some((option) => option.value === key);
-    if (!exists) {
-      const group = document.createElement('optgroup');
-      group.label = providerLabel(wantProvider);
-      const option = el('option', '', `${wantModel} (${providerLabel(wantProvider)})`);
-      option.value = key;
-      group.appendChild(option);
-      select.appendChild(group);
-    }
-    select.value = key;
-  } else {
-    select.selectedIndex = 0;
+  modelPick.rows = ordered;
+  const rowEls = [...dom.modelList.querySelectorAll('.model-row')];
+  rowEls.forEach((rowEl, index) => {
+    rowEl.dataset.index = String(index);
+    rowEl.id = `model-row-${index}`;
+  });
+  const selectedRow = rowEls.find((rowEl) => rowEl.classList.contains('is-selected'));
+  setModelPickActive(selectedRow ? Number(selectedRow.dataset.index) : 0, false);
+
+  if (dom.modelCount) {
+    const total = all.length;
+    dom.modelCount.textContent = query
+      ? `${ordered.length} of ${total} models`
+      : `${total} model${total === 1 ? '' : 's'} · ↑↓ move · ⏎ pick`;
   }
-  select.disabled = false;
 }
 
-function renderHeaderModelSelect() {
-  const chip = dom.modelSelect?.closest('.model-chip') || null;
-  if (state.currentThreadId && state.selection.model) {
-    populateModelSelect(dom.modelSelect, state.selection);
-    if (chip) chip.dataset.provider = state.selection.provider || '';
-  } else {
-    dom.modelSelect.replaceChildren();
-    const option = el('option', '', 'No thread');
-    option.value = '';
-    dom.modelSelect.appendChild(option);
-    dom.modelSelect.disabled = true;
-    if (chip) delete chip.dataset.provider;
+function setModelPickActive(index, scroll = true) {
+  if (!dom.modelList) return;
+  const rows = [...dom.modelList.querySelectorAll('.model-row')];
+  if (!rows.length) {
+    modelPick.active = -1;
+    return;
+  }
+  const next = Math.max(0, Math.min(index, rows.length - 1));
+  modelPick.active = next;
+  rows.forEach((row, i) => {
+    const on = i === next;
+    row.classList.toggle('is-active', on);
+    row.setAttribute('aria-selected', row.classList.contains('is-selected') ? 'true' : 'false');
+  });
+  if (dom.modelSearch) dom.modelSearch.setAttribute('aria-activedescendant', rows[next].id || '');
+  if (scroll) {
+    try { rows[next].scrollIntoView({ block: 'nearest' }); } catch { /* ignore */ }
+  }
+}
+
+function moveModelPick(delta) {
+  const count = dom.modelList?.querySelectorAll('.model-row').length || 0;
+  if (!count) return;
+  if (modelPick.active < 0) {
+    setModelPickActive(0);
+    return;
+  }
+  setModelPickActive((modelPick.active + delta + count) % count);
+}
+
+function activeModelRow() {
+  if (!dom.modelList || modelPick.active < 0) return null;
+  const row = dom.modelList.querySelector(`.model-row[data-index="${modelPick.active}"]`);
+  if (!row) return null;
+  return modelPick.rows[modelPick.active] || null;
+}
+
+function openModelPicker() {
+  if (!state.currentThreadId || !dom.modelPop) return;
+  modelPick.open = true;
+  modelPick.query = '';
+  if (dom.modelSearch) dom.modelSearch.value = '';
+  dom.modelPop.hidden = false;
+  dom.modelPillBtn.setAttribute('aria-expanded', 'true');
+  dom.modelPillBtn.classList.add('is-open');
+  renderModelList();
+  try { dom.modelSearch.focus({ preventScroll: true }); dom.modelSearch.select?.(); } catch { /* ignore */ }
+}
+
+function closeModelPicker() {
+  if (!modelPick.open || !dom.modelPop) return;
+  modelPick.open = false;
+  dom.modelPop.hidden = true;
+  dom.modelPillBtn.setAttribute('aria-expanded', 'false');
+  dom.modelPillBtn.classList.remove('is-open');
+  modelPick.query = '';
+  if (dom.modelSearch) dom.modelSearch.value = '';
+}
+
+function toggleModelPicker() {
+  if (modelPick.open) closeModelPicker();
+  else openModelPicker();
+}
+
+function chooseModel(model, group, close = true) {
+  if (!model) return;
+  if (close) {
+    if (group) rememberRecent(group);
+    closeModelPicker();
+  }
+  if (state.selection.provider === model.provider && state.selection.model === model.id) {
+    renderModelPill();
+    return;
+  }
+  changeModel({ provider: model.provider, model: model.id });
+  if (!close && modelPick.open) renderModelList();
+}
+
+function activeGroupEffort(group) {
+  if (!group) return '';
+  for (const [key, model] of group.variants.entries()) {
+    if (model.provider === state.selection.provider && model.id === state.selection.model) return key;
+  }
+  return '';
+}
+
+function handleModelSearchKey(event) {
+  if (event.key === 'ArrowDown') {
+    event.preventDefault();
+    moveModelPick(1);
+    return;
+  }
+  if (event.key === 'ArrowUp') {
+    event.preventDefault();
+    moveModelPick(-1);
+    return;
+  }
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    const group = activeModelRow();
+    if (!group) return;
+    const model = groupDefaultModel(group, activeGroupEffort(group));
+    if (model) chooseModel(model, group);
+    return;
+  }
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    event.stopPropagation();
+    closeModelPicker();
+    dom.prompt?.focus();
+    return;
+  }
+  if ((event.key === 'ArrowLeft' || event.key === 'ArrowRight')
+    && (!dom.modelSearch?.value || event.altKey)) {
+    const group = activeModelRow();
+    if (!group) return;
+    const keys = group.efforts.filter((key) => key !== 'default');
+    if (keys.length < 2) return;
+    event.preventDefault();
+    const current = activeGroupEffort(group);
+    const from = keys.indexOf(current);
+    const step = event.key === 'ArrowRight' ? 1 : -1;
+    const nextKey = keys[(from < 0 ? 0 : (from + step + keys.length) % keys.length)];
+    const model = group.variants.get(nextKey);
+    if (model) chooseModel(model, group, false);
   }
 }
 
@@ -914,7 +1307,7 @@ async function loadModels() {
   } catch {
     state.models = FALLBACK_MODELS.slice();
   }
-  renderHeaderModelSelect();
+  renderModelPill();
   if (dom.newThreadDialog.open) fillModalModels();
 }
 
@@ -934,7 +1327,8 @@ function threadGroups() {
 }
 
 function threadRow(thread) {
-  const row = el('li', `thread-row${thread.id === state.currentThreadId ? ' is-active' : ''}`);
+  const running = isThreadRunning(thread.id) || thread.status === 'running';
+  const row = el('li', `thread-row${thread.id === state.currentThreadId ? ' is-active' : ''}${running ? ' is-running' : ''}`);
   const open = el('div', 'thread-open');
   open.dataset.id = thread.id;
   open.setAttribute('role', 'button');
@@ -944,8 +1338,13 @@ function threadRow(thread) {
   const top = el('div', 'thread-top');
   top.appendChild(el('span', `prov-dot prov-${thread.provider || 'unknown'}`));
   top.appendChild(el('span', 'thread-title', thread.title));
-  if (thread.status === 'running') top.appendChild(el('span', 'status-dot is-running'));
-  else if (thread.status === 'error') top.appendChild(el('span', 'status-dot is-error'));
+  if (running) {
+    const dot = el('span', 'status-dot is-running');
+    dot.title = 'Streaming';
+    top.appendChild(dot);
+  } else if (thread.status === 'error') {
+    top.appendChild(el('span', 'status-dot is-error'));
+  }
   open.appendChild(top);
 
   const sub = el('div', 'thread-sub');
@@ -998,10 +1397,37 @@ function renderThreads() {
   }
 }
 
+function syncRunningFromList() {
+  const listed = new Set(state.threads.map((thread) => thread.id));
+  for (const thread of state.threads) {
+    if (thread.status === 'running') state.runningThreads.add(thread.id);
+    else if (!state.streams.has(thread.id)) state.runningThreads.delete(thread.id);
+  }
+  for (const id of [...state.streams.keys()]) {
+    if (id !== state.currentThreadId && !listed.has(id)) closeThreadStream(id);
+  }
+  for (const id of [...state.runningThreads]) {
+    if (!listed.has(id) && !state.streams.has(id)) state.runningThreads.delete(id);
+  }
+  const current = state.currentThread;
+  if (current) {
+    const row = state.threads.find((thread) => thread.id === current.id);
+    if (row) {
+      if (row.title && row.title !== current.title) {
+        current.title = row.title;
+        renderThreadMeta();
+      }
+      current.status = isThreadRunning(current.id) ? 'running' : row.status;
+    }
+  }
+  if (state.currentThreadId) setRunningUI();
+}
+
 async function loadThreads() {
   try {
     const raw = await api('/api/threads');
     state.threads = normalizeThreads(raw);
+    syncRunningFromList();
     if (!state.projectsLoaded) state.projects = projectsFromThreads();
     renderThreads();
   } catch {
@@ -1260,7 +1686,7 @@ function renderEmptyConversation() {
   return wrap;
 }
 
-function renderMessage(message) {
+function renderMessage(message, fallbackProvider = '') {
   if (message.role === 'system') {
     const note = el('div', 'msg msg-system', message.content);
     return note;
@@ -1283,7 +1709,7 @@ function renderMessage(message) {
 
   const article = el('article', 'msg msg-assistant');
   const meta = el('div', 'msg-meta');
-  const provider = message.provider || state.currentThread?.provider || '';
+  const provider = message.provider || fallbackProvider || state.currentThread?.provider || '';
   meta.appendChild(el('span', `who prov-${provider}`, providerLabel(provider)));
   if (message.model) {
     meta.appendChild(el('span', 'sep', '·'));
@@ -1303,6 +1729,8 @@ function renderMessages(messages) {
   if (!messages.length) fragment.appendChild(renderEmptyConversation());
   for (const message of messages) fragment.appendChild(renderMessage(message));
   dom.messagesInner.replaceChildren(fragment);
+  /* Any in-flight streamed turn was just replaced; start fresh on the next delta. */
+  state.turn = null;
   scrollToBottom();
 }
 
@@ -1314,9 +1742,24 @@ function subStatusClass(status) {
   return 'running';
 }
 
+function registerChildren(children, parentId = state.currentThreadId) {
+  if (!parentId) return;
+  let map = state.subagentChildren.get(parentId);
+  if (!map) {
+    map = new Map();
+    state.subagentChildren.set(parentId, map);
+  }
+  for (const child of children || []) {
+    if (!child?.id) continue;
+    map.set(String(child.title || '').trim().toLowerCase(), child.id);
+    map.set(String(child.id).toLowerCase(), child.id);
+  }
+}
+
 function renderSubagentBar(children) {
   dom.subagentBar.replaceChildren();
   const list = (children || []).filter(Boolean);
+  registerChildren(list);
   if (!list.length) {
     dom.subagentBar.hidden = true;
     return;
@@ -1337,25 +1780,117 @@ function renderSubagentBar(children) {
   }
 }
 
+/* Fetch a parent's children once and cache title -> childThreadId lookups. */
+async function resolveChildThreadId(title) {
+  const parentId = state.currentThreadId;
+  if (!parentId) return '';
+  const key = String(title || '').trim().toLowerCase();
+  let map = state.subagentChildren.get(parentId);
+  if (!map) {
+    map = new Map();
+    state.subagentChildren.set(parentId, map);
+  }
+  if (key && map.has(key)) return map.get(key);
+
+  const { children } = await fetchThreadDetail(parentId);
+  registerChildren(children, parentId);
+  map = state.subagentChildren.get(parentId);
+  if (key && map.has(key)) return map.get(key);
+  /* Delegation titles can drift from the card label; newest child is the best guess. */
+  return children.length ? children[children.length - 1].id : '';
+}
+
+function openThreadRow(childId, title) {
+  const button = el('button', 'subagent-open');
+  button.type = 'button';
+  button.appendChild(el('span', '', `Open ${title || 'thread'}`));
+  button.appendChild(el('span', 'arrow', '→'));
+  button.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    selectThread(childId);
+  });
+  return button;
+}
+
+async function ensureSubagentDetail(card) {
+  if (!card || card.loading || card.loaded) return;
+  card.loading = true;
+  const detail = card.detail;
+  detail.replaceChildren(loadingNote('Loading delegated thread…'));
+
+  try {
+    const childId = await resolveChildThreadId(card.title);
+    if (!childId) {
+      detail.replaceChildren(el('div', 'subagent-hint',
+        'This child thread has not been created yet. Reopen the card in a moment.'));
+      card.loading = false;
+      return;
+    }
+    const { messages, thread } = await fetchThreadDetail(childId);
+    card.childId = childId;
+    card.loaded = true;
+    card.loading = false;
+
+    if (!messages.length) {
+      detail.replaceChildren(el('div', 'subagent-hint', 'The delegated thread has no messages yet.'));
+      return;
+    }
+    const wrap = el('div', 'subagent-messages');
+    for (const message of messages) wrap.appendChild(renderMessage(message, thread?.provider || 'opencode'));
+    detail.replaceChildren(wrap, openThreadRow(childId, thread?.title || card.title));
+  } catch (err) {
+    card.loading = false;
+    detail.replaceChildren(el('div', 'error-note', err.message || 'Could not load the delegated thread.'));
+  }
+}
+
+/* Threads can stream concurrently. Only the *current* thread's state drives
+   the composer; the sidebar reflects every running thread. */
+function isThreadRunning(threadId) {
+  return Boolean(threadId) && state.runningThreads.has(threadId);
+}
+
+function markThreadRunning(threadId) {
+  if (!threadId) return;
+  const changed = !state.runningThreads.has(threadId);
+  state.runningThreads.add(threadId);
+  const listed = state.threads.find((thread) => thread.id === threadId);
+  if (listed && listed.status !== 'running') listed.status = 'running';
+  if (state.currentThread?.id === threadId) state.currentThread.status = 'running';
+  if (changed) renderThreads();
+  if (threadId === state.currentThreadId) {
+    setRunningUI();
+    renderThreadMeta();
+  }
+}
+
+function scheduleThreadsRefresh() {
+  clearTimeout(threadsRefreshTimer);
+  threadsRefreshTimer = setTimeout(() => { loadThreads(); }, 450);
+}
+
 function setRunningUI() {
-  const hasThread = Boolean(state.currentThreadId);
-  dom.cancelBtn.hidden = !state.running;
-  dom.cancelBtn.disabled = state.cancelling;
-  dom.sendBtn.disabled = !hasThread || state.running || !dom.prompt.value.trim();
+  const threadId = state.currentThreadId;
+  const hasThread = Boolean(threadId);
+  const running = isThreadRunning(threadId);
+  const cancelling = hasThread && state.cancelling.has(threadId);
+  dom.cancelBtn.hidden = !running;
+  dom.cancelBtn.disabled = cancelling;
+  dom.sendBtn.disabled = !hasThread || running || !dom.prompt.value.trim();
   dom.prompt.disabled = !hasThread;
   if (dom.composerDiffBtn) dom.composerDiffBtn.disabled = !hasThread;
-  if (dom.cancelBtnText) dom.cancelBtnText.textContent = state.cancelling ? 'Stopping…' : 'Stop';
+  if (dom.cancelBtnText) dom.cancelBtnText.textContent = cancelling ? 'Stopping…' : 'Stop';
 }
 
 function clearThread() {
   closeEvents();
+  if (state.currentThreadId) state.drafts.delete(state.currentThreadId);
   state.currentThreadId = null;
   state.currentThread = null;
   state.loadingId = null;
   state.messages = [];
   state.detailLoaded = false;
-  state.running = false;
-  state.cancelling = false;
   state.turn = null;
   state.selection = { provider: '', model: '' };
 
@@ -1363,12 +1898,8 @@ function clearThread() {
   dom.threadTitle.classList.remove('is-renamable');
   dom.threadMeta.replaceChildren();
   dom.diffBtn.disabled = true;
-  dom.modelSelect.replaceChildren();
-  const option = el('option', '', 'No thread');
-  option.value = '';
-  dom.modelSelect.appendChild(option);
-  dom.modelSelect.disabled = true;
-  if (dom.modelChip) delete dom.modelChip.dataset.provider;
+  closeModelPicker();
+  renderModelPill();
   dom.prompt.value = '';
   dom.prompt.placeholder = 'Select or create a thread to start…';
   autosize();
@@ -1393,15 +1924,22 @@ async function selectThread(id) {
   }
 
   const listThread = state.threads.find((thread) => thread.id === id);
+  /* Keep streaming threads connected in the background; drop idle ones. */
+  if (state.activeStreamId && state.activeStreamId !== id && !isThreadRunning(state.activeStreamId)) {
+    closeThreadStream(state.activeStreamId);
+  }
+  /* Drafts are per thread so switching never carries text across conversations. */
+  if (state.currentThreadId) state.drafts.set(state.currentThreadId, dom.prompt.value);
   state.currentThreadId = id;
   state.loadingId = id;
   state.currentThread = listThread || null;
   state.messages = [];
   state.detailLoaded = false;
   state.turn = null;
-  state.running = false;
-  state.cancelling = false;
   state.selection = { provider: listThread?.provider || '', model: listThread?.model || '' };
+  closeModelPicker();
+  dom.prompt.value = state.drafts.get(id) || '';
+  autosize();
 
   try { history.replaceState(null, '', `#t=${encodeURIComponent(id)}`); } catch { /* ignore */ }
   closeSidebar();
@@ -1409,11 +1947,12 @@ async function selectThread(id) {
 
   dom.threadTitle.textContent = listThread?.title || 'Loading…';
   dom.threadMeta.replaceChildren();
-  dom.modelSelect.disabled = true;
+  renderModelPill();
   dom.diffBtn.disabled = false;
   dom.prompt.disabled = false;
   dom.prompt.placeholder = 'Message…';
   dom.subagentBar.hidden = true;
+  /* The composer unlocks immediately even if another thread is still streaming. */
   setRunningUI();
   renderThreads();
 
@@ -1421,13 +1960,17 @@ async function selectThread(id) {
   dom.messagesInner.replaceChildren(loadingNote('Loading thread…'));
 
   let loaded = false;
+  const pending = loadThreadDetail(id);
+  state.loadPromise = pending;
   try {
-    await loadThreadDetail(id);
+    await pending;
     loaded = true;
   } catch (err) {
     if (state.currentThreadId !== id) return;
     const note = el('div', 'error-note', err.message || 'Could not load this thread.');
     dom.messagesInner.replaceChildren(note);
+  } finally {
+    if (state.loadPromise === pending) state.loadPromise = null;
   }
 
   if (state.currentThreadId !== id) return;
@@ -1436,11 +1979,14 @@ async function selectThread(id) {
   else setConn(state.esOpen ? 'live' : 'offline', state.esOpen ? 'stream live' : 'offline');
 }
 
-async function loadThreadDetail(id) {
+async function fetchThreadDetail(id) {
   const raw = await api(`/api/threads/${encodeURIComponent(id)}`);
-  if (state.currentThreadId !== id) return;
+  return normalizeThreadDetail(raw, id);
+}
 
-  const { thread, messages, children } = normalizeThreadDetail(raw, id);
+async function loadThreadDetail(id) {
+  const { thread, messages, children } = await fetchThreadDetail(id);
+  if (state.currentThreadId !== id) return;
   if (!thread) throw new Error('Thread not found.');
 
   state.currentThread = thread;
@@ -1458,11 +2004,12 @@ async function loadThreadDetail(id) {
   }
   state.selection = selection;
 
-  state.running = thread.status === 'running';
-  state.cancelling = false;
+  if (thread.status === 'running' || isThreadRunning(id)) markThreadRunning(id);
+  else state.runningThreads.delete(id);
+  state.cancelling.delete(id);
 
-  renderHeaderModelSelect();
-  dom.modelSelect.disabled = false;
+  registerChildren(children, id);
+  renderModelPill();
   renderMessages(messages);
   renderThreadMeta();
   renderSubagentBar(children);
@@ -1691,30 +2238,55 @@ function handleSubagentUpdate(turn, event) {
       turn.subsWrap = el('div', 'subs-list');
       turn.flow.appendChild(turn.subsWrap);
     }
-    const root = el('div', 'subagent-card is-running');
-    const head = el('div', 'subagent-head');
+    const root = el('details', 'subagent-card is-running');
+    root.dataset.task = id;
+    const head = el('summary', 'subagent-head');
+    head.appendChild(el('span', 'chev'));
     head.appendChild(el('span', 'status-dot'));
     head.appendChild(el('span', 'subagent-name', event.toolName || 'subagent'));
     if (id) head.appendChild(el('span', 'subagent-id', id.length > 22 ? `${id.slice(0, 22)}…` : id));
     const badge = el('span', 'subagent-badge', 'running');
     head.appendChild(badge);
     const body = el('div', 'subagent-body');
+    const summary = el('div', 'subagent-summary');
+    const detail = el('div', 'subagent-detail');
+    body.append(summary, detail);
     root.append(head, body);
     turn.subsWrap.appendChild(root);
-    card = { root, badge, body, lastText: '' };
+    card = {
+      root,
+      badge,
+      body,
+      summary,
+      detail,
+      lastText: '',
+      title: String(event.toolName || ''),
+      loading: false,
+      loaded: false,
+    };
     turn.subs.set(id, card);
+    root.addEventListener('toggle', () => {
+      if (root.open) ensureSubagentDetail(card);
+    });
   }
 
   const statusClass = subStatusFromEvent(event.status);
   card.root.classList.remove('is-running', 'is-done', 'is-error', 'is-cancelled');
   card.root.classList.add(`is-${statusClass}`);
   card.badge.textContent = SUB_BADGES[statusClass] || statusClass;
+  if (event.toolName) {
+    card.title = String(event.toolName);
+    const nameEl = card.root.querySelector('.subagent-name');
+    if (nameEl) nameEl.textContent = card.title;
+  }
+  card.root.title = 'Click to inspect the delegated thread';
 
   const text = event.summary || event.text || event.error || '';
   if (text && text !== card.lastText) {
-    card.body.textContent = text;
+    card.summary.textContent = text;
     card.lastText = text;
   }
+  if (statusClass !== 'running' && card.root.open) ensureSubagentDetail(card);
   if (stick) scrollToBottom();
 }
 
@@ -1755,21 +2327,24 @@ function finishTurn(turn) {
   if (isNearBottom()) scrollToBottom();
 }
 
-function endRunning() {
-  state.running = false;
-  state.cancelling = false;
-  if (state.currentThread) state.currentThread.status = 'idle';
-  setRunningUI();
-  renderThreadMeta();
-  loadThreads().then(() => {
-    const listed = state.threads.find((thread) => thread.id === state.currentThreadId);
-    if (!listed) return;
-    if (state.currentThread && listed.title !== state.currentThread.title) {
-      applyThreadTitle(listed.id, listed.title);
-    }
-    if (state.currentThread) state.currentThread.status = listed.status;
+function endRunning(threadId, status = 'idle') {
+  const id = threadId || state.currentThreadId;
+  if (!id) return;
+  state.runningThreads.delete(id);
+  state.cancelling.delete(id);
+  /* Keep the current thread's stream open for the next turn. */
+  if (id !== state.currentThreadId) closeThreadStream(id);
+
+  const listed = state.threads.find((thread) => thread.id === id);
+  if (listed) listed.status = status;
+  if (state.currentThread?.id === id) state.currentThread.status = status;
+
+  if (id === state.currentThreadId) {
+    setRunningUI();
     renderThreadMeta();
-  }).catch(() => { /* non-fatal */ });
+  }
+  renderThreads();
+  scheduleThreadsRefresh();
 }
 
 function handleStreamEvent(event) {
@@ -1787,11 +2362,8 @@ function handleStreamEvent(event) {
     return;
   }
 
-  if (type !== 'done' && type !== 'error' && !state.running) {
-    state.running = true;
-    state.cancelling = false;
-    setRunningUI();
-    renderThreadMeta();
+  if (type !== 'done' && type !== 'error' && !isThreadRunning(state.currentThreadId)) {
+    markThreadRunning(state.currentThreadId);
   }
 
   switch (type) {
@@ -1813,10 +2385,11 @@ function handleStreamEvent(event) {
     case 'done': {
       const turn = state.turn && !state.turn.finished ? state.turn : null;
       const empty = !turn || (!turn.fullText.trim() && turn.tools.size === 0 && turn.subs.size === 0);
+      const threadId = state.currentThreadId;
       if (turn) finishTurn(turn);
-      endRunning();
-      if (empty && state.currentThreadId) {
-        loadThreadDetail(state.currentThreadId).catch(() => { /* keep streamed view */ });
+      endRunning(threadId);
+      if (empty && threadId) {
+        loadThreadDetail(threadId).catch(() => { /* keep streamed view */ });
       }
       break;
     }
@@ -1827,7 +2400,7 @@ function handleStreamEvent(event) {
         turn.flow.appendChild(el('div', 'error-note', message));
         finishTurn(turn);
       }
-      endRunning();
+      endRunning(state.currentThreadId, 'error');
       toast(message, 'error');
       break;
     }
@@ -1836,27 +2409,42 @@ function handleStreamEvent(event) {
   }
 }
 
-function closeEvents() {
-  if (state.es) {
-    state.es.onmessage = null;
-    state.es.onopen = null;
-    state.es.onerror = null;
-    try { state.es.close(); } catch { /* ignore */ }
+/* One EventSource per streaming thread. Background streams keep the sidebar
+   status (and the persisted transcript) honest while you look elsewhere. */
+function closeThreadStream(threadId) {
+  const rec = state.streams.get(threadId);
+  if (!rec) return;
+  state.streams.delete(threadId);
+  rec.es.onmessage = null;
+  rec.es.onopen = null;
+  rec.es.onerror = null;
+  try { rec.es.close(); } catch { /* ignore */ }
+  if (state.activeStreamId === threadId) {
+    state.activeStreamId = null;
+    state.esOpen = false;
   }
-  state.es = null;
-  state.esOpen = false;
 }
 
-function connectEvents(threadId) {
-  closeEvents();
+function closeEvents() {
+  if (state.activeStreamId) closeThreadStream(state.activeStreamId);
+}
+
+function closeAllStreams() {
+  for (const id of [...state.streams.keys()]) closeThreadStream(id);
+}
+
+function openThreadStream(threadId) {
+  const existing = state.streams.get(threadId);
+  if (existing) return existing;
   if (!('EventSource' in window)) {
     setConn('offline', 'no SSE');
-    return;
+    return null;
   }
 
   const query = state.token ? `?token=${encodeURIComponent(state.token)}` : '';
   const source = new EventSource(`/api/threads/${encodeURIComponent(threadId)}/events${query}`);
-  state.es = source;
+  const rec = { id: threadId, es: source, open: false, reconnected: false };
+  state.streams.set(threadId, rec);
 
   const onEvent = (message) => {
     if (!message || !message.data) return;
@@ -1864,28 +2452,76 @@ function connectEvents(threadId) {
     try { parsed = JSON.parse(message.data); } catch { return; }
     if (!parsed || typeof parsed !== 'object') return;
     if (!parsed.type && message.type) parsed.type = message.type;
-    handleStreamEvent(parsed);
+    routeStreamEvent(threadId, parsed);
   };
 
   source.onopen = () => {
+    rec.open = true;
+    if (threadId !== state.currentThreadId) return;
     state.esOpen = true;
     setConn('live', 'stream live');
-    if (state.reconnected) {
-      state.reconnected = false;
-      if (!state.running) {
+    if (rec.reconnected) {
+      rec.reconnected = false;
+      if (!isThreadRunning(threadId)) {
         loadThreadDetail(threadId).catch(() => { /* non-fatal */ });
       }
     }
   };
 
   source.onerror = () => {
+    rec.open = false;
+    rec.reconnected = true;
+    if (threadId !== state.currentThreadId) return;
     state.esOpen = false;
-    state.reconnected = true;
     setConn('reconnecting', 'reconnecting');
   };
 
   source.onmessage = onEvent;
   for (const type of STREAM_TYPES) source.addEventListener(type, onEvent);
+  return rec;
+}
+
+function connectEvents(threadId) {
+  state.activeStreamId = threadId;
+  const rec = openThreadStream(threadId);
+  if (!rec) return;
+  state.esOpen = rec.open;
+  if (rec.open) setConn('live', 'stream live');
+}
+
+function routeStreamEvent(streamId, event) {
+  const type = String(event.type || '');
+  if (!STREAM_TYPES.includes(type)) return;
+  const threadId = String(event.threadId || streamId || '');
+  if (!threadId) return;
+
+  if (state.currentThreadId === threadId) {
+    handleStreamEvent(event);
+    return;
+  }
+  handleBackgroundStreamEvent(threadId, event);
+}
+
+function handleBackgroundStreamEvent(threadId, event) {
+  const type = String(event.type || '');
+
+  if (type === 'thread_updated') {
+    const title = String(event.summary || event.title || '').trim();
+    if (!title) return;
+    const listed = state.threads.find((thread) => thread.id === threadId);
+    if (listed && listed.title !== title) {
+      listed.title = title;
+      renderThreads();
+    }
+    return;
+  }
+
+  if (type === 'done' || type === 'error') {
+    endRunning(threadId, type === 'error' ? 'error' : 'idle');
+    return;
+  }
+
+  markThreadRunning(threadId);
 }
 
 /* ------------------------------------------------------------ conversation */
@@ -1907,7 +2543,14 @@ function appendUserMessage(content) {
 
 async function sendMessage() {
   const threadId = state.currentThreadId;
-  if (!threadId || state.running) return;
+  /* Guard per thread, not globally: another thread streaming must not block us. */
+  if (!threadId || isThreadRunning(threadId)) return;
+
+  /* If the thread is still hydrating, wait for it so the first message is not wiped. */
+  if (state.loadingId === threadId && state.loadPromise) {
+    try { await state.loadPromise; } catch { /* handled by selectThread */ }
+    if (state.currentThreadId !== threadId) return;
+  }
 
   const content = dom.prompt.value.trim();
   if (!content) return;
@@ -1916,19 +2559,21 @@ async function sendMessage() {
   if (!selection.provider || !selection.model) {
     selection = firstSelection();
     state.selection = selection;
-    renderHeaderModelSelect();
+    renderModelPill();
   }
+  const usedGroup = groupForSelection(selection, modelGroups());
+  if (usedGroup) rememberRecent(usedGroup);
 
   dom.prompt.value = '';
   autosize();
   removeEmptyNote();
   appendUserMessage(content);
   const turn = beginTurn(selection);
+  state.drafts.delete(threadId);
 
-  state.running = true;
-  state.cancelling = false;
+  markThreadRunning(threadId);
+  state.cancelling.delete(threadId);
   setRunningUI();
-  renderThreadMeta();
 
   try {
     const raw = await api(`/api/threads/${encodeURIComponent(threadId)}/messages`, {
@@ -1938,12 +2583,13 @@ async function sendMessage() {
     const updatedTitle = titleFromResponse(raw);
     if (updatedTitle) applyThreadTitle(threadId, updatedTitle);
   } catch (err) {
-    if (state.currentThreadId !== threadId) return;
+    const stillHere = state.currentThreadId === threadId;
     turn.flow.appendChild(el('div', 'error-note', err.message || 'Could not send message.'));
     finishTurn(turn);
-    endRunning();
-    if (!dom.prompt.value) {
+    endRunning(threadId, 'error');
+    if (stillHere && !dom.prompt.value) {
       dom.prompt.value = content;
+      state.drafts.set(threadId, content);
       autosize();
       setRunningUI();
     }
@@ -1953,14 +2599,14 @@ async function sendMessage() {
 
 async function cancelTurn() {
   const threadId = state.currentThreadId;
-  if (!threadId || !state.running || state.cancelling) return;
+  if (!threadId || !isThreadRunning(threadId) || state.cancelling.has(threadId)) return;
 
-  state.cancelling = true;
+  state.cancelling.add(threadId);
   setRunningUI();
   try {
     await api(`/api/threads/${encodeURIComponent(threadId)}/cancel`, { method: 'POST' });
   } catch (err) {
-    state.cancelling = false;
+    state.cancelling.delete(threadId);
     setRunningUI();
     toast(err.message || 'Cancel failed.', 'error');
   }
@@ -2304,7 +2950,9 @@ function cacheDom() {
   const ids = [
     'app', 'sidebar', 'scrim', 'menuBtn', 'newThreadBtn', 'refreshThreadsBtn',
     'threadList', 'threadCount', 'threadEmpty', 'rssBadge', 'rssText', 'providerChips',
-    'connState', 'threadTitle', 'threadMeta', 'modelSelect', 'diffBtn', 'cancelBtn',
+    'connState', 'threadTitle', 'threadMeta', 'diffBtn', 'cancelBtn',
+    'modelPicker', 'modelPillBtn', 'modelPillDot', 'modelPillLabel', 'modelPillEffort',
+    'modelPop', 'modelSearch', 'modelList', 'modelCount',
     'messages', 'messagesInner', 'subagentBar', 'composer', 'promptInput', 'sendBtn',
     'composerDiffBtn', 'tokenBtn', 'newThreadDialog', 'newThreadForm', 'ntProjects',
     'ntProjectsField', 'ntCwd', 'browseCwdBtn', 'ntProvider', 'ntModel', 'ntWorktree',
@@ -2316,7 +2964,6 @@ function cacheDom() {
   for (const id of ids) dom[id] = document.getElementById(id);
   dom.prompt = dom.promptInput;
   dom.cancelBtnText = dom.cancelBtn?.querySelector('span') || null;
-  dom.modelChip = dom.modelSelect?.closest('.model-chip') || null;
 }
 
 function wireEvents() {
@@ -2368,7 +3015,22 @@ function wireEvents() {
     if (state.currentThreadId) startHeaderRename();
   });
 
-  dom.modelSelect.addEventListener('change', changeModel);
+  dom.modelPillBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    toggleModelPicker();
+  });
+  dom.modelPop.addEventListener('click', (event) => event.stopPropagation());
+  dom.modelSearch.addEventListener('input', () => {
+    modelPick.query = dom.modelSearch.value;
+    renderModelList();
+  });
+  dom.modelSearch.addEventListener('keydown', handleModelSearchKey);
+  document.addEventListener('click', (event) => {
+    if (!modelPick.open) return;
+    const target = event.target instanceof Node ? event.target : null;
+    if (target && dom.modelPicker?.contains(target)) return;
+    closeModelPicker();
+  });
 
   dom.composer.addEventListener('submit', (event) => {
     event.preventDefault();
@@ -2377,6 +3039,7 @@ function wireEvents() {
 
   dom.prompt.addEventListener('input', () => {
     autosize();
+    if (state.currentThreadId) state.drafts.set(state.currentThreadId, dom.prompt.value);
     setRunningUI();
   });
 
@@ -2415,6 +3078,11 @@ function wireEvents() {
       return;
     }
     if (event.key !== 'Escape') return;
+    if (modelPick.open) {
+      closeModelPicker();
+      dom.prompt?.focus();
+      return;
+    }
     if (dom.diffDrawer.classList.contains('is-open')) {
       closeDiff();
       return;
@@ -2426,7 +3094,7 @@ function wireEvents() {
   window.addEventListener('offline', () => {
     if (!state.esOpen) setConn('offline', 'offline');
   });
-  window.addEventListener('beforeunload', closeEvents);
+  window.addEventListener('beforeunload', closeAllStreams);
   window.addEventListener('resize', () => {
     if (window.innerWidth > 768) closeSidebar();
   });
@@ -2436,29 +3104,26 @@ function wireEvents() {
   });
 }
 
-async function changeModel() {
-  const selection = parseModelKey(dom.modelSelect.value);
-  if (!selection) return;
-  state.selection = selection;
-  if (dom.modelChip) dom.modelChip.dataset.provider = selection.provider;
+async function changeModel(selection) {
+  if (!selection?.provider || !selection?.model) return;
+  state.selection = { provider: selection.provider, model: selection.model };
+  renderModelPill();
   renderThreadMeta();
 
   const threadId = state.currentThreadId;
   if (!threadId) return;
 
-  dom.modelSelect.disabled = true;
   try {
     await patchThread(threadId, { active_provider: selection.provider, active_model: selection.model });
-    if (state.currentThread) {
+    if (state.currentThread?.id === threadId) {
       state.currentThread.provider = selection.provider;
       state.currentThread.model = selection.model;
     }
     renderThreads();
-    toast(`${providerLabel(selection.provider)} · ${selection.model}`, 'info', 2400);
+    toast(`${providerLabel(selection.provider)} · ${modelLabel(selection.provider, selection.model)}`, 'info', 2200);
   } catch (err) {
     toast(err.message || 'Could not switch model.', 'error');
-  } finally {
-    dom.modelSelect.disabled = !state.currentThreadId;
+    renderModelPill();
   }
 }
 

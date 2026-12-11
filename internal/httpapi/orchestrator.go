@@ -216,6 +216,9 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, response)
 }
 
+// beginTurn reserves a turn slot for exactly one thread. The shared mutex only
+// guards the map: it is never held across provider I/O, so turns in different
+// threads run and stream fully in parallel.
 func (s *Server) beginTurn(threadID string) (context.Context, *turnState, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

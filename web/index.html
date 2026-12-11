@@ -90,14 +90,23 @@
           <textarea id="promptInput" rows="1" placeholder="Select or create a thread to start…" disabled aria-label="Message"></textarea>
           <div class="composer-tools">
             <div class="composer-left">
-              <label class="model-chip" title="Unified model — switches provider mid-thread">
-                <span class="model-dot" aria-hidden="true"></span>
-                <span class="sr-only">Model</span>
-                <select id="modelSelect" disabled>
-                  <option value="">No thread</option>
-                </select>
-                <svg class="chip-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
-              </label>
+              <div class="model-picker" id="modelPicker">
+                <button class="model-pill" id="modelPillBtn" type="button" disabled aria-haspopup="dialog" aria-expanded="false" aria-controls="modelPop" title="Switch model — the provider can change mid-thread">
+                  <span class="model-dot" id="modelPillDot" aria-hidden="true"></span>
+                  <span class="model-pill-label" id="modelPillLabel">No thread</span>
+                  <span class="effort-badge" id="modelPillEffort" hidden></span>
+                  <svg class="chip-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+                </button>
+                <div class="model-pop" id="modelPop" role="dialog" aria-label="Choose a model" hidden>
+                  <div class="model-pop-head">
+                    <svg class="model-search-ic ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+                    <input class="model-search" id="modelSearch" type="text" placeholder="Search models…" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Search models" aria-controls="modelList" aria-autocomplete="list" role="combobox" aria-expanded="true">
+                    <kbd class="model-esc">esc</kbd>
+                  </div>
+                  <div class="model-list" id="modelList" role="listbox" aria-label="Models"></div>
+                  <div class="model-pop-foot" id="modelCount"></div>
+                </div>
+              </div>
               <button class="chip-btn" id="composerDiffBtn" type="button" disabled title="Toggle git diff">
                 <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v18M16 3v18" stroke-dasharray="2 3"/><path d="M3 8h18M3 16h18" stroke-dasharray="2 3"/></svg>
                 <span>Diff</span>

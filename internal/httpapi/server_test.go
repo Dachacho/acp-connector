@@ -599,6 +599,142 @@ func TestCancelTurn(t *testing.T) {
 	}
 }
 
+func TestConcurrentThreadsRunTurnsInParallel(t *testing.T) {
+	env := newTestEnv(t, "")
+
+	const want = 2
+	var (
+		barrierMu sync.Mutex
+		entered   int
+		release   = make(chan struct{})
+		releaseOn sync.Once
+	)
+	releaseAll := func() { releaseOn.Do(func() { close(release) }) }
+	t.Cleanup(releaseAll) // never leave a turn goroutine stuck on failure
+
+	env.opencode.setSend(func(ctx context.Context, p provider.SendParams, emit func(provider.StreamEvent)) (string, string, []string, error) {
+		barrierMu.Lock()
+		entered++
+		full := entered == want
+		barrierMu.Unlock()
+		if full {
+			releaseAll()
+		}
+
+		// Both turns must reach this point (i.e. be inside Send at the same
+		// time) before either one is allowed to finish.
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return p.ThreadID, "", nil, ctx.Err()
+		}
+
+		emit(provider.StreamEvent{Type: provider.EventTextDelta, ThreadID: p.ThreadID, Text: "parallel"})
+		return p.ThreadID + "-session", "parallel " + p.ThreadID, nil, nil
+	})
+
+	threads := make([]store.Thread, 0, want)
+	scanners := make([]*bufio.Scanner, 0, want)
+	closers := make([]func(), 0, want)
+	for i := 0; i < want; i++ {
+		thread := env.createThread(t, map[string]any{
+			"cwd":      t.TempDir(),
+			"provider": store.ProviderOpenCode,
+			"model":    store.DefaultOpenCodeModel,
+		})
+		scanner, closeSSE := env.openSSE(t, thread.ID)
+		threads = append(threads, thread)
+		scanners = append(scanners, scanner)
+		closers = append(closers, closeSSE)
+	}
+	t.Cleanup(func() {
+		for _, closeSSE := range closers {
+			closeSSE()
+		}
+	})
+
+	// Kick off both turns without waiting for either to finish.
+	for _, thread := range threads {
+		resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{
+			"content": "run in parallel",
+		}, "")
+		if resp.StatusCode != http.StatusAccepted {
+			payload, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			t.Fatalf("send status = %d: %s", resp.StatusCode, payload)
+		}
+		resp.Body.Close()
+	}
+
+	for i, scanner := range scanners {
+		events := readUntil(t, scanner, isDone)
+		if last := events[len(events)-1]; last.Type != provider.EventDone {
+			t.Fatalf("thread %d terminal event = %+v, want done", i, last)
+		}
+	}
+
+	barrierMu.Lock()
+	got := entered
+	barrierMu.Unlock()
+	if got != want {
+		t.Fatalf("Send entered %d times, want %d", got, want)
+	}
+}
+
+func TestSameThreadRejectsSecondTurn(t *testing.T) {
+	env := newTestEnv(t, "")
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOn sync.Once
+	releaseAll := func() { releaseOn.Do(func() { close(release) }) }
+	t.Cleanup(releaseAll)
+
+	env.opencode.setSend(func(ctx context.Context, p provider.SendParams, emit func(provider.StreamEvent)) (string, string, []string, error) {
+		close(started)
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return p.ThreadID, "", nil, ctx.Err()
+		}
+		return p.ThreadID + "-session", "done", nil, nil
+	})
+
+	thread := env.createThread(t, map[string]any{
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+	scanner, closeSSE := env.openSSE(t, thread.ID)
+	defer closeSSE()
+
+	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{
+		"content": "first",
+	}, "")
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("first send status = %d, want 202", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first turn never reached Send")
+	}
+
+	resp = env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{
+		"content": "second",
+	}, "")
+	status := resp.StatusCode
+	resp.Body.Close()
+	if status != http.StatusConflict {
+		t.Fatalf("second send status = %d, want 409", status)
+	}
+
+	releaseAll()
+	readUntil(t, scanner, isDone)
+}
+
 func TestAuthMiddleware(t *testing.T) {
 	env := newTestEnv(t, "supersecret")
 

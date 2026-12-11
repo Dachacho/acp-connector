@@ -547,9 +547,17 @@ func (o *ACPProvider) handleSessionUpdate(raw json.RawMessage) {
 		return
 	}
 
+	// Snapshot under the lock, deliver outside it so the reader goroutine never
+	// couples one session's turn to another's subscriber bookkeeping.
 	o.mu.Lock()
-	defer o.mu.Unlock()
-	for _, ch := range o.subs[params.SessionID] {
+	subs := o.subs[params.SessionID]
+	targets := make([]chan acpEnvelope, 0, len(subs))
+	for _, ch := range subs {
+		targets = append(targets, ch)
+	}
+	o.mu.Unlock()
+
+	for _, ch := range targets {
 		select {
 		case ch <- acpEnvelope{sessionID: params.SessionID, update: params.Update}:
 		default:

@@ -555,6 +555,91 @@ func TestACPSendCancelOnContextDone(t *testing.T) {
 	}
 }
 
+func TestACPConcurrentPromptsStreamInParallel(t *testing.T) {
+	conn := newFakeACPConn(t)
+	prov := NewACP(ACPConfig{
+		CommandFactory: func() (*ACPTransport, error) { return conn.transport(), nil },
+		IdleTimeout:    time.Hour,
+	})
+	defer prov.Close()
+
+	// Two different threads share the single antigravity process. Both Send
+	// calls must post session/prompt before either turn receives a terminal
+	// response; a cross-prompt lock would deadlock this test.
+	_, firstCh := startACPSend(prov, SendParams{CWD: "/tmp/parallel-a", Prompt: "first"})
+	_, secondCh := startACPSend(prov, SendParams{CWD: "/tmp/parallel-b", Prompt: "second"})
+
+	conn.handleInitialize(t)
+
+	// Both Sends create their own ACP session concurrently.
+	newRequests := make([]rpcMessage, 0, 2)
+	for i := 0; i < 2; i++ {
+		msg := conn.next(t)
+		if msg.Method != "session/new" {
+			t.Fatalf("request method = %q, want session/new", msg.Method)
+		}
+		newRequests = append(newRequests, msg)
+	}
+	sessionIDs := []string{"sess-parallel-a", "sess-parallel-b"}
+	for i, msg := range newRequests {
+		conn.reply(msg.ID, map[string]any{
+			"sessionId": sessionIDs[i],
+			"models": map[string]any{
+				"availableModels": []map[string]any{},
+				"currentModelId":  "",
+			},
+		})
+	}
+
+	// Collect both prompts before answering either one.
+	prompts := make(map[string]rpcMessage, 2)
+	for i := 0; i < 2; i++ {
+		msg := conn.next(t)
+		if msg.Method != "session/prompt" {
+			t.Fatalf("request method = %q, want session/prompt", msg.Method)
+		}
+		var params struct {
+			SessionID string `json:"sessionId"`
+		}
+		if err := json.Unmarshal(msg.Params, &params); err != nil {
+			t.Fatalf("decode session/prompt params: %v", err)
+		}
+		if params.SessionID == "" {
+			t.Fatal("session/prompt missing sessionId")
+		}
+		prompts[params.SessionID] = msg
+		// Stream while the other turn is still unresolved.
+		conn.notify("session/update", map[string]any{
+			"sessionId": params.SessionID,
+			"update": map[string]any{
+				"sessionUpdate": "agent_message_chunk",
+				"content":       map[string]any{"type": "text", "text": params.SessionID},
+			},
+		})
+	}
+	if len(prompts) != 2 {
+		t.Fatalf("distinct session prompts = %d, want 2", len(prompts))
+	}
+
+	for _, msg := range prompts {
+		conn.reply(msg.ID, map[string]any{"stopReason": "end_turn"})
+	}
+
+	seen := make(map[string]string, 2)
+	for _, ch := range []<-chan acpSendResult{firstCh, secondCh} {
+		res := waitACPResult(t, ch)
+		if res.err != nil {
+			t.Fatalf("Send: %v", res.err)
+		}
+		seen[res.sessionID] = res.text
+	}
+	for _, sessionID := range sessionIDs {
+		if seen[sessionID] != sessionID {
+			t.Errorf("turn %s text = %q, want %q", sessionID, seen[sessionID], sessionID)
+		}
+	}
+}
+
 func TestACPIdleReaperKillsAndRestarts(t *testing.T) {
 	created := make(chan *fakeACPConn, 4)
 	factory := func() (*ACPTransport, error) {

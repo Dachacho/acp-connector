@@ -217,9 +217,18 @@ func (o *OpenCodeProvider) dispatch(ev openCodeEvent) {
 	if data.SessionID == "" {
 		return // server.connected / usage events without a session
 	}
+
+	// Snapshot the subscribers under the lock and deliver outside it. Turns for
+	// different sessions therefore never wait on the provider mutex.
 	o.mu.Lock()
-	defer o.mu.Unlock()
-	for _, ch := range o.subs[data.SessionID] {
+	subs := o.subs[data.SessionID]
+	targets := make([]chan openCodeEvent, 0, len(subs))
+	for _, ch := range subs {
+		targets = append(targets, ch)
+	}
+	o.mu.Unlock()
+
+	for _, ch := range targets {
 		select {
 		case ch <- ev:
 		default: // slow consumer: drop rather than block the whole stream
@@ -296,12 +305,29 @@ func (o *OpenCodeProvider) request(ctx context.Context, method, path string, bod
 	return nil
 }
 
-// Models returns the configured OpenCode models, falling back to the two
-// default DeepSeek refs when the server is unreachable or returns nothing.
+// Models returns every chat model the running OpenCode server offers.
+//
+// The v2 server exposes the authoritative list on GET /api/model (an array of
+// `{id, modelID, providerID, type, name, ...}` inside a `data` envelope), not on
+// /api/provider, which only lists provider settings. /api/provider is still
+// consulted for display names and for legacy servers that embed a `models`
+// map. Results put `opencode-go` first, keep human labels, and disambiguate
+// same-named models from different providers. When the server is unreachable
+// (or returns nothing) the two default DeepSeek refs are used.
 func (o *OpenCodeProvider) Models(ctx context.Context, cwd string) ([]ModelInfo, error) {
-	var models []ModelInfo
+	type candidate struct {
+		providerID    string // upstream provider, e.g. opencode-go
+		providerLabel string // friendly provider name, e.g. OpenCode Go
+		id            string // full ref, e.g. opencode-go/deepseek-v4.1-flash
+		label         string
+		isDefault     bool
+	}
+
+	candidates := make([]candidate, 0, 64)
 	seen := make(map[string]bool)
-	add := func(providerID, modelID, label string) {
+	providerNames := make(map[string]string)
+
+	add := func(providerID, modelID, name, providerLabel string) {
 		providerID = strings.TrimSpace(providerID)
 		modelID = strings.TrimSpace(modelID)
 		if modelID == "" {
@@ -314,40 +340,164 @@ func (o *OpenCodeProvider) Models(ctx context.Context, cwd string) ([]ModelInfo,
 		if seen[id] {
 			return
 		}
-		if label == "" {
-			label = id
-		}
 		seen[id] = true
-		models = append(models, ModelInfo{Provider: "opencode", ID: id, Label: label})
+
+		label := strings.TrimSpace(name)
+		if label == "" {
+			label = modelID
+		}
+		if providerLabel == "" {
+			providerLabel = openCodeProviderLabel(providerID)
+		}
+		candidates = append(candidates, candidate{
+			providerID:    providerID,
+			providerLabel: providerLabel,
+			id:            id,
+			label:         label,
+		})
 	}
 
+	// 1. Provider settings supply human display names (and, on some server
+	// versions, an embedded models map).
 	var rawProviders json.RawMessage
 	if err := o.request(ctx, http.MethodGet, "/api/provider", nil, &rawProviders); err == nil {
 		for _, p := range parseOpenCodeProviders(rawProviders) {
+			if p.ID == "" {
+				continue
+			}
+			providerNames[p.ID] = firstNonEmpty(p.Name, p.ID)
 			for _, m := range parseOpenCodeModels(p.Models) {
-				label := m.name
-				if label == "" {
-					label = firstNonEmpty(p.Name, p.ID)
-				}
-				add(p.ID, m.id, label)
+				add(p.ID, m.id, m.name, p.Name)
 			}
 		}
 	}
 
-	path := "/api/model/default"
-	if cwd != "" {
-		path += "?" + url.Values{"location[directory]": []string{cwd}}.Encode()
+	// 2. The authoritative chat-model list. The server can answer `data: []`
+	// for a directory it has not indexed (see docs/PROTOCOL.md), so retry
+	// without the location filter to get the global catalog.
+	modelEntries := func(query string) []openCodeModelInfo {
+		var raw json.RawMessage
+		if err := o.request(ctx, http.MethodGet, "/api/model"+query, nil, &raw); err != nil {
+			return nil
+		}
+		return parseOpenCodeModelList(raw)
 	}
-	var rawDefault json.RawMessage
-	if err := o.request(ctx, http.MethodGet, path, nil, &rawDefault); err == nil {
-		providerID, modelID := parseDefaultModel(rawDefault)
-		add(providerID, modelID, "")
+	locationQuery := ""
+	if cwd != "" {
+		locationQuery = "?" + url.Values{"location[directory]": []string{cwd}}.Encode()
+	}
+	entries := modelEntries(locationQuery)
+	if len(entries) == 0 && locationQuery != "" {
+		entries = modelEntries("")
+	}
+	for _, m := range entries {
+		if m.kind != "" && m.kind != "chat" {
+			continue // embeddings, decision models, ... are not chat models
+		}
+		if m.enabled != nil && !*m.enabled {
+			continue
+		}
+		add(m.providerID, m.id, m.name, providerNames[m.providerID])
 	}
 
-	if len(models) == 0 {
+	// 3. Make sure the active default is selectable even if the lists above
+	// omitted it (for example when /api/model answers with an empty array).
+	defaultPath := "/api/model/default"
+	if cwd != "" {
+		defaultPath += "?" + url.Values{"location[directory]": []string{cwd}}.Encode()
+	}
+	defaultID := ""
+	var rawDefault json.RawMessage
+	if err := o.request(ctx, http.MethodGet, defaultPath, nil, &rawDefault); err == nil {
+		providerID, modelID := parseDefaultModel(rawDefault)
+		add(providerID, modelID, "", providerNames[providerID])
+		switch {
+		case providerID != "" && modelID != "":
+			defaultID = providerID + "/" + modelID
+		case modelID != "":
+			defaultID = modelID
+		}
+	}
+	if defaultID != "" {
+		for i := range candidates {
+			if candidates[i].id == defaultID {
+				candidates[i].isDefault = true
+			}
+		}
+	}
+
+	if len(candidates) == 0 {
 		return defaultOpenCodeModels(), nil
 	}
+
+	// Same display name under two providers (e.g. opencode-go vs opencode):
+	// prefix the provider so the picker shows two distinct rows.
+	labelUses := make(map[string]int, len(candidates))
+	for _, c := range candidates {
+		labelUses[strings.ToLower(c.label)]++
+	}
+
+	models := make([]ModelInfo, 0, len(candidates))
+	for _, c := range candidates {
+		label := c.label
+		if labelUses[strings.ToLower(c.label)] > 1 {
+			label = c.providerLabel + " · " + label
+		}
+		models = append(models, ModelInfo{Provider: "opencode", ID: c.id, Label: label})
+	}
+
+	byID := make(map[string]candidate, len(candidates))
+	for _, c := range candidates {
+		byID[c.id] = c
+	}
+	sort.SliceStable(models, func(i, j int) bool {
+		ci, cj := byID[models[i].ID], byID[models[j].ID]
+		ri, rj := openCodeProviderRank(ci.providerID), openCodeProviderRank(cj.providerID)
+		if ri != rj {
+			return ri < rj
+		}
+		if ci.providerID != cj.providerID {
+			return ci.providerID < cj.providerID
+		}
+		if ci.isDefault != cj.isDefault {
+			return ci.isDefault // the active default leads its provider group
+		}
+		li, lj := strings.ToLower(models[i].Label), strings.ToLower(models[j].Label)
+		if li != lj {
+			return li < lj
+		}
+		return models[i].ID < models[j].ID
+	})
 	return models, nil
+}
+
+// openCodeProviderRank orders upstream providers in the picker: the primary
+// OpenCode Go subscription first, then the free OpenCode API key, then rest.
+func openCodeProviderRank(providerID string) int {
+	switch strings.ToLower(strings.TrimSpace(providerID)) {
+	case "opencode-go":
+		return 0
+	case "opencode":
+		return 1
+	case "":
+		return 3
+	default:
+		return 2
+	}
+}
+
+// openCodeProviderLabel renders a friendly upstream provider name.
+func openCodeProviderLabel(providerID string) string {
+	switch strings.ToLower(strings.TrimSpace(providerID)) {
+	case "opencode-go":
+		return "OpenCode Go"
+	case "opencode":
+		return "OpenCode API"
+	}
+	if strings.TrimSpace(providerID) == "" {
+		return "OpenCode"
+	}
+	return providerID
 }
 
 // Send creates/selects a session, streams the turn's SSE events, and returns
@@ -557,13 +707,7 @@ func parseOpenCodeProviders(raw json.RawMessage) []openCodeProviderRaw {
 	if len(raw) == 0 {
 		return nil
 	}
-	body := raw
-	var envelope struct {
-		Data json.RawMessage `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &envelope); err == nil && len(envelope.Data) > 0 {
-		body = envelope.Data
-	}
+	body := unwrapData(raw)
 
 	var list []openCodeProviderRaw
 	if err := json.Unmarshal(body, &list); err == nil {
@@ -630,13 +774,7 @@ func parseDefaultModel(raw json.RawMessage) (providerID, modelID string) {
 	if len(raw) == 0 {
 		return "", ""
 	}
-	body := raw
-	var envelope struct {
-		Data json.RawMessage `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &envelope); err == nil && len(envelope.Data) > 0 {
-		body = envelope.Data
-	}
+	body := unwrapData(raw)
 	var ref struct {
 		ProviderID string `json:"providerID"`
 		ID         string `json:"id"`
@@ -661,6 +799,78 @@ func parseDefaultModel(raw json.RawMessage) (providerID, modelID string) {
 		}
 	}
 	return providerID, modelID
+}
+
+// openCodeModelRaw mirrors one entry of GET /api/model.
+type openCodeModelRaw struct {
+	ID         string `json:"id"`
+	ModelID    string `json:"modelID"`
+	ProviderID string `json:"providerID"`
+	Name       string `json:"name"`
+	Type       string `json:"type"`
+	Enabled    *bool  `json:"enabled"`
+}
+
+type openCodeModelInfo struct {
+	id         string
+	name       string
+	providerID string
+	kind       string
+	enabled    *bool
+}
+
+// parseOpenCodeModelList decodes the `data` array returned by GET /api/model.
+// It tolerates both a bare array and a `{"models": [...]}` wrapper.
+func parseOpenCodeModelList(raw json.RawMessage) []openCodeModelInfo {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	body := unwrapData(raw)
+
+	convert := func(items []openCodeModelRaw) []openCodeModelInfo {
+		out := make([]openCodeModelInfo, 0, len(items))
+		for _, m := range items {
+			id := firstNonEmpty(m.ModelID, m.ID)
+			if id == "" {
+				continue
+			}
+			out = append(out, openCodeModelInfo{
+				id:         id,
+				name:       m.Name,
+				providerID: m.ProviderID,
+				kind:       m.Type,
+				enabled:    m.Enabled,
+			})
+		}
+		return out
+	}
+
+	var list []openCodeModelRaw
+	if err := json.Unmarshal(body, &list); err == nil {
+		return convert(list)
+	}
+	var wrapped struct {
+		Models []openCodeModelRaw `json:"models"`
+	}
+	if err := json.Unmarshal(body, &wrapped); err == nil {
+		return convert(wrapped.Models)
+	}
+	return nil
+}
+
+// unwrapData peels the optional `{"data": ...}` envelope every v2 endpoint
+// adds, returning the inner payload when present.
+func unwrapData(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	var envelope struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err == nil && len(envelope.Data) > 0 {
+		return envelope.Data
+	}
+	return raw
 }
 
 func defaultOpenCodeModels() []ModelInfo {
