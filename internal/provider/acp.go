@@ -21,6 +21,9 @@ const (
 	defaultACPIdleTimeout = 10 * time.Minute
 	defaultACPAppDataDir  = ".acp-appdata"
 	acpMaxLineBytes       = 4 * 1024 * 1024
+	// acpCancelWaitTimeout bounds how long a cancelled prompt may wait for the
+	// agent's terminal response before the turn is released anyway.
+	acpCancelWaitTimeout = 10 * time.Second
 )
 
 // ACPConfig configures the Antigravity ACP stdio adapter.
@@ -36,6 +39,9 @@ type ACPConfig struct {
 	// IdleTimeout kills the child process after this long with no active
 	// turns. Defaults to 10m.
 	IdleTimeout time.Duration
+	// TurnIdleTimeout aborts one turn after this long with no session updates.
+	// Defaults to 4m; tests inject short values.
+	TurnIdleTimeout time.Duration
 	// OnReap is invoked after an idle child process has been killed so the
 	// caller can mark cached session IDs stale.
 	OnReap func()
@@ -80,6 +86,7 @@ type ACPProvider struct {
 	nextID      int64
 	pending     map[string]chan acpResponse
 	sessions    map[string]*acpSession
+	modelCache  []ModelInfo
 	subs        map[string]map[uint64]chan acpEnvelope
 	nextSubID   uint64
 	activeTurns int
@@ -89,6 +96,7 @@ type ACPProvider struct {
 	procDone    chan struct{}
 
 	startMu  sync.Mutex
+	modelsMu sync.Mutex
 	wg       sync.WaitGroup
 	closedCh chan struct{}
 	closeOne sync.Once
@@ -126,6 +134,9 @@ func NewACP(cfg ACPConfig) *ACPProvider {
 	}
 	if cfg.IdleTimeout <= 0 {
 		cfg.IdleTimeout = defaultACPIdleTimeout
+	}
+	if cfg.TurnIdleTimeout <= 0 {
+		cfg.TurnIdleTimeout = defaultTurnIdleTimeout
 	}
 	if cfg.AppDataDir == "" {
 		cfg.AppDataDir = defaultACPAppDataDir
@@ -176,8 +187,21 @@ func DetectACPBinary() string {
 }
 
 // Models initializes the agent, opens a session in cwd, and returns the
-// session's available models.
+// session's available models. The result is cached for the lifetime of the ACP
+// process so repeated /api/models calls never leak a session/new each time.
 func (o *ACPProvider) Models(ctx context.Context, cwd string) ([]ModelInfo, error) {
+	if cached, ok := o.cachedModels(); ok {
+		return cached, nil
+	}
+
+	// Serialize probes so a burst of /api/models calls (the UI retries while
+	// booting) opens exactly one probe session, not one per request.
+	o.modelsMu.Lock()
+	defer o.modelsMu.Unlock()
+	if cached, ok := o.cachedModels(); ok {
+		return cached, nil
+	}
+
 	if err := o.beginTurn(); err != nil {
 		return nil, err
 	}
@@ -190,9 +214,6 @@ func (o *ACPProvider) Models(ctx context.Context, cwd string) ([]ModelInfo, erro
 	if err != nil {
 		return nil, err
 	}
-	o.mu.Lock()
-	o.sessions[sid] = &acpSession{id: sid, cwd: cwd, model: current}
-	o.mu.Unlock()
 
 	models := make([]ModelInfo, 0, len(available))
 	for _, m := range available {
@@ -206,7 +227,27 @@ func (o *ACPProvider) Models(ctx context.Context, cwd string) ([]ModelInfo, erro
 		}
 		models = append(models, ModelInfo{Provider: "acp", ID: id, Label: label})
 	}
-	return models, nil
+
+	o.mu.Lock()
+	// Keep the probe session: it is a live session the agent knows about, and
+	// reusing it costs nothing. It is dropped with the process.
+	o.sessions[sid] = &acpSession{id: sid, cwd: cwd, model: current}
+	if len(models) > 0 {
+		o.modelCache = models
+	}
+	o.mu.Unlock()
+
+	return append([]ModelInfo(nil), models...), nil
+}
+
+// cachedModels returns a copy of the process-lifetime model list when known.
+func (o *ACPProvider) cachedModels() ([]ModelInfo, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.modelCache == nil {
+		return nil, false
+	}
+	return append([]ModelInfo(nil), o.modelCache...), true
 }
 
 // Send runs one prompt turn, streaming session/update notifications.
@@ -273,15 +314,37 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 	ctxDone := ctx.Done()
 	cancelled := false
 
+	idle := time.NewTimer(o.cfg.TurnIdleTimeout)
+	defer idle.Stop()
+	var cancelWait <-chan time.Time
+	var cancelTimer *time.Timer
+	defer func() {
+		if cancelTimer != nil {
+			cancelTimer.Stop()
+		}
+	}()
+
 	for {
 		select {
 		case <-ctxDone:
 			_ = o.sendNotification("session/cancel", map[string]any{"sessionId": sessionID})
 			cancelled = true
 			ctxDone = nil
+			// An unresponsive agent must not lock the thread forever: give the
+			// prompt response a bounded window, then release the turn.
+			cancelTimer = time.NewTimer(acpCancelWaitTimeout)
+			cancelWait = cancelTimer.C
+		case <-cancelWait:
+			return sessionID, turn.text(), turn.summaries, ctx.Err()
+		case <-idle.C:
+			_ = o.sendNotification("session/cancel", map[string]any{"sessionId": sessionID})
+			return sessionID, turn.text(), turn.summaries,
+				fmt.Errorf("acp: turn idle for %s with no updates", o.cfg.TurnIdleTimeout)
 		case env := <-updates:
+			resetTimer(idle, o.cfg.TurnIdleTimeout)
 			turn.apply(env.update)
 		case resp := <-responses:
+			resetTimer(idle, o.cfg.TurnIdleTimeout)
 			// The reader writes updates before the prompt response. If both
 			// are already buffered, drain the updates so the final chunks
 			// are not lost to select ordering.
@@ -382,6 +445,10 @@ func (o *ACPProvider) reap() {
 	o.transport = nil
 	o.initialized = false
 	o.sessions = make(map[string]*acpSession)
+	o.modelCache = nil
+	// Forget the current process handle so its readLoop's exit is not treated
+	// as an unexpected death (OnReap already fired below).
+	o.procDone = nil
 	o.idleTimer = nil
 	o.mu.Unlock()
 
@@ -468,6 +535,11 @@ func (o *ACPProvider) transportExited(done chan struct{}) {
 		o.procDone = nil
 		o.transport = nil
 		o.initialized = false
+		// The child process died: every session id handed out by it is dead too.
+		// Dropping them makes the next turn cleanly call session/new, and the
+		// model cache is invalidated with the process that produced it.
+		o.sessions = make(map[string]*acpSession)
+		o.modelCache = nil
 		pending = o.pending
 		o.pending = make(map[string]chan acpResponse)
 	}
@@ -479,6 +551,9 @@ func (o *ACPProvider) transportExited(done chan struct{}) {
 			case ch <- acpResponse{Err: &ACPError{Code: -32000, Message: "acp: process exited"}}:
 			default:
 			}
+		}
+		if o.cfg.OnReap != nil {
+			o.cfg.OnReap()
 		}
 	}
 	close(done)

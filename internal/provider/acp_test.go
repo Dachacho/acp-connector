@@ -51,17 +51,23 @@ func (f *fakeACPConn) transport() *ACPTransport {
 		Stdin:  f.providerWrite,
 		Stdout: f.providerRead,
 		Kill: func() error {
-			f.killOne.Do(func() {
-				close(f.killed)
-				_ = f.providerWrite.Close()
-				_ = f.serverWrite.Close()
-				_ = f.providerRead.Close()
-				_ = f.serverRead.Close()
-			})
+			f.kill()
 			return nil
 		},
 		Wait: func() error { return nil },
 	}
+}
+
+// kill simulates the child process dying: both pipes close and the provider's
+// read loop observes EOF.
+func (f *fakeACPConn) kill() {
+	f.killOne.Do(func() {
+		close(f.killed)
+		_ = f.providerWrite.Close()
+		_ = f.serverWrite.Close()
+		_ = f.providerRead.Close()
+		_ = f.serverRead.Close()
+	})
 }
 
 func (f *fakeACPConn) readLoop() {
@@ -718,5 +724,218 @@ func TestACPIdleReaperKillsAndRestarts(t *testing.T) {
 
 	if res := waitACPResult(t, resultCh); res.err != nil {
 		t.Fatalf("second Send: %v", res.err)
+	}
+}
+
+// --- reliability --------------------------------------------------------
+
+type acpModelsResult struct {
+	models []ModelInfo
+	err    error
+}
+
+func startACPModels(prov *ACPProvider, cwd string) <-chan acpModelsResult {
+	ch := make(chan acpModelsResult, 1)
+	go func() {
+		models, err := prov.Models(context.Background(), cwd)
+		ch <- acpModelsResult{models: models, err: err}
+	}()
+	return ch
+}
+
+func waitACPModels(t *testing.T, ch <-chan acpModelsResult) acpModelsResult {
+	t.Helper()
+	select {
+	case res := <-ch:
+		return res
+	case <-time.After(5 * time.Second):
+		t.Fatal("Models did not return")
+		return acpModelsResult{}
+	}
+}
+
+func waitACPConn(t *testing.T, created <-chan *fakeACPConn) *fakeACPConn {
+	t.Helper()
+	select {
+	case conn := <-created:
+		return conn
+	case <-time.After(5 * time.Second):
+		t.Fatal("provider did not spawn a process")
+		return nil
+	}
+}
+
+func TestACPModelsCachesForProcessLifetime(t *testing.T) {
+	created := make(chan *fakeACPConn, 4)
+	reaped := make(chan struct{}, 4)
+	prov := NewACP(ACPConfig{
+		CommandFactory: func() (*ACPTransport, error) {
+			conn := newFakeACPConn(t)
+			created <- conn
+			return conn.transport(), nil
+		},
+		IdleTimeout: time.Hour,
+		OnReap: func() {
+			select {
+			case reaped <- struct{}{}:
+			default:
+			}
+		},
+	})
+	defer prov.Close()
+
+	modelsCh := startACPModels(prov, "/tmp/models-a")
+	conn1 := waitACPConn(t, created)
+	conn1.handleInitialize(t)
+	conn1.handleSessionNew(t, "/tmp/models-a", "")
+
+	first := waitACPModels(t, modelsCh)
+	if first.err != nil {
+		t.Fatalf("Models: %v", first.err)
+	}
+	if len(first.models) != 2 || first.models[0].ID != "gemini-4-neon-high" {
+		t.Fatalf("Models = %#v", first.models)
+	}
+
+	// A second /api/models must be served from the cache: no new session/new,
+	// no new child process.
+	modelsCh = startACPModels(prov, "/tmp/models-b")
+	second := waitACPModels(t, modelsCh)
+	if second.err != nil {
+		t.Fatalf("cached Models: %v", second.err)
+	}
+	if len(second.models) != len(first.models) || second.models[0].ID != first.models[0].ID {
+		t.Fatalf("cached models = %#v, want %#v", second.models, first.models)
+	}
+	select {
+	case <-created:
+		t.Fatal("second Models call spawned a new ACP process")
+	default:
+	}
+
+	// Nothing stray (a leaked session/new) is queued on the wire either.
+	if err := prov.Cancel(context.Background(), "sess-1"); err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+	if msg := conn1.next(t); msg.Method != "session/cancel" {
+		t.Fatalf("next wire message = %q, want session/cancel (a leaked session/new?)", msg.Method)
+	}
+
+	// The process dying invalidates both the sessions and the model cache.
+	conn1.kill()
+	select {
+	case <-reaped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("transport exit did not invoke OnReap")
+	}
+
+	prov.mu.Lock()
+	sessions := len(prov.sessions)
+	cached := prov.modelCache
+	prov.mu.Unlock()
+	if sessions != 0 {
+		t.Errorf("sessions after exit = %d, want 0", sessions)
+	}
+	if cached != nil {
+		t.Errorf("model cache survived the process: %#v", cached)
+	}
+
+	modelsCh = startACPModels(prov, "/tmp/models-c")
+	conn2 := waitACPConn(t, created)
+	conn2.handleInitialize(t)
+	conn2.handleSessionNew(t, "/tmp/models-c", "")
+	third := waitACPModels(t, modelsCh)
+	if third.err != nil {
+		t.Fatalf("Models after restart: %v", third.err)
+	}
+	if len(third.models) != 2 {
+		t.Fatalf("models after restart = %#v", third.models)
+	}
+}
+
+func TestACPTransportExitClearsSessions(t *testing.T) {
+	created := make(chan *fakeACPConn, 4)
+	reaped := make(chan struct{}, 4)
+	prov := NewACP(ACPConfig{
+		CommandFactory: func() (*ACPTransport, error) {
+			conn := newFakeACPConn(t)
+			created <- conn
+			return conn.transport(), nil
+		},
+		IdleTimeout: time.Hour,
+		OnReap: func() {
+			select {
+			case reaped <- struct{}{}:
+			default:
+			}
+		},
+	})
+	defer prov.Close()
+
+	_, resultCh := startACPSend(prov, SendParams{CWD: "/tmp/exit-1", Prompt: "one"})
+	conn1 := waitACPConn(t, created)
+	conn1.handleInitialize(t)
+	conn1.handleSessionNew(t, "/tmp/exit-1", "")
+	prompt1 := conn1.next(t)
+	if prompt1.Method != "session/prompt" {
+		t.Fatalf("request method = %q, want session/prompt", prompt1.Method)
+	}
+	conn1.reply(prompt1.ID, map[string]any{"stopReason": "end_turn"})
+	if res := waitACPResult(t, resultCh); res.err != nil {
+		t.Fatalf("first Send: %v", res.err)
+	}
+
+	// The child dies unexpectedly (crash, kill -9): the cached session id is
+	// dead, so the very next turn must open a fresh session instead of reusing
+	// it against a brand-new process.
+	conn1.kill()
+	select {
+	case <-reaped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("transport exit did not invoke OnReap")
+	}
+
+	_, resultCh = startACPSend(prov, SendParams{
+		SessionID: "sess-1",
+		CWD:       "/tmp/exit-2",
+		Prompt:    "two",
+	})
+	conn2 := waitACPConn(t, created)
+	conn2.handleInitialize(t)
+	conn2.handleSessionNew(t, "/tmp/exit-2", "")
+	prompt2 := conn2.next(t)
+	if prompt2.Method != "session/prompt" {
+		t.Fatalf("request method = %q, want session/prompt on the fresh session", prompt2.Method)
+	}
+	conn2.reply(prompt2.ID, map[string]any{"stopReason": "end_turn"})
+	if res := waitACPResult(t, resultCh); res.err != nil {
+		t.Fatalf("second Send: %v", res.err)
+	}
+}
+
+func TestACPTurnIdleTimeoutAborts(t *testing.T) {
+	conn := newFakeACPConn(t)
+	prov := NewACP(ACPConfig{
+		CommandFactory:  func() (*ACPTransport, error) { return conn.transport(), nil },
+		IdleTimeout:     time.Hour,
+		TurnIdleTimeout: 50 * time.Millisecond,
+	})
+	defer prov.Close()
+
+	_, resultCh := startACPSend(prov, SendParams{CWD: "/tmp/idle", Prompt: "hang"})
+	conn.handleInitialize(t)
+	conn.handleSessionNew(t, "/tmp/idle", "")
+	if prompt := conn.next(t); prompt.Method != "session/prompt" {
+		t.Fatalf("request method = %q, want session/prompt", prompt.Method)
+	}
+
+	res := waitACPResult(t, resultCh)
+	if res.err == nil || !strings.Contains(res.err.Error(), "idle") {
+		t.Fatalf("Send error = %v, want an idle timeout", res.err)
+	}
+
+	// The orphaned agent turn is cancelled so it does not keep working.
+	if msg := conn.next(t); msg.Method != "session/cancel" {
+		t.Fatalf("request method = %q, want session/cancel", msg.Method)
 	}
 }

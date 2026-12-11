@@ -470,6 +470,22 @@ func (s *Store) SetThreadStatus(threadID, status string) error {
 		status, nowMillis(), threadID)
 }
 
+// ResetRunningThreads flips every thread left `running` by a crashed or killed
+// daemon to `error`, so a stale status can never wedge a thread forever. It is
+// called once at startup and returns how many rows were repaired.
+func (s *Store) ResetRunningThreads() (int64, error) {
+	res, err := s.db.Exec(`UPDATE threads SET status = ?, updated_at = ? WHERE status = ?`,
+		StatusError, nowMillis(), StatusRunning)
+	if err != nil {
+		return 0, fmt.Errorf("store: reset running threads: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("store: reset running threads: %w", err)
+	}
+	return affected, nil
+}
+
 // SetProviderSession stores (or clears, when sessionID is empty) the cached
 // provider session id for a thread.
 func (s *Store) SetProviderSession(threadID, provider, sessionID string) error {
@@ -580,6 +596,23 @@ func (s *Store) AppendMessage(p AppendMessageParams) (*Message, error) {
 // ListMessages returns the full transcript in seq order.
 func (s *Store) ListMessages(threadID string) ([]Message, error) {
 	return s.listMessages(messageSelect+` WHERE m.thread_id = ? ORDER BY m.seq ASC`, threadID)
+}
+
+// UpdateMessageContent replaces a message's content in place. It is used to
+// keep a persisted subagent card current as the child task progresses.
+func (s *Store) UpdateMessageContent(id, content string) error {
+	res, err := s.db.Exec(`UPDATE messages SET content = ? WHERE id = ?`, content, id)
+	if err != nil {
+		return fmt.Errorf("store: update message %q: %w", id, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: update message %q: %w", id, err)
+	}
+	if affected == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 func (s *Store) listMessages(query string, args ...any) ([]Message, error) {

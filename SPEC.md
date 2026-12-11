@@ -157,7 +157,7 @@ Exposes 2 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1
 - `GET /api/models` — unified model list across `opencode` + `acp`.
 - `GET /api/threads` — list top-level threads (with child task counts).
 - `POST /api/threads` — `{ title?, cwd, provider, model, createWorktree?, branch? }` → creates thread (and optional `git worktree add`).
-- `GET /api/threads/{id}` — thread details + messages + child subagent summaries.
+- `GET /api/threads/{id}` — thread details + messages + child subagent summaries; includes the live `activeTurn` snapshot while a turn runs.
 - `PATCH /api/threads/{id}` — update `title`, `active_provider`, `active_model`.
 - `DELETE /api/threads/{id}` — delete thread.
 - `POST /api/threads/{id}/messages` — `{ content, provider?, model? }` → starts turn (triggers delta handoff if provider changed).
@@ -178,3 +178,12 @@ Vanilla HTML + CSS + ES modules (`web/index.html`, `web/style.css`, `web/app.js`
   - Streaming markdown renderer (lightweight inline parser for code blocks, inline code, bold, lists, links—zero heavy CDN deps)
   - Collapsible tool-call pills + live subagent status cards
   - Stop/Cancel button + quick Git Diff drawer + live server RSS badge in the sidebar footer!
+
+---
+
+## 7. Next Up (Post-Bootstrap Roadmap)
+
+- **Subscription Quotas:** Live Antigravity (Gemini 4 Neon) + OpenCode Go quota/remaining-limit meters in the sidebar footer.
+- **Image Paste Attachments:** Paste screenshots/images directly into the composer.
+- **Prompt Queueing:** Queue follow-up messages while a turn is actively streaming.
+

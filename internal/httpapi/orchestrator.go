@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 
 	"github.com/Dachacho/acp-connector/internal/mcp"
 	"github.com/Dachacho/acp-connector/internal/provider"
@@ -17,37 +19,85 @@ import (
 )
 
 const (
-	sseHeartbeat  = 15 * time.Second
-	subagentLimit = 280
-	summaryLimit  = 2000
+	sseHeartbeat       = 15 * time.Second
+	sseReplayBytes     = 1 << 20 // replay ring budget per thread
+	sseSubscriberQueue = 256
+	subagentLimit      = 280
+	summaryLimit       = 2000
+	cancelReleaseWait  = 5 * time.Second
+	cancelProviderWait = 3 * time.Second
 )
 
 // --- hub ----------------------------------------------------------------
 
-// hub fans normalized StreamEvents out to SSE subscribers of one thread.
+// ringEntry is one serialized, already-seq-stamped SSE payload kept for replay.
+type ringEntry struct {
+	seq  int64
+	data []byte
+}
+
+// hub fans normalized StreamEvents out to SSE subscribers of one thread. It
+// also keeps a bounded replay ring so a reconnecting client can resume from its
+// Last-Event-ID instead of losing the events sent while it was away.
 type hub struct {
-	mu     sync.Mutex
-	next   uint64
-	subs   map[uint64]chan provider.StreamEvent
-	closed bool
+	mu        sync.Mutex
+	next      uint64
+	seq       int64
+	subs      map[uint64]chan provider.StreamEvent
+	ring      []ringEntry
+	ringBytes int
+	closed    bool
 }
 
 func newHub() *hub {
 	return &hub{subs: make(map[uint64]chan provider.StreamEvent)}
 }
 
-func (h *hub) subscribe() (<-chan provider.StreamEvent, func()) {
+// sseSubscription is one SSE client's channel plus the replay it missed.
+type sseSubscription struct {
+	events  <-chan provider.StreamEvent
+	replay  []ringEntry
+	evicted bool
+	seq     int64
+	cancel  func()
+}
+
+// subscribeFrom registers a subscriber and atomically captures the replay
+// entries it needs, so no event can slip between replay and live streaming.
+func (h *hub) subscribeFrom(after int64) *sseSubscription {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+
+	sub := &sseSubscription{seq: h.seq, cancel: func() {}}
+	if after > 0 {
+		switch {
+		case len(h.ring) == 0:
+			// No retained frames at all: only resumable if the client has
+			// already seen the newest seq.
+			sub.evicted = after < h.seq
+		case after+1 < h.ring[0].seq:
+			// The first frame the client still needs was evicted.
+			sub.evicted = true
+		default:
+			for _, entry := range h.ring {
+				if entry.seq > after {
+					sub.replay = append(sub.replay, entry)
+				}
+			}
+		}
+	}
+
 	h.next++
 	id := h.next
-	ch := make(chan provider.StreamEvent, 128)
+	ch := make(chan provider.StreamEvent, sseSubscriberQueue)
 	if h.closed {
 		close(ch)
-		return ch, func() {}
+		sub.events = ch
+		return sub
 	}
 	h.subs[id] = ch
-	return ch, func() {
+	sub.events = ch
+	sub.cancel = func() {
 		h.mu.Lock()
 		if existing, ok := h.subs[id]; ok {
 			delete(h.subs, id)
@@ -55,20 +105,55 @@ func (h *hub) subscribe() (<-chan provider.StreamEvent, func()) {
 		}
 		h.mu.Unlock()
 	}
+	return sub
 }
 
-func (h *hub) publish(event provider.StreamEvent) {
+// publish stamps the event with the thread's next sequence number, records it
+// in the replay ring, and fans it out. A subscriber whose queue is full is
+// removed and closed instead of silently losing events: the client reconnects
+// with Last-Event-ID and replays the gap from the ring. Terminal events
+// (done/error) are never dropped - they evict the oldest queued frame instead -
+// and are recorded in the ring, so they survive that reconnect too.
+func (h *hub) publish(event provider.StreamEvent) provider.StreamEvent {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
-		return
+		return event
 	}
-	for _, ch := range h.subs {
-		select {
-		case ch <- event:
-		default: // slow SSE client: drop instead of stalling the turn
+	h.seq++
+	event.Seq = h.seq
+	if data, err := json.Marshal(event); err == nil {
+		h.ring = append(h.ring, ringEntry{seq: event.Seq, data: data})
+		h.ringBytes += len(data)
+		for h.ringBytes > sseReplayBytes && len(h.ring) > 1 {
+			h.ringBytes -= len(h.ring[0].data)
+			h.ring = h.ring[1:]
 		}
 	}
+	terminal := event.Type == provider.EventDone || event.Type == provider.EventError
+	for id, ch := range h.subs {
+		select {
+		case ch <- event:
+			continue
+		default:
+		}
+		if terminal {
+			// The end of a turn must reach the client even when its queue is
+			// full: evict the oldest queued frame to make room.
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- event:
+				continue
+			default:
+			}
+		}
+		delete(h.subs, id)
+		close(ch)
+	}
+	return event
 }
 
 func (h *hub) close() {
@@ -114,11 +199,18 @@ type ActiveTurnSnapshot struct {
 	Subagents []ActiveSubagent `json:"subagents"`
 	Provider  string           `json:"provider,omitempty"`
 	Model     string           `json:"model,omitempty"`
-	StartedAt int64            `json:"startedAt"`
+	// TurnID identifies this turn and matches StreamEvent.TurnID.
+	TurnID string `json:"turnId,omitempty"`
+	// Seq is the newest stream sequence folded into this snapshot.
+	Seq       int64 `json:"seq,omitempty"`
+	StartedAt int64 `json:"startedAt"`
 }
 
 type turnState struct {
-	cancel context.CancelFunc
+	turnID      string
+	cancel      context.CancelFunc
+	release     chan struct{}
+	releaseOnce sync.Once
 
 	mu   sync.Mutex
 	snap ActiveTurnSnapshot
@@ -140,16 +232,60 @@ func (t *turnState) snapshot() *ActiveTurnSnapshot {
 	return &out
 }
 
-// observe folds one streamed event into the snapshot. It runs on the provider
-// goroutine, so it stays cheap and never blocks on I/O.
-func (t *turnState) observe(event provider.StreamEvent) {
+// releaseTurn closes the release channel, waking a Stop request that is waiting
+// for the provider goroutine to give the turn slot back.
+func (t *turnState) releaseTurn() {
+	if t == nil {
+		return
+	}
+	t.releaseOnce.Do(func() {
+		if t.release != nil {
+			close(t.release)
+		}
+	})
+}
+
+// waitReleased blocks until the turn has been released or the deadline passes.
+func (t *turnState) waitReleased(timeout time.Duration) bool {
+	if t == nil {
+		return true
+	}
+	if t.release == nil {
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-t.release:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// setSeq records the newest published sequence number shown in the snapshot.
+func (t *turnState) setSeq(seq int64) {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
+	t.snap.Seq = seq
+	t.mu.Unlock()
+}
+
+// observe folds one streamed event into the snapshot, stamping the turn id and
+// (for text deltas) the UTF-16 offset of the text before the delta. It runs on
+// the provider goroutine, so it stays cheap and never blocks on I/O.
+func (t *turnState) observe(event *provider.StreamEvent) {
+	if t == nil || event == nil {
+		return
+	}
+	t.mu.Lock()
 	defer t.mu.Unlock()
+	event.TurnID = t.turnID
 	switch event.Type {
 	case provider.EventTextDelta:
+		event.Offset = utf16Length(t.snap.Text)
 		t.snap.Text += event.Text
 	case provider.EventThought:
 		t.snap.Thought += event.Text
@@ -177,6 +313,17 @@ func (t *turnState) observe(event provider.StreamEvent) {
 			Summary:       truncateText(firstNonEmpty(event.Summary, event.Text, event.Error), subagentLimit),
 		})
 	}
+}
+
+// utf16Length counts JavaScript string.length code units, not runes: astral
+// characters (emoji, rare CJK) are 2 units each. Clients splice deltas at these
+// offsets.
+func utf16Length(text string) int {
+	units := 0
+	for _, r := range text {
+		units += utf16.RuneLen(r)
+	}
+	return units
 }
 
 func updateActiveTool(tools *[]ActiveTool, next ActiveTool) {
@@ -307,7 +454,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 				thread = updated
 				newTitle = derived
 				s.hubFor(id).publish(provider.StreamEvent{
-					Type:     provider.EventType("thread_updated"),
+					Type:     provider.EventThreadUpdated,
 					ThreadID: id,
 					Summary:  derived,
 				})
@@ -378,13 +525,17 @@ func (s *Server) beginTurn(threadID, providerName, model string) (context.Contex
 		return nil, nil, false
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	turnID := "turn_" + shortID()
 	turn := &turnState{
-		cancel: cancel,
+		turnID:  turnID,
+		cancel:  cancel,
+		release: make(chan struct{}),
 		snap: ActiveTurnSnapshot{
 			Tools:     make([]ActiveTool, 0, 4),
 			Subagents: make([]ActiveSubagent, 0, 2),
 			Provider:  providerName,
 			Model:     model,
+			TurnID:    turnID,
 			StartedAt: time.Now().UnixMilli(),
 		},
 	}
@@ -399,6 +550,20 @@ func (s *Server) endTurn(threadID string, turn *turnState) {
 		delete(s.turns, threadID)
 	}
 	s.mu.Unlock()
+	turn.releaseTurn()
+}
+
+// publishTurnEvent stamps a turn's event with its turn id and text offset,
+// then publishes it through the thread hub (which assigns the stream seq and
+// records it for replay).
+func (s *Server) publishTurnEvent(h *hub, turn *turnState, event provider.StreamEvent, threadID string) provider.StreamEvent {
+	if event.ThreadID == "" {
+		event.ThreadID = threadID
+	}
+	turn.observe(&event)
+	published := h.publish(event)
+	turn.setSeq(published.Seq)
+	return published
 }
 
 func (s *Server) runTurn(
@@ -414,11 +579,7 @@ func (s *Server) runTurn(
 	_ = s.store.SetThreadStatus(thread.ID, store.StatusRunning)
 
 	emit := func(event provider.StreamEvent) {
-		if event.ThreadID == "" {
-			event.ThreadID = thread.ID
-		}
-		turn.observe(event)
-		h.publish(event)
+		s.publishTurnEvent(h, turn, event, thread.ID)
 	}
 
 	params := provider.SendParams{
@@ -443,12 +604,12 @@ func (s *Server) runTurn(
 			// Release the turn before announcing completion so a follow-up
 			// message is accepted the moment the client sees "done".
 			s.endTurn(thread.ID, turn)
-			h.publish(provider.StreamEvent{Type: provider.EventDone, ThreadID: thread.ID, Status: "cancelled"})
+			s.publishTurnEvent(h, turn, provider.StreamEvent{Type: provider.EventDone, ThreadID: thread.ID, Status: "cancelled"}, thread.ID)
 			return
 		}
 		_ = s.store.SetThreadStatus(thread.ID, store.StatusError)
 		s.endTurn(thread.ID, turn)
-		h.publish(provider.StreamEvent{Type: provider.EventError, ThreadID: thread.ID, Error: err.Error()})
+		s.publishTurnEvent(h, turn, provider.StreamEvent{Type: provider.EventError, ThreadID: thread.ID, Error: err.Error()}, thread.ID)
 		return
 	}
 
@@ -490,7 +651,7 @@ func (s *Server) runTurn(
 	}
 	_ = s.store.SetThreadStatus(thread.ID, store.StatusIdle)
 	s.endTurn(thread.ID, turn)
-	h.publish(provider.StreamEvent{Type: provider.EventDone, ThreadID: thread.ID, Status: "done"})
+	s.publishTurnEvent(h, turn, provider.StreamEvent{Type: provider.EventDone, ThreadID: thread.ID, Status: "done"}, thread.ID)
 }
 
 func (s *Server) handleCancelTurn(w http.ResponseWriter, r *http.Request) {
@@ -509,14 +670,20 @@ func (s *Server) handleCancelTurn(w http.ResponseWriter, r *http.Request) {
 		turn.cancel()
 	}
 	if p := s.providers[thread.ActiveProvider]; p != nil {
-		_ = p.Cancel(context.Background(), sessionIDFor(thread, thread.ActiveProvider))
+		cancelCtx, cancel := context.WithTimeout(context.Background(), cancelProviderWait)
+		_ = p.Cancel(cancelCtx, sessionIDFor(thread, thread.ActiveProvider))
+		cancel()
 	}
 	if turn != nil {
-		s.hubFor(id).publish(provider.StreamEvent{
+		// Wait (bounded) for the provider goroutine to give the turn slot back
+		// and persist the terminal status, so an immediate resend is accepted
+		// instead of racing into a 409.
+		turn.waitReleased(cancelReleaseWait)
+		s.publishTurnEvent(s.hubFor(id), turn, provider.StreamEvent{
 			Type:     provider.EventDone,
 			ThreadID: id,
 			Status:   "cancelled",
-		})
+		}, id)
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true})
 }
@@ -542,11 +709,37 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
-	events, unsubscribe := s.hubFor(id).subscribe()
-	defer unsubscribe()
+	after := lastEventID(r)
+	sub := s.hubFor(id).subscribeFrom(after)
+	defer sub.cancel()
 
 	_, _ = fmt.Fprint(w, ": connected\n\n")
 	flusher.Flush()
+
+	// Resume first: replay everything the client missed while the hub kept
+	// its queue full, or ask it to re-read the snapshot when the ring evicted.
+	for _, entry := range sub.replay {
+		if _, err := fmt.Fprintf(w, "id: %d\ndata: %s\n\n", entry.seq, entry.data); err != nil {
+			return
+		}
+	}
+	if len(sub.replay) > 0 {
+		flusher.Flush()
+	}
+	if sub.evicted {
+		payload, err := json.Marshal(provider.StreamEvent{
+			Type:     provider.EventSnapshotRequired,
+			ThreadID: id,
+			Seq:      sub.seq,
+		})
+		if err != nil {
+			return
+		}
+		if _, err := fmt.Fprintf(w, "id: %d\ndata: %s\n\n", sub.seq, payload); err != nil {
+			return
+		}
+		flusher.Flush()
+	}
 
 	ticker := time.NewTicker(sseHeartbeat)
 	defer ticker.Stop()
@@ -555,7 +748,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case event, open := <-events:
+		case event, open := <-sub.events:
 			if !open {
 				return
 			}
@@ -566,7 +759,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				continue
 			}
-			if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
+			if _, err := fmt.Fprintf(w, "id: %d\ndata: %s\n\n", event.Seq, data); err != nil {
 				return
 			}
 			flusher.Flush()
@@ -577,6 +770,24 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
+}
+
+// lastEventID reads the resume cursor. Browsers send it automatically in the
+// Last-Event-ID header after a dropped EventSource; clients that reconnect
+// manually use ?after=<seq>.
+func lastEventID(r *http.Request) int64 {
+	raw := strings.TrimSpace(r.URL.Query().Get("after"))
+	if raw == "" {
+		raw = strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	}
+	if raw == "" {
+		return 0
+	}
+	seq, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || seq < 0 {
+		return 0
+	}
+	return seq
 }
 
 // --- diff ---------------------------------------------------------------
@@ -612,11 +823,25 @@ type delegateTask struct {
 	title         string
 	cancel        context.CancelFunc
 	done          chan struct{}
+	// cardMessageID is the persisted parent-thread card message (set once,
+	// before the child goroutine starts).
+	cardMessageID string
 
 	mu      sync.Mutex
 	status  string
 	summary string
 	errText string
+}
+
+// subagentCard is the JSON content of the RoleSystem message that persists a
+// delegated child card in the parent transcript, so it survives reloads.
+type subagentCard struct {
+	Kind          string `json:"kind"`
+	TaskID        string `json:"taskId"`
+	ChildThreadID string `json:"childThreadId"`
+	Title         string `json:"title"`
+	Status        string `json:"status"`
+	Summary       string `json:"summary"`
 }
 
 func (t *delegateTask) update(status, summary, errText string) {
@@ -697,6 +922,7 @@ func (s *Server) DelegateTask(ctx context.Context, req mcp.DelegateRequest) (mcp
 		done:          make(chan struct{}),
 		status:        "running",
 	}
+	s.persistSubagentCard(task)
 
 	s.mu.Lock()
 	s.tasks[task.id] = task
@@ -732,15 +958,16 @@ func (s *Server) runDelegated(ctx context.Context, turn *turnState, task *delega
 		}
 		task.update(status, "", message)
 		_ = s.store.SetThreadStatus(child.ID, threadStatus)
+		s.updateSubagentCard(task, status, message)
 		s.publishSubagent(task, status, message)
 		// Release the turn before announcing completion so a follow-up run is
 		// accepted the moment the viewer sees the terminal event.
 		s.endTurn(child.ID, turn)
 		if cancelled {
-			h.publish(provider.StreamEvent{Type: provider.EventDone, ThreadID: child.ID, Status: "cancelled"})
+			s.publishTurnEvent(h, turn, provider.StreamEvent{Type: provider.EventDone, ThreadID: child.ID, Status: "cancelled"}, child.ID)
 			return
 		}
-		h.publish(provider.StreamEvent{Type: provider.EventError, ThreadID: child.ID, Error: err.Error()})
+		s.publishTurnEvent(h, turn, provider.StreamEvent{Type: provider.EventError, ThreadID: child.ID, Error: err.Error()}, child.ID)
 	}
 
 	p := s.providers[store.ProviderOpenCode]
@@ -767,13 +994,9 @@ func (s *Server) runDelegated(ctx context.Context, turn *turnState, task *delega
 
 	progress := &strings.Builder{}
 	emit := func(event provider.StreamEvent) {
-		if event.ThreadID == "" {
-			event.ThreadID = child.ID
-		}
 		// Child turns stream through the same hub + snapshot path as normal
 		// turns, so opening the child thread shows live thoughts and tools.
-		turn.observe(event)
-		h.publish(event)
+		s.publishTurnEvent(h, turn, event, child.ID)
 
 		text := event.Text
 		switch event.Type {
@@ -838,10 +1061,61 @@ func (s *Server) runDelegated(ctx context.Context, turn *turnState, task *delega
 	}
 	_ = s.store.SetThreadStatus(child.ID, store.StatusIdle)
 	s.endTurn(child.ID, turn)
-	h.publish(provider.StreamEvent{Type: provider.EventDone, ThreadID: child.ID, Status: "done"})
+	s.publishTurnEvent(h, turn, provider.StreamEvent{Type: provider.EventDone, ThreadID: child.ID, Status: "done"}, child.ID)
 
 	task.update("done", truncateText(finalText, summaryLimit), "")
+	s.updateSubagentCard(task, "done", finalText)
 	s.publishSubagent(task, "done", finalText)
+}
+
+// persistSubagentCard appends the parent-thread card message that mirrors a
+// delegated task and remembers its id for later status updates.
+func (s *Server) persistSubagentCard(task *delegateTask) {
+	if task.parentID == "" {
+		return
+	}
+	data, err := json.Marshal(subagentCard{
+		Kind:          "subagent",
+		TaskID:        task.id,
+		ChildThreadID: task.childThreadID,
+		Title:         task.title,
+		Status:        "running",
+	})
+	if err != nil {
+		return
+	}
+	msg, err := s.store.AppendMessage(store.AppendMessageParams{
+		ThreadID: task.parentID,
+		Role:     store.RoleSystem,
+		Content:  string(data),
+	})
+	if err != nil {
+		s.logger.Printf("persist subagent card: %v", err)
+		return
+	}
+	task.cardMessageID = msg.ID
+}
+
+// updateSubagentCard rewrites the persisted card with the terminal status and a
+// tail-truncated summary (the newest output matters, not the oldest).
+func (s *Server) updateSubagentCard(task *delegateTask, status, summary string) {
+	if task == nil || task.cardMessageID == "" {
+		return
+	}
+	data, err := json.Marshal(subagentCard{
+		Kind:          "subagent",
+		TaskID:        task.id,
+		ChildThreadID: task.childThreadID,
+		Title:         task.title,
+		Status:        status,
+		Summary:       truncateTail(strings.TrimSpace(summary), subagentLimit),
+	})
+	if err != nil {
+		return
+	}
+	if err := s.store.UpdateMessageContent(task.cardMessageID, string(data)); err != nil {
+		s.logger.Printf("update subagent card: %v", err)
+	}
 }
 
 func (s *Server) publishSubagent(task *delegateTask, status, text string) {
@@ -863,7 +1137,10 @@ func (s *Server) publishSubagent(task *delegateTask, status, text string) {
 	s.mu.Lock()
 	parentTurn := s.turns[task.parentID]
 	s.mu.Unlock()
-	parentTurn.observe(event)
+	if parentTurn != nil {
+		s.publishTurnEvent(s.hubFor(task.parentID), parentTurn, event, task.parentID)
+		return
+	}
 	s.hubFor(task.parentID).publish(event)
 }
 
@@ -890,6 +1167,7 @@ func (s *Server) CancelTask(_ context.Context, taskID string) error {
 		}
 	}
 	task.update("cancelled", "", "")
+	s.updateSubagentCard(task, "cancelled", "cancelled")
 	s.publishSubagent(task, "cancelled", "cancelled")
 	return nil
 }
@@ -919,6 +1197,19 @@ func truncateText(text string, limit int) string {
 		return string(runes[:limit])
 	}
 	return string(runes[:limit-3]) + "..."
+}
+
+// truncateTail keeps the newest runes. A subagent card shows where the child
+// ended up, so the tail is the useful part of a long summary.
+func truncateTail(text string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	runes := []rune(text)
+	if len(runes) <= limit {
+		return text
+	}
+	return string(runes[len(runes)-limit:])
 }
 
 func firstLine(text string) string {

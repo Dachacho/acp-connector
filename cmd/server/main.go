@@ -65,6 +65,14 @@ func run() error {
 
 	logger := log.New(os.Stderr, "acp-connector: ", log.LstdFlags)
 
+	// A previous daemon may have been killed mid-turn. Those threads must never
+	// stay `running` forever: surface them as errored and let the user retry.
+	if reset, err := st.ResetRunningThreads(); err != nil {
+		logger.Printf("reset stale running threads: %v", err)
+	} else if reset > 0 {
+		logger.Printf("reset %d thread(s) left running by a previous session", reset)
+	}
+
 	password, stopOpenCode := ensureOpenCode(cfg.OpenCodeURL, cfg.OpenCodePassword, cfg.AutoOpenCode, logger)
 	defer stopOpenCode()
 

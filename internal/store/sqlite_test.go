@@ -862,3 +862,76 @@ func TestJSONUsesCamelCase(t *testing.T) {
 		}
 	}
 }
+
+func TestResetRunningThreads(t *testing.T) {
+	s := newTestStore(t)
+
+	running := mustCreateThread(t, s, CreateThreadParams{
+		CWD: "/work/running", Status: StatusRunning,
+	})
+	idle := mustCreateThread(t, s, CreateThreadParams{
+		CWD: "/work/idle", Status: StatusIdle,
+	})
+
+	reset, err := s.ResetRunningThreads()
+	if err != nil {
+		t.Fatalf("ResetRunningThreads() error = %v", err)
+	}
+	if reset != 1 {
+		t.Fatalf("ResetRunningThreads() = %d, want 1", reset)
+	}
+
+	got, err := s.GetThread(running.ID)
+	if err != nil {
+		t.Fatalf("GetThread(running) error = %v", err)
+	}
+	if got.Status != StatusError {
+		t.Errorf("stale running thread status = %q, want error", got.Status)
+	}
+
+	untouched, err := s.GetThread(idle.ID)
+	if err != nil {
+		t.Fatalf("GetThread(idle) error = %v", err)
+	}
+	if untouched.Status != StatusIdle {
+		t.Errorf("idle thread status = %q, want idle", untouched.Status)
+	}
+
+	// Nothing left running: the second pass is a no-op.
+	if again, err := s.ResetRunningThreads(); err != nil || again != 0 {
+		t.Fatalf("second ResetRunningThreads() = %d, %v, want 0, nil", again, err)
+	}
+}
+
+func TestUpdateMessageContent(t *testing.T) {
+	s := newTestStore(t)
+	th := mustCreateThread(t, s, CreateThreadParams{CWD: "/work"})
+	msg := mustAppendMessage(t, s, AppendMessageParams{
+		ThreadID: th.ID, Role: RoleSystem, Content: `{"status":"running"}`,
+	})
+	sibling := mustAppendMessage(t, s, AppendMessageParams{
+		ThreadID: th.ID, Role: RoleUser, Content: "keep me",
+	})
+
+	if err := s.UpdateMessageContent(msg.ID, `{"status":"done"}`); err != nil {
+		t.Fatalf("UpdateMessageContent() error = %v", err)
+	}
+
+	messages, err := s.ListMessages(th.ID)
+	if err != nil {
+		t.Fatalf("ListMessages() error = %v", err)
+	}
+	if len(messages) != 2 {
+		t.Fatalf("messages = %d, want 2", len(messages))
+	}
+	if messages[0].ID != msg.ID || messages[0].Content != `{"status":"done"}` || messages[0].Seq != msg.Seq {
+		t.Errorf("updated message = %+v", messages[0])
+	}
+	if messages[1].ID != sibling.ID || messages[1].Content != "keep me" {
+		t.Errorf("sibling message changed: %+v", messages[1])
+	}
+
+	if err := s.UpdateMessageContent("msg_missing", "x"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("UpdateMessageContent(unknown) error = %v, want sql.ErrNoRows", err)
+	}
+}

@@ -625,3 +625,123 @@ func TestOpenCodeModelsFromProviderAndFallback(t *testing.T) {
 		t.Fatalf("fallback models = %#v", models)
 	}
 }
+
+func TestOpenCodeInterruptedReturnsContextCanceled(t *testing.T) {
+	const (
+		password  = "pw"
+		sessionID = "ses_interrupted"
+	)
+	events := make(chan string, 8)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ocRequireAuth(t, w, r, password) {
+			return
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/"+sessionID+"/prompt":
+			ocWriteJSON(w, map[string]any{"data": map[string]any{"id": "msg_user"}})
+			events <- ocSSE("session.text.delta", sessionID, map[string]any{
+				"assistantMessageID": "msg_a", "ordinal": 0, "delta": "half",
+			})
+			events <- ocSSE("session.execution.interrupted", sessionID, nil)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/event":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				t.Error("response writer is not a flusher")
+				return
+			}
+			flusher.Flush()
+			for {
+				select {
+				case ev := <-events:
+					if _, err := fmt.Fprintf(w, "data: %s\n\n", ev); err != nil {
+						return
+					}
+					flusher.Flush()
+				case <-r.Context().Done():
+					return
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := NewOpenCode(OpenCodeConfig{BaseURL: srv.URL, Password: password})
+	defer p.Close()
+
+	_, finalText, _, err := p.Send(context.Background(), SendParams{
+		SessionID: sessionID,
+		CWD:       t.TempDir(),
+		Prompt:    "cut it short",
+	}, func(StreamEvent) {})
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Send error = %v, want context.Canceled", err)
+	}
+	if finalText != "half" {
+		t.Errorf("partial text = %q, want half", finalText)
+	}
+}
+
+func TestOpenCodeTurnIdleTimeoutAborts(t *testing.T) {
+	const (
+		password  = "pw"
+		sessionID = "ses_idle"
+	)
+	interrupted := make(chan struct{}, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ocRequireAuth(t, w, r, password) {
+			return
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/"+sessionID+"/prompt":
+			ocWriteJSON(w, map[string]any{"data": map[string]any{"id": "msg_user"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/"+sessionID+"/interrupt":
+			select {
+			case interrupted <- struct{}{}:
+			default:
+			}
+			ocWriteJSON(w, map[string]any{"interrupted": true})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/event":
+			// Accept the stream but never emit a terminal event: the idle
+			// timeout is the only thing that can end the turn.
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := NewOpenCode(OpenCodeConfig{
+		BaseURL:         srv.URL,
+		Password:        password,
+		TurnIdleTimeout: 50 * time.Millisecond,
+	})
+	defer p.Close()
+
+	_, _, _, err := p.Send(context.Background(), SendParams{
+		SessionID: sessionID,
+		CWD:       t.TempDir(),
+		Prompt:    "hang forever",
+	}, func(StreamEvent) {})
+
+	if err == nil || !strings.Contains(err.Error(), "idle") {
+		t.Fatalf("Send error = %v, want an idle timeout", err)
+	}
+
+	select {
+	case <-interrupted:
+	default:
+		t.Fatal("idle timeout did not interrupt the orphaned run")
+	}
+}

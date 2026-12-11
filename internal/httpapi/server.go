@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	defaultModelsTimeout   = 6 * time.Second
+	defaultModelsTimeout   = 5 * time.Second
 	defaultGitTimeout      = 10 * time.Second
 	defaultWorktreeDirName = "acp-connector"
 	maxRequestBody         = 2 << 20 // 2 MiB
@@ -265,25 +265,47 @@ func residentRSSMB() float64 {
 }
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), defaultModelsTimeout)
-	defer cancel()
-
-	models := make([]provider.ModelInfo, 0, 8)
-	seen := make(map[string]bool)
 	cwd, _ := os.Getwd()
-	for _, name := range sortedProviders(s.providers) {
+	names := sortedProviders(s.providers)
+
+	// Each provider probes independently with its own timeout, in parallel, so
+	// one slow (or still booting) server cannot starve the other's list.
+	type providerModels struct {
+		name     string
+		models   []provider.ModelInfo
+		fellBack bool
+	}
+	results := make([]providerModels, len(names))
+	var wg sync.WaitGroup
+	for i, name := range names {
 		p := s.providers[name]
 		if p == nil {
 			continue
 		}
-		found, err := p.Models(ctx, cwd)
-		if err != nil || len(found) == 0 {
-			if err != nil {
-				s.logger.Printf("models: %s: %v", name, err)
+		wg.Add(1)
+		go func(i int, name string, p provider.Provider) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(r.Context(), defaultModelsTimeout)
+			defer cancel()
+
+			found, err := p.Models(ctx, cwd)
+			fellBack := false
+			if err != nil || len(found) == 0 {
+				if err != nil {
+					s.logger.Printf("models: %s: %v", name, err)
+				}
+				found = fallbackModels(name)
+				fellBack = true
 			}
-			found = fallbackModels(name)
-		}
-		for _, model := range found {
+			results[i] = providerModels{name: name, models: found, fellBack: fellBack}
+		}(i, name, p)
+	}
+	wg.Wait()
+
+	models := make([]provider.ModelInfo, 0, 8)
+	seen := make(map[string]bool)
+	for _, result := range results {
+		for _, model := range result.models {
 			key := model.Provider + "\x00" + model.ID
 			if model.ID == "" || seen[key] {
 				continue
@@ -292,7 +314,16 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 			models = append(models, model)
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"models": models})
+
+	// OpenCode serves two hardcoded models when /api/model is not answering
+	// yet (typical during boot). Tell the UI so it can retry the real catalog.
+	fallback := false
+	for _, result := range results {
+		if result.name == store.ProviderOpenCode && result.fellBack {
+			fallback = true
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"models": models, "fallback": fallback})
 }
 
 func fallbackModels(providerName string) []provider.ModelInfo {
@@ -423,6 +454,10 @@ func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err, "thread not found")
 		return
 	}
+	// Read the in-flight snapshot BEFORE the transcript. A turn that completes
+	// between the two reads may then appear both in the snapshot and as its
+	// persisted answer, but it can never be missing from both.
+	active := s.activeTurn(id)
 	messages, err := s.store.ListMessages(id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -440,7 +475,7 @@ func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {
 	}
 	// A running turn's in-flight text/tools/thoughts are not persisted yet, so
 	// clients that switch back to (or reload on) this thread hydrate from here.
-	if active := s.activeTurn(id); active != nil {
+	if active != nil {
 		response["activeTurn"] = active
 	}
 	writeJSON(w, http.StatusOK, response)

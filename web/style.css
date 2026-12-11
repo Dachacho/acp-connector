@@ -919,6 +919,10 @@ kbd {
 
 .subs-list { display: flex; flex-direction: column; gap: 7px; }
 
+/* Persisted subagent cards sit in the transcript flow, not inside a live turn. */
+.subs-list.is-persisted { margin: 2px 0 4px; }
+.subs-list.is-persisted .subagent-card { background: var(--raise); }
+
 .subagent-card {
   border: 1px solid var(--line);
   border-left: 2px solid var(--line-strong);

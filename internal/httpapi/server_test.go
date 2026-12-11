@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -30,10 +32,11 @@ type fakeProvider struct {
 	name   string
 	models []provider.ModelInfo
 
-	mu     sync.Mutex
-	calls  []provider.SendParams
-	cancel []string
-	send   func(context.Context, provider.SendParams, func(provider.StreamEvent)) (string, string, []string, error)
+	mu        sync.Mutex
+	calls     []provider.SendParams
+	cancel    []string
+	modelsErr error
+	send      func(context.Context, provider.SendParams, func(provider.StreamEvent)) (string, string, []string, error)
 }
 
 func newFakeProvider(name string, models []provider.ModelInfo) *fakeProvider {
@@ -43,7 +46,19 @@ func newFakeProvider(name string, models []provider.ModelInfo) *fakeProvider {
 func (f *fakeProvider) Name() string { return f.name }
 
 func (f *fakeProvider) Models(context.Context, string) ([]provider.ModelInfo, error) {
-	return f.models, nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.modelsErr != nil {
+		return nil, f.modelsErr
+	}
+	return append([]provider.ModelInfo(nil), f.models...), nil
+}
+
+func (f *fakeProvider) setModels(models []provider.ModelInfo, err error) {
+	f.mu.Lock()
+	f.models = models
+	f.modelsErr = err
+	f.mu.Unlock()
 }
 
 func (f *fakeProvider) Send(ctx context.Context, p provider.SendParams, emit func(provider.StreamEvent)) (string, string, []string, error) {
@@ -1265,6 +1280,9 @@ func TestGetThreadReturnsActiveTurnSnapshot(t *testing.T) {
 	if len(snapshot.Tools) != 1 || snapshot.Tools[0].ID != "tool-1" || snapshot.Tools[0].Name != "grep" {
 		t.Errorf("snapshot tools = %+v, want one running grep", snapshot.Tools)
 	}
+	if snapshot.TurnID == "" || snapshot.Seq == 0 {
+		t.Errorf("snapshot turnId/seq = %q/%d, want a stamped turn", snapshot.TurnID, snapshot.Seq)
+	}
 	// In-flight text must not be persisted early; it only lives in the snapshot.
 	if len(detail.Messages) != 1 || detail.Messages[0].Role != store.RoleUser {
 		t.Errorf("messages during the turn = %+v, want only the user prompt", detail.Messages)
@@ -1517,5 +1535,483 @@ func TestAutoThreadTitleOnFirstMessage(t *testing.T) {
 	}
 	if stored.Title != wantTitle {
 		t.Fatalf("title after follow-up = %q, want %q", stored.Title, wantTitle)
+	}
+}
+
+// --- streaming reliability ----------------------------------------------
+
+// sseStream reads one frame at a time, keeping the SSE `id:` with its payload.
+type sseStream struct {
+	t       *testing.T
+	scanner *bufio.Scanner
+	closer  func()
+	id      string
+}
+
+type sseFrame struct {
+	id   string
+	data provider.StreamEvent
+}
+
+func (s *sseStream) next() sseFrame {
+	s.t.Helper()
+	for s.scanner.Scan() {
+		line := s.scanner.Text()
+		switch {
+		case strings.HasPrefix(line, "id: "):
+			s.id = strings.TrimPrefix(line, "id: ")
+		case strings.HasPrefix(line, "data: "):
+			var event provider.StreamEvent
+			payload := strings.TrimPrefix(line, "data: ")
+			if err := json.Unmarshal([]byte(payload), &event); err != nil {
+				s.t.Fatalf("decode sse event %q: %v", payload, err)
+			}
+			frame := sseFrame{id: s.id, data: event}
+			s.id = ""
+			return frame
+		}
+	}
+	s.t.Fatalf("sse stream ended before the next frame: %v", s.scanner.Err())
+	return sseFrame{}
+}
+
+// openSSEFrom opens the thread stream, resuming after the given seq (0 = no
+// resume) through the same ?after= parameter browsers use for Last-Event-ID.
+func (e *testEnv) openSSEFrom(t *testing.T, threadID string, after int64) *sseStream {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	target := fmt.Sprintf("%s/api/threads/%s/events", e.ts.URL, url.PathEscape(threadID))
+	query := url.Values{}
+	if e.token != "" {
+		query.Set("token", e.token)
+	}
+	if after > 0 {
+		query.Set("after", strconv.FormatInt(after, 10))
+	}
+	if len(query) > 0 {
+		target += "?" + query.Encode()
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		cancel()
+		t.Fatalf("new sse request: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		cancel()
+		t.Fatalf("open sse: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		cancel()
+		t.Fatalf("sse status = %d: %s", resp.StatusCode, payload)
+	}
+	closeStream := func() {
+		cancel()
+		_ = resp.Body.Close()
+	}
+	t.Cleanup(closeStream)
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 4096), 1<<20)
+	for scanner.Scan() {
+		if strings.HasPrefix(scanner.Text(), ": connected") {
+			return &sseStream{t: t, scanner: scanner, closer: closeStream}
+		}
+	}
+	err = scanner.Err()
+	closeStream()
+	t.Fatalf("sse closed before connected: %v", err)
+	return nil
+}
+
+func TestSSEStampsSeqAndReplaysAfter(t *testing.T) {
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"cwd": t.TempDir(), "provider": store.ProviderOpenCode, "model": store.DefaultOpenCodeModel,
+	})
+
+	h := env.server.hubFor(thread.ID)
+	for _, text := range []string{"a", "b", "c"} {
+		h.publish(provider.StreamEvent{Type: provider.EventTextDelta, ThreadID: thread.ID, Text: text})
+	}
+
+	stream := env.openSSEFrom(t, thread.ID, 1)
+	second := stream.next()
+	if second.id != "2" || second.data.Seq != 2 {
+		t.Fatalf("first replayed frame id/seq = %q/%d, want 2/2", second.id, second.data.Seq)
+	}
+	if second.data.Text != "b" {
+		t.Errorf("replayed text = %q, want b", second.data.Text)
+	}
+	third := stream.next()
+	if third.data.Seq != 3 || third.data.Text != "c" {
+		t.Fatalf("second replayed frame = %+v, want seq 3 text c", third)
+	}
+
+	// Live events continue after the replay without skipping a sequence.
+	h.publish(provider.StreamEvent{Type: provider.EventTextDelta, ThreadID: thread.ID, Text: "d"})
+	live := stream.next()
+	if live.id != "4" || live.data.Seq != 4 || live.data.Text != "d" {
+		t.Fatalf("live frame = %+v (id %q), want seq 4 text d", live, live.id)
+	}
+}
+
+func TestSSESnapshotRequiredWhenRingEvicted(t *testing.T) {
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"cwd": t.TempDir(), "provider": store.ProviderOpenCode, "model": store.DefaultOpenCodeModel,
+	})
+
+	h := env.server.hubFor(thread.ID)
+	payload := strings.Repeat("x", 256*1024)
+	const total = 8
+	for i := 0; i < total; i++ {
+		h.publish(provider.StreamEvent{Type: provider.EventTextDelta, ThreadID: thread.ID, Text: payload})
+	}
+
+	// seq 1 is long evicted: the client must be told to re-read the snapshot.
+	stream := env.openSSEFrom(t, thread.ID, 1)
+	frame := stream.next()
+	if frame.data.Type != provider.EventSnapshotRequired {
+		t.Fatalf("frame type = %q, want snapshot_required", frame.data.Type)
+	}
+	if frame.data.TurnID != "" {
+		t.Errorf("snapshot_required turnId = %q, want empty", frame.data.TurnID)
+	}
+	if frame.id != strconv.FormatInt(frame.data.Seq, 10) {
+		t.Errorf("snapshot_required id = %q, want %d", frame.id, frame.data.Seq)
+	}
+	if frame.data.Seq != total {
+		t.Errorf("snapshot_required seq = %d, want %d", frame.data.Seq, total)
+	}
+
+	// A cursor still inside the ring replays instead of asking for a snapshot.
+	env2 := newTestEnv(t, "")
+	thread2 := env2.createThread(t, map[string]any{
+		"cwd": t.TempDir(), "provider": store.ProviderOpenCode, "model": store.DefaultOpenCodeModel,
+	})
+	h2 := env2.server.hubFor(thread2.ID)
+	for i := 0; i < 8; i++ {
+		h2.publish(provider.StreamEvent{Type: provider.EventTextDelta, ThreadID: thread2.ID, Text: payload})
+	}
+	resumed := env2.openSSEFrom(t, thread2.ID, 5)
+	for want := int64(6); want <= 8; want++ {
+		frame := resumed.next()
+		if frame.data.Type == provider.EventSnapshotRequired {
+			t.Fatalf("seq %d still in the ring but got snapshot_required", want)
+		}
+		if frame.data.Seq != want {
+			t.Fatalf("replay seq = %d, want %d", frame.data.Seq, want)
+		}
+	}
+}
+
+func TestHubClosesSlowSubscriber(t *testing.T) {
+	h := newHub()
+	sub := h.subscribeFrom(0)
+
+	for i := 0; i <= sseSubscriberQueue; i++ {
+		h.publish(provider.StreamEvent{Type: provider.EventTextDelta, ThreadID: "thr_1", Text: "x"})
+	}
+
+	h.mu.Lock()
+	remaining := len(h.subs)
+	h.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("slow subscriber still registered (%d), want removed", remaining)
+	}
+
+	// Closing the subscriber must not drop what already fit in its queue.
+	drained := 0
+	for range sub.events {
+		drained++
+	}
+	if drained != sseSubscriberQueue {
+		t.Fatalf("drained %d queued events, want %d", drained, sseSubscriberQueue)
+	}
+
+	// A terminal event always gets through, even to a full queue.
+	t.Run("terminal events are never dropped", func(t *testing.T) {
+		h := newHub()
+		sub := h.subscribeFrom(0)
+		for i := 0; i < sseSubscriberQueue; i++ {
+			h.publish(provider.StreamEvent{Type: provider.EventTextDelta, ThreadID: "thr_1", Text: "x"})
+		}
+		h.publish(provider.StreamEvent{Type: provider.EventDone, ThreadID: "thr_1", Status: "done"})
+
+		h.mu.Lock()
+		stillSubscribed := len(h.subs)
+		h.mu.Unlock()
+		if stillSubscribed != 1 {
+			t.Fatalf("subscribers = %d after a terminal event, want 1", stillSubscribed)
+		}
+
+		// Close the hub so the buffered queue can be drained to completion.
+		h.close()
+		received := 0
+		var last provider.StreamEvent
+		for event := range sub.events {
+			received++
+			last = event
+		}
+		if received != sseSubscriberQueue || last.Type != provider.EventDone {
+			t.Fatalf("received %d events ending in %q, want %d ending in done",
+				received, last.Type, sseSubscriberQueue)
+		}
+	})
+}
+
+func TestTextDeltaOffsetsMatchUTF16Length(t *testing.T) {
+	env := newTestEnv(t, "")
+	env.opencode.setSend(func(ctx context.Context, p provider.SendParams, emit func(provider.StreamEvent)) (string, string, []string, error) {
+		for _, delta := range []string{"héllo ", "🚀", " ok"} {
+			emit(provider.StreamEvent{Type: provider.EventTextDelta, ThreadID: p.ThreadID, Text: delta})
+		}
+		return "oc-utf16", "héllo 🚀 ok", nil, nil
+	})
+
+	thread := env.createThread(t, map[string]any{
+		"cwd": t.TempDir(), "provider": store.ProviderOpenCode, "model": store.DefaultOpenCodeModel,
+	})
+	stream := env.openSSEFrom(t, thread.ID, 0)
+
+	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{
+		"content": "count the units",
+	}, "")
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("send status = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// "héllo " is 6 units, "🚀" is 2 (a surrogate pair), " ok" is 3.
+	wantOffsets := []int{0, 6, 8}
+	gotOffsets := make([]int, 0, 3)
+	var (
+		lastSeq  int64
+		turnID   string
+		gotCount int
+	)
+	for {
+		frame := stream.next()
+		event := frame.data
+		if frame.id == "" || frame.id != strconv.FormatInt(event.Seq, 10) {
+			t.Fatalf("frame id = %q, seq = %d: mismatch", frame.id, event.Seq)
+		}
+		if lastSeq != 0 && event.Seq != lastSeq+1 {
+			t.Fatalf("seq jumped from %d to %d", lastSeq, event.Seq)
+		}
+		lastSeq = event.Seq
+		if event.Type == provider.EventTextDelta || isDone(event) {
+			if event.TurnID == "" {
+				t.Error("streamed turn event missing turnId")
+			} else if turnID == "" {
+				turnID = event.TurnID
+			} else if event.TurnID != turnID {
+				t.Errorf("turnId changed mid-turn: %q -> %q", turnID, event.TurnID)
+			}
+		}
+		if event.Type == provider.EventTextDelta {
+			gotOffsets = append(gotOffsets, event.Offset)
+			gotCount++
+		}
+		if isDone(event) {
+			break
+		}
+	}
+
+	if gotCount != len(wantOffsets) {
+		t.Fatalf("text deltas = %d (%+v), want %d", gotCount, gotOffsets, len(wantOffsets))
+	}
+	for i, want := range wantOffsets {
+		if gotOffsets[i] != want {
+			t.Errorf("delta %d offset = %d, want %d", i, gotOffsets[i], want)
+		}
+	}
+}
+
+func TestStopReleasesTurnForImmediateResend(t *testing.T) {
+	env := newTestEnv(t, "")
+	started := make(chan struct{}, 2)
+	env.opencode.setSend(func(ctx context.Context, p provider.SendParams, emit func(provider.StreamEvent)) (string, string, []string, error) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return p.ThreadID, "", nil, ctx.Err()
+	})
+
+	thread := env.createThread(t, map[string]any{
+		"cwd": t.TempDir(), "provider": store.ProviderOpenCode, "model": store.DefaultOpenCodeModel,
+	})
+	stream := env.openSSEFrom(t, thread.ID, 0)
+
+	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{
+		"content": "first",
+	}, "")
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("first send status = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first turn never reached Send")
+	}
+
+	cancelResp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/cancel", nil, "")
+	if cancelResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("cancel status = %d", cancelResp.StatusCode)
+	}
+	cancelResp.Body.Close()
+
+	// The turn slot is released before the 202 above, so this cannot be a 409.
+	resend := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{
+		"content": "second",
+	}, "")
+	status := resend.StatusCode
+	payload, _ := io.ReadAll(resend.Body)
+	resend.Body.Close()
+	if status != http.StatusAccepted {
+		t.Fatalf("immediate resend status = %d: %s", status, payload)
+	}
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second turn never reached Send")
+	}
+
+	// Tidy up the second turn so no goroutine outlives the test.
+	cleanup := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/cancel", nil, "")
+	cleanup.Body.Close()
+
+	readUntil(t, stream.scanner, isDone)
+}
+
+func TestDelegatedSubagentCardPersistsInParent(t *testing.T) {
+	env := newTestEnv(t, "")
+	parent := env.createThread(t, map[string]any{
+		"title": "Parent", "cwd": t.TempDir(),
+		"provider": store.ProviderOpenCode, "model": store.DefaultOpenCodeModel,
+	})
+
+	tail := strings.Repeat("T", 400)
+	env.opencode.setSend(func(_ context.Context, p provider.SendParams, emit func(provider.StreamEvent)) (string, string, []string, error) {
+		return "oc-card", tail, nil, nil
+	})
+
+	body := env.do(t, http.MethodPost, "/mcp?thread_id="+parent.ID, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "delegate_task",
+			"arguments": map[string]any{"title": "Child", "task": "finish the work", "wait": true},
+		},
+	}, "")
+	status := toolStatus(t, decodeResponse[map[string]any](t, body))
+	if status.Status != "done" {
+		t.Fatalf("delegate status = %+v, want done", status)
+	}
+
+	messages, err := env.store.ListMessages(parent.ID)
+	if err != nil {
+		t.Fatalf("list parent messages: %v", err)
+	}
+	cards := make([]subagentCard, 0, 1)
+	for _, message := range messages {
+		if message.Role != store.RoleSystem {
+			continue
+		}
+		var card subagentCard
+		if err := json.Unmarshal([]byte(message.Content), &card); err != nil {
+			t.Fatalf("decode card %q: %v", message.Content, err)
+		}
+		if card.Kind == "subagent" {
+			cards = append(cards, card)
+		}
+	}
+	if len(cards) != 1 {
+		t.Fatalf("persisted subagent cards = %d, want 1", len(cards))
+	}
+	card := cards[0]
+	if card.Status != "done" {
+		t.Errorf("card status = %q, want done", card.Status)
+	}
+	if card.TaskID != status.TaskID || card.ChildThreadID != status.ChildThreadID {
+		t.Errorf("card ids = %+v, want task %s child %s", card, status.TaskID, status.ChildThreadID)
+	}
+	if card.Title != "Child" {
+		t.Errorf("card title = %q, want Child", card.Title)
+	}
+	// The summary keeps the tail (newest output), never the head.
+	if len([]rune(card.Summary)) > subagentLimit {
+		t.Errorf("card summary runes = %d, want <= %d", len([]rune(card.Summary)), subagentLimit)
+	}
+	if !strings.HasSuffix(tail, card.Summary) || card.Summary == "" {
+		t.Errorf("card summary is not a tail of the child output: %q", card.Summary)
+	}
+	if !strings.Contains(card.Summary, "T") {
+		t.Errorf("card summary lost the tail: %q", card.Summary)
+	}
+}
+
+func TestTruncateTailKeepsNewestRunes(t *testing.T) {
+	head := strings.Repeat("h", 1000)
+	got := truncateTail(head+strings.Repeat("z", 280), subagentLimit)
+	if got != strings.Repeat("z", 280) {
+		t.Fatalf("truncateTail = %d runes, want the 280 newest", len([]rune(got)))
+	}
+	if got := truncateTail("short", subagentLimit); got != "short" {
+		t.Errorf("truncateTail(short) = %q", got)
+	}
+}
+
+func TestModelsReportsFallbackWhenOpenCodeIsBooting(t *testing.T) {
+	env := newTestEnv(t, "")
+
+	healthy := decodeResponse[struct {
+		Models   []provider.ModelInfo `json:"models"`
+		Fallback bool                 `json:"fallback"`
+	}](t, env.do(t, http.MethodGet, "/api/models", nil, ""))
+	if healthy.Fallback {
+		t.Fatal("fallback = true with every provider healthy, want false")
+	}
+
+	env.opencode.setModels(nil, errors.New("opencode still booting"))
+
+	out := decodeResponse[struct {
+		Models   []provider.ModelInfo `json:"models"`
+		Fallback bool                 `json:"fallback"`
+	}](t, env.do(t, http.MethodGet, "/api/models", nil, ""))
+
+	if !out.Fallback {
+		t.Fatal("fallback = false after an OpenCode failure, want true")
+	}
+
+	opencodeModels := 0
+	for _, model := range out.Models {
+		if model.Provider == store.ProviderOpenCode {
+			opencodeModels++
+		}
+	}
+	if opencodeModels != 2 {
+		t.Fatalf("opencode fallback models = %d (%+v), want 2", opencodeModels, out.Models)
+	}
+
+	// ACP still answers normally: one slow provider must not starve the other.
+	var sawACP bool
+	for _, model := range out.Models {
+		if model.Provider == store.ProviderACP {
+			sawACP = true
+		}
+	}
+	if !sawACP {
+		t.Errorf("models = %+v, want the ACP models too", out.Models)
 	}
 }

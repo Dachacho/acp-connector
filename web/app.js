@@ -6,7 +6,17 @@ const RECENT_KEY = 'acp-connector.recentModels';
 const PINNED_KEY = 'acp-connector.pinnedModels';
 const HEALTH_MS = 15000;
 const RECENT_LIMIT = 5;
-const STREAM_TYPES = ['text_delta', 'thought_delta', 'tool_start', 'tool_end', 'subagent_update', 'thread_updated', 'done', 'error'];
+/* Models are discovered while OpenCode warms up; retry until the full list lands. */
+const MODELS_RETRY_MS = 2000;
+const MODELS_RETRY_MAX = 6;
+/* SSE reconnects are rebuilt by hand so the `after` cursor stays fresh. */
+const STREAM_RETRY_MS = 1200;
+const STREAM_RETRY_MAX_MS = 8000;
+/* A sequence gap triggers a snapshot; throttle so a bad cursor cannot loop. */
+const RESYNC_MIN_MS = 800;
+/* Give up on offsets for a thread after this many consecutive snapshots. */
+const OFFSET_GAP_RESYNCS = 3;
+const STREAM_TYPES = ['text_delta', 'thought_delta', 'tool_start', 'tool_end', 'subagent_update', 'thread_updated', 'snapshot_required', 'done', 'error'];
 const PROVIDER_ORDER = ['acp', 'opencode'];
 const PROVIDER_LABELS = { acp: 'Gemini', opencode: 'DeepSeek' };
 const PROVIDER_SECTIONS = { acp: 'Antigravity (ACP)', opencode: 'OpenCode' };
@@ -48,8 +58,12 @@ const state = {
      streams must never lock the composer. */
   runningThreads: new Set(),
   cancelling: new Set(),
-  streams: new Map(), // threadId -> { es, open, reconnected }
+  streams: new Map(), // threadId -> { es, open, reconnected, retry, closed }
   activeStreamId: null,
+  /* Resume cursors: `after` on EventSource + idempotent drop of replays. */
+  lastSeq: new Map(), // threadId -> highest seq applied
+  resyncAt: new Map(), // threadId -> timestamp of last snapshot resync
+  offsetGaps: new Map(), // threadId -> consecutive offset mismatches
   /* child thread lookup for subagent cards: parentId -> Map(title -> childId) */
   subagentChildren: new Map(),
   subagentDetails: new Map(), // childId -> { messages, thread, error, loading }
@@ -67,6 +81,8 @@ const state = {
   tokenPrompted: false,
   recentModels: readList(RECENT_KEY),
   pinnedModels: readList(PINNED_KEY),
+  /* /api/models reported fallback:true — OpenCode was still warming up. */
+  modelsFallback: false,
 };
 
 let dom = {};
@@ -75,6 +91,12 @@ let drawerTimer = 0;
 let threadsRefreshTimer = 0;
 let turnSeq = 0;
 let modelPick = { open: false, query: '', active: -1, rows: [] };
+let modelsRetryTimer = 0;
+let modelsRetryCount = 0;
+/* Persisted subagent cards (role "system" + JSON) currently on screen, keyed
+   by task id and child thread id so live updates never duplicate them. */
+let persistedSubCards = new Map();
+let collectingPersistedSubs = false;
 
 /* -------------------------------------------------------------- dom utils */
 
@@ -303,6 +325,8 @@ function normalizeActiveTurn(raw) {
   const subs = (Array.isArray(raw.subagents) ? raw.subagents
     : (Array.isArray(raw.subs) ? raw.subs : [])).map(normalizeActiveSubagent).filter(Boolean);
   return {
+    turnId: String(pick(raw, 'turnId', 'turn_id') || ''),
+    seq: Number(pick(raw, 'seq', 'sequence') || 0),
     text: contentText(pick(raw, 'text', 'content') || ''),
     thought: contentText(pick(raw, 'thought', 'thinking') || ''),
     tools,
@@ -1086,9 +1110,10 @@ function renderModelList() {
 
   if (dom.modelCount) {
     const total = all.length;
+    const hint = state.modelsFallback ? ' · loading more…' : '';
     dom.modelCount.textContent = query
-      ? `${ordered.length} of ${total} models`
-      : `${total} model${total === 1 ? '' : 's'} · ↑↓ move · ⏎ pick`;
+      ? `${ordered.length} of ${total} models${hint}`
+      : `${total} model${total === 1 ? '' : 's'} · ↑↓ move · ⏎ pick${hint}`;
   }
 }
 
@@ -1264,6 +1289,30 @@ function truthyStatus(value) {
   return false;
 }
 
+/* /api/health reports providers as [{name, ok}] (or an object map). */
+function providerOk(providers, name) {
+  if (!providers) return false;
+  const want = String(name || '').toLowerCase();
+  if (Array.isArray(providers)) {
+    for (const item of providers) {
+      if (typeof item === 'string') {
+        if (item.toLowerCase() === want) return true;
+        continue;
+      }
+      if (!item || typeof item !== 'object') continue;
+      const label = String(item.name || item.provider || item.id || '').toLowerCase();
+      if (label === want) return truthyStatus(item);
+    }
+    return false;
+  }
+  if (typeof providers === 'object') {
+    for (const [key, value] of Object.entries(providers)) {
+      if (key.toLowerCase() === want) return truthyStatus(value);
+    }
+  }
+  return false;
+}
+
 function renderProviderChips(providers) {
   dom.providerChips.replaceChildren();
   if (!providers) return;
@@ -1336,6 +1385,10 @@ async function loadHealth() {
     state.health = health;
     renderHealth(health);
     if (!state.esOpen) setConn('live', 'online');
+    if (modelsWantedByHealth(health)) {
+      resetModelsRetry();
+      loadModels();
+    }
   } catch (err) {
     state.health = null;
     renderHealthFailure(err);
@@ -1349,15 +1402,43 @@ async function loadHealth() {
 /* ---------------------------------------------------------------- models */
 
 async function loadModels() {
+  let fallback = false;
   try {
     const raw = await api('/api/models');
+    fallback = Boolean(raw && typeof raw === 'object' && !Array.isArray(raw) && raw.fallback === true);
     const models = normalizeModels(raw);
     state.models = models.length ? models : FALLBACK_MODELS.slice();
   } catch {
-    state.models = FALLBACK_MODELS.slice();
+    /* A failed fetch is not the fallback contract; health polling will retry. */
+    state.models = state.models.length ? state.models : FALLBACK_MODELS.slice();
   }
+  state.modelsFallback = fallback;
   renderModelPill();
   if (dom.newThreadDialog.open) fillModalModels();
+  if (fallback) scheduleModelsRetry();
+  else resetModelsRetry();
+}
+
+function resetModelsRetry() {
+  clearTimeout(modelsRetryTimer);
+  modelsRetryTimer = 0;
+  modelsRetryCount = 0;
+}
+
+/* OpenCode lists its models a beat after boot; poll until the cache is warm. */
+function scheduleModelsRetry() {
+  if (modelsRetryTimer || modelsRetryCount >= MODELS_RETRY_MAX) return;
+  modelsRetryTimer = setTimeout(() => {
+    modelsRetryTimer = 0;
+    modelsRetryCount += 1;
+    loadModels();
+  }, MODELS_RETRY_MS);
+}
+
+/* Health transition: opencode came up after a fallback boot — pull the real list. */
+function modelsWantedByHealth(health) {
+  if (!state.modelsFallback) return false;
+  return providerOk(health?.providers, 'opencode');
 }
 
 /* --------------------------------------------------------------- threads */
@@ -1775,6 +1856,14 @@ function renderEmptyConversation() {
 
 function renderMessage(message, fallbackProvider = '') {
   if (message.role === 'system') {
+    const sub = parseSubagentPayload(message.content);
+    if (sub) {
+      const card = createSubagentCard(sub);
+      if (collectingPersistedSubs) registerPersistedSubagent(sub, card);
+      const wrap = el('div', 'subs-list is-persisted');
+      wrap.appendChild(card.root);
+      return wrap;
+    }
     const note = el('div', 'msg msg-system', message.content);
     return note;
   }
@@ -1813,8 +1902,14 @@ function renderMessage(message, fallbackProvider = '') {
 
 function renderMessages(messages) {
   const fragment = document.createDocumentFragment();
-  if (!messages.length) fragment.appendChild(renderEmptyConversation());
-  for (const message of messages) fragment.appendChild(renderMessage(message));
+  persistedSubCards = new Map();
+  collectingPersistedSubs = true;
+  try {
+    if (!messages.length) fragment.appendChild(renderEmptyConversation());
+    for (const message of messages) fragment.appendChild(renderMessage(message));
+  } finally {
+    collectingPersistedSubs = false;
+  }
   dom.messagesInner.replaceChildren(fragment);
   /* Any in-flight streamed turn was just replaced; start fresh on the next delta. */
   state.turn = null;
@@ -1826,6 +1921,8 @@ function renderMessages(messages) {
 function newLiveTurn(threadId, provider = '', model = '') {
   return {
     threadId,
+    turnId: '',
+    seq: 0,
     provider,
     model,
     startedAt: Date.now(),
@@ -1937,6 +2034,19 @@ function applyLiveEvent(live, event) {
   }
 }
 
+/* Offset-aware text append. Returns the part worth appending, '' when the
+   delta is already applied, or null when the stream skipped ahead (gap). */
+function alignTextDelta(live, text, offset) {
+  const chunk = String(text || '');
+  if (!chunk) return '';
+  if (typeof offset !== 'number' || !Number.isFinite(offset) || offset < 0) return chunk;
+  const current = String(live?.text || '').length;
+  if (offset === current) return chunk;
+  if (offset > current) return null;
+  /* Overlap: the tail may still be new even when the head was replayed. */
+  return chunk.slice(current - offset);
+}
+
 function liveHasContent(live) {
   return Boolean(live) && (Boolean(live.text) || Boolean(live.thought)
     || live.tools.length > 0 || live.subs.length > 0);
@@ -1945,6 +2055,8 @@ function liveHasContent(live) {
 function liveTurnFromSnapshot(snapshot, thread, threadId) {
   const live = newLiveTurn(threadId, snapshot?.provider || thread?.provider || '', snapshot?.model || thread?.model || '');
   if (snapshot?.startedAt) live.startedAt = snapshot.startedAt;
+  live.turnId = snapshot?.turnId || '';
+  live.seq = Number(snapshot?.seq) || 0;
   live.text = snapshot?.text || '';
   live.thought = snapshot?.thought || '';
   for (const tool of snapshot?.tools || []) upsertLiveTool(live, tool);
@@ -1952,15 +2064,22 @@ function liveTurnFromSnapshot(snapshot, thread, threadId) {
   return live;
 }
 
-/* Snapshot fetches and SSE deltas can race. Prefer whichever copy is further
-   along so hydrating never truncates text that already streamed in. */
+/* Snapshot fetches and SSE deltas can race. turnId tells us whether both copies
+   describe the same turn; inside one turn the higher seq (then the longer
+   prefix) wins, so hydrating never truncates text that already streamed in. */
 function mergeLiveTurn(remote, local) {
   if (!local) return remote;
-  const drift = remote.startedAt && local.startedAt
-    ? Math.abs(remote.startedAt - local.startedAt)
-    : 0;
-  if (drift > 2500) return remote; // a different turn: the snapshot wins
-  if (String(local.text || '').length > String(remote.text || '').length) remote.text = local.text;
+  const remoteTurn = String(remote.turnId || '');
+  const localTurn = String(local.turnId || '');
+  if (remoteTurn && localTurn && remoteTurn !== localTurn) return remote; // stale cache
+  if (!remoteTurn && localTurn) remote.turnId = localTurn;
+
+  const remoteSeq = Number(remote.seq) || 0;
+  const localSeq = Number(local.seq) || 0;
+  if (localSeq > remoteSeq) remote.seq = localSeq;
+
+  /* Text only ever grows inside a turn, so the longer prefix is the newer one. */
+  if (String(local.text || '').length >= String(remote.text || '').length) remote.text = local.text;
   if (String(local.thought || '').length > String(remote.thought || '').length) remote.thought = local.thought;
   /* Only add entries the snapshot lacks: the snapshot may already hold a newer
      terminal status than the cache, and statuses must never move backwards. */
@@ -1997,6 +2116,7 @@ function seedLiveTurn(live, stickThread = true) {
   }
 
   for (const sub of live.subs) {
+    if (isPersistedSubagent(sub.taskId, sub.childThreadId)) continue;
     handleSubagentUpdate(turn, {
       toolId: sub.taskId,
       toolName: sub.title,
@@ -2199,6 +2319,7 @@ function clearThread() {
   state.detailLoaded = false;
   state.turn = null;
   state.selection = { provider: '', model: '' };
+  persistedSubCards = new Map();
 
   dom.threadTitle.textContent = 'Select a thread';
   dom.threadTitle.classList.remove('is-renamable');
@@ -2325,6 +2446,9 @@ async function loadThreadDetail(id) {
   if (activeTurn) {
     const remote = liveTurnFromSnapshot(activeTurn, thread, id);
     state.liveTurns.set(id, mergeLiveTurn(remote, state.liveTurns.get(id)));
+    /* Seed the resume cursor from the snapshot so a stream opened right after
+       this GET replays exactly the events the snapshot does not have yet. */
+    if (remote.seq > (state.lastSeq.get(id) || 0)) state.lastSeq.set(id, remote.seq);
   } else if (thread.status !== 'running') {
     state.liveTurns.delete(id);
   }
@@ -2554,82 +2678,86 @@ function subStatusFromEvent(status) {
 
 const SUB_BADGES = { running: 'running', done: 'done', error: 'failed', cancelled: 'cancelled' };
 
-function handleSubagentUpdate(turn, event) {
-  const id = String(event.toolId || event.childThreadId || event.threadId || event.toolName || 'subagent');
-  let card = turn.subs.get(id);
-  const stick = isNearBottom();
-  const childId = String(event.childThreadId || event.childThreadID || '');
+/* Persisted subagent cards and live subagent_update cards share this builder,
+   so a delegated task looks identical whether it arrived over SSE or from the
+   transcript. `seed.childThreadId` wires Open → without an extra lookup. */
+function createSubagentCard(seed = {}) {
+  const taskId = String(seed.taskId || seed.childThreadId || seed.title || 'subagent');
+  const root = el('details', 'subagent-card is-running');
+  root.dataset.task = taskId;
 
-  if (!card) {
-    flushTextBoundary(turn);
-    if (!turn.subsWrap) {
-      turn.subsWrap = el('div', 'subs-list');
-      turn.flow.appendChild(turn.subsWrap);
+  const head = el('summary', 'subagent-head');
+  head.appendChild(el('span', 'chev'));
+  head.appendChild(el('span', 'status-dot'));
+  head.appendChild(el('span', 'subagent-name', seed.title || 'subagent'));
+  if (taskId) head.appendChild(el('span', 'subagent-id', taskId.length > 22 ? `${taskId.slice(0, 22)}…` : taskId));
+  const inlineOpen = el('span', 'subagent-open-inline', 'Open →');
+  inlineOpen.setAttribute('role', 'button');
+  inlineOpen.tabIndex = 0;
+  inlineOpen.title = 'Open this child chat';
+  head.appendChild(inlineOpen);
+  const badge = el('span', 'subagent-badge', 'running');
+  head.appendChild(badge);
+
+  const body = el('div', 'subagent-body');
+  const actions = el('div', 'subagent-actions');
+  const openBtn = el('button', 'subagent-open-btn', 'Open chat →');
+  openBtn.type = 'button';
+  actions.appendChild(openBtn);
+  const summary = el('div', 'subagent-summary');
+  const liveWrap = el('div', 'subagent-live');
+  const detail = el('div', 'subagent-detail');
+  body.append(actions, summary, liveWrap, detail);
+  root.append(head, body);
+
+  const card = {
+    taskId,
+    root,
+    badge,
+    body,
+    summary,
+    detail,
+    liveWrap,
+    openBtn,
+    childId: String(seed.childThreadId || ''),
+    lastText: '',
+    title: String(seed.title || ''),
+    loading: false,
+    loaded: false,
+    loadedFor: '',
+  };
+
+  const open = (clickEvent) => {
+    clickEvent.preventDefault();
+    clickEvent.stopPropagation();
+    openSubagentChat(card);
+  };
+  openBtn.addEventListener('click', open);
+  inlineOpen.addEventListener('click', open);
+  inlineOpen.addEventListener('keydown', (keyEvent) => {
+    if (keyEvent.key === 'Enter' || keyEvent.key === ' ') open(keyEvent);
+  });
+  root.addEventListener('toggle', () => {
+    if (root.open) {
+      ensureSubagentStream(card);
+      ensureSubagentDetail(card);
+    } else if (card.childId && !isThreadRunning(card.childId)) {
+      closeThreadStream(card.childId);
     }
-    const root = el('details', 'subagent-card is-running');
-    root.dataset.task = id;
-    const head = el('summary', 'subagent-head');
-    head.appendChild(el('span', 'chev'));
-    head.appendChild(el('span', 'status-dot'));
-    head.appendChild(el('span', 'subagent-name', event.toolName || 'subagent'));
-    if (id) head.appendChild(el('span', 'subagent-id', id.length > 22 ? `${id.slice(0, 22)}…` : id));
-    const inlineOpen = el('span', 'subagent-open-inline', 'Open →');
-    inlineOpen.setAttribute('role', 'button');
-    inlineOpen.tabIndex = 0;
-    inlineOpen.title = 'Open this child chat';
-    head.appendChild(inlineOpen);
-    const badge = el('span', 'subagent-badge', 'running');
-    head.appendChild(badge);
+  });
 
-    const body = el('div', 'subagent-body');
-    const actions = el('div', 'subagent-actions');
-    const openBtn = el('button', 'subagent-open-btn', 'Open chat →');
-    openBtn.type = 'button';
-    actions.appendChild(openBtn);
-    const summary = el('div', 'subagent-summary');
-    const liveWrap = el('div', 'subagent-live');
-    const detail = el('div', 'subagent-detail');
-    body.append(actions, summary, liveWrap, detail);
-    root.append(head, body);
-    turn.subsWrap.appendChild(root);
+  applySubagentCardState(card, {
+    title: seed.title,
+    status: seed.status,
+    summary: seed.summary,
+    childThreadId: seed.childThreadId,
+  });
+  return card;
+}
 
-    card = {
-      root,
-      badge,
-      body,
-      summary,
-      detail,
-      liveWrap,
-      openBtn,
-      childId,
-      lastText: '',
-      title: String(event.toolName || ''),
-      loading: false,
-      loaded: false,
-      loadedFor: '',
-    };
-    turn.subs.set(id, card);
-
-    const open = (clickEvent) => {
-      clickEvent.preventDefault();
-      clickEvent.stopPropagation();
-      openSubagentChat(card);
-    };
-    openBtn.addEventListener('click', open);
-    inlineOpen.addEventListener('click', open);
-    inlineOpen.addEventListener('keydown', (keyEvent) => {
-      if (keyEvent.key === 'Enter' || keyEvent.key === ' ') open(keyEvent);
-    });
-    root.addEventListener('toggle', () => {
-      if (root.open) {
-        ensureSubagentStream(card);
-        ensureSubagentDetail(card);
-      } else if (card.childId && !isThreadRunning(card.childId)) {
-        closeThreadStream(card.childId);
-      }
-    });
-  }
-
+function applySubagentCardState(card, event = {}) {
+  if (!card?.root) return;
+  const childId = String(event.childThreadId || '');
   if (childId && card.childId !== childId) {
     card.childId = childId;
     card.loaded = false;
@@ -2640,14 +2768,14 @@ function handleSubagentUpdate(turn, event) {
   card.root.classList.remove('is-running', 'is-done', 'is-error', 'is-cancelled');
   card.root.classList.add(`is-${statusClass}`);
   card.badge.textContent = SUB_BADGES[statusClass] || statusClass;
-  if (event.toolName) {
-    card.title = String(event.toolName);
+  if (event.title) {
+    card.title = String(event.title);
     const nameEl = card.root.querySelector('.subagent-name');
     if (nameEl) nameEl.textContent = card.title;
   }
   card.root.title = 'Click to inspect the delegated thread';
 
-  const text = event.summary || event.text || event.error || '';
+  const text = String(event.summary || event.text || event.error || '');
   if (text && text !== card.lastText) {
     card.summary.textContent = text;
     card.lastText = text;
@@ -2663,6 +2791,92 @@ function handleSubagentUpdate(turn, event) {
     card.loadedFor = '';
     if (card.root.open) ensureSubagentDetail(card);
   }
+}
+
+/* Persisted card payloads: role "system" messages whose content is JSON. */
+function parseSubagentPayload(content) {
+  const text = String(content || '').trim();
+  if (!text.startsWith('{')) return null;
+  let parsed;
+  try { parsed = JSON.parse(text); } catch { return null; }
+  if (!parsed || typeof parsed !== 'object' || parsed.kind !== 'subagent') return null;
+  const taskId = String(pick(parsed, 'taskId', 'task_id') || '');
+  const childThreadId = String(pick(parsed, 'childThreadId', 'child_thread_id') || '');
+  if (!taskId && !childThreadId) return null;
+  return {
+    taskId: taskId || childThreadId,
+    childThreadId,
+    title: String(pick(parsed, 'title', 'toolName') || 'subagent'),
+    status: String(pick(parsed, 'status', 'state') || 'done'),
+    summary: String(pick(parsed, 'summary', 'text') || ''),
+  };
+}
+
+function registerPersistedSubagent(seed, card) {
+  for (const key of [seed.taskId, seed.childThreadId]) {
+    if (key) persistedSubCards.set(String(key), card);
+  }
+}
+
+function isPersistedSubagent(taskId, childThreadId) {
+  if (!persistedSubCards.size) return false;
+  if (taskId && persistedSubCards.has(String(taskId))) return true;
+  if (childThreadId && persistedSubCards.has(String(childThreadId))) return true;
+  return false;
+}
+
+/* A live subagent_update for a task the transcript already rendered updates
+   that persisted card instead of creating a duplicate one. */
+function syncPersistedSubagent(event) {
+  if (!persistedSubCards.size) return false;
+  const childId = String(event.childThreadId || '');
+  let touched = false;
+  const seenCards = new Set();
+  for (const key of [String(event.toolId || ''), childId]) {
+    if (!key) continue;
+    const card = persistedSubCards.get(key);
+    if (!card || seenCards.has(card)) continue;
+    seenCards.add(card);
+    applySubagentCardState(card, {
+      title: event.toolName,
+      status: event.status || 'running',
+      summary: event.summary || event.text || event.error || '',
+      childThreadId: childId,
+    });
+    touched = true;
+  }
+  return touched;
+}
+
+function handleSubagentUpdate(turn, event) {
+  const id = String(event.toolId || event.childThreadId || event.threadId || event.toolName || 'subagent');
+  const childId = String(event.childThreadId || event.childThreadID || '');
+  const stick = isNearBottom();
+
+  /* Dedupe against persisted cards: the transcript already owns this task. */
+  if (syncPersistedSubagent(event)) {
+    if (stick) scrollToBottom();
+    return;
+  }
+
+  let card = turn.subs.get(id);
+  if (!card) {
+    flushTextBoundary(turn);
+    if (!turn.subsWrap) {
+      turn.subsWrap = el('div', 'subs-list');
+      turn.flow.appendChild(turn.subsWrap);
+    }
+    card = createSubagentCard({ taskId: id, childThreadId: childId, title: event.toolName });
+    turn.subsWrap.appendChild(card.root);
+    turn.subs.set(id, card);
+  }
+
+  applySubagentCardState(card, {
+    title: event.toolName,
+    status: event.status || 'running',
+    summary: event.summary || event.text || event.error || '',
+    childThreadId: childId,
+  });
   if (stick) scrollToBottom();
 }
 
@@ -2699,9 +2913,18 @@ function refreshSubagentLive(card) {
 
 /* Re-render open subagent cards when their child thread streams. */
 function refreshOpenSubagentLive(threadId) {
+  const seen = new Set();
   const turn = state.turn;
-  if (!turn?.subs?.size) return;
-  for (const card of turn.subs.values()) {
+  if (turn?.subs?.size) {
+    for (const card of turn.subs.values()) {
+      if (card.childId === threadId && card.root.open) {
+        seen.add(card);
+        refreshSubagentLive(card);
+      }
+    }
+  }
+  for (const card of persistedSubCards.values()) {
+    if (seen.has(card)) continue;
     if (card.childId === threadId && card.root.open) refreshSubagentLive(card);
   }
 }
@@ -2870,10 +3093,17 @@ function closeThreadStream(threadId) {
   const rec = state.streams.get(threadId);
   if (!rec) return;
   state.streams.delete(threadId);
-  rec.es.onmessage = null;
-  rec.es.onopen = null;
-  rec.es.onerror = null;
-  try { rec.es.close(); } catch { /* ignore */ }
+  rec.closed = true;
+  clearTimeout(rec.retry);
+  rec.retry = 0;
+  const es = rec.es;
+  rec.es = null;
+  if (es) {
+    es.onmessage = null;
+    es.onopen = null;
+    es.onerror = null;
+    try { es.close(); } catch { /* ignore */ }
+  }
   if (state.activeStreamId === threadId) {
     state.activeStreamId = null;
     state.esOpen = false;
@@ -2888,6 +3118,17 @@ function closeAllStreams() {
   for (const id of [...state.streams.keys()]) closeThreadStream(id);
 }
 
+/* Resume cursor: the server replays events after `after`, so a reconnect or a
+   thread switch never loses a delta (and never re-applies one either). */
+function threadStreamUrl(threadId) {
+  const params = new URLSearchParams();
+  if (state.token) params.set('token', state.token);
+  const last = state.lastSeq.get(threadId) || 0;
+  if (last > 0) params.set('after', String(last));
+  const query = params.toString();
+  return `/api/threads/${encodeURIComponent(threadId)}/events${query ? `?${query}` : ''}`;
+}
+
 function openThreadStream(threadId) {
   const existing = state.streams.get(threadId);
   if (existing) return existing;
@@ -2896,10 +3137,37 @@ function openThreadStream(threadId) {
     return null;
   }
 
-  const query = state.token ? `?token=${encodeURIComponent(state.token)}` : '';
-  const source = new EventSource(`/api/threads/${encodeURIComponent(threadId)}/events${query}`);
-  const rec = { id: threadId, es: source, open: false, reconnected: false, synced: false };
+  const rec = {
+    id: threadId,
+    es: null,
+    open: false,
+    reconnected: false,
+    synced: false,
+    closed: false,
+    dropped: 0,
+    retry: 0,
+    attempt: 0,
+  };
   state.streams.set(threadId, rec);
+  attachThreadStream(rec);
+  return rec;
+}
+
+/* Reconnect by hand instead of letting EventSource retry its original URL, so
+   every attempt carries a fresh ?after=<lastSeq> cursor. */
+function attachThreadStream(rec) {
+  if (!rec || rec.closed || !state.streams.has(rec.id)) return;
+  const threadId = rec.id;
+
+  let source;
+  try {
+    source = new EventSource(threadStreamUrl(threadId));
+  } catch {
+    rec.open = false;
+    scheduleThreadReconnect(rec);
+    return;
+  }
+  rec.es = source;
 
   const onEvent = (message) => {
     if (!message || !message.data) return;
@@ -2912,11 +3180,12 @@ function openThreadStream(threadId) {
 
   source.onopen = () => {
     rec.open = true;
+    rec.attempt = 0;
+    rec.dropped = 0;
     const reconnected = rec.reconnected;
     rec.reconnected = false;
     if (threadId !== state.currentThreadId) {
-      /* A background stream may have missed deltas while reconnecting (SSE has
-         no replay); refill its live cache from the REST snapshot. */
+      /* Replay already refilled the gap; a snapshot is cheap insurance. */
       if (reconnected && isThreadRunning(threadId)) refreshLiveFromDetail(threadId);
       return;
     }
@@ -2936,14 +3205,30 @@ function openThreadStream(threadId) {
 
   source.onerror = () => {
     rec.open = false;
-    rec.reconnected = true;
-    if (threadId !== state.currentThreadId) return;
-    state.esOpen = false;
-    setConn('reconnecting', 'reconnecting');
+    if (threadId === state.currentThreadId) {
+      state.esOpen = false;
+      setConn('reconnecting', 'reconnecting');
+    }
+    if (rec.es === source) rec.es = null;
+    source.onmessage = null;
+    source.onopen = null;
+    source.onerror = null;
+    try { source.close(); } catch { /* ignore */ }
+    scheduleThreadReconnect(rec);
   };
 
   source.onmessage = onEvent;
-  return rec;
+}
+
+function scheduleThreadReconnect(rec) {
+  if (!rec || rec.closed || rec.retry || !state.streams.has(rec.id)) return;
+  rec.reconnected = true;
+  const delay = Math.min(STREAM_RETRY_MS * Math.max(1, rec.attempt), STREAM_RETRY_MAX_MS);
+  rec.attempt = Math.min(rec.attempt + 1, 10);
+  rec.retry = setTimeout(() => {
+    rec.retry = 0;
+    attachThreadStream(rec);
+  }, delay);
 }
 
 function connectEvents(threadId) {
@@ -2954,16 +3239,68 @@ function connectEvents(threadId) {
   if (rec.open) setConn('live', 'stream live');
 }
 
+/* Snapshot resync: the authoritative fix for gaps, stale seqs, and
+   snapshot_required. Throttled so a bad cursor can never loop. */
+function resyncThread(threadId) {
+  if (!threadId) return;
+  const now = Date.now();
+  if (now - (state.resyncAt.get(threadId) || 0) < RESYNC_MIN_MS) return;
+  state.resyncAt.set(threadId, now);
+  if (threadId === state.currentThreadId) reconcileLiveTurn(threadId);
+  else refreshLiveFromDetail(threadId);
+}
+
 function routeStreamEvent(streamId, event) {
   const type = String(event.type || '');
   if (!STREAM_TYPES.includes(type)) return;
   const threadId = String(event.threadId || streamId || '');
   if (!threadId) return;
 
+  /* Idempotent resume: a replayed event must never be applied twice. */
+  const seq = Number(event.seq) || 0;
+  if (seq > 0) {
+    const known = state.lastSeq.get(threadId) || 0;
+    if (seq <= known) {
+      const rec = state.streams.get(streamId);
+      if (rec) {
+        rec.dropped = (rec.dropped || 0) + 1;
+        /* A long run of stale seqs usually means the daemon restarted and its
+           counter reset; drop the cursor and resync instead of stalling. */
+        if (rec.dropped > 8) {
+          rec.dropped = 0;
+          state.lastSeq.delete(threadId);
+          resyncThread(threadId);
+        }
+      }
+      return;
+    }
+    state.lastSeq.set(threadId, seq);
+    const rec = state.streams.get(streamId);
+    if (rec) rec.dropped = 0;
+  }
+
+  if (type === 'snapshot_required') {
+    resyncThread(threadId);
+    return;
+  }
+
   /* Keep the per-thread cache hot for every event, including threads that are
      not on screen. Terminal events clear it (the transcript is persisted). */
   if (type !== 'thread_updated' && type !== 'done' && type !== 'error') {
-    const live = liveTurnFor(threadId);
+    let live = liveTurnFor(threadId);
+    const eventTurn = String(event.turnId || '');
+    if (eventTurn && live.turnId && live.turnId !== eventTurn) {
+      /* A new turn began while this stream was away: cached text, tools and
+         subagent cards belong to the previous turn and must not bleed in. */
+      live = newLiveTurn(threadId, live.provider, live.model);
+      state.liveTurns.set(threadId, live);
+      if (threadId === state.currentThreadId && state.turn && !state.turn.finished) {
+        finishTurn(state.turn);
+        state.turn = null;
+      }
+    }
+    if (eventTurn) live.turnId = eventTurn;
+    if (seq > 0) live.seq = seq;
     if (!live.provider || !live.model) {
       const listed = state.threads.find((thread) => thread.id === threadId);
       const source = listed || (state.currentThread?.id === threadId ? state.currentThread : null);
@@ -2972,8 +3309,31 @@ function routeStreamEvent(streamId, event) {
         live.model = live.model || source.model || '';
       }
     }
-    applyLiveEvent(live, event);
+
+    let payload = event;
+    /* Offsets make text assembly exact: overlaps are trimmed, gaps resync. */
+    if (type === 'text_delta' && typeof event.offset === 'number') {
+      const tail = alignTextDelta(live, event.text, event.offset);
+      if (tail === null) {
+        const failures = (state.offsetGaps.get(threadId) || 0) + 1;
+        state.offsetGaps.set(threadId, failures);
+        if (failures <= OFFSET_GAP_RESYNCS) {
+          resyncThread(threadId);
+          return;
+        }
+        /* Snapshot and stream disagree about the cursor: trust the stream text
+           rather than dropping deltas forever. */
+        state.offsetGaps.delete(threadId);
+      } else {
+        state.offsetGaps.delete(threadId);
+        if (!tail) return; // already applied
+        payload = { ...event, text: tail };
+      }
+    }
+
+    applyLiveEvent(live, payload);
     refreshOpenSubagentLive(threadId);
+    event = payload;
   }
 
   if (state.currentThreadId === threadId) {
@@ -3098,6 +3458,7 @@ async function sendMessage() {
   /* A new turn starts from a clean cache; the server snapshot takes over once
      the first delta/reload happens. */
   state.liveTurns.delete(threadId);
+  state.offsetGaps.delete(threadId);
   const turn = beginTurn(selection);
   state.drafts.delete(threadId);
 
@@ -3620,7 +3981,10 @@ function wireEvents() {
     if (dom.sidebar.classList.contains('is-open')) closeSidebar();
   });
 
-  window.addEventListener('online', () => loadHealth());
+  window.addEventListener('online', () => {
+    loadHealth();
+    loadThreads();
+  });
   window.addEventListener('offline', () => {
     if (!state.esOpen) setConn('offline', 'offline');
   });
@@ -3629,8 +3993,12 @@ function wireEvents() {
     if (window.innerWidth > 768) closeSidebar();
   });
 
+  /* Coming back to the tab (or the network) can leave stale running dots:
+     pull the thread list so the sidebar matches the daemon again. */
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) loadHealth();
+    if (document.hidden) return;
+    loadHealth();
+    loadThreads();
   });
 }
 

@@ -19,11 +19,18 @@ import (
 // errProviderClosed is returned when work is attempted on a closed provider.
 var errProviderClosed = errors.New("provider: closed")
 
+// defaultTurnIdleTimeout bounds how long a turn may go without a single stream
+// event. A lost terminal event can therefore never wedge a thread forever.
+const defaultTurnIdleTimeout = 4 * time.Minute
+
 // OpenCodeConfig configures the OpenCode v2 HTTP/SSE adapter.
 type OpenCodeConfig struct {
 	BaseURL    string
 	Password   string
 	HTTPClient *http.Client
+	// TurnIdleTimeout aborts a turn that receives no events for this long.
+	// Defaults to 4m; tests inject short values.
+	TurnIdleTimeout time.Duration
 }
 
 // OpenCodeProvider talks to a running `opencode serve` instance over the v2
@@ -33,6 +40,7 @@ type OpenCodeProvider struct {
 	baseURL  string
 	password string
 	client   *http.Client
+	turnIdle time.Duration
 
 	mu        sync.Mutex
 	subs      map[string]map[uint64]chan openCodeEvent
@@ -76,10 +84,15 @@ func NewOpenCode(cfg OpenCodeConfig) *OpenCodeProvider {
 	if client == nil {
 		client = &http.Client{}
 	}
+	turnIdle := cfg.TurnIdleTimeout
+	if turnIdle <= 0 {
+		turnIdle = defaultTurnIdleTimeout
+	}
 	return &OpenCodeProvider{
 		baseURL:  base,
 		password: cfg.Password,
 		client:   client,
+		turnIdle: turnIdle,
 		subs:     make(map[string]map[uint64]chan openCodeEvent),
 		closedCh: make(chan struct{}),
 	}
@@ -583,6 +596,9 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 	var summaries []string
 	startSummaries := make(map[string]string)
 
+	idle := time.NewTimer(o.turnIdle)
+	defer idle.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -590,7 +606,14 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 			return sessionID, joinParts(), summaries, ctx.Err()
 		case <-o.closedCh:
 			return sessionID, joinParts(), summaries, errProviderClosed
+		case <-idle.C:
+			// The terminal execution event was lost (or the server died
+			// silently). Stop the run instead of wedging the thread forever.
+			_ = o.Cancel(context.Background(), sessionID)
+			return sessionID, joinParts(), summaries,
+				fmt.Errorf("opencode: turn idle for %s with no events", o.turnIdle)
 		case ev := <-events:
+			resetTimer(idle, o.turnIdle)
 			var data openCodeEventData
 			if len(ev.Data) > 0 {
 				if err := json.Unmarshal(ev.Data, &data); err != nil {
@@ -663,9 +686,11 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 					line = "no output"
 				}
 				summaries = append(summaries, truncate(toolName+": "+line, 200))
-			case "session.execution.succeeded",
-				"session.execution.interrupted":
+			case "session.execution.succeeded":
 				return sessionID, joinParts(), summaries, nil
+			case "session.execution.interrupted":
+				// A cancelled run must not be saved as a complete turn.
+				return sessionID, joinParts(), summaries, fmt.Errorf("opencode: %w", context.Canceled)
 			case "session.execution.failed":
 				msg := firstNonEmpty(data.Error, data.Reason)
 				if msg == "" {
@@ -942,4 +967,16 @@ func truncate(s string, n int) string {
 		return string(runes[:n])
 	}
 	return string(runes[:n-3]) + "..."
+}
+
+// resetTimer restarts d, draining a pending fire so the next tick is measured
+// from now rather than from the previous event.
+func resetTimer(t *time.Timer, d time.Duration) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+	t.Reset(d)
 }
