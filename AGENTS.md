@@ -1,0 +1,49 @@
+Always verify changes with `go test ./...` and `go vet ./...` before committing.
+
+## Project
+
+`acp-connector` is a single-binary, zero-bloat Go daemon + embedded web UI (~20 MB RSS) for running OpenCode (`opencode serve`) and Antigravity ACP (`antigravity acp` / `agy acp`) side by side on low-RAM machines (8 GB Apple Silicon).
+
+- **Go:** 1.27+ (`darwin/arm64`)
+- **Database:** Pure-Go SQLite (`modernc.org/sqlite`) in WAL mode (`busy_timeout=5000`). Do not introduce CGO.
+- **Wire protocols:** Read [docs/PROTOCOL.md](docs/PROTOCOL.md) before modifying any provider adapter. Do not guess OpenCode or ACP payloads.
+- **Architecture & contracts:** Read [SPEC.md](SPEC.md) for package boundaries, Go interfaces, SQLite schema, and REST/SSE routes.
+
+## Commands
+
+```bash
+go build -o acp-connector ./cmd/server   # build single binary with embedded web/
+go test ./...                            # run all unit tests
+go test -race ./...                      # run race detector on concurrency changes
+go vet ./...                             # static checks
+gofmt -l .                               # must output nothing
+```
+
+## Layout
+
+- `cmd/server/` — CLI flags, config/env loading, graceful shutdown, signal handling.
+- `internal/store/` — SQLite schema, migrations, threads/messages CRUD, `synced_seq` delta handoff queries.
+- `internal/provider/` — `Provider` interface, normalized `StreamEvent`, `opencode` HTTP/SSE client, generic `acp` stdio JSON-RPC client + idle reaper.
+- `internal/mcp/` — Minimal HTTP MCP server (`/mcp`) exposing `delegate_task` and `cancel_task` so ACP agents (Gemini) can fan out async OpenCode (DeepSeek) workers.
+- `internal/httpapi/` — REST API, SSE multiplexer, `git worktree` helper, embedded `web/` static handler.
+- `web/` — Vanilla HTML/CSS/JS embedded via `//go:embed`. Zero Node, zero Vite, zero bundlers.
+
+## Hard Rules
+
+- **Memory budget first:** Never add Electron, Node build steps, heavy JS frameworks, or unbounded in-memory caches. Keep the Go binary under ~30 MB RSS and the browser tab under ~60 MB.
+- **No `time.Sleep` in tests:** Use channels, `context.Context`, mock pipes, or `httptest.Server` to synchronize tests deterministically.
+- **Keep protocol truth in one place:** Update `docs/PROTOCOL.md` when a live wire behavior changes; do not duplicate wire specs across code comments or `AGENTS.md`.
+- **SQLite hygiene:** All schema changes are additive migrations in `internal/store/`. Never edit existing migration statements. Always enable `PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;`.
+- **ACP gotchas:**
+  - `antigravity acp --app-data-dir` **must be a relative path** (absolute paths fail `session/new` with `-32603`).
+  - Always answer `session/request_permission` server→client requests immediately (in full-access mode, reply `{"outcome":{"outcome":"selected","optionId":"allow"}}`) or the tool hangs forever.
+- **OpenCode v2 gotchas:**
+  - Use `/api/*` and `GET /api/event` with HTTP Basic auth (`opencode:$OPENCODE_PASSWORD`).
+  - Terminal turn signal is `session.execution.succeeded|failed|interrupted`, not `session.idle`.
+  - Pass directory queries as `location[directory]=/abs/path`.
+- **No secrets in git:** Never commit `.env`, API keys, tokens, or `*.db` files.
+
+## Commits & Branches
+
+- Conventional commits: `type(scope): summary` (e.g. `feat(acp): add idle reaper`, `fix(store): cap handoff delta`).
+- Keep commits atomic and passing `go test ./...`.

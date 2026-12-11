@@ -1,0 +1,180 @@
+# acp-connector v0.1 Specification
+
+Goal: Ship a self-hosting, single-binary Go daemon (~20 MB RSS) + embedded vanilla web UI that replaces T3 Code for daily Gemini 4 Neon (`antigravity acp`) + DeepSeek V4.1 Flash (`opencode serve`) development, including inline mid-thread provider switching and Gemini → parallel DeepSeek subagent delegation.
+
+All wire-protocol details are defined in [docs/PROTOCOL.md](docs/PROTOCOL.md).
+
+---
+
+## 1. Runtime & CLI (`cmd/server/main.go`)
+
+Flags / environment variables (with sensible defaults):
+- `--addr` / `ACP_CONNECTOR_ADDR` (default `127.0.0.1:7337`)
+- `--db` / `ACP_CONNECTOR_DB` (default `~/.local/share/acp-connector/state.db`)
+- `--opencode-url` / `OPENCODE_URL` (default `http://127.0.0.1:4096`; if unreachable and `--auto-opencode` is true, spawn `opencode serve --hostname 127.0.0.1 --port 4096` with generated `OPENCODE_PASSWORD`)
+- `--opencode-password` / `OPENCODE_PASSWORD`
+- `--acp-bin` / `ACP_BIN` (auto-detect `agy` on PATH, else newest `~/.t3/tools/antigravity-acp/darwin-arm64/versions/*/antigravity`)
+- `--acp-idle-timeout` (default `10m`, kills idle ACP child process to reclaim RAM)
+- `--token` / `ACP_CONNECTOR_TOKEN` (optional bearer token for LAN / Tailscale mobile access)
+
+Graceful shutdown on `SIGINT`/`SIGTERM`: cancel active turns, close ACP child processes, close SQLite.
+
+---
+
+## 2. SQLite Data Model (`internal/store/`)
+
+Pure Go `modernc.org/sqlite`, `PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;`.
+
+```sql
+CREATE TABLE IF NOT EXISTS threads (
+  id                  TEXT PRIMARY KEY,
+  title               TEXT NOT NULL,
+  cwd                 TEXT NOT NULL,
+  worktree_branch     TEXT,                      -- nullable
+  parent_thread_id    TEXT,                      -- non-null for delegated subagent threads
+  active_provider     TEXT NOT NULL,             -- 'opencode' | 'acp'
+  active_model        TEXT NOT NULL,
+  opencode_session_id TEXT,
+  acp_session_id      TEXT,
+  opencode_synced_seq INTEGER NOT NULL DEFAULT 0,
+  acp_synced_seq      INTEGER NOT NULL DEFAULT 0,
+  status              TEXT NOT NULL DEFAULT 'idle', -- 'idle' | 'running' | 'error'
+  created_at          INTEGER NOT NULL,
+  updated_at          INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+  id         TEXT PRIMARY KEY,
+  thread_id  TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  seq        INTEGER NOT NULL,
+  role       TEXT NOT NULL,                      -- 'user' | 'assistant' | 'tool_summary' | 'system'
+  provider   TEXT,
+  model      TEXT,
+  content    TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  UNIQUE(thread_id, seq)
+);
+```
+
+### Mid-thread Handoff Rule (`BuildDeltaHandoff`)
+When sending a user message to `targetProvider` (`opencode` or `acp`):
+1. If `targetProvider`'s session ID is empty (first use or after idle-reap), treat `synced_seq = 0`.
+2. Query `messages WHERE thread_id = ? AND seq > synced_seq ORDER BY seq ASC`.
+3. If rows exist, format a compact `<context_handoff>` block (newest messages kept, capped to **16,000 chars**, oldest dropped with `[...earlier context truncated]`) and prepend it before the new user prompt.
+4. On turn completion, append the assistant reply (plus compact 1-line `tool_summary` rows for tool calls) and update `<targetProvider>_synced_seq = latest_seq`.
+
+---
+
+## 3. Provider Interface (`internal/provider/provider.go`)
+
+```go
+type EventType string
+
+const (
+	EventTextDelta   EventType = "text_delta"
+	EventThought     EventType = "thought_delta"
+	EventToolStart   EventType = "tool_start"
+	EventToolEnd     EventType = "tool_end"
+	EventSubagent    EventType = "subagent_update"
+	EventDone        EventType = "done"
+	EventError       EventType = "error"
+)
+
+type StreamEvent struct {
+	Type     EventType `json:"type"`
+	ThreadID string    `json:"threadId"`
+	Text     string    `json:"text,omitempty"`
+	ToolID   string    `json:"toolId,omitempty"`
+	ToolName string    `json:"toolName,omitempty"`
+	Status   string    `json:"status,omitempty"`
+	Summary  string    `json:"summary,omitempty"`
+	Error    string    `json:"error,omitempty"`
+}
+
+type ModelInfo struct {
+	Provider string `json:"provider"` // "opencode" | "acp"
+	ID       string `json:"id"`
+	Label    string `json:"label"`
+}
+
+type SendParams struct {
+	ThreadID   string
+	SessionID  string // empty => create new provider session
+	CWD        string
+	Model      string
+	Prompt     string
+	MCPURL     string // optional HTTP MCP endpoint for ACP delegation
+}
+
+type Provider interface {
+	Name() string
+	Models(ctx context.Context, cwd string) ([]ModelInfo, error)
+	Send(ctx context.Context, p SendParams, emit func(StreamEvent)) (sessionID string, finalText string, toolSummaries []string, err error)
+	Cancel(ctx context.Context, sessionID string) error
+	Close() error
+}
+```
+
+### Provider 1: `internal/provider/opencode.go`
+- HTTP Basic Auth (`opencode:<password>`).
+- Single shared background SSE reader on `GET /api/event` dispatching events by `data.sessionID` to active turn subscribers (with reconnect backoff).
+- `Send`: if `SessionID == ""`, `POST /api/session` with `{"title":..., "location":{"directory": p.CWD}}`. Then `POST /api/session/{id}/model` (split `providerID/modelID` on first `/`), then `POST /api/session/{id}/prompt` with `{"text": p.Prompt}`. Wait for `session.execution.succeeded|failed|interrupted`.
+- `Cancel`: `POST /api/session/{id}/interrupt`.
+- `Models`: try `GET /api/provider` + `GET /api/model/default` with fallback list (`opencode-go/deepseek-v4.1-flash`, `opencode-go/deepseek-v4-pro`).
+
+### Provider 2: `internal/provider/acp.go`
+- Lazy-spawns `antigravity acp` (or `agy acp`) with **relative** `--app-data-dir` (e.g. `.acp-appdata` inside the process working dir, or default if `agy` doesn't need it).
+- Single persistent NDJSON JSON-RPC 2.0 connection over stdin/stdout with request ID demuxing and mutex-guarded stdin writes.
+- Auto-replies to server→client `session/request_permission` requests with `{"outcome":{"outcome":"selected","optionId":"allow"}}`.
+- `session/new` passes `cwd` and, when `MCPURL != ""`, `mcpServers: [{"type":"http","name":"acp-connector","url": p.MCPURL, "headers":[]}]`.
+- Sets model via `session/set_model` when `Model != ""` and different from current session model.
+- Streams `session/update` (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`) until `session/prompt` returns.
+- `Cancel`: sends `session/cancel` notification.
+- **Idle reaper:** background timer kills the ACP process if no turns have been active for `idleTimeout`, clearing cached session IDs cleanly so the next turn re-initializes and triggers delta handoff.
+
+---
+
+## 4. Built-in Delegation MCP (`internal/mcp/server.go`)
+
+Served directly at `POST /mcp` (Streamable HTTP JSON-RPC 2.0) inside the same Go binary!
+Exposes 2 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1 Flash workers):
+1. `delegate_task({ title, task, model?, cwd? })`:
+   - Creates a child thread (`parent_thread_id` set), defaults to `opencode` + `opencode-go/deepseek-v4.1-flash`.
+   - Runs the child turn asynchronously in a goroutine, emits `subagent_update` events to the parent thread's SSE stream, and returns `{ taskId, childThreadId, status: "running" }` immediately (or supports `wait: true` to block and return the child's final summary directly!).
+2. `cancel_task({ taskId })`:
+   - Cancels the running child turn via `provider.Cancel`.
+3. `task_result({ taskId })`:
+   - Returns `{ status, summary }` for a delegated child task.
+
+*(Supporting `wait: true` as an option plus async status/result lets `agy` run parallel workers cleanly with zero complex callback plumbing in v0.1!)*
+
+---
+
+## 5. HTTP & SSE API (`internal/httpapi/`)
+
+- `GET /` — serves embedded `web/index.html` (+ `app.js`, `style.css`).
+- `GET /api/health` — `{ ok, rssMB, providers }`.
+- `GET /api/models` — unified model list across `opencode` + `acp`.
+- `GET /api/threads` — list top-level threads (with child task counts).
+- `POST /api/threads` — `{ title?, cwd, provider, model, createWorktree?, branch? }` → creates thread (and optional `git worktree add`).
+- `GET /api/threads/{id}` — thread details + messages + child subagent summaries.
+- `PATCH /api/threads/{id}` — update `title`, `active_provider`, `active_model`.
+- `DELETE /api/threads/{id}` — delete thread.
+- `POST /api/threads/{id}/messages` — `{ content, provider?, model? }` → starts turn (triggers delta handoff if provider changed).
+- `POST /api/threads/{id}/cancel` — cancels active turn.
+- `GET /api/threads/{id}/events` — SSE stream (`text_delta`, `thought_delta`, `tool_start`, `tool_end`, `subagent_update`, `done`, `error`).
+- `GET /api/threads/{id}/diff` — runs `git status --short` + `git diff` in thread `cwd`.
+- `POST /mcp` — MCP JSON-RPC endpoint for delegation.
+
+---
+
+## 6. Web UI (`web/`)
+
+Vanilla HTML + CSS + ES modules (`web/index.html`, `web/style.css`, `web/app.js`). Zero build step, zero frameworks.
+- Dark, minimal, fast, mobile-responsive (collapsing sidebar for Android over Tailscale).
+- Features:
+  - Thread sidebar + "New Thread" modal (`cwd`, optional `git worktree` branch)
+  - Unified model dropdown (`Gemini 4 Neon` / `DeepSeek V4.1 Flash` / `DeepSeek V4 Pro`) that switches provider mid-thread seamlessly
+  - Streaming markdown renderer (lightweight inline parser for code blocks, inline code, bold, lists, links—zero heavy CDN deps)
+  - Collapsible tool-call pills + live subagent status cards
+  - Stop/Cancel button + quick Git Diff drawer + live server RSS badge in the sidebar footer!
