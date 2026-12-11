@@ -47,6 +47,9 @@
           <span class="rss-badge" id="rssBadge" title="Server resident memory">
             <span class="dot"></span><span class="rss-text" id="rssText">RSS —</span>
           </span>
+          <button class="usage-badge" id="usageBtn" type="button" title="Usage &amp; daily limits">
+            <span class="usage-text" id="usageBadgeText">Usage</span>
+          </button>
           <button class="icon-btn tiny" id="tokenBtn" type="button" title="Set bearer token" aria-label="Set bearer token">
             <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="15.5" cy="8.5" r="3.5"/><path d="M13 11l-8 8v2h3v-2h2v-2h2l2-2"/></svg>
           </button>
@@ -72,6 +75,10 @@
         </div>
 
         <div class="topbar-controls">
+          <button class="btn btn-ghost resolve-btn" id="resolveBtn" type="button" disabled title="Mark thread resolved">
+            <svg class="ic" id="resolveBtnIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg>
+            <span class="btn-label" id="resolveBtnLabel">Resolve</span>
+          </button>
           <button class="btn btn-ghost diff-btn" id="diffBtn" type="button" disabled title="Git status and diff for this thread">
             <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 17h6"/></svg>
             <span class="btn-label">Diff</span>
@@ -89,6 +96,7 @@
 
       <form class="composer" id="composer" autocomplete="off">
         <div class="composer-shell">
+          <div class="slash-pop" id="slashPop" role="listbox" aria-label="Slash commands and skills" hidden></div>
           <textarea id="promptInput" rows="1" placeholder="Select or create a thread to start…" disabled aria-label="Message"></textarea>
           <div class="composer-tools">
             <div class="composer-left">
@@ -112,6 +120,10 @@
               <button class="chip-btn" id="composerDiffBtn" type="button" disabled title="Toggle git diff">
                 <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v18M16 3v18" stroke-dasharray="2 3"/><path d="M3 8h18M3 16h18" stroke-dasharray="2 3"/></svg>
                 <span>Diff</span>
+              </button>
+              <button class="ctx-meter" id="ctxMeter" type="button" hidden title="Context window usage — click for usage &amp; limits">
+                <span class="ctx-bar"><span class="ctx-fill" id="ctxFill"></span></span>
+                <span class="ctx-text" id="ctxText"></span>
               </button>
             </div>
             <div class="composer-right">
@@ -232,6 +244,43 @@
     </header>
     <div class="code-body" id="codeBody"></div>
   </aside>
+
+  <aside class="drawer drawer-usage" id="usageDrawer" aria-label="Usage and limits" aria-hidden="true" hidden>
+    <header class="drawer-head">
+      <div class="drawer-title">
+        <h2>Usage &amp; Limits</h2>
+        <span class="drawer-sub" id="usageSub">Daily budget and provider usage</span>
+      </div>
+      <div class="drawer-actions">
+        <button class="icon-btn" id="refreshUsageBtn" type="button" title="Refresh usage" aria-label="Refresh usage">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+        </button>
+        <button class="icon-btn" id="closeUsageBtn" type="button" title="Close" aria-label="Close usage and limits">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+    </header>
+    <div class="usage-body" id="usageBody"></div>
+  </aside>
+
+  <div class="question-overlay" id="questionOverlay" hidden>
+    <div class="question-modal" id="questionModal" role="dialog" aria-modal="true" aria-labelledby="questionTitle">
+      <header class="question-head">
+        <div>
+          <h2 class="question-title" id="questionTitle">Agent Question</h2>
+          <p class="question-sub" id="questionSub">Choose an option to continue</p>
+        </div>
+        <button class="icon-btn" id="closeQuestionBtn" type="button" title="Dismiss / Cancel" aria-label="Cancel question">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </header>
+      <div class="question-body" id="questionBody"></div>
+      <footer class="question-foot">
+        <button class="btn btn-ghost" id="cancelQuestionBtn" type="button">Cancel</button>
+        <button class="btn btn-primary" id="submitQuestionBtn" type="button">Submit</button>
+      </footer>
+    </div>
+  </div>
 
   <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
 

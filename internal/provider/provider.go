@@ -18,7 +18,62 @@ const (
 	EventSnapshotRequired EventType = "snapshot_required"
 	// EventThreadUpdated announces a server-side thread mutation (auto title).
 	EventThreadUpdated EventType = "thread_updated"
+	// EventUsage streams live context window and turn token/cost telemetry.
+	EventUsage EventType = "usage_update"
+	// EventQuestion asks the user to answer one or more interactive questions.
+	EventQuestion EventType = "question"
+	// EventQuestionResolved clears an answered or cancelled question prompt.
+	EventQuestionResolved EventType = "question_resolved"
 )
+
+// UsageInfo carries context window and token/cost telemetry emitted by a
+// provider during or at the end of a turn.
+type UsageInfo struct {
+	Provider          string  `json:"provider,omitempty"`
+	Model             string  `json:"model,omitempty"`
+	InputTokens       int64   `json:"inputTokens,omitempty"`
+	OutputTokens      int64   `json:"outputTokens,omitempty"`
+	CachedReadTokens  int64   `json:"cachedReadTokens,omitempty"`
+	CachedWriteTokens int64   `json:"cachedWriteTokens,omitempty"`
+	ThoughtTokens     int64   `json:"thoughtTokens,omitempty"`
+	TotalTokens       int64   `json:"totalTokens,omitempty"`
+	ContextUsed       int64   `json:"contextUsed,omitempty"`
+	ContextSize       int64   `json:"contextSize,omitempty"`
+	CostUSD           float64 `json:"costUsd,omitempty"`
+	Final             bool    `json:"final,omitempty"`
+}
+
+// CommandInfo describes a slash command or skill advertised by a provider or
+// discovered in the workspace.
+type CommandInfo struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Kind        string `json:"kind,omitempty"`   // native | acp | command | skill
+	Source      string `json:"source,omitempty"` // ui | acp | project | user
+	Path        string `json:"path,omitempty"`
+}
+
+// TierInfo captures subscription tier metadata reported by ACP (e.g. Google AI Pro).
+type TierInfo struct {
+	Name       string `json:"name,omitempty"`
+	ID         string `json:"id,omitempty"`
+	UpgradeURI string `json:"upgradeUri,omitempty"`
+}
+
+// QuestionItem is a single multiple-choice question presented to the user.
+type QuestionItem struct {
+	Question      string   `json:"question"`
+	Options       []string `json:"options"`
+	IsMultiSelect bool     `json:"isMultiSelect,omitempty"`
+}
+
+// PendingQuestion is an interactive question prompt waiting for a user reply.
+type PendingQuestion struct {
+	ID        string         `json:"id"`
+	ThreadID  string         `json:"threadId"`
+	Questions []QuestionItem `json:"questions"`
+	CreatedAt int64          `json:"createdAt"`
+}
 
 type StreamEvent struct {
 	Type     EventType `json:"type"`
@@ -40,6 +95,10 @@ type StreamEvent struct {
 	// ChildThreadID names the delegated thread a subagent_update describes.
 	// ToolID stays populated (with the task id) so older clients keep working.
 	ChildThreadID string `json:"childThreadId,omitempty"`
+	// Usage carries live context and token telemetry on usage_update events.
+	Usage *UsageInfo `json:"usage,omitempty"`
+	// Question carries the interactive prompt payload on question events.
+	Question *PendingQuestion `json:"question,omitempty"`
 }
 
 type ModelInfo struct {

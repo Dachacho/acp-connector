@@ -70,10 +70,12 @@ type Server struct {
 	pickFolder   FolderPicker
 	openTarget   TargetOpener
 
-	mu    sync.Mutex
-	hubs  map[string]*hub
-	turns map[string]*turnState
-	tasks map[string]*delegateTask
+	mu          sync.Mutex
+	hubs        map[string]*hub
+	turns       map[string]*turnState
+	tasks       map[string]*delegateTask
+	questions   map[string]*pendingQuestionState
+	threadUsage map[string]*provider.UsageInfo
 }
 
 // New returns a Server. The provider map keys are "opencode" and "acp".
@@ -92,16 +94,18 @@ func New(cfg Config) *Server {
 	}
 
 	s := &Server{
-		store:     cfg.Store,
-		providers: cfg.Providers,
-		token:     strings.TrimSpace(cfg.Token),
-		mcpBase:   strings.TrimRight(strings.TrimSpace(cfg.MCPBaseURL), "/"),
-		worktrees: worktreeRoot,
-		logger:    logger,
-		mux:       http.NewServeMux(),
-		hubs:      make(map[string]*hub),
-		turns:     make(map[string]*turnState),
-		tasks:     make(map[string]*delegateTask),
+		store:       cfg.Store,
+		providers:   cfg.Providers,
+		token:       strings.TrimSpace(cfg.Token),
+		mcpBase:     strings.TrimRight(strings.TrimSpace(cfg.MCPBaseURL), "/"),
+		worktrees:   worktreeRoot,
+		logger:      logger,
+		mux:         http.NewServeMux(),
+		hubs:        make(map[string]*hub),
+		turns:       make(map[string]*turnState),
+		tasks:       make(map[string]*delegateTask),
+		questions:   make(map[string]*pendingQuestionState),
+		threadUsage: make(map[string]*provider.UsageInfo),
 	}
 	s.projectRoots = projectRoots(cfg.ProjectRoots)
 	switch {
@@ -153,6 +157,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/threads/{id}/cancel", s.handleCancelTurn)
 	s.mux.HandleFunc("GET /api/threads/{id}/events", s.handleEvents)
 	s.mux.HandleFunc("GET /api/threads/{id}/diff", s.handleDiff)
+	s.mux.HandleFunc("POST /api/threads/{id}/questions/{qid}", s.handleAnswerQuestion)
+	s.mux.HandleFunc("GET /api/commands", s.handleCommands)
+	s.mux.HandleFunc("GET /api/usage", s.handleUsage)
+	s.mux.HandleFunc("PUT /api/usage/limits", s.handleUsageLimits)
 	s.mux.Handle("POST /mcp", mcp.NewServer(s))
 }
 
@@ -184,6 +192,10 @@ func (s *Server) Close() {
 	for _, h := range s.hubs {
 		hubs = append(hubs, h)
 	}
+	questions := make([]*pendingQuestionState, 0, len(s.questions))
+	for _, question := range s.questions {
+		questions = append(questions, question)
+	}
 	s.mu.Unlock()
 
 	for _, turn := range turns {
@@ -191,6 +203,10 @@ func (s *Server) Close() {
 	}
 	for _, cancel := range taskCancels {
 		cancel()
+	}
+	// Unblock every ask_question tool so an in-flight MCP call never leaks.
+	for _, question := range questions {
+		deliverQuestionResult(question, mcp.AskQuestionResult{Cancelled: true})
 	}
 	for _, h := range hubs {
 		h.close()
@@ -490,6 +506,12 @@ func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {
 	if active != nil {
 		response["activeTurn"] = active
 	}
+	if question := s.pendingQuestion(id); question != nil {
+		response["pendingQuestion"] = question
+	}
+	if usage := s.threadUsageFor(id); usage != nil {
+		response["usage"] = usage
+	}
 	writeJSON(w, http.StatusOK, response)
 }
 
@@ -502,6 +524,7 @@ type patchThreadRequest struct {
 	WorktreeBranch      *string `json:"worktree_branch"`
 	WorktreeBranchCamel *string `json:"worktreeBranch"`
 	Status              *string `json:"status"`
+	Resolved            *bool   `json:"resolved"`
 }
 
 func (s *Server) handlePatchThread(w http.ResponseWriter, r *http.Request) {
@@ -518,6 +541,7 @@ func (s *Server) handlePatchThread(w http.ResponseWriter, r *http.Request) {
 		ActiveModel:    firstStringPtr(req.ActiveModel, req.ActiveModelCamel),
 		WorktreeBranch: firstStringPtr(req.WorktreeBranch, req.WorktreeBranchCamel),
 		Status:         req.Status,
+		Resolved:       req.Resolved,
 	}
 	thread, err := s.store.UpdateThread(id, params)
 	if err != nil {
@@ -542,6 +566,7 @@ func (s *Server) handleDeleteThread(w http.ResponseWriter, r *http.Request) {
 		delete(s.hubs, id)
 		h.close()
 	}
+	delete(s.threadUsage, id)
 	s.mu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -86,8 +86,8 @@ func TestOpen(t *testing.T) {
 		if err := s.db.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&version); err != nil {
 			t.Fatalf("schema_migrations error = %v", err)
 		}
-		if version != 1 {
-			t.Errorf("schema version = %d, want 1", version)
+		if want := len(migrations); version != want {
+			t.Errorf("schema version = %d, want %d", version, want)
 		}
 
 		for _, table := range []string{"threads", "messages", "schema_migrations"} {
@@ -933,5 +933,390 @@ func TestUpdateMessageContent(t *testing.T) {
 
 	if err := s.UpdateMessageContent("msg_missing", "x"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("UpdateMessageContent(unknown) error = %v, want sql.ErrNoRows", err)
+	}
+}
+
+func TestResolveAndReopenThread(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "resolve.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+
+	th := mustCreateThread(t, s, CreateThreadParams{CWD: "/work", Title: "ship it"})
+	if th.Resolved || th.ResolvedAt != nil {
+		t.Fatalf("new thread resolved = %v (%v), want false (nil)", th.Resolved, th.ResolvedAt)
+	}
+
+	tr := true
+	resolved, err := s.UpdateThread(th.ID, UpdateThreadParams{Resolved: &tr})
+	if err != nil {
+		t.Fatalf("UpdateThread(resolved=true) error = %v", err)
+	}
+	if !resolved.Resolved || resolved.ResolvedAt == nil || *resolved.ResolvedAt <= 0 {
+		t.Fatalf("resolved thread = %+v, want Resolved=true and positive ResolvedAt", resolved)
+	}
+
+	// Reopen DB to verify migration v2 idempotency and persistence.
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	s, err = Open(path)
+	if err != nil {
+		t.Fatalf("reopen Open() error = %v", err)
+	}
+	defer s.Close()
+
+	got, err := s.GetThread(th.ID)
+	if err != nil {
+		t.Fatalf("GetThread() after reopen error = %v", err)
+	}
+	if !got.Resolved || got.ResolvedAt == nil {
+		t.Fatalf("reopened thread = %+v, want Resolved=true", got)
+	}
+
+	fa := false
+	reopened, err := s.UpdateThread(th.ID, UpdateThreadParams{Resolved: &fa})
+	if err != nil {
+		t.Fatalf("UpdateThread(resolved=false) error = %v", err)
+	}
+	if reopened.Resolved || reopened.ResolvedAt != nil {
+		t.Fatalf("reopened thread = %+v, want Resolved=false and nil ResolvedAt", reopened)
+	}
+}
+
+func TestMigrationV3(t *testing.T) {
+	if len(migrations) < 3 {
+		t.Fatalf("migrations len = %d, want >= 3", len(migrations))
+	}
+	if migrations[2].version != 3 {
+		t.Fatalf("migrations[2].version = %d, want 3", migrations[2].version)
+	}
+
+	path := filepath.Join(t.TempDir(), "usage.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+
+	for _, table := range []string{"usage_events", "settings"} {
+		var name string
+		if err := s.db.QueryRow(
+			`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&name); err != nil {
+			t.Errorf("table %q missing: %v", table, err)
+		}
+	}
+	var index string
+	if err := s.db.QueryRow(
+		`SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?`,
+		"idx_usage_events_created").Scan(&index); err != nil {
+		t.Errorf("index idx_usage_events_created missing: %v", err)
+	}
+
+	var version int
+	if err := s.db.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&version); err != nil {
+		t.Fatalf("schema_migrations error = %v", err)
+	}
+	if version != len(migrations) {
+		t.Errorf("schema version = %d, want %d", version, len(migrations))
+	}
+
+	// The v3 statements are additive: replaying them must be a no-op.
+	for _, stmt := range migrations[2].statements {
+		if _, err := s.db.Exec(stmt); err != nil {
+			t.Fatalf("replaying migration 3 statement error = %v", err)
+		}
+	}
+
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	s, err = Open(path)
+	if err != nil {
+		t.Fatalf("reopen Open() error = %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	var count int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
+		t.Fatalf("count migrations error = %v", err)
+	}
+	if count != len(migrations) {
+		t.Errorf("migration rows = %d, want %d", count, len(migrations))
+	}
+
+	// The replayed v3 tables still work after reopen.
+	if err := s.SetSetting("usage.goal.daily", "5"); err != nil {
+		t.Fatalf("SetSetting() error = %v", err)
+	}
+	if err := s.RecordUsage(UsageEvent{
+		ThreadID: "thr_1", Provider: ProviderOpenCode, Model: DefaultOpenCodeModel,
+		InputTokens: 1, OutputTokens: 1,
+	}); err != nil {
+		t.Fatalf("RecordUsage() error = %v", err)
+	}
+}
+
+func TestRecordUsageDefaults(t *testing.T) {
+	s := newTestStore(t)
+
+	before := nowMillis()
+	if err := s.RecordUsage(UsageEvent{
+		ThreadID:      "thr_1",
+		Provider:      ProviderOpenCode,
+		Model:         DefaultOpenCodeModel,
+		InputTokens:   10,
+		OutputTokens:  5,
+		ThoughtTokens: 2,
+		ContextUsed:   1024,
+		ContextSize:   8192,
+		CostUSD:       0.5,
+	}); err != nil {
+		t.Fatalf("RecordUsage() error = %v", err)
+	}
+
+	var (
+		id         string
+		total      int64
+		createdAt  int64
+		contextUse int64
+		contextSz  int64
+	)
+	if err := s.db.QueryRow(`SELECT id, total_tokens, created_at, context_used, context_size
+		FROM usage_events`).Scan(&id, &total, &createdAt, &contextUse, &contextSz); err != nil {
+		t.Fatalf("query usage_events error = %v", err)
+	}
+	if !strings.HasPrefix(id, "usg_") {
+		t.Errorf("generated id = %q, want usg_ prefix", id)
+	}
+	if total != 17 {
+		t.Errorf("total_tokens = %d, want 17 (input + output + thought)", total)
+	}
+	if createdAt < before {
+		t.Errorf("created_at = %d, want >= %d", createdAt, before)
+	}
+	if contextUse != 1024 || contextSz != 8192 {
+		t.Errorf("context = %d/%d, want 1024/8192", contextUse, contextSz)
+	}
+
+	// An explicit total is preserved, and an explicit id/created_at are kept.
+	if err := s.RecordUsage(UsageEvent{
+		ID: "usg_explicit", ThreadID: "thr_1", Provider: ProviderACP, Model: DefaultACPModel,
+		InputTokens: 1, OutputTokens: 1, TotalTokens: 42, CreatedAt: 12345,
+	}); err != nil {
+		t.Fatalf("RecordUsage(explicit) error = %v", err)
+	}
+	var explicitTotal, explicitCreated int64
+	if err := s.db.QueryRow(`SELECT total_tokens, created_at FROM usage_events WHERE id = ?`,
+		"usg_explicit").Scan(&explicitTotal, &explicitCreated); err != nil {
+		t.Fatalf("query explicit usage event error = %v", err)
+	}
+	if explicitTotal != 42 || explicitCreated != 12345 {
+		t.Errorf("explicit event = total %d, created %d; want 42, 12345", explicitTotal, explicitCreated)
+	}
+}
+
+func checkUsageBucket(t *testing.T, label string, got, want UsageBucket) {
+	t.Helper()
+	g, w := got, want
+	g.CostUSD, w.CostUSD = 0, 0
+	if g != w {
+		t.Errorf("%s bucket = %+v, want %+v", label, got, want)
+	}
+	if diff := got.CostUSD - want.CostUSD; diff > 1e-9 || diff < -1e-9 {
+		t.Errorf("%s cost = %v, want %v", label, got.CostUSD, want.CostUSD)
+	}
+}
+
+func TestRecordUsageAndUsageSummary(t *testing.T) {
+	s := newTestStore(t)
+
+	now := nowMillis()
+	const dayMillis = 24 * 60 * 60 * 1000
+	todayAt := now
+	weekAt := now - 3*dayMillis
+	oldAt := now - 30*dayMillis
+
+	for _, ev := range []UsageEvent{
+		{
+			ThreadID: "thr_1", Provider: ProviderOpenCode, Model: DefaultOpenCodeModel,
+			InputTokens: 100, OutputTokens: 20, ThoughtTokens: 5,
+			CachedReadTokens: 7, CachedWriteTokens: 3, CostUSD: 0.01, CreatedAt: todayAt,
+		},
+		{
+			ThreadID: "thr_1", Provider: ProviderOpenCode, Model: DefaultOpenCodeModel,
+			InputTokens: 50, OutputTokens: 10, TotalTokens: 999, CostUSD: 0.25, CreatedAt: weekAt,
+		},
+		{
+			ThreadID: "thr_2", Provider: ProviderACP, Model: DefaultACPModel,
+			InputTokens: 1000, OutputTokens: 200, CostUSD: 1.5, CreatedAt: oldAt,
+		},
+		{
+			ThreadID: "thr_2", Provider: ProviderACP, Model: DefaultACPModel,
+			InputTokens: 3, OutputTokens: 4, CreatedAt: todayAt,
+		},
+	} {
+		if err := s.RecordUsage(ev); err != nil {
+			t.Fatalf("RecordUsage() error = %v", err)
+		}
+	}
+
+	summary, err := s.UsageSummary()
+	if err != nil {
+		t.Fatalf("UsageSummary() error = %v", err)
+	}
+	if len(summary) != 2 {
+		t.Fatalf("UsageSummary() providers = %d, want 2", len(summary))
+	}
+
+	oc, ok := summary[ProviderOpenCode]
+	if !ok {
+		t.Fatalf("UsageSummary() missing %q", ProviderOpenCode)
+	}
+	checkUsageBucket(t, "opencode today", oc.Today, UsageBucket{
+		Turns: 1, InputTokens: 100, OutputTokens: 20, CachedReadTokens: 7,
+		CachedWriteTokens: 3, ThoughtTokens: 5, TotalTokens: 125, CostUSD: 0.01,
+	})
+	checkUsageBucket(t, "opencode week", oc.Week, UsageBucket{
+		Turns: 2, InputTokens: 150, OutputTokens: 30, CachedReadTokens: 7,
+		CachedWriteTokens: 3, ThoughtTokens: 5, TotalTokens: 1124, CostUSD: 0.26,
+	})
+	checkUsageBucket(t, "opencode allTime", oc.AllTime, UsageBucket{
+		Turns: 2, InputTokens: 150, OutputTokens: 30, CachedReadTokens: 7,
+		CachedWriteTokens: 3, ThoughtTokens: 5, TotalTokens: 1124, CostUSD: 0.26,
+	})
+
+	acp, ok := summary[ProviderACP]
+	if !ok {
+		t.Fatalf("UsageSummary() missing %q", ProviderACP)
+	}
+	checkUsageBucket(t, "acp today", acp.Today, UsageBucket{
+		Turns: 1, InputTokens: 3, OutputTokens: 4, TotalTokens: 7,
+	})
+	checkUsageBucket(t, "acp week", acp.Week, UsageBucket{
+		Turns: 1, InputTokens: 3, OutputTokens: 4, TotalTokens: 7,
+	})
+	checkUsageBucket(t, "acp allTime", acp.AllTime, UsageBucket{
+		Turns: 2, InputTokens: 1003, OutputTokens: 204, TotalTokens: 1207, CostUSD: 1.5,
+	})
+}
+
+func TestUsageSummaryEmpty(t *testing.T) {
+	s := newTestStore(t)
+	summary, err := s.UsageSummary()
+	if err != nil {
+		t.Fatalf("UsageSummary() error = %v", err)
+	}
+	if len(summary) != 0 {
+		t.Fatalf("UsageSummary() = %+v, want empty map", summary)
+	}
+}
+
+func TestSettings(t *testing.T) {
+	s := newTestStore(t)
+
+	got, err := s.GetSetting("usage.goal.daily")
+	if err != nil {
+		t.Fatalf("GetSetting(missing) error = %v", err)
+	}
+	if got != "" {
+		t.Errorf("GetSetting(missing) = %q, want empty", got)
+	}
+
+	if err := s.SetSetting("usage.goal.daily", "5.00"); err != nil {
+		t.Fatalf("SetSetting() error = %v", err)
+	}
+	if got, err = s.GetSetting("usage.goal.daily"); err != nil {
+		t.Fatalf("GetSetting() error = %v", err)
+	}
+	if got != "5.00" {
+		t.Errorf("GetSetting() = %q, want %q", got, "5.00")
+	}
+
+	var updatedAt int64
+	if err := s.db.QueryRow(`SELECT updated_at FROM settings WHERE key = ?`,
+		"usage.goal.daily").Scan(&updatedAt); err != nil {
+		t.Fatalf("query setting updated_at error = %v", err)
+	}
+	if updatedAt <= 0 {
+		t.Errorf("updated_at = %d, want > 0", updatedAt)
+	}
+
+	if err := s.SetSetting("usage.goal.daily", "10.00"); err != nil {
+		t.Fatalf("SetSetting(upsert) error = %v", err)
+	}
+	if got, err = s.GetSetting("usage.goal.daily"); err != nil {
+		t.Fatalf("GetSetting() error = %v", err)
+	}
+	if got != "10.00" {
+		t.Errorf("GetSetting() after upsert = %q, want %q", got, "10.00")
+	}
+
+	var rows int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM settings`).Scan(&rows); err != nil {
+		t.Fatalf("count settings error = %v", err)
+	}
+	if rows != 1 {
+		t.Errorf("settings rows = %d, want 1 (upsert must not duplicate)", rows)
+	}
+
+	if err := s.SetSetting("usage.goal.monthly", ""); err != nil {
+		t.Fatalf("SetSetting(empty value) error = %v", err)
+	}
+	if got, err = s.GetSetting("usage.goal.monthly"); err != nil {
+		t.Fatalf("GetSetting(empty value) error = %v", err)
+	}
+	if got != "" {
+		t.Errorf("GetSetting(empty value) = %q, want empty", got)
+	}
+}
+
+func TestUsageJSONUsesCamelCase(t *testing.T) {
+	data, err := json.Marshal(UsageEvent{
+		ID: "usg_1", ThreadID: "thr_1", Provider: ProviderOpenCode, Model: DefaultOpenCodeModel,
+		InputTokens: 1, OutputTokens: 2, CachedReadTokens: 3, CachedWriteTokens: 4,
+		ThoughtTokens: 5, TotalTokens: 8, ContextUsed: 6, ContextSize: 7,
+		CostUSD: 0.25, CreatedAt: 9,
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal(UsageEvent) error = %v", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatalf("json.Unmarshal(UsageEvent) error = %v", err)
+	}
+	for _, key := range []string{
+		"id", "threadId", "provider", "model", "inputTokens", "outputTokens",
+		"cachedReadTokens", "cachedWriteTokens", "thoughtTokens", "totalTokens",
+		"contextUsed", "contextSize", "costUsd", "createdAt",
+	} {
+		if _, ok := raw[key]; !ok {
+			t.Errorf("usage event JSON missing key %q: %s", key, data)
+		}
+	}
+
+	summaryData, err := json.Marshal(map[string]ProviderUsageSummary{
+		ProviderOpenCode: {Today: UsageBucket{Turns: 1, InputTokens: 2, CostUSD: 0.5}},
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal(ProviderUsageSummary) error = %v", err)
+	}
+	var summaryRaw map[string]map[string]map[string]any
+	if err := json.Unmarshal(summaryData, &summaryRaw); err != nil {
+		t.Fatalf("json.Unmarshal(ProviderUsageSummary) error = %v", err)
+	}
+	for _, key := range []string{"today", "week", "allTime"} {
+		if _, ok := summaryRaw[ProviderOpenCode][key]; !ok {
+			t.Errorf("summary JSON missing key %q: %s", key, summaryData)
+		}
+	}
+	for _, key := range []string{
+		"turns", "inputTokens", "outputTokens", "cachedReadTokens",
+		"cachedWriteTokens", "thoughtTokens", "totalTokens", "costUsd",
+	} {
+		if _, ok := summaryRaw[ProviderOpenCode]["today"][key]; !ok {
+			t.Errorf("bucket JSON missing key %q: %s", key, summaryData)
+		}
 	}
 }

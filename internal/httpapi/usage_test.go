@@ -1,0 +1,207 @@
+package httpapi
+
+import (
+	"net/http"
+	"testing"
+
+	"github.com/Dachacho/acp-connector/internal/provider"
+	"github.com/Dachacho/acp-connector/internal/store"
+)
+
+type usagePayload struct {
+	Providers map[string]struct {
+		Tier    *provider.TierInfo `json:"tier"`
+		Today   store.UsageBucket  `json:"today"`
+		Week    store.UsageBucket  `json:"week"`
+		AllTime store.UsageBucket  `json:"allTime"`
+	} `json:"providers"`
+	Limits usageLimits `json:"limits"`
+}
+
+func TestTrackUsagePersistsAndMerges(t *testing.T) {
+	env := newTestEnv(t, "")
+	const threadID = "thr_usage_test"
+
+	// A context-only update is live telemetry and must not create a usage row.
+	env.server.trackUsage(threadID, store.ProviderOpenCode, "deepseek-v4", &provider.UsageInfo{
+		Provider:    store.ProviderOpenCode,
+		Model:       "deepseek-v4",
+		ContextUsed: 321,
+		ContextSize: 1000,
+	})
+
+	first := env.server.threadUsageFor(threadID)
+	if first == nil {
+		t.Fatal("threadUsageFor returned nil after a context update")
+	}
+	if first.ContextUsed != 321 || first.ContextSize != 1000 {
+		t.Fatalf("context usage = %+v, want 321/1000", first)
+	}
+	if first.Provider != store.ProviderOpenCode || first.Model != "deepseek-v4" {
+		t.Errorf("provider/model = %q/%q", first.Provider, first.Model)
+	}
+
+	summary, err := env.store.UsageSummary()
+	if err != nil {
+		t.Fatalf("usage summary: %v", err)
+	}
+	if len(summary) != 0 {
+		t.Fatalf("context-only update persisted usage: %+v", summary)
+	}
+
+	// A final event without context numbers must persist the turn while keeping
+	// the context window reading from the earlier update.
+	env.server.trackUsage(threadID, store.ProviderOpenCode, "deepseek-v4", &provider.UsageInfo{
+		InputTokens:  10,
+		OutputTokens: 5,
+		TotalTokens:  15,
+		CostUSD:      0.02,
+		Final:        true,
+	})
+
+	merged := env.server.threadUsageFor(threadID)
+	if merged == nil {
+		t.Fatal("threadUsageFor returned nil after a final update")
+	}
+	if merged.ContextUsed != 321 || merged.ContextSize != 1000 {
+		t.Errorf("context usage = %+v, want preserved 321/1000", merged)
+	}
+	if merged.InputTokens != 10 || merged.OutputTokens != 5 || merged.TotalTokens != 15 || merged.CostUSD != 0.02 {
+		t.Errorf("token usage = %+v, want 10/5/15/$0.02", merged)
+	}
+	if merged.Provider != store.ProviderOpenCode || merged.Model != "deepseek-v4" {
+		t.Errorf("provider/model = %q/%q, want preserved", merged.Provider, merged.Model)
+	}
+
+	// threadUsageFor must hand out copies, not the map's pointer.
+	merged.ContextUsed = 999
+	if again := env.server.threadUsageFor(threadID); again.ContextUsed != 321 {
+		t.Errorf("threadUsageFor shared mutable state: contextUsed = %d", again.ContextUsed)
+	}
+
+	summary, err = env.store.UsageSummary()
+	if err != nil {
+		t.Fatalf("usage summary: %v", err)
+	}
+	opencode, ok := summary[store.ProviderOpenCode]
+	if !ok {
+		t.Fatalf("usage summary = %+v, missing opencode", summary)
+	}
+	if opencode.Today.Turns != 1 || opencode.Today.TotalTokens != 15 || opencode.Today.CostUSD != 0.02 {
+		t.Errorf("today bucket = %+v, want one 15-token/$0.02 turn", opencode.Today)
+	}
+}
+
+func TestUsageAggregatesProvidersAndLimits(t *testing.T) {
+	env := newTestEnv(t, "")
+	env.acp.setTier(&provider.TierInfo{
+		Name:       "Google AI Pro",
+		ID:         "pro",
+		UpgradeURI: "https://example.test/upgrade",
+	})
+
+	for _, event := range []store.UsageEvent{
+		{
+			Provider:     store.ProviderACP,
+			Model:        "gemini",
+			InputTokens:  100,
+			OutputTokens: 50,
+			TotalTokens:  150,
+			CostUSD:      0.5,
+		},
+		{
+			Provider:     store.ProviderOpenCode,
+			Model:        "deepseek",
+			InputTokens:  10,
+			OutputTokens: 5,
+			TotalTokens:  15,
+			CostUSD:      0.02,
+		},
+	} {
+		if err := env.store.RecordUsage(event); err != nil {
+			t.Fatalf("record usage: %v", err)
+		}
+	}
+	if err := env.store.SetSetting(settingDailyTokens, "500000"); err != nil {
+		t.Fatalf("set token limit: %v", err)
+	}
+	if err := env.store.SetSetting(settingDailyCostUSD, "5"); err != nil {
+		t.Fatalf("set cost limit: %v", err)
+	}
+
+	usage := decodeResponse[usagePayload](t, env.do(t, http.MethodGet, "/api/usage", nil, ""))
+
+	acp, ok := usage.Providers[store.ProviderACP]
+	if !ok {
+		t.Fatalf("usage providers = %+v, missing acp", usage.Providers)
+	}
+	if acp.Today.Turns != 1 || acp.Today.TotalTokens != 150 || acp.Today.CostUSD != 0.5 {
+		t.Errorf("acp today = %+v", acp.Today)
+	}
+	if acp.Week.TotalTokens != 150 || acp.AllTime.TotalTokens != 150 {
+		t.Errorf("acp week/allTime = %+v / %+v", acp.Week, acp.AllTime)
+	}
+	if acp.Tier == nil || acp.Tier.Name != "Google AI Pro" || acp.Tier.ID != "pro" {
+		t.Errorf("acp tier = %+v", acp.Tier)
+	}
+
+	opencode, ok := usage.Providers[store.ProviderOpenCode]
+	if !ok {
+		t.Fatalf("usage providers = %+v, missing opencode", usage.Providers)
+	}
+	if opencode.Today.Turns != 1 || opencode.Today.TotalTokens != 15 || opencode.Today.CostUSD != 0.02 {
+		t.Errorf("opencode today = %+v", opencode.Today)
+	}
+	if opencode.Tier != nil {
+		t.Errorf("opencode tier = %+v, want nil", opencode.Tier)
+	}
+
+	if usage.Limits.DailyTokens != 500000 || usage.Limits.DailyCostUSD != 5 {
+		t.Errorf("limits = %+v, want 500000 tokens / $5", usage.Limits)
+	}
+}
+
+func TestUsageLimitsValidationAndPersistence(t *testing.T) {
+	env := newTestEnv(t, "")
+
+	for _, body := range []map[string]any{
+		{"dailyTokens": -1},
+		{"dailyCostUsd": -0.5},
+	} {
+		resp := env.do(t, http.MethodPut, "/api/usage/limits", body, "")
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("negative limits %+v status = %d, want 400", body, resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
+
+	// Rejected updates must not be persisted.
+	for _, key := range []string{settingDailyTokens, settingDailyCostUSD} {
+		value, err := env.store.GetSetting(key)
+		if err != nil {
+			t.Fatalf("get setting %q: %v", key, err)
+		}
+		if value != "" {
+			t.Errorf("setting %q = %q after rejected update, want empty", key, value)
+		}
+	}
+
+	resp := env.do(t, http.MethodPut, "/api/usage/limits", map[string]any{
+		"dailyTokens":  500000,
+		"dailyCostUsd": 5.0,
+	}, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("put limits status = %d, want 200", resp.StatusCode)
+	}
+	updated := decodeResponse[struct {
+		Limits usageLimits `json:"limits"`
+	}](t, resp)
+	if updated.Limits.DailyTokens != 500000 || updated.Limits.DailyCostUSD != 5.0 {
+		t.Errorf("updated limits = %+v", updated.Limits)
+	}
+
+	usage := decodeResponse[usagePayload](t, env.do(t, http.MethodGet, "/api/usage", nil, ""))
+	if usage.Limits.DailyTokens != 500000 || usage.Limits.DailyCostUSD != 5.0 {
+		t.Errorf("usage limits = %+v after PUT", usage.Limits)
+	}
+}

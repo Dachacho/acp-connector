@@ -73,8 +73,18 @@ type openCodeEventData struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	} `json:"content"`
-	Reason string `json:"reason"`
-	Error  string `json:"error"`
+	Reason string  `json:"reason"`
+	Error  string  `json:"error"`
+	Cost   float64 `json:"cost"`
+	Tokens *struct {
+		Input     int64 `json:"input"`
+		Output    int64 `json:"output"`
+		Reasoning int64 `json:"reasoning"`
+		Cache     struct {
+			Read  int64 `json:"read"`
+			Write int64 `json:"write"`
+		} `json:"cache"`
+	} `json:"tokens"`
 }
 
 // NewOpenCode returns an adapter for the OpenCode server at cfg.BaseURL.
@@ -686,6 +696,35 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 					line = "no output"
 				}
 				summaries = append(summaries, truncate(toolName+": "+line, 200))
+			case "session.step.ended":
+				if data.Tokens != nil || data.Cost > 0 {
+					var inTok, outTok, reasonTok, cacheRead, cacheWrite int64
+					if data.Tokens != nil {
+						inTok = data.Tokens.Input
+						outTok = data.Tokens.Output
+						reasonTok = data.Tokens.Reasoning
+						cacheRead = data.Tokens.Cache.Read
+						cacheWrite = data.Tokens.Cache.Write
+					}
+					total := inTok + outTok + reasonTok
+					emit(StreamEvent{
+						Type:     EventUsage,
+						ThreadID: p.ThreadID,
+						Usage: &UsageInfo{
+							Provider:          "opencode",
+							Model:             p.Model,
+							InputTokens:       inTok,
+							OutputTokens:      outTok,
+							CachedReadTokens:  cacheRead,
+							CachedWriteTokens: cacheWrite,
+							ThoughtTokens:     reasonTok,
+							TotalTokens:       total,
+							ContextUsed:       inTok + cacheRead,
+							CostUSD:           data.Cost,
+							Final:             true,
+						},
+					})
+				}
 			case "session.execution.succeeded":
 				return sessionID, joinParts(), summaries, nil
 			case "session.execution.interrupted":

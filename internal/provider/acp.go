@@ -87,6 +87,8 @@ type ACPProvider struct {
 	pending     map[string]chan acpResponse
 	sessions    map[string]*acpSession
 	modelCache  []ModelInfo
+	tier        *TierInfo
+	commands    []CommandInfo
 	subs        map[string]map[uint64]chan acpEnvelope
 	nextSubID   uint64
 	activeTurns int
@@ -310,7 +312,7 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 	procDone := o.procDone
 	o.mu.Unlock()
 
-	turn := newACPTurn(p.ThreadID, emit)
+	turn := newACPTurn(p.ThreadID, p.Model, emit)
 	ctxDone := ctx.Done()
 	cancelled := false
 
@@ -354,9 +356,40 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 			}
 			var result struct {
 				StopReason string `json:"stopReason"`
+				Usage      *struct {
+					InputTokens       int64 `json:"inputTokens"`
+					OutputTokens      int64 `json:"outputTokens"`
+					CachedReadTokens  int64 `json:"cachedReadTokens"`
+					CachedWriteTokens int64 `json:"cachedWriteTokens"`
+					ThoughtTokens     int64 `json:"thoughtTokens"`
+					TotalTokens       int64 `json:"totalTokens"`
+				} `json:"usage"`
 			}
 			if len(resp.Result) > 0 {
 				_ = json.Unmarshal(resp.Result, &result)
+			}
+			if result.Usage != nil {
+				total := result.Usage.TotalTokens
+				if total == 0 {
+					total = result.Usage.InputTokens + result.Usage.OutputTokens + result.Usage.ThoughtTokens
+				}
+				emit(StreamEvent{
+					Type:     EventUsage,
+					ThreadID: p.ThreadID,
+					Usage: &UsageInfo{
+						Provider:          "acp",
+						Model:             p.Model,
+						InputTokens:       result.Usage.InputTokens,
+						OutputTokens:      result.Usage.OutputTokens,
+						CachedReadTokens:  result.Usage.CachedReadTokens,
+						CachedWriteTokens: result.Usage.CachedWriteTokens,
+						ThoughtTokens:     result.Usage.ThoughtTokens,
+						TotalTokens:       total,
+						ContextUsed:       turn.contextUsed,
+						ContextSize:       turn.contextSize,
+						Final:             true,
+					},
+				})
 			}
 			if cancelled {
 				return sessionID, turn.text(), turn.summaries, ctx.Err()
@@ -622,6 +655,34 @@ func (o *ACPProvider) handleSessionUpdate(raw json.RawMessage) {
 		return
 	}
 
+	// Capture session-independent metadata such as available_commands_update
+	// even when no turn is actively subscribed (it fires right after session/new).
+	var meta struct {
+		SessionUpdate     string `json:"sessionUpdate"`
+		AvailableCommands []struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+		} `json:"availableCommands"`
+	}
+	if err := json.Unmarshal(params.Update, &meta); err == nil && meta.SessionUpdate == "available_commands_update" {
+		cmds := make([]CommandInfo, 0, len(meta.AvailableCommands))
+		for _, c := range meta.AvailableCommands {
+			name := strings.TrimSpace(strings.TrimPrefix(c.Name, "/"))
+			if name == "" {
+				continue
+			}
+			cmds = append(cmds, CommandInfo{
+				Name:        name,
+				Description: strings.TrimSpace(c.Description),
+				Kind:        "acp",
+				Source:      "acp",
+			})
+		}
+		o.mu.Lock()
+		o.commands = cmds
+		o.mu.Unlock()
+	}
+
 	// Snapshot under the lock, deliver outside it so the reader goroutine never
 	// couples one session's turn to another's subscriber bookkeeping.
 	o.mu.Lock()
@@ -788,6 +849,11 @@ func (o *ACPProvider) createSession(ctx context.Context, cwd, mcpURL string) (st
 			} `json:"availableModels"`
 			CurrentModelID string `json:"currentModelId"`
 		} `json:"models"`
+		Meta *struct {
+			Antigravity *struct {
+				Tier *TierInfo `json:"tier"`
+			} `json:"antigravity"`
+		} `json:"_meta"`
 	}
 	params := map[string]any{"cwd": cwd, "mcpServers": servers}
 	if err := o.call(ctx, "session/new", params, &result); err != nil {
@@ -796,7 +862,36 @@ func (o *ACPProvider) createSession(ctx context.Context, cwd, mcpURL string) (st
 	if result.SessionID == "" {
 		return "", "", nil, errors.New("acp: session/new returned no sessionId")
 	}
+	if result.Meta != nil && result.Meta.Antigravity != nil && result.Meta.Antigravity.Tier != nil {
+		tierCopy := *result.Meta.Antigravity.Tier
+		o.mu.Lock()
+		o.tier = &tierCopy
+		o.mu.Unlock()
+	}
 	return result.SessionID, result.Models.CurrentModelID, result.Models.AvailableModels, nil
+}
+
+// Tier returns the subscription tier reported by Antigravity ACP, if observed.
+func (o *ACPProvider) Tier() *TierInfo {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.tier == nil {
+		return nil
+	}
+	cp := *o.tier
+	return &cp
+}
+
+// Commands returns the latest slash commands advertised by Antigravity ACP.
+func (o *ACPProvider) Commands() []CommandInfo {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if len(o.commands) == 0 {
+		return nil
+	}
+	out := make([]CommandInfo, len(o.commands))
+	copy(out, o.commands)
+	return out
 }
 
 func initializeParams() map[string]any {
@@ -838,17 +933,21 @@ func killTransport(t *ACPTransport) {
 
 type acpTurn struct {
 	threadID    string
+	model       string
 	emit        func(StreamEvent)
 	builder     strings.Builder
 	summaries   []string
 	toolNames   map[string]string
 	toolSummary map[string]string
 	toolStarted map[string]bool
+	contextUsed int64
+	contextSize int64
 }
 
-func newACPTurn(threadID string, emit func(StreamEvent)) *acpTurn {
+func newACPTurn(threadID, model string, emit func(StreamEvent)) *acpTurn {
 	return &acpTurn{
 		threadID:    threadID,
+		model:       model,
 		emit:        emit,
 		toolNames:   make(map[string]string),
 		toolSummary: make(map[string]string),
@@ -866,6 +965,8 @@ type acpUpdatePayload struct {
 	Title         string          `json:"title"`
 	Status        string          `json:"status"`
 	Args          map[string]any  `json:"args"`
+	Used          int64           `json:"used"`
+	Size          int64           `json:"size"`
 }
 
 func (t *acpTurn) apply(raw json.RawMessage) {
@@ -887,6 +988,21 @@ func (t *acpTurn) apply(raw json.RawMessage) {
 			return
 		}
 		t.emit(StreamEvent{Type: EventThought, ThreadID: t.threadID, Text: text})
+	case "usage_update":
+		if u.Used > 0 || u.Size > 0 {
+			t.contextUsed = u.Used
+			t.contextSize = u.Size
+			t.emit(StreamEvent{
+				Type:     EventUsage,
+				ThreadID: t.threadID,
+				Usage: &UsageInfo{
+					Provider:    "acp",
+					Model:       t.model,
+					ContextUsed: u.Used,
+					ContextSize: u.Size,
+				},
+			})
+		}
 	case "tool_call":
 		t.startTool(u)
 	case "tool_call_update":

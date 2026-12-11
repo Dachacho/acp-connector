@@ -7,6 +7,8 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 )
@@ -48,11 +50,45 @@ type DelegateStatus struct {
 	Error         string `json:"error,omitempty"`
 }
 
+// QuestionItem is one multiple-choice question presented to the user.
+type QuestionItem struct {
+	Question      string   `json:"question"`
+	Options       []string `json:"options"`
+	IsMultiSelect bool     `json:"is_multi_select,omitempty"`
+}
+
+// AskQuestionRequest asks the UI to collect answers from the user.
+type AskQuestionRequest struct {
+	ParentThreadID string
+	Questions      []QuestionItem
+}
+
+// QuestionAnswer is the user's selection for one question.
+type QuestionAnswer struct {
+	Question string   `json:"question"`
+	Selected []string `json:"selected,omitempty"`
+	Other    string   `json:"other,omitempty"`
+}
+
+// AskQuestionResult is the outcome of an interactive question round.
+type AskQuestionResult struct {
+	Answers   []QuestionAnswer `json:"answers,omitempty"`
+	Cancelled bool             `json:"cancelled,omitempty"`
+}
+
 // Delegator runs delegated child tasks. The HTTP API layer implements it.
 type Delegator interface {
 	DelegateTask(ctx context.Context, req DelegateRequest) (DelegateStatus, error)
 	CancelTask(ctx context.Context, taskID string) error
 	TaskResult(ctx context.Context, taskID string) (DelegateStatus, error)
+}
+
+// QuestionAsker is an optional capability of a Delegator: it presents
+// interactive multiple-choice questions in the UI and blocks for an answer.
+// Delegators that do not implement it keep compiling unchanged; callers
+// degrade by returning a tool error.
+type QuestionAsker interface {
+	AskQuestion(ctx context.Context, req AskQuestionRequest) (AskQuestionResult, error)
 }
 
 // Server is an http.Handler serving the delegation MCP endpoint.
@@ -181,6 +217,8 @@ func (s *Server) handleToolCall(ctx context.Context, raw json.RawMessage, parent
 		return s.callCancelTask(ctx, params.Arguments)
 	case "task_result":
 		return s.callTaskResult(ctx, params.Arguments)
+	case "ask_question":
+		return s.callAskQuestion(ctx, params.Arguments, parentThreadID)
 	default:
 		return nil, invalidParams("unknown tool: " + params.Name)
 	}
@@ -247,6 +285,56 @@ func (s *Server) callTaskResult(ctx context.Context, raw json.RawMessage) (any, 
 		return errorToolResult(err), nil
 	}
 	return statusToolResult(status)
+}
+
+func (s *Server) callAskQuestion(ctx context.Context, raw json.RawMessage, parentThreadID string) (any, *rpcError) {
+	var args struct {
+		Questions []QuestionItem `json:"questions"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return nil, invalidParams("invalid ask_question arguments: " + err.Error())
+	}
+	if err := validateQuestions(args.Questions); err != nil {
+		return nil, invalidParams(err.Error())
+	}
+
+	asker, ok := s.delegator.(QuestionAsker)
+	if !ok {
+		return errorToolResult(errors.New("ask_question is not supported by this delegator")), nil
+	}
+
+	result, err := asker.AskQuestion(ctx, AskQuestionRequest{
+		ParentThreadID: parentThreadID,
+		Questions:      args.Questions,
+	})
+	if err != nil {
+		return errorToolResult(err), nil
+	}
+	data, err := json.Marshal(result)
+	if err != nil {
+		return nil, &rpcError{Code: codeInternalError, Message: "encode question result: " + err.Error()}
+	}
+	return toolResult{Content: []toolContent{{Type: "text", Text: string(data)}}}, nil
+}
+
+func validateQuestions(questions []QuestionItem) error {
+	if len(questions) == 0 {
+		return errors.New("questions is required")
+	}
+	for i, q := range questions {
+		if strings.TrimSpace(q.Question) == "" {
+			return fmt.Errorf("questions[%d].question is required", i)
+		}
+		if len(q.Options) == 0 {
+			return fmt.Errorf("questions[%d].options must contain at least 1 item", i)
+		}
+		for j, opt := range q.Options {
+			if strings.TrimSpace(opt) == "" {
+				return fmt.Errorf("questions[%d].options[%d] must not be empty", i, j)
+			}
+		}
+	}
+	return nil
 }
 
 func taskIDArgument(raw json.RawMessage, tool string) (string, *rpcError) {
@@ -340,6 +428,45 @@ func toolDefinitions() []map[string]any {
 					},
 				},
 				"required":             []string{"taskId"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			"name":        "ask_question",
+			"description": "Ask the user one or more multiple-choice questions via an interactive popup in the UI and wait for their selection. Always include a recommended option first when applicable.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"questions": map[string]any{
+						"type":        "array",
+						"minItems":    1,
+						"description": "One or more questions to present to the user.",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"question": map[string]any{
+									"type":        "string",
+									"description": "The question text shown to the user.",
+								},
+								"options": map[string]any{
+									"type":        "array",
+									"minItems":    1,
+									"description": "Selectable options; put the recommended option first.",
+									"items": map[string]any{
+										"type": "string",
+									},
+								},
+								"is_multi_select": map[string]any{
+									"type":        "boolean",
+									"description": "Allow selecting more than one option.",
+								},
+							},
+							"required":             []string{"question", "options"},
+							"additionalProperties": false,
+						},
+					},
+				},
+				"required":             []string{"questions"},
 				"additionalProperties": false,
 			},
 		},

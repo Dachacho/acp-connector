@@ -1,0 +1,239 @@
+package httpapi
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Dachacho/acp-connector/internal/mcp"
+	"github.com/Dachacho/acp-connector/internal/provider"
+	"github.com/Dachacho/acp-connector/internal/store"
+)
+
+type askOutcome struct {
+	result mcp.AskQuestionResult
+	err    error
+}
+
+// startAskQuestion calls AskQuestion in the background and reports its result
+// over a channel so tests never need to sleep.
+func startAskQuestion(t *testing.T, env *testEnv, threadID string) <-chan askOutcome {
+	t.Helper()
+	outcomes := make(chan askOutcome, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	t.Cleanup(cancel)
+	go func() {
+		result, err := env.server.AskQuestion(ctx, mcp.AskQuestionRequest{
+			ParentThreadID: threadID,
+			Questions: []mcp.QuestionItem{{
+				Question:      "Which branch?",
+				Options:       []string{"main", "release"},
+				IsMultiSelect: true,
+			}},
+		})
+		outcomes <- askOutcome{result: result, err: err}
+	}()
+	return outcomes
+}
+
+func waitAskOutcome(t *testing.T, outcomes <-chan askOutcome) askOutcome {
+	t.Helper()
+	select {
+	case outcome := <-outcomes:
+		return outcome
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for AskQuestion")
+		return askOutcome{}
+	}
+}
+
+func TestAskQuestionRoundTrip(t *testing.T) {
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"title":    "Questions",
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+
+	scanner, closeSSE := env.openSSE(t, thread.ID)
+	defer closeSSE()
+
+	outcomes := startAskQuestion(t, env, thread.ID)
+
+	events := readUntil(t, scanner, func(event provider.StreamEvent) bool {
+		return event.Type == provider.EventQuestion
+	})
+	question := events[len(events)-1].Question
+	if question == nil {
+		t.Fatal("question event carried no question payload")
+	}
+	if !strings.HasPrefix(question.ID, "q_") {
+		t.Errorf("question id = %q, want q_ prefix", question.ID)
+	}
+	if question.ThreadID != thread.ID {
+		t.Errorf("question thread = %q, want %q", question.ThreadID, thread.ID)
+	}
+	if question.CreatedAt <= 0 {
+		t.Errorf("question createdAt = %d, want > 0", question.CreatedAt)
+	}
+	if len(question.Questions) != 1 || question.Questions[0].Question != "Which branch?" {
+		t.Fatalf("question items = %+v", question.Questions)
+	}
+	if !question.Questions[0].IsMultiSelect || len(question.Questions[0].Options) != 2 {
+		t.Errorf("question options = %+v", question.Questions[0])
+	}
+
+	detail := decodeResponse[struct {
+		PendingQuestion *provider.PendingQuestion `json:"pendingQuestion"`
+	}](t, env.do(t, http.MethodGet, "/api/threads/"+thread.ID, nil, ""))
+	if detail.PendingQuestion == nil || detail.PendingQuestion.ID != question.ID {
+		t.Fatalf("thread detail pendingQuestion = %+v", detail.PendingQuestion)
+	}
+
+	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/questions/"+question.ID, map[string]any{
+		"answers": []map[string]any{{
+			"question": "Which branch?",
+			"selected": []string{"release"},
+			"other":    "hotfix",
+		}},
+	}, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("answer status = %d, want 200", resp.StatusCode)
+	}
+	ack := decodeResponse[struct {
+		OK bool `json:"ok"`
+	}](t, resp)
+	if !ack.OK {
+		t.Error("answer response ok = false")
+	}
+
+	outcome := waitAskOutcome(t, outcomes)
+	if outcome.err != nil {
+		t.Fatalf("AskQuestion error = %v", outcome.err)
+	}
+	if outcome.result.Cancelled {
+		t.Error("result cancelled = true, want false")
+	}
+	if len(outcome.result.Answers) != 1 {
+		t.Fatalf("answers = %+v", outcome.result.Answers)
+	}
+	answer := outcome.result.Answers[0]
+	if answer.Question != "Which branch?" || len(answer.Selected) != 1 || answer.Selected[0] != "release" || answer.Other != "hotfix" {
+		t.Errorf("answer = %+v", answer)
+	}
+
+	resolved := readUntil(t, scanner, func(event provider.StreamEvent) bool {
+		return event.Type == provider.EventQuestionResolved
+	})
+	if got := resolved[len(resolved)-1].ToolID; got != question.ID {
+		t.Errorf("resolved tool id = %q, want %q", got, question.ID)
+	}
+
+	after := decodeResponse[struct {
+		PendingQuestion *provider.PendingQuestion `json:"pendingQuestion"`
+	}](t, env.do(t, http.MethodGet, "/api/threads/"+thread.ID, nil, ""))
+	if after.PendingQuestion != nil {
+		t.Errorf("pendingQuestion after answer = %+v", after.PendingQuestion)
+	}
+
+	// The question is gone, so answering it again is a 404.
+	resp = env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/questions/"+question.ID, map[string]any{
+		"answers": []map[string]any{},
+	}, "")
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("repeat answer status = %d, want 404", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+func TestCancelPendingQuestionUnblocksAsk(t *testing.T) {
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"title": "Cancel question",
+		"cwd":   t.TempDir(),
+	})
+
+	scanner, closeSSE := env.openSSE(t, thread.ID)
+	defer closeSSE()
+
+	outcomes := startAskQuestion(t, env, thread.ID)
+	events := readUntil(t, scanner, func(event provider.StreamEvent) bool {
+		return event.Type == provider.EventQuestion
+	})
+	question := events[len(events)-1].Question
+	if question == nil {
+		t.Fatal("question event carried no question payload")
+	}
+
+	if pending := env.server.pendingQuestion(thread.ID); pending == nil || pending.ID != question.ID {
+		t.Fatalf("pendingQuestion = %+v, want id %q", pending, question.ID)
+	}
+
+	env.server.cancelPendingQuestion(thread.ID)
+
+	outcome := waitAskOutcome(t, outcomes)
+	if outcome.err != nil {
+		t.Fatalf("AskQuestion error = %v", outcome.err)
+	}
+	if !outcome.result.Cancelled {
+		t.Error("result cancelled = false, want true")
+	}
+	if pending := env.server.pendingQuestion(thread.ID); pending != nil {
+		t.Errorf("pendingQuestion after cancel = %+v, want nil", pending)
+	}
+
+	resolved := readUntil(t, scanner, func(event provider.StreamEvent) bool {
+		return event.Type == provider.EventQuestionResolved
+	})
+	if got := resolved[len(resolved)-1].ToolID; got != question.ID {
+		t.Errorf("resolved tool id = %q, want %q", got, question.ID)
+	}
+}
+
+func TestAnswerQuestionNotFound(t *testing.T) {
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"title": "Missing",
+		"cwd":   t.TempDir(),
+	})
+
+	// No pending question at all.
+	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/questions/q_missing", map[string]any{
+		"answers": []map[string]any{},
+	}, "")
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// A pending question exists, but the qid does not match it.
+	scanner, closeSSE := env.openSSE(t, thread.ID)
+	defer closeSSE()
+
+	outcomes := startAskQuestion(t, env, thread.ID)
+	readUntil(t, scanner, func(event provider.StreamEvent) bool {
+		return event.Type == provider.EventQuestion
+	})
+
+	resp = env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/questions/q_wrong", map[string]any{
+		"cancelled": true,
+	}, "")
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("wrong qid status = %d, want 404", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	if pending := env.server.pendingQuestion(thread.ID); pending == nil {
+		t.Error("pendingQuestion = nil after wrong qid, want it still pending")
+	}
+
+	// Unblock the waiting goroutine so the test leaves nothing behind.
+	env.server.cancelPendingQuestion(thread.ID)
+	outcome := waitAskOutcome(t, outcomes)
+	if outcome.err != nil || !outcome.result.Cancelled {
+		t.Errorf("cancelled outcome = %+v, err = %v", outcome.result, outcome.err)
+	}
+}

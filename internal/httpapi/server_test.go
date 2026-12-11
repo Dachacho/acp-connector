@@ -36,6 +36,8 @@ type fakeProvider struct {
 	calls     []provider.SendParams
 	cancel    []string
 	modelsErr error
+	commands  []provider.CommandInfo
+	tier      *provider.TierInfo
 	send      func(context.Context, provider.SendParams, func(provider.StreamEvent)) (string, string, []string, error)
 }
 
@@ -84,6 +86,41 @@ func (f *fakeProvider) Cancel(_ context.Context, sessionID string) error {
 }
 
 func (f *fakeProvider) Close() error { return nil }
+
+func (f *fakeProvider) Commands() []provider.CommandInfo {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	commands := make([]provider.CommandInfo, len(f.commands))
+	copy(commands, f.commands)
+	return commands
+}
+
+func (f *fakeProvider) Tier() *provider.TierInfo {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.tier == nil {
+		return nil
+	}
+	copied := *f.tier
+	return &copied
+}
+
+func (f *fakeProvider) setCommands(commands []provider.CommandInfo) {
+	f.mu.Lock()
+	f.commands = append([]provider.CommandInfo(nil), commands...)
+	f.mu.Unlock()
+}
+
+func (f *fakeProvider) setTier(tier *provider.TierInfo) {
+	f.mu.Lock()
+	if tier == nil {
+		f.tier = nil
+	} else {
+		copied := *tier
+		f.tier = &copied
+	}
+	f.mu.Unlock()
+}
 
 func (f *fakeProvider) setSend(fn func(context.Context, provider.SendParams, func(provider.StreamEvent)) (string, string, []string, error)) {
 	f.mu.Lock()
@@ -2013,5 +2050,52 @@ func TestModelsReportsFallbackWhenOpenCodeIsBooting(t *testing.T) {
 	}
 	if !sawACP {
 		t.Errorf("models = %+v, want the ACP models too", out.Models)
+	}
+}
+
+func TestPatchThreadResolvedAndAutoReopen(t *testing.T) {
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+	if thread.Resolved || thread.ResolvedAt != nil {
+		t.Fatalf("new thread resolved = %v (%v), want false", thread.Resolved, thread.ResolvedAt)
+	}
+
+	// Mark resolved via PATCH.
+	res := env.do(t, http.MethodPatch, "/api/threads/"+thread.ID, map[string]any{"resolved": true}, "")
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH resolved=true status = %d, want 200", res.StatusCode)
+	}
+	patched := decodeResponse[struct {
+		Thread store.Thread `json:"thread"`
+	}](t, res)
+	if !patched.Thread.Resolved || patched.Thread.ResolvedAt == nil {
+		t.Fatalf("patched thread = %+v, want resolved=true", patched.Thread)
+	}
+
+	// Sending a message to a resolved thread automatically reopens it.
+	sse := env.openSSEFrom(t, thread.ID, 0)
+	sendRes := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{"content": "follow up"}, "")
+	if sendRes.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST message status = %d, want 202", sendRes.StatusCode)
+	}
+	_ = sendRes.Body.Close()
+
+	// Drain until done so the background turn finishes cleanly.
+	for {
+		frame := sse.next()
+		if frame.data.Type == provider.EventDone || frame.data.Type == provider.EventError {
+			break
+		}
+	}
+
+	after := decodeResponse[struct {
+		Thread store.Thread `json:"thread"`
+	}](t, env.do(t, http.MethodGet, "/api/threads/"+thread.ID, nil, ""))
+	if after.Thread.Resolved || after.Thread.ResolvedAt != nil {
+		t.Fatalf("thread after follow-up message = %+v, want resolved=false", after.Thread)
 	}
 }

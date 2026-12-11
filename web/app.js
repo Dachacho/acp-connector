@@ -4,6 +4,7 @@ const TOKEN_KEY = 'acp-connector.token';
 const LAST_CWD_KEY = 'acp-connector.cwd';
 const RECENT_KEY = 'acp-connector.recentModels';
 const PINNED_KEY = 'acp-connector.pinnedModels';
+const RESOLVED_OPEN_KEY = 'acp-connector.showResolved';
 const HEALTH_MS = 15000;
 const RECENT_LIMIT = 5;
 /* Models are discovered while OpenCode warms up; retry until the full list lands. */
@@ -16,7 +17,7 @@ const STREAM_RETRY_MAX_MS = 8000;
 const RESYNC_MIN_MS = 800;
 /* Give up on offsets for a thread after this many consecutive snapshots. */
 const OFFSET_GAP_RESYNCS = 3;
-const STREAM_TYPES = ['text_delta', 'thought_delta', 'tool_start', 'tool_end', 'subagent_update', 'thread_updated', 'snapshot_required', 'done', 'error'];
+const STREAM_TYPES = ['text_delta', 'thought_delta', 'tool_start', 'tool_end', 'subagent_update', 'thread_updated', 'usage_update', 'snapshot_required', 'done', 'error', 'question', 'question_resolved'];
 const PROVIDER_ORDER = ['acp', 'opencode'];
 const PROVIDER_LABELS = { acp: 'Gemini', opencode: 'DeepSeek' };
 const PROVIDER_SECTIONS = { acp: 'Antigravity (ACP)', opencode: 'OpenCode' };
@@ -70,6 +71,8 @@ const state = {
      thread is in the background, so switching back (or reconnecting) resumes
      the exact stream instead of restarting it. */
   liveTurns: new Map(), // threadId -> live turn record
+  messages: [], // normalized messages for the current thread
+  pendingQuestions: new Map(), // threadId -> pending ask_question prompt
   turn: null,
   drafts: new Map(),
   esOpen: false,
@@ -79,15 +82,25 @@ const state = {
   tokenPrompted: false,
   recentModels: readList(RECENT_KEY),
   pinnedModels: readList(PINNED_KEY),
+  showResolved: readStored(RESOLVED_OPEN_KEY) === '1',
   /* /api/models reported fallback:true — OpenCode was still warming up. */
   modelsFallback: false,
+  /* Slash palette and usage telemetry caches, keyed for cheap re-renders. */
+  commands: new Map(), // cwd -> normalized CommandInfo[]
+  commandsPending: new Map(), // cwd -> Promise
+  threadUsage: new Map(), // threadId -> normalized usage
+  usageSummary: null,
 };
 
 let dom = {};
 let composing = false;
 let drawerTimer = 0;
+let usageTimer = 0;
+let usageRefreshTimer = 0;
 let threadsRefreshTimer = 0;
 let turnSeq = 0;
+let questionSubmitting = false;
+let slashPick = { open: false, active: 0, rows: [], query: '' };
 let modelPick = { open: false, query: '', active: -1, rows: [] };
 let modelsRetryTimer = 0;
 let modelsRetryCount = 0;
@@ -107,6 +120,9 @@ function el(tag, className, text) {
 
 const ICONS = {
   trash: ['M4 7h16', 'M10 11v6', 'M14 11v6', 'M6 7l1 13h10l1-13', 'M9 7V4h6v3'],
+  check: ['M20 6L9 17l-5-5'],
+  reopen: ['M3 12a9 9 0 1 0 3-6.7L3 8', 'M3 3v5h5'],
+  chevron: ['M9 6l6 6-6 6'],
 };
 
 function svgIcon(name, cls = 'ic') {
@@ -276,9 +292,61 @@ function normalizeThread(raw) {
     provider: String(pick(raw, 'active_provider', 'activeProvider', 'provider') || ''),
     model: String(pick(raw, 'active_model', 'activeModel', 'model') || ''),
     status: String(pick(raw, 'status', 'state') || 'idle'),
+    resolved: Boolean(pick(raw, 'resolved') || pick(raw, 'resolvedAt', 'resolved_at')),
+    resolvedAt: toMs(pick(raw, 'resolvedAt', 'resolved_at')),
     createdAt: toMs(pick(raw, 'created_at', 'createdAt')),
     updatedAt: toMs(pick(raw, 'updated_at', 'updatedAt', 'created_at', 'createdAt')),
     childCount: Number(childCount) || 0,
+  };
+}
+
+function toCount(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+}
+
+/* Usage arrives from REST snapshots and SSE with the same camelCase shape;
+   normalize defensively so a partial provider payload cannot poison a meter. */
+function normalizeUsage(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  return {
+    provider: String(pick(raw, 'provider') || ''),
+    model: String(pick(raw, 'model') || ''),
+    contextUsed: toCount(pick(raw, 'contextUsed', 'context_used')),
+    contextSize: toCount(pick(raw, 'contextSize', 'context_size')),
+    inputTokens: toCount(pick(raw, 'inputTokens', 'input_tokens')),
+    outputTokens: toCount(pick(raw, 'outputTokens', 'output_tokens')),
+    cachedReadTokens: toCount(pick(raw, 'cachedReadTokens', 'cached_read_tokens')),
+    cachedWriteTokens: toCount(pick(raw, 'cachedWriteTokens', 'cached_write_tokens')),
+    thoughtTokens: toCount(pick(raw, 'thoughtTokens', 'thought_tokens')),
+    totalTokens: toCount(pick(raw, 'totalTokens', 'total_tokens')),
+    costUsd: Number(pick(raw, 'costUsd', 'cost_usd')) || 0,
+  };
+}
+
+function mergeUsage(previous, next) {
+  if (!next) return previous || null;
+  if (!previous) return next;
+  const merged = { ...previous };
+  for (const key of ['contextUsed', 'contextSize', 'inputTokens', 'outputTokens',
+    'cachedReadTokens', 'cachedWriteTokens', 'thoughtTokens', 'totalTokens', 'costUsd']) {
+    if (next[key] !== undefined && next[key] !== null && next[key] !== 0) merged[key] = next[key];
+  }
+  merged.provider = next.provider || previous.provider;
+  merged.model = next.model || previous.model;
+  return merged;
+}
+
+function normalizeCommand(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const name = String(pick(raw, 'name') || '').trim();
+  if (!name) return null;
+  return {
+    name,
+    description: String(pick(raw, 'description') || ''),
+    kind: String(pick(raw, 'kind') || 'command'),
+    source: String(pick(raw, 'source') || ''),
+    path: String(pick(raw, 'path') || ''),
   };
 }
 
@@ -335,6 +403,33 @@ function normalizeActiveTurn(raw) {
   };
 }
 
+function normalizePendingQuestion(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const id = String(pick(raw, 'id') || '');
+  if (!id) return null;
+  const threadId = String(pick(raw, 'threadId', 'thread_id') || '');
+  const questionsRaw = pick(raw, 'questions');
+  const questions = (Array.isArray(questionsRaw) ? questionsRaw : []).map((item) => {
+    if (!item || typeof item !== 'object') return null;
+    const question = String(pick(item, 'question', 'prompt', 'title') || '').trim();
+    const optionsRaw = pick(item, 'options', 'choices');
+    const options = (Array.isArray(optionsRaw) ? optionsRaw : []).map((option) => {
+      if (option && typeof option === 'object') {
+        return String(pick(option, 'label', 'text', 'value', 'option') || '').trim();
+      }
+      return String(option ?? '').trim();
+    }).filter(Boolean);
+    if (!question && !options.length) return null;
+    return {
+      question: question || 'Choose an option',
+      options,
+      isMultiSelect: Boolean(pick(item, 'isMultiSelect', 'is_multi_select', 'multiSelect', 'multi')),
+    };
+  }).filter(Boolean);
+  if (!questions.length) return null;
+  return { id, threadId, questions };
+}
+
 function normalizeThreadDetail(raw, fallbackId) {
   const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const data = obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data) ? obj.data : null;
@@ -355,6 +450,14 @@ function normalizeThreadDetail(raw, fallbackId) {
     ?? pick(threadRaw, 'activeTurn', 'active_turn')
     ?? pick(data, 'activeTurn', 'active_turn')
     ?? null;
+  const usageRaw = pick(obj, 'usage')
+    ?? pick(threadRaw, 'usage')
+    ?? pick(data, 'usage')
+    ?? null;
+  const pendingQuestionRaw = pick(obj, 'pendingQuestion', 'pending_question')
+    ?? pick(threadRaw, 'pendingQuestion', 'pending_question')
+    ?? pick(data, 'pendingQuestion', 'pending_question')
+    ?? null;
 
   const messages = (Array.isArray(messagesRaw) ? messagesRaw : [])
     .map(normalizeMessage)
@@ -366,6 +469,8 @@ function normalizeThreadDetail(raw, fallbackId) {
     messages,
     children: (Array.isArray(childrenRaw) ? childrenRaw : []).map(normalizeThread).filter(Boolean),
     activeTurn: normalizeActiveTurn(activeTurnRaw),
+    usage: normalizeUsage(usageRaw),
+    pendingQuestion: normalizePendingQuestion(pendingQuestionRaw),
   };
 }
 
@@ -492,6 +597,105 @@ function basename(path) {
   const clean = String(path || '').replace(/\/+$/, '');
   const idx = clean.lastIndexOf('/');
   return idx >= 0 ? clean.slice(idx + 1) : clean;
+}
+
+/* Compact token counters: 14700 -> 14.7k, 1000000 -> 1M. */
+function formatCompact(value) {
+  const n = Number(value) || 0;
+  const abs = Math.abs(n);
+  const trim = (v) => String(Number(v.toFixed(1)));
+  if (abs >= 1e9) return `${trim(n / 1e9)}B`;
+  if (abs >= 1e6) return `${trim(n / 1e6)}M`;
+  if (abs >= 1e3) return `${trim(n / 1e3)}k`;
+  return String(Math.round(n));
+}
+
+function formatCost(value) {
+  const n = Number(value) || 0;
+  if (n <= 0) return '$0';
+  if (n < 0.01) return '<$0.01';
+  return `$${n.toFixed(2)}`;
+}
+
+function bucketTotal(bucket) {
+  const total = Number(bucket?.totalTokens) || 0;
+  if (total > 0) return total;
+  return (Number(bucket?.inputTokens) || 0) + (Number(bucket?.outputTokens) || 0);
+}
+
+function normalizeUsageBucket(raw) {
+  const obj = raw && typeof raw === 'object' ? raw : {};
+  return {
+    turns: toCount(pick(obj, 'turns', 'turnCount', 'turn_count')),
+    inputTokens: toCount(pick(obj, 'inputTokens', 'input_tokens')),
+    outputTokens: toCount(pick(obj, 'outputTokens', 'output_tokens')),
+    cachedReadTokens: toCount(pick(obj, 'cachedReadTokens', 'cached_read_tokens')),
+    cachedWriteTokens: toCount(pick(obj, 'cachedWriteTokens', 'cached_write_tokens')),
+    thoughtTokens: toCount(pick(obj, 'thoughtTokens', 'thought_tokens')),
+    totalTokens: toCount(pick(obj, 'totalTokens', 'total_tokens')),
+    costUsd: Number(pick(obj, 'costUsd', 'cost_usd')) || 0,
+  };
+}
+
+function normalizeUsageSummary(raw) {
+  const obj = raw && typeof raw === 'object' ? raw : {};
+  const src = obj.providers && typeof obj.providers === 'object' ? obj.providers : {};
+  const providers = {};
+  for (const name of PROVIDER_ORDER) {
+    const entry = src[name] && typeof src[name] === 'object' ? src[name] : {};
+    const tierRaw = entry.tier && typeof entry.tier === 'object' ? entry.tier : null;
+    providers[name] = {
+      tier: tierRaw && (tierRaw.name || tierRaw.id)
+        ? {
+          name: String(tierRaw.name || ''),
+          id: String(tierRaw.id || ''),
+          upgradeUri: String(tierRaw.upgradeUri || tierRaw.upgrade_uri || ''),
+        }
+        : null,
+      today: normalizeUsageBucket(entry.today),
+      week: normalizeUsageBucket(entry.week),
+      allTime: normalizeUsageBucket(entry.allTime ?? entry.all_time),
+    };
+  }
+  const limitsRaw = obj.limits && typeof obj.limits === 'object' ? obj.limits : {};
+  return {
+    providers,
+    limits: {
+      dailyTokens: toCount(pick(limitsRaw, 'dailyTokens', 'daily_tokens')),
+      dailyCostUsd: Number(pick(limitsRaw, 'dailyCostUsd', 'daily_cost_usd')) || 0,
+    },
+  };
+}
+
+function sumUsageBuckets(buckets) {
+  const total = {
+    turns: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    cachedReadTokens: 0,
+    cachedWriteTokens: 0,
+    thoughtTokens: 0,
+    totalTokens: 0,
+    costUsd: 0,
+  };
+  for (const bucket of buckets) {
+    if (!bucket) continue;
+    total.turns += Number(bucket.turns) || 0;
+    total.inputTokens += Number(bucket.inputTokens) || 0;
+    total.outputTokens += Number(bucket.outputTokens) || 0;
+    total.cachedReadTokens += Number(bucket.cachedReadTokens) || 0;
+    total.cachedWriteTokens += Number(bucket.cachedWriteTokens) || 0;
+    total.thoughtTokens += Number(bucket.thoughtTokens) || 0;
+    total.totalTokens += bucketTotal(bucket);
+    total.costUsd += Number(bucket.costUsd) || 0;
+  }
+  return total;
+}
+
+function combinedUsage(windowKey = 'today') {
+  const summary = state.usageSummary;
+  if (!summary) return null;
+  return sumUsageBuckets(PROVIDER_ORDER.map((name) => summary.providers?.[name]?.[windowKey]));
 }
 
 function scrollToBottom() {
@@ -1674,9 +1878,9 @@ function modelsWantedByHealth(health) {
 
 /* --------------------------------------------------------------- threads */
 
-function threadGroups() {
+function threadGroups(list = state.threads) {
   const groups = new Map();
-  for (const thread of state.threads) {
+  for (const thread of list) {
     const path = String(thread.cwd || '').replace(/\/+$/, '');
     if (!groups.has(path)) groups.set(path, []);
     groups.get(path).push(thread);
@@ -1689,7 +1893,7 @@ function threadGroups() {
 
 function threadRow(thread) {
   const running = isThreadRunning(thread.id) || thread.status === 'running';
-  const row = el('li', `thread-row${thread.id === state.currentThreadId ? ' is-active' : ''}${running ? ' is-running' : ''}`);
+  const row = el('li', `thread-row${thread.id === state.currentThreadId ? ' is-active' : ''}${running ? ' is-running' : ''}${thread.resolved ? ' is-resolved' : ''}`);
   const open = el('div', 'thread-open');
   open.dataset.id = thread.id;
   open.setAttribute('role', 'button');
@@ -1705,14 +1909,19 @@ function threadRow(thread) {
     top.appendChild(dot);
   } else if (thread.status === 'error') {
     top.appendChild(el('span', 'status-dot is-error'));
+  } else if (thread.resolved) {
+    const doneMark = svgIcon('check', 'ic resolved-mark');
+    doneMark.setAttribute('title', 'Resolved');
+    top.appendChild(doneMark);
   }
   open.appendChild(top);
 
   const sub = el('div', 'thread-sub');
   sub.appendChild(el('span', '', providerLabel(thread.provider)));
-  if (thread.updatedAt) {
+  const stamp = thread.resolved ? (thread.resolvedAt || thread.updatedAt) : thread.updatedAt;
+  if (stamp) {
     sub.appendChild(el('span', '', '·'));
-    sub.appendChild(el('span', '', relativeTime(thread.updatedAt)));
+    sub.appendChild(el('span', '', relativeTime(stamp)));
   }
   const runningSubs = runningSubagentsFor(thread.id);
   if (runningSubs.length > 0) {
@@ -1723,14 +1932,26 @@ function threadRow(thread) {
   open.appendChild(sub);
   row.appendChild(open);
 
-  const del = el('button', 'thread-del');
+  const actions = el('div', 'thread-actions');
+  const resolveBtn = el('button', `thread-act thread-resolve${thread.resolved ? ' is-reopen' : ''}`);
+  resolveBtn.type = 'button';
+  resolveBtn.dataset.action = 'resolve';
+  resolveBtn.dataset.id = thread.id;
+  resolveBtn.title = thread.resolved ? `Reopen ${thread.title}` : `Mark ${thread.title} resolved`;
+  resolveBtn.setAttribute('aria-label', resolveBtn.title);
+  resolveBtn.appendChild(svgIcon(thread.resolved ? 'reopen' : 'check'));
+  actions.appendChild(resolveBtn);
+
+  const del = el('button', 'thread-act thread-del');
   del.type = 'button';
   del.dataset.action = 'delete';
   del.dataset.id = thread.id;
   del.title = `Delete ${thread.title}`;
   del.setAttribute('aria-label', `Delete thread ${thread.title}`);
   del.appendChild(svgIcon('trash'));
-  row.appendChild(del);
+  actions.appendChild(del);
+
+  row.appendChild(actions);
   return row;
 }
 
@@ -1738,7 +1959,12 @@ function renderThreads() {
   dom.threadList.replaceChildren();
   let activeRow = null;
 
-  for (const [name, threads] of threadGroups()) {
+  const activeThreads = state.threads.filter((thread) => !thread.resolved);
+  const resolvedThreads = state.threads
+    .filter((thread) => thread.resolved)
+    .sort((a, b) => (b.resolvedAt || b.updatedAt) - (a.resolvedAt || a.updatedAt));
+
+  for (const [name, threads] of threadGroups(activeThreads)) {
     const head = el('li', 'thread-group-head');
     head.setAttribute('role', 'presentation');
     const folder = el('span', 'folder', name);
@@ -1754,8 +1980,33 @@ function renderThreads() {
     }
   }
 
+  if (resolvedThreads.length > 0) {
+    const expanded = state.showResolved;
+
+    const head = el('li', 'thread-resolved-head');
+    head.setAttribute('role', 'presentation');
+    const toggle = el('button', `resolved-toggle${expanded ? ' is-open' : ''}`);
+    toggle.type = 'button';
+    toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+    toggle.appendChild(svgIcon('chevron', 'ic resolved-chev'));
+    toggle.appendChild(el('span', 'resolved-label', 'Resolved'));
+    toggle.appendChild(el('span', 'g-count', String(resolvedThreads.length)));
+    head.appendChild(toggle);
+    dom.threadList.appendChild(head);
+
+    if (expanded) {
+      for (const thread of resolvedThreads) {
+        const row = threadRow(thread);
+        if (thread.id === state.currentThreadId) activeRow = row;
+        dom.threadList.appendChild(row);
+      }
+    }
+  }
+
   dom.threadEmpty.hidden = state.threads.length > 0;
-  dom.threadCount.textContent = state.threads.length ? String(state.threads.length) : '';
+  dom.threadCount.textContent = activeThreads.length
+    ? String(activeThreads.length)
+    : (state.threads.length ? '0' : '');
   if (activeRow) {
     try { activeRow.scrollIntoView({ block: 'nearest' }); } catch { /* ignore */ }
   }
@@ -1779,6 +2030,11 @@ function syncRunningFromList() {
     if (row) {
       if (row.title && row.title !== current.title) {
         current.title = row.title;
+        renderThreadMeta();
+      }
+      if (row.resolved !== current.resolved) {
+        current.resolved = row.resolved;
+        current.resolvedAt = row.resolvedAt;
         renderThreadMeta();
       }
       current.status = isThreadRunning(current.id) ? 'running' : row.status;
@@ -1818,6 +2074,257 @@ function renderProjectSurfaces() {
   if (!state.currentThreadId) renderEmptyState();
 }
 
+/* ------------------------------------------------------ slash command palette */
+
+function currentCommandCwd() {
+  return state.currentThread?.cwd || readStored(LAST_CWD_KEY) || '';
+}
+
+function currentCommands() {
+  return state.commands.get(currentCommandCwd()) || [];
+}
+
+/* Commands are workspace-scoped (project commands and skills live under cwd),
+   so cache one list per working directory and never refetch a warm key. */
+function loadCommands(cwd) {
+  const key = String(cwd || '');
+  if (state.commands.has(key)) return Promise.resolve(state.commands.get(key));
+  const pending = state.commandsPending.get(key);
+  if (pending) return pending;
+
+  const request = api(`/api/commands?cwd=${encodeURIComponent(key)}`)
+    .then((raw) => {
+      const list = Array.isArray(raw?.commands) ? raw.commands : [];
+      const commands = list.map(normalizeCommand).filter(Boolean);
+      state.commands.set(key, commands);
+      if (slashPick.open || /^\//.test(dom.prompt?.value || '')) updateSlashPop();
+      return commands;
+    })
+    .catch(() => {
+      /* A cold OpenCode provider can fail discovery; retry on next selection. */
+      state.commands.delete(key);
+      return [];
+    })
+    .finally(() => {
+      if (state.commandsPending.get(key) === request) state.commandsPending.delete(key);
+    });
+
+  state.commandsPending.set(key, request);
+  return request;
+}
+
+function syncCommandsForThread(thread) {
+  const cwd = thread?.cwd || currentCommandCwd();
+  if (cwd) loadCommands(cwd);
+}
+
+function filterCommands(query) {
+  const needle = String(query || '').trim().toLowerCase();
+  const commands = currentCommands();
+  if (!needle) return commands;
+  return commands.filter((cmd) => cmd.name.toLowerCase().includes(needle)
+    || cmd.description.toLowerCase().includes(needle));
+}
+
+function setSlashActive(index) {
+  const rows = [...(dom.slashPop?.querySelectorAll('.slash-row') || [])];
+  if (!rows.length) return;
+  const next = ((index % rows.length) + rows.length) % rows.length;
+  slashPick.active = next;
+  rows.forEach((row, i) => {
+    const on = i === next;
+    row.classList.toggle('is-active', on);
+    row.setAttribute('aria-selected', String(on));
+  });
+  const active = rows[next];
+  if (active) {
+    try { active.scrollIntoView({ block: 'nearest' }); } catch { /* ignore */ }
+    dom.prompt?.setAttribute('aria-activedescendant', active.id || '');
+  }
+}
+
+function renderSlashPop() {
+  const pop = dom.slashPop;
+  if (!pop) return;
+  const frag = document.createDocumentFragment();
+  slashPick.rows.forEach((cmd, index) => {
+    const row = el('button', 'slash-row');
+    row.type = 'button';
+    row.id = `slashOpt-${index}`;
+    row.setAttribute('role', 'option');
+    row.setAttribute('aria-selected', 'false');
+    row.dataset.index = String(index);
+    row.appendChild(el('span', 'slash-name', `/${cmd.name}`));
+    row.appendChild(el('span', `slash-kind kind-${cmd.kind || 'command'}`, cmd.kind || 'command'));
+    if (cmd.description) row.appendChild(el('span', 'slash-desc', cmd.description));
+    row.addEventListener('mouseenter', () => setSlashActive(index));
+    row.addEventListener('click', (event) => {
+      event.preventDefault();
+      selectSlashCommand(cmd);
+    });
+    frag.appendChild(row);
+  });
+  pop.replaceChildren(frag);
+  pop.hidden = false;
+  dom.prompt?.setAttribute('aria-expanded', 'true');
+  setSlashActive(Math.min(slashPick.active, slashPick.rows.length - 1));
+}
+
+function closeSlashPop() {
+  slashPick.open = false;
+  slashPick.rows = [];
+  slashPick.active = 0;
+  slashPick.query = '';
+  if (dom.slashPop) {
+    dom.slashPop.hidden = true;
+    dom.slashPop.replaceChildren();
+  }
+  dom.prompt?.setAttribute('aria-expanded', 'false');
+  dom.prompt?.removeAttribute('aria-activedescendant');
+}
+
+function updateSlashPop() {
+  const value = dom.prompt?.value || '';
+  const match = /^\/([a-zA-Z0-9_:-]*)$/.exec(value);
+  if (!match) {
+    closeSlashPop();
+    return;
+  }
+  const query = match[1].toLowerCase();
+  const rows = filterCommands(query);
+  if (!rows.length) {
+    closeSlashPop();
+    return;
+  }
+  const queryChanged = slashPick.query !== query;
+  slashPick.open = true;
+  slashPick.query = query;
+  slashPick.rows = rows;
+  if (queryChanged || slashPick.active >= rows.length) slashPick.active = 0;
+  renderSlashPop();
+}
+
+function handleSlashKey(event) {
+  if (!slashPick.open) return false;
+  if (event.isComposing || composing) return false;
+
+  switch (event.key) {
+    case 'ArrowDown':
+      event.preventDefault();
+      setSlashActive(slashPick.active + 1);
+      return true;
+    case 'ArrowUp':
+      event.preventDefault();
+      setSlashActive(slashPick.active - 1);
+      return true;
+    case 'Enter':
+    case 'Tab':
+      event.preventDefault();
+      selectSlashCommand(slashPick.rows[slashPick.active]);
+      return true;
+    case 'Escape':
+      event.preventDefault();
+      event.stopPropagation();
+      closeSlashPop();
+      return true;
+    default:
+      return false;
+  }
+}
+
+function activeThreadResolved() {
+  const id = state.currentThreadId;
+  if (!id) return false;
+  const current = state.currentThread?.id === id ? state.currentThread : null;
+  const listed = state.threads.find((thread) => thread.id === id);
+  return Boolean(current?.resolved || listed?.resolved);
+}
+
+function runNativeCommand(name) {
+  if (!state.currentThreadId && ['resolve', 'reopen', 'diff'].includes(name)) {
+    toast('Select a thread first.', 'error', 2200);
+    return;
+  }
+  switch (name) {
+    case 'resolve':
+      if (!activeThreadResolved()) toggleResolveThread(state.currentThreadId);
+      break;
+    case 'reopen':
+      if (activeThreadResolved()) toggleResolveThread(state.currentThreadId);
+      break;
+    case 'diff':
+      openDiff();
+      break;
+    case 'new':
+      openNewThread();
+      break;
+    case 'usage':
+      openUsageDrawer();
+      break;
+    default:
+      break;
+  }
+}
+
+function selectSlashCommand(cmd) {
+  closeSlashPop();
+  if (!cmd) return;
+
+  if (cmd.kind === 'native') {
+    dom.prompt.value = '';
+    autosize();
+    if (state.currentThreadId) state.drafts.set(state.currentThreadId, '');
+    setRunningUI();
+    runNativeCommand(cmd.name);
+    dom.prompt.focus();
+    return;
+  }
+
+  /* ACP commands, project commands, and skills take arguments: insert the
+     command and let the user finish typing, then press Enter to send. */
+  const next = `/${cmd.name} `;
+  dom.prompt.value = next;
+  autosize();
+  if (state.currentThreadId) state.drafts.set(state.currentThreadId, next);
+  setRunningUI();
+  dom.prompt.focus();
+  try { dom.prompt.setSelectionRange(next.length, next.length); } catch { /* ignore */ }
+}
+
+async function toggleResolveThread(id) {
+  if (!id) return;
+  const existing = state.threads.find((item) => item.id === id)
+    || (state.currentThread?.id === id ? state.currentThread : null);
+  if (!existing) return;
+  const next = !existing.resolved;
+  try {
+    const raw = await api(`/api/threads/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: { resolved: next },
+    });
+    const updated = normalizeThread(raw?.thread || raw) || {
+      ...existing,
+      resolved: next,
+      resolvedAt: next ? Date.now() : 0,
+    };
+    const row = state.threads.find((item) => item.id === id);
+    if (row) {
+      row.resolved = updated.resolved;
+      row.resolvedAt = updated.resolvedAt;
+      row.updatedAt = updated.updatedAt || row.updatedAt;
+    }
+    if (state.currentThread && state.currentThread.id === id) {
+      state.currentThread.resolved = updated.resolved;
+      state.currentThread.resolvedAt = updated.resolvedAt;
+      renderThreadMeta();
+    }
+    renderThreads();
+    toast(next ? 'Thread marked resolved' : 'Thread reopened', 'info', 2200);
+  } catch (err) {
+    toast(err.message || 'Could not update thread.', 'error');
+  }
+}
+
 async function deleteThread(id) {
   const thread = state.threads.find((item) => item.id === id);
   const title = thread?.title || 'this thread';
@@ -1825,6 +2332,7 @@ async function deleteThread(id) {
   try {
     await api(`/api/threads/${encodeURIComponent(id)}`, { method: 'DELETE' });
     state.threads = state.threads.filter((item) => item.id !== id);
+    state.threadUsage.delete(id);
     renderThreads();
     if (state.currentThreadId === id) clearThread();
     toast('Thread deleted');
@@ -1835,8 +2343,25 @@ async function deleteThread(id) {
 
 /* ---------------------------------------------------------- thread detail */
 
+function syncResolveButton(thread) {
+  if (!dom.resolveBtn) return;
+  const canToggle = Boolean(thread && !thread.parentId);
+  dom.resolveBtn.disabled = !canToggle;
+  const isResolved = Boolean(canToggle && thread.resolved);
+  dom.resolveBtn.classList.toggle('is-resolved', isResolved);
+  dom.resolveBtn.title = isResolved ? 'Reopen thread' : 'Mark thread resolved';
+  if (dom.resolveBtnLabel) dom.resolveBtnLabel.textContent = isResolved ? 'Reopen' : 'Resolve';
+  if (dom.resolveBtnIcon) {
+    const nextIcon = svgIcon(isResolved ? 'reopen' : 'check', 'ic');
+    nextIcon.id = 'resolveBtnIcon';
+    dom.resolveBtnIcon.replaceWith(nextIcon);
+    dom.resolveBtnIcon = nextIcon;
+  }
+}
+
 function renderThreadMeta() {
   const thread = state.currentThread;
+  syncResolveButton(thread);
   if (!thread) {
     dom.threadTitle.textContent = 'Select a thread';
     dom.threadTitle.classList.remove('is-renamable');
@@ -1870,6 +2395,9 @@ function renderThreadMeta() {
   } else if (thread.status === 'error') {
     parts.push(el('span', 'sep', '·'));
     parts.push(el('span', 'pill is-error', 'error'));
+  } else if (thread.resolved) {
+    parts.push(el('span', 'sep', '·'));
+    parts.push(el('span', 'pill is-resolved', 'resolved'));
   }
 
   if (thread.worktreeBranch) {
@@ -2224,6 +2752,7 @@ function renderPersistedToolGroup(items) {
 }
 
 function renderMessages(messages) {
+  state.messages = Array.isArray(messages) ? messages.slice() : [];
   const fragment = document.createDocumentFragment();
   persistedSubCards = new Map();
   collectingPersistedSubs = true;
@@ -2250,7 +2779,258 @@ function renderMessages(messages) {
   dom.messagesInner.replaceChildren(fragment);
   /* Any in-flight streamed turn was just replaced; start fresh on the next delta. */
   state.turn = null;
+  renderQuickReplies();
   scrollToBottom();
+}
+
+/* -------------------------------------------------- questions & quick reply */
+
+function currentPendingQuestion() {
+  if (!state.currentThreadId) return null;
+  return state.pendingQuestions.get(state.currentThreadId) || null;
+}
+
+function renderQuestionModal() {
+  if (!dom.questionOverlay || !dom.questionBody) return;
+  const pending = currentPendingQuestion();
+  if (!pending || !Array.isArray(pending.questions) || !pending.questions.length) {
+    dom.questionOverlay.hidden = true;
+    dom.questionBody.replaceChildren();
+    return;
+  }
+
+  dom.questionBody.replaceChildren();
+  if (dom.questionSub) {
+    dom.questionSub.textContent = pending.questions.length > 1
+      ? `${pending.questions.length} questions — choose an option to continue`
+      : 'Choose an option to continue';
+  }
+
+  for (const item of pending.questions) {
+    const block = el('div', 'question-block');
+    block.appendChild(el('div', 'question-prompt', item.question || 'Choose an option'));
+
+    const optionsWrap = el('div', 'question-options');
+    const options = Array.isArray(item.options) ? item.options : [];
+    for (const [index, option] of options.entries()) {
+      const value = String(option);
+      const btn = el('button', 'question-opt');
+      btn.type = 'button';
+      btn.dataset.value = value;
+      btn.appendChild(el('span', 'question-opt-num', String(index + 1)));
+      btn.appendChild(el('span', 'question-opt-text', value));
+      btn.addEventListener('click', () => {
+        const selected = btn.classList.contains('is-selected');
+        if (!item.isMultiSelect) {
+          for (const child of optionsWrap.children) child.classList.remove('is-selected');
+          if (!selected) btn.classList.add('is-selected');
+        } else {
+          btn.classList.toggle('is-selected', !selected);
+        }
+        const other = block.querySelector('.question-other');
+        if (other && optionsWrap.querySelector('.is-selected')) other.value = '';
+      });
+      optionsWrap.appendChild(btn);
+    }
+    block.appendChild(optionsWrap);
+
+    const other = el('input', 'question-other');
+    other.type = 'text';
+    other.placeholder = 'Or type a custom answer…';
+    other.addEventListener('input', () => {
+      if (!other.value.trim()) return;
+      for (const child of optionsWrap.children) child.classList.remove('is-selected');
+    });
+    block.appendChild(other);
+    dom.questionBody.appendChild(block);
+  }
+
+  dom.questionOverlay.hidden = false;
+}
+
+async function submitQuestion() {
+  const threadId = state.currentThreadId;
+  const pending = currentPendingQuestion();
+  if (!threadId || !pending || questionSubmitting) return;
+
+  const blocks = [...dom.questionBody.querySelectorAll('.question-block')];
+  const answers = [];
+  for (const [index, block] of blocks.entries()) {
+    const item = pending.questions[index] || {};
+    const selected = [...block.querySelectorAll('.question-opt.is-selected')]
+      .map((node) => node.dataset.value || '')
+      .filter(Boolean);
+    const otherInput = block.querySelector('.question-other');
+    const other = otherInput ? otherInput.value.trim() : '';
+    if (!selected.length && !other) {
+      toast('Choose an option or type an answer first.', 'error');
+      return;
+    }
+    answers.push({ question: item.question || '', selected, other });
+  }
+  if (!answers.length) return;
+  await answerQuestion(threadId, pending.id, { answers, cancelled: false });
+}
+
+function cancelQuestion() {
+  const threadId = state.currentThreadId;
+  const pending = currentPendingQuestion();
+  if (!threadId || !pending) {
+    if (dom.questionOverlay) dom.questionOverlay.hidden = true;
+    return;
+  }
+  answerQuestion(threadId, pending.id, { cancelled: true });
+}
+
+async function answerQuestion(threadId, qid, payload) {
+  if (questionSubmitting) return;
+  questionSubmitting = true;
+  if (dom.submitQuestionBtn) dom.submitQuestionBtn.disabled = true;
+  if (dom.cancelQuestionBtn) dom.cancelQuestionBtn.disabled = true;
+  if (dom.closeQuestionBtn) dom.closeQuestionBtn.disabled = true;
+  try {
+    await api(`/api/threads/${encodeURIComponent(threadId)}/questions/${encodeURIComponent(qid)}`, {
+      method: 'POST',
+      body: payload,
+    });
+    state.pendingQuestions.delete(threadId);
+    renderQuestionModal();
+    toast(payload.cancelled ? 'Question dismissed.' : 'Answer sent.', 'info', 2200);
+  } catch (err) {
+    toast(err.message || 'Could not submit the answer.', 'error');
+  } finally {
+    questionSubmitting = false;
+    if (dom.submitQuestionBtn) dom.submitQuestionBtn.disabled = false;
+    if (dom.cancelQuestionBtn) dom.cancelQuestionBtn.disabled = false;
+    if (dom.closeQuestionBtn) dom.closeQuestionBtn.disabled = false;
+  }
+}
+
+function handleQuestionEvent(threadId, type, event) {
+  const id = String(threadId || '');
+  if (!id) return;
+
+  if (type === 'question') {
+    const pending = normalizePendingQuestion(event.question);
+    if (!pending) return;
+    state.pendingQuestions.set(id, pending);
+    if (id === state.currentThreadId) {
+      removeQuickReplies();
+      renderQuestionModal();
+    }
+    return;
+  }
+
+  const pending = state.pendingQuestions.get(id);
+  if (pending && event.toolId && pending.id && pending.id !== event.toolId) return;
+  state.pendingQuestions.delete(id);
+  if (id === state.currentThreadId) {
+    renderQuestionModal();
+    renderQuickReplies();
+  }
+}
+
+const CHOICE_PHRASE_RE = /\b(choose|select|which|options?|prefer|would you like)\b/i;
+
+function cleanChoiceLabel(text) {
+  let label = String(text || '')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/[*_~`]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[—–-]\s*/, '');
+  if (label.length > 90) label = `${label.slice(0, 89).trimEnd()}…`;
+  return label;
+}
+
+/* Pull a numbered choice list out of the final assistant message. Returns []
+   unless the message also reads like a question or explicitly offers options. */
+function extractChoiceOptions(text) {
+  const source = String(text || '');
+  if (!source.trim()) return [];
+  if (!source.includes('?') && !CHOICE_PHRASE_RE.test(source)) return [];
+
+  const items = [];
+  let fence = null;
+  for (const line of source.split(/\r?\n/)) {
+    const fenceMatch = /^\s{0,3}(```+|~~~+)/.exec(line);
+    if (fenceMatch) {
+      if (!fence) fence = fenceMatch[1][0];
+      else if (fenceMatch[1][0] === fence) fence = null;
+      continue;
+    }
+    if (fence) continue;
+
+    const match = /^\s{0,3}(?:\*\*)?(\d{1,2})[.)](?:\*\*)?\s+(.+?)\s*$/.exec(line);
+    if (!match) continue;
+    const label = cleanChoiceLabel(match[2]);
+    if (!label) continue;
+    items.push({ num: Number(match[1]), label, value: label });
+  }
+
+  if (items.length < 2 || items.length > 6) return [];
+  for (let i = 0; i < items.length; i += 1) {
+    if (items[i].num !== i + 1) return [];
+  }
+  return items;
+}
+
+function lastAssistantText() {
+  /* A just-finished live turn is fresher than the persisted snapshot. */
+  if (state.turn && state.turn.finished && state.turn.fullText.trim()) return state.turn.fullText;
+  const last = state.messages[state.messages.length - 1];
+  if (!last || last.role !== 'assistant') return '';
+  return last.content || '';
+}
+
+function removeQuickReplies() {
+  if (!dom.messagesInner) return;
+  for (const node of [...dom.messagesInner.querySelectorAll('.quick-reply-bar')]) node.remove();
+}
+
+function renderQuickReplies() {
+  if (!dom.messagesInner) return;
+  removeQuickReplies();
+
+  const threadId = state.currentThreadId;
+  if (!threadId || isThreadRunning(threadId)) return;
+  if (state.pendingQuestions.has(threadId)) return;
+
+  const options = extractChoiceOptions(lastAssistantText());
+  if (options.length < 2) return;
+
+  const bar = el('div', 'quick-reply-bar');
+  bar.appendChild(el('div', 'quick-reply-head', 'Quick reply'));
+
+  const list = el('div', 'quick-reply-list');
+  for (const option of options) {
+    const btn = el('button', 'quick-reply-btn');
+    btn.type = 'button';
+    btn.title = option.label;
+    btn.appendChild(el('span', 'quick-reply-num', String(option.num)));
+    btn.appendChild(el('span', 'quick-reply-text', option.label));
+    btn.addEventListener('click', () => {
+      if (!state.currentThreadId || isThreadRunning(state.currentThreadId)) return;
+      removeQuickReplies();
+      dom.prompt.value = option.value;
+      dom.prompt.dispatchEvent(new Event('input', { bubbles: true }));
+      sendMessage();
+    });
+    list.appendChild(btn);
+  }
+
+  const other = el('button', 'quick-reply-btn quick-reply-other', 'Other…');
+  other.type = 'button';
+  other.addEventListener('click', () => {
+    removeQuickReplies();
+    dom.prompt.focus();
+  });
+  list.appendChild(other);
+
+  bar.appendChild(list);
+  dom.messagesInner.appendChild(bar);
+  if (isNearBottom()) scrollToBottom();
 }
 
 /* -------------------------------------------------------------- live turns */
@@ -2737,8 +3517,10 @@ function clearThread() {
   state.loadingId = null;
   state.detailLoaded = false;
   state.turn = null;
+  state.messages = [];
   state.selection = { provider: '', model: '' };
   persistedSubCards = new Map();
+  renderQuestionModal();
 
   dom.threadTitle.textContent = 'Select a thread';
   dom.threadTitle.classList.remove('is-renamable');
@@ -2746,11 +3528,13 @@ function clearThread() {
   renderChildBanner();
   dom.diffBtn.disabled = true;
   closeModelPicker();
+  closeSlashPop();
   renderModelPill();
   dom.prompt.value = '';
   dom.prompt.placeholder = 'Select or create a thread to start…';
   autosize();
   setRunningUI();
+  renderContextMeter();
   dom.subagentBar.hidden = true;
   dom.subagentBar.replaceChildren();
   dom.diffCwd.textContent = '';
@@ -2783,10 +3567,17 @@ async function selectThread(id) {
   state.currentChildren = [];
   state.detailLoaded = false;
   state.turn = null;
+  state.messages = [];
   state.selection = { provider: listThread?.provider || '', model: listThread?.model || '' };
+  /* Only the selected thread's prompt is ever on screen. */
+  renderQuestionModal();
+  removeQuickReplies();
   closeModelPicker();
+  closeSlashPop();
+  syncCommandsForThread(listThread);
   dom.prompt.value = state.drafts.get(id) || '';
   autosize();
+  renderContextMeter();
 
   try { history.replaceState(null, '', `#t=${encodeURIComponent(id)}`); } catch { /* ignore */ }
   closeSidebar();
@@ -2839,13 +3630,19 @@ async function fetchThreadDetail(id) {
 }
 
 async function loadThreadDetail(id) {
-  const { thread, messages, children, activeTurn } = await fetchThreadDetail(id);
+  const { thread, messages, children, activeTurn, usage, pendingQuestion } = await fetchThreadDetail(id);
   if (state.currentThreadId !== id) return;
   if (!thread) throw new Error('Thread not found.');
 
   state.currentThread = thread;
   state.currentChildren = children || [];
   state.detailLoaded = true;
+  if (pendingQuestion) state.pendingQuestions.set(id, pendingQuestion);
+  else state.pendingQuestions.delete(id);
+  if (state.currentThreadId === id) renderQuestionModal();
+  if (usage) state.threadUsage.set(id, usage);
+  syncCommandsForThread(thread);
+  renderContextMeter();
 
   const selection = {
     provider: thread.provider || state.selection.provider || '',
@@ -3532,6 +4329,11 @@ function handleStreamEvent(event) {
     return;
   }
 
+  if (type === 'question' || type === 'question_resolved') {
+    handleQuestionEvent(event.threadId || state.currentThreadId, type, event);
+    return;
+  }
+
   if (type === 'thread_updated') {
     applyThreadTitle(event.threadId || state.currentThreadId, event.summary || event.title);
     return;
@@ -3563,8 +4365,11 @@ function handleStreamEvent(event) {
       const threadId = state.currentThreadId;
       if (turn) finishTurn(turn);
       endRunning(threadId);
+      scheduleUsageRefresh();
       if (empty && threadId) {
         loadThreadDetail(threadId).catch(() => { /* keep streamed view */ });
+      } else {
+        renderQuickReplies();
       }
       break;
     }
@@ -3781,9 +4586,23 @@ function routeStreamEvent(streamId, event) {
     return;
   }
 
+  /* Usage is thread telemetry, not turn content: merge it (providers emit
+     partial readings) and never let it seed a fake live turn. */
+  if (type === 'usage_update') {
+    const raw = event.usage && typeof event.usage === 'object' ? event.usage : event;
+    const usage = normalizeUsage(raw);
+    if (usage) {
+      state.threadUsage.set(threadId, mergeUsage(state.threadUsage.get(threadId), usage));
+      if (threadId === state.currentThreadId) renderContextMeter();
+      if (raw.final) scheduleUsageRefresh();
+    }
+    return;
+  }
+
   /* Keep the per-thread cache hot for every event, including threads that are
      not on screen. Terminal events clear it (the transcript is persisted). */
-  if (type !== 'thread_updated' && type !== 'done' && type !== 'error') {
+  if (type !== 'thread_updated' && type !== 'done' && type !== 'error'
+    && type !== 'question' && type !== 'question_resolved') {
     let live = liveTurnFor(threadId);
     const eventTurn = String(event.turnId || '');
     if (eventTurn && live.turnId && live.turnId !== eventTurn) {
@@ -3888,6 +4707,11 @@ function refreshLiveFromDetail(threadId) {
 function handleBackgroundStreamEvent(threadId, event) {
   const type = String(event.type || '');
 
+  if (type === 'question' || type === 'question_resolved') {
+    handleQuestionEvent(threadId, type, event);
+    return;
+  }
+
   if (type === 'thread_updated') {
     const title = String(event.summary || event.title || '').trim();
     if (!title) return;
@@ -3940,6 +4764,8 @@ async function sendMessage() {
   const content = dom.prompt.value.trim();
   if (!content) return;
 
+  removeQuickReplies();
+
   let selection = state.selection;
   if (!selection.provider || !selection.model) {
     selection = firstSelection();
@@ -3961,6 +4787,17 @@ async function sendMessage() {
   state.drafts.delete(threadId);
 
   markThreadRunning(threadId);
+  if (state.currentThread?.id === threadId && state.currentThread.resolved) {
+    state.currentThread.resolved = false;
+    state.currentThread.resolvedAt = 0;
+    const row = state.threads.find((item) => item.id === threadId);
+    if (row) {
+      row.resolved = false;
+      row.resolvedAt = 0;
+    }
+    renderThreadMeta();
+    renderThreads();
+  }
   state.cancelling.delete(threadId);
   setRunningUI();
 
@@ -4268,6 +5105,7 @@ async function loadDiff() {
 function openDiff() {
   if (!state.currentThreadId) return;
   closeCodeViewer(true);
+  closeUsageDrawer(true);
   clearTimeout(drawerTimer);
   dom.diffDrawer.hidden = false;
   dom.drawerBackdrop.hidden = false;
@@ -4287,7 +5125,7 @@ function closeDiff(keepBackdrop = false) {
   clearTimeout(drawerTimer);
   drawerTimer = setTimeout(() => {
     dom.diffDrawer.hidden = true;
-    if (!keepBackdrop && dom.codeDrawer?.hidden) dom.drawerBackdrop.hidden = true;
+    if (!keepBackdrop && dom.codeDrawer?.hidden && dom.usageDrawer?.hidden) dom.drawerBackdrop.hidden = true;
   }, 260);
 }
 
@@ -4302,6 +5140,7 @@ const codeViewer = {
 
 function showCodeDrawer() {
   closeDiff(true);
+  closeUsageDrawer(true);
   clearTimeout(codeViewer.timer);
   dom.codeDrawer.hidden = false;
   dom.drawerBackdrop.hidden = false;
@@ -4320,7 +5159,7 @@ function closeCodeViewer(keepBackdrop = false) {
   clearTimeout(codeViewer.timer);
   codeViewer.timer = setTimeout(() => {
     dom.codeDrawer.hidden = true;
-    if (!keepBackdrop && dom.diffDrawer?.hidden) dom.drawerBackdrop.hidden = true;
+    if (!keepBackdrop && dom.diffDrawer?.hidden && dom.usageDrawer?.hidden) dom.drawerBackdrop.hidden = true;
   }, 260);
 }
 
@@ -4515,6 +5354,294 @@ async function openCodeTarget(target) {
   }
 }
 
+/* ------------------------------------------------------ usage & context meter */
+
+function renderContextMeter() {
+  const meter = dom.ctxMeter;
+  if (!meter) return;
+  const threadId = state.currentThreadId;
+  const usage = threadId ? state.threadUsage.get(threadId) : null;
+  const used = Number(usage?.contextUsed) || 0;
+  const total = Number(usage?.totalTokens) || 0;
+  if (!usage || (used <= 0 && total <= 0)) {
+    meter.hidden = true;
+    meter.classList.remove('is-warn', 'is-danger', 'is-tokens');
+    return;
+  }
+
+  const size = Number(usage.contextSize) || 0;
+  let pct = 0;
+  let label;
+  if (size > 0) {
+    pct = Math.max(0, Math.min(100, (used / size) * 100));
+    label = `${formatCompact(used)} / ${formatCompact(size)}`;
+    meter.classList.remove('is-tokens');
+  } else {
+    label = `${formatCompact(total || used)} tok`;
+    meter.classList.add('is-tokens');
+  }
+
+  meter.hidden = false;
+  if (dom.ctxText) dom.ctxText.textContent = label;
+  if (dom.ctxFill) dom.ctxFill.style.width = `${pct.toFixed(1)}%`;
+  meter.classList.toggle('is-warn', pct >= 70 && pct < 90);
+  meter.classList.toggle('is-danger', pct >= 90);
+
+  const parts = [];
+  if (size > 0) parts.push(`Context ${formatCompact(used)} / ${formatCompact(size)} (${Math.round(pct)}%)`);
+  else parts.push(`Context ${formatCompact(used)} of unknown size`);
+  if (total > 0) parts.push(`${formatCompact(total)} tokens total`);
+  if (usage.costUsd > 0) parts.push(formatCost(usage.costUsd));
+  parts.push('Click for usage & limits');
+  meter.title = parts.join(' · ');
+}
+
+function renderUsageBadge() {
+  const button = dom.usageBtn;
+  const text = dom.usageBadgeText;
+  if (!button || !text) return;
+
+  const summary = state.usageSummary;
+  if (!summary) {
+    text.textContent = 'Usage';
+    button.classList.remove('is-warn', 'is-danger');
+    button.title = 'Usage & daily limits';
+    return;
+  }
+
+  const today = combinedUsage('today') || sumUsageBuckets([]);
+  const limit = summary.limits.dailyTokens;
+  const costLimit = summary.limits.dailyCostUsd;
+  const tokens = today.totalTokens;
+  const pct = limit > 0 ? (tokens / limit) * 100 : 0;
+
+  if (limit > 0) text.textContent = `${formatCompact(tokens)} / ${formatCompact(limit)}`;
+  else if (tokens > 0) text.textContent = `${formatCompact(tokens)} today`;
+  else text.textContent = 'Usage';
+
+  button.classList.toggle('is-warn', pct >= 70 && pct < 90);
+  button.classList.toggle('is-danger', pct >= 90);
+
+  const parts = [
+    `${tokens.toLocaleString()} tokens today`,
+    `${formatCost(today.costUsd)} today`,
+  ];
+  if (today.turns) parts.push(`${today.turns} turn${today.turns === 1 ? '' : 's'}`);
+  if (limit > 0) parts.push(`daily limit ${limit.toLocaleString()} tokens`);
+  if (costLimit > 0) parts.push(`daily cost limit ${formatCost(costLimit)}`);
+  button.title = parts.join(' · ');
+}
+
+function usageGoal(label, used, limit, formatter) {
+  const pct = limit > 0 ? Math.max(0, (used / limit) * 100) : 0;
+  const row = el('div', 'usage-goal');
+  const head = el('div', 'usage-goal-head');
+  head.appendChild(el('span', 'usage-goal-label', label));
+  head.appendChild(el('span', 'usage-goal-value', `${formatter(used)} / ${formatter(limit)}`));
+  const bar = el('div', 'usage-bar');
+  bar.setAttribute('role', 'progressbar');
+  bar.setAttribute('aria-label', `${label} daily goal`);
+  bar.setAttribute('aria-valuemin', '0');
+  bar.setAttribute('aria-valuemax', String(limit));
+  bar.setAttribute('aria-valuenow', String(Math.min(used, limit)));
+  const fill = el('span', 'usage-fill');
+  const capped = Math.min(100, pct);
+  fill.style.width = `${capped.toFixed(1)}%`;
+  if (pct >= 90) fill.classList.add('is-danger');
+  else if (pct >= 70) fill.classList.add('is-warn');
+  bar.appendChild(fill);
+  row.append(head, bar);
+  return row;
+}
+
+function buildUsageLimitsSection(summary) {
+  const today = combinedUsage('today') || sumUsageBuckets([]);
+  const limits = summary.limits;
+  const section = el('section', 'usage-section');
+  const head = el('div', 'usage-section-head');
+  head.appendChild(el('h3', '', 'Daily goal / limit'));
+  head.appendChild(el('span', 'usage-section-sub', 'Resets at local midnight'));
+  section.appendChild(head);
+
+  if (limits.dailyTokens > 0 || limits.dailyCostUsd > 0) {
+    const goals = el('div', 'usage-goals');
+    if (limits.dailyTokens > 0) goals.appendChild(usageGoal('Tokens', today.totalTokens, limits.dailyTokens, formatCompact));
+    if (limits.dailyCostUsd > 0) goals.appendChild(usageGoal('Cost', today.costUsd, limits.dailyCostUsd, formatCost));
+    section.appendChild(goals);
+  }
+
+  const form = el('div', 'usage-limits-form');
+  const tokenField = el('label', 'usage-field');
+  tokenField.appendChild(el('span', 'usage-field-label', 'Daily tokens'));
+  const tokenInput = el('input', 'usage-limit-input');
+  tokenInput.type = 'number';
+  tokenInput.min = '0';
+  tokenInput.step = '1000';
+  tokenInput.placeholder = 'No limit';
+  tokenInput.value = limits.dailyTokens > 0 ? String(limits.dailyTokens) : '';
+  tokenField.appendChild(tokenInput);
+
+  const costField = el('label', 'usage-field');
+  costField.appendChild(el('span', 'usage-field-label', 'Daily cost (USD)'));
+  const costInput = el('input', 'usage-limit-input');
+  costInput.type = 'number';
+  costInput.min = '0';
+  costInput.step = '0.01';
+  costInput.placeholder = 'No limit';
+  costInput.value = limits.dailyCostUsd > 0 ? String(limits.dailyCostUsd) : '';
+  costField.appendChild(costInput);
+
+  const save = el('button', 'btn btn-primary usage-save', 'Save limits');
+  save.type = 'button';
+  save.addEventListener('click', async () => {
+    const dailyTokens = Math.max(0, Math.round(Number(tokenInput.value) || 0));
+    const dailyCostUsd = Math.max(0, Number(costInput.value) || 0);
+    const original = save.textContent;
+    save.disabled = true;
+    save.textContent = 'Saving…';
+    try {
+      const raw = await api('/api/usage/limits', {
+        method: 'PUT',
+        body: { dailyTokens, dailyCostUsd },
+      });
+      const saved = normalizeUsageSummary({ providers: summary.providers, limits: raw?.limits || { dailyTokens, dailyCostUsd } });
+      state.usageSummary = { ...summary, limits: saved.limits };
+      renderUsageDrawer();
+      renderUsageBadge();
+      toast('Daily limits saved', 'info', 2200);
+    } catch (err) {
+      toast(err.message || 'Could not save limits.', 'error');
+    } finally {
+      save.disabled = false;
+      save.textContent = original;
+    }
+  });
+
+  form.append(tokenField, costField, save);
+  section.appendChild(form);
+  return section;
+}
+
+function buildUsageWindowRow(label, bucket) {
+  const data = bucket || normalizeUsageBucket({});
+  const total = bucketTotal(data);
+  const row = el('div', 'usage-row');
+  row.appendChild(el('span', 'usage-row-window', label));
+  row.appendChild(el('span', 'usage-row-total', `${formatCompact(total)} tok`));
+
+  const parts = [`${data.turns} turn${data.turns === 1 ? '' : 's'}`,
+    `in ${formatCompact(data.inputTokens)}`,
+    `out ${formatCompact(data.outputTokens)}`];
+  const cached = data.cachedReadTokens + data.cachedWriteTokens;
+  if (cached > 0) parts.push(`cached ${formatCompact(cached)}`);
+  if (data.thoughtTokens > 0) parts.push(`thought ${formatCompact(data.thoughtTokens)}`);
+  row.appendChild(el('span', 'usage-row-detail', parts.join(' · ')));
+  row.appendChild(el('span', 'usage-row-cost', formatCost(data.costUsd)));
+  return row;
+}
+
+function buildUsageProviderCard(name, entry) {
+  const card = el('section', 'usage-card');
+  const head = el('header', 'usage-card-head');
+  const title = el('div', 'usage-card-title');
+  title.appendChild(el('h3', '', name === 'acp' ? 'Antigravity (ACP)' : 'OpenCode (DeepSeek)'));
+  title.appendChild(el('span', 'usage-card-sub', `${providerLabel(name)} provider`));
+  head.appendChild(title);
+  if (entry?.tier?.name) {
+    const tier = el('span', 'tier-pill', entry.tier.name);
+    tier.title = entry.tier.id || entry.tier.name;
+    head.appendChild(tier);
+  }
+  card.appendChild(head);
+
+  const rows = el('div', 'usage-rows');
+  rows.appendChild(buildUsageWindowRow('Today', entry?.today));
+  rows.appendChild(buildUsageWindowRow('7-Day', entry?.week));
+  rows.appendChild(buildUsageWindowRow('All-Time', entry?.allTime));
+  card.appendChild(rows);
+  return card;
+}
+
+function renderUsageDrawer() {
+  const body = dom.usageBody;
+  if (!body) return;
+  const summary = state.usageSummary;
+  if (!summary) {
+    body.replaceChildren(loadingNote('Loading usage…'));
+    return;
+  }
+
+  const fragment = document.createDocumentFragment();
+  fragment.appendChild(buildUsageLimitsSection(summary));
+
+  const providerHead = el('div', 'usage-section-head');
+  providerHead.appendChild(el('h3', '', 'Providers'));
+  providerHead.appendChild(el('span', 'usage-section-sub', 'Local telemetry'));
+  fragment.appendChild(providerHead);
+
+  for (const name of PROVIDER_ORDER) {
+    fragment.appendChild(buildUsageProviderCard(name, summary.providers?.[name]));
+  }
+
+  body.replaceChildren(fragment);
+}
+
+async function loadUsage() {
+  const open = Boolean(dom.usageDrawer && !dom.usageDrawer.hidden);
+  if (open && !state.usageSummary) dom.usageBody.replaceChildren(loadingNote('Loading usage…'));
+  try {
+    const raw = await api('/api/usage');
+    state.usageSummary = normalizeUsageSummary(raw);
+    renderUsageDrawer();
+    renderUsageBadge();
+  } catch (err) {
+    if (!open) return;
+    const box = el('div', 'diff-empty');
+    box.appendChild(el('span', 'big', '!'));
+    box.appendChild(document.createTextNode(err.message || 'Could not load usage.'));
+    dom.usageBody.replaceChildren(box);
+    toast(err.message || 'Could not load usage.', 'error');
+  }
+}
+
+function scheduleUsageRefresh() {
+  clearTimeout(usageRefreshTimer);
+  usageRefreshTimer = setTimeout(() => {
+    usageRefreshTimer = 0;
+    loadUsage();
+  }, 1200);
+}
+
+function openUsageDrawer() {
+  if (!dom.usageDrawer) return;
+  closeSidebar();
+  closeModelPicker();
+  closeSlashPop();
+  closeDiff(true);
+  closeCodeViewer(true);
+  clearTimeout(usageTimer);
+  dom.usageDrawer.hidden = false;
+  dom.drawerBackdrop.hidden = false;
+  dom.usageDrawer.setAttribute('aria-hidden', 'false');
+  requestAnimationFrame(() => {
+    dom.drawerBackdrop.classList.add('is-open');
+    dom.usageDrawer.classList.add('is-open');
+  });
+  loadUsage();
+}
+
+function closeUsageDrawer(keepBackdrop = false) {
+  if (!dom.usageDrawer || dom.usageDrawer.hidden) return;
+  dom.usageDrawer.classList.remove('is-open');
+  if (!keepBackdrop) dom.drawerBackdrop.classList.remove('is-open');
+  dom.usageDrawer.setAttribute('aria-hidden', 'true');
+  clearTimeout(usageTimer);
+  usageTimer = setTimeout(() => {
+    dom.usageDrawer.hidden = true;
+    if (!keepBackdrop && dom.diffDrawer?.hidden && dom.codeDrawer?.hidden) dom.drawerBackdrop.hidden = true;
+  }, 260);
+}
+
 /* --------------------------------------------------------------- sidebar */
 
 function openSidebar() {
@@ -4564,7 +5691,7 @@ function cacheDom() {
   const ids = [
     'sidebar', 'scrim', 'menuBtn', 'newThreadBtn', 'refreshThreadsBtn',
     'threadList', 'threadCount', 'threadEmpty', 'rssBadge', 'rssText', 'providerChips',
-    'connState', 'threadTitle', 'threadMeta', 'diffBtn', 'cancelBtn',
+    'connState', 'threadTitle', 'threadMeta', 'resolveBtn', 'resolveBtnIcon', 'resolveBtnLabel', 'diffBtn', 'cancelBtn',
     'modelPicker', 'modelPillBtn', 'modelPillDot', 'modelPillLabel', 'modelPillEffort',
     'modelPop', 'modelSearch', 'modelList', 'modelCount',
     'messages', 'messagesInner', 'subagentBar', 'childBanner', 'composer', 'promptInput', 'sendBtn',
@@ -4575,6 +5702,11 @@ function cacheDom() {
     'refreshDiffBtn', 'closeDiffBtn',
     'codeDrawer', 'codeTabs', 'codeFileName', 'codeFilePath', 'codeBody',
     'copyCodeBtn', 'openExternalBtn', 'closeCodeBtn', 'toasts',
+    'questionOverlay', 'questionModal', 'questionTitle', 'questionSub',
+    'questionBody', 'submitQuestionBtn', 'cancelQuestionBtn', 'closeQuestionBtn',
+    'slashPop', 'ctxMeter', 'ctxFill', 'ctxText',
+    'usageBtn', 'usageBadgeText', 'usageDrawer', 'usageBody', 'usageSub',
+    'refreshUsageBtn', 'closeUsageBtn',
   ];
   dom = {};
   for (const id of ids) dom[id] = document.getElementById(id);
@@ -4597,6 +5729,20 @@ function wireEvents() {
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
     if (target.closest('.thread-rename')) return;
+    const toggleResolved = target.closest('.resolved-toggle');
+    if (toggleResolved) {
+      event.stopPropagation();
+      state.showResolved = !state.showResolved;
+      writeStored(RESOLVED_OPEN_KEY, state.showResolved ? '1' : '');
+      renderThreads();
+      return;
+    }
+    const resolve = target.closest('[data-action="resolve"]');
+    if (resolve) {
+      event.stopPropagation();
+      toggleResolveThread(resolve.dataset.id);
+      return;
+    }
     const remove = target.closest('[data-action="delete"]');
     if (remove) {
       event.stopPropagation();
@@ -4606,6 +5752,12 @@ function wireEvents() {
     const open = target.closest('.thread-open');
     if (open) selectThread(open.dataset.id);
   });
+
+  if (dom.resolveBtn) {
+    dom.resolveBtn.addEventListener('click', () => {
+      if (state.currentThreadId) toggleResolveThread(state.currentThreadId);
+    });
+  }
 
   dom.threadList.addEventListener('dblclick', (event) => {
     const target = event.target instanceof Element ? event.target : null;
@@ -4648,6 +5800,13 @@ function wireEvents() {
     closeModelPicker();
   });
 
+  document.addEventListener('click', (event) => {
+    if (!slashPick.open) return;
+    const target = event.target instanceof Node ? event.target : null;
+    if (target && (dom.slashPop?.contains(target) || dom.prompt?.contains(target))) return;
+    closeSlashPop();
+  });
+
   dom.messages.addEventListener('click', (event) => {
     const target = event.target instanceof Element ? event.target : null;
     const link = target?.closest('a.md-file-link[data-open-target]');
@@ -4665,20 +5824,38 @@ function wireEvents() {
     autosize();
     if (state.currentThreadId) state.drafts.set(state.currentThreadId, dom.prompt.value);
     setRunningUI();
+    updateSlashPop();
   });
+
+  dom.prompt.setAttribute('aria-controls', 'slashPop');
+  dom.prompt.setAttribute('aria-expanded', 'false');
+  dom.prompt.setAttribute('aria-autocomplete', 'list');
 
   dom.prompt.addEventListener('compositionstart', () => { composing = true; });
   dom.prompt.addEventListener('compositionend', () => { composing = false; });
 
   dom.prompt.addEventListener('keydown', (event) => {
+    if (handleSlashKey(event)) return;
     if (event.key !== 'Enter' || event.shiftKey || event.isComposing || composing) return;
     event.preventDefault();
     if (!dom.sendBtn.disabled) sendMessage();
   });
 
   dom.cancelBtn.addEventListener('click', cancelTurn);
+
+  dom.submitQuestionBtn?.addEventListener('click', submitQuestion);
+  dom.cancelQuestionBtn?.addEventListener('click', cancelQuestion);
+  dom.closeQuestionBtn?.addEventListener('click', cancelQuestion);
+  dom.questionOverlay?.addEventListener('click', (event) => {
+    if (event.target === dom.questionOverlay) cancelQuestion();
+  });
+
   dom.diffBtn.addEventListener('click', openDiff);
   dom.composerDiffBtn?.addEventListener('click', openDiff);
+  dom.ctxMeter?.addEventListener('click', openUsageDrawer);
+  dom.usageBtn?.addEventListener('click', openUsageDrawer);
+  dom.refreshUsageBtn?.addEventListener('click', loadUsage);
+  dom.closeUsageBtn?.addEventListener('click', () => closeUsageDrawer());
   dom.closeDiffBtn.addEventListener('click', () => closeDiff());
   dom.refreshDiffBtn.addEventListener('click', loadDiff);
   dom.closeCodeBtn.addEventListener('click', () => closeCodeViewer());
@@ -4695,6 +5872,7 @@ function wireEvents() {
   dom.drawerBackdrop.addEventListener('click', () => {
     closeDiff();
     closeCodeViewer();
+    closeUsageDrawer();
   });
 
   dom.closeNewThreadBtn.addEventListener('click', closeNewThread);
@@ -4716,6 +5894,15 @@ function wireEvents() {
       return;
     }
     if (event.key !== 'Escape') return;
+    if (dom.questionOverlay && !dom.questionOverlay.hidden) {
+      cancelQuestion();
+      return;
+    }
+    if (slashPick.open) {
+      closeSlashPop();
+      dom.prompt?.focus();
+      return;
+    }
     if (modelPick.open) {
       closeModelPicker();
       dom.prompt?.focus();
@@ -4727,6 +5914,10 @@ function wireEvents() {
     }
     if (dom.diffDrawer.classList.contains('is-open')) {
       closeDiff();
+      return;
+    }
+    if (dom.usageDrawer?.classList.contains('is-open')) {
+      closeUsageDrawer();
       return;
     }
     if (dom.sidebar.classList.contains('is-open')) closeSidebar();
@@ -4828,6 +6019,7 @@ async function boot() {
   renderEmptyState();
 
   await Promise.allSettled([loadHealth(), loadModels()]);
+  loadUsage();
   {
     const providers = [...new Set(state.models.map((model) => model.provider))];
     if (providers.length) {
@@ -4839,6 +6031,7 @@ async function boot() {
 
   await loadThreads();
   await loadProjects();
+  loadCommands(currentCommandCwd());
   startHealthTimer();
 
   const requested = threadIdFromHash();

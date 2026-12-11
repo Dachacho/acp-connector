@@ -53,6 +53,28 @@ func (f *fakeDelegator) cancelledIDs() []string {
 	return append([]string(nil), f.cancelled...)
 }
 
+// fakeAsker is a Delegator that also implements QuestionAsker.
+type fakeAsker struct {
+	fakeDelegator
+	mu          sync.Mutex
+	askRequests []AskQuestionRequest
+	askResult   AskQuestionResult
+	askErr      error
+}
+
+func (f *fakeAsker) AskQuestion(_ context.Context, req AskQuestionRequest) (AskQuestionResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.askRequests = append(f.askRequests, req)
+	return f.askResult, f.askErr
+}
+
+func (f *fakeAsker) asks() []AskQuestionRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]AskQuestionRequest(nil), f.askRequests...)
+}
+
 func postRPC(t *testing.T, h http.Handler, target, body string, headers map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(body))
@@ -244,8 +266,8 @@ func TestToolsList(t *testing.T) {
 	if !ok {
 		t.Fatalf("tools = %v, want array", result["tools"])
 	}
-	if len(tools) != 3 {
-		t.Fatalf("tools len = %d, want 3", len(tools))
+	if len(tools) != 4 {
+		t.Fatalf("tools len = %d, want 4", len(tools))
 	}
 
 	byName := make(map[string]map[string]any, len(tools))
@@ -257,7 +279,7 @@ func TestToolsList(t *testing.T) {
 		name, _ := tool["name"].(string)
 		byName[name] = tool
 	}
-	for _, want := range []string{"delegate_task", "cancel_task", "task_result"} {
+	for _, want := range []string{"delegate_task", "cancel_task", "task_result", "ask_question"} {
 		tool, ok := byName[want]
 		if !ok {
 			t.Fatalf("missing tool %q", want)
@@ -291,6 +313,37 @@ func TestToolsList(t *testing.T) {
 	waitSchema, _ := props["wait"].(map[string]any)
 	if kind, _ := waitSchema["type"].(string); kind != "boolean" {
 		t.Errorf("wait schema type = %q, want boolean", kind)
+	}
+
+	askSchema, _ := byName["ask_question"]["inputSchema"].(map[string]any)
+	askProps, ok := askSchema["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("ask_question schema properties = %v, want object", askSchema["properties"])
+	}
+	questionsSchema, _ := askProps["questions"].(map[string]any)
+	if kind, _ := questionsSchema["type"].(string); kind != "array" {
+		t.Errorf("ask_question questions type = %q, want array", kind)
+	}
+	if min, _ := questionsSchema["minItems"].(float64); min != 1 {
+		t.Errorf("ask_question questions minItems = %v, want 1", questionsSchema["minItems"])
+	}
+	itemSchema, _ := questionsSchema["items"].(map[string]any)
+	itemProps, _ := itemSchema["properties"].(map[string]any)
+	for _, field := range []string{"question", "options", "is_multi_select"} {
+		if _, ok := itemProps[field]; !ok {
+			t.Errorf("ask_question item schema missing %q", field)
+		}
+	}
+	optionsSchema, _ := itemProps["options"].(map[string]any)
+	if kind, _ := optionsSchema["type"].(string); kind != "array" {
+		t.Errorf("ask_question options type = %q, want array", kind)
+	}
+	if min, _ := optionsSchema["minItems"].(float64); min != 1 {
+		t.Errorf("ask_question options minItems = %v, want 1", optionsSchema["minItems"])
+	}
+	multiSchema, _ := itemProps["is_multi_select"].(map[string]any)
+	if kind, _ := multiSchema["type"].(string); kind != "boolean" {
+		t.Errorf("ask_question is_multi_select type = %q, want boolean", kind)
 	}
 }
 
@@ -590,6 +643,168 @@ func TestMethodAndEnvelopeValidation(t *testing.T) {
 				if id, ok := body["id"]; !ok || id != nil {
 					t.Errorf("error id = %v, want null", body["id"])
 				}
+			}
+		})
+	}
+}
+
+func TestAskQuestion(t *testing.T) {
+	fake := &fakeAsker{
+		askResult: AskQuestionResult{
+			Answers: []QuestionAnswer{
+				{Question: "Pick a color", Selected: []string{"Blue"}},
+				{Question: "Pick toppings", Selected: []string{"Cheese", "Olives"}, Other: "Basil"},
+			},
+		},
+	}
+	h := NewServer(fake)
+	payload := `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"ask_question","arguments":{"questions":[` +
+		`{"question":"Pick a color","options":["Blue","Red"]},` +
+		`{"question":"Pick toppings","options":["Cheese","Olives"],"is_multi_select":true}]}}}`
+	rec := postRPC(t, h, "/mcp?thread_id=thr_parent", payload, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+
+	body := decodeBody(t, rec)
+	text, isError := toolResultOf(t, body)
+	if isError {
+		t.Fatalf("ask_question isError = true, text = %q", text)
+	}
+	var result AskQuestionResult
+	if err := json.Unmarshal([]byte(text), &result); err != nil {
+		t.Fatalf("decode result %q: %v", text, err)
+	}
+	if result.Cancelled {
+		t.Errorf("Cancelled = true, want false")
+	}
+	if len(result.Answers) != 2 {
+		t.Fatalf("answers = %+v, want 2", result.Answers)
+	}
+	if got := result.Answers[0].Selected; len(got) != 1 || got[0] != "Blue" {
+		t.Errorf("answers[0].Selected = %v, want [Blue]", got)
+	}
+	if got := result.Answers[1].Other; got != "Basil" {
+		t.Errorf("answers[1].Other = %q, want Basil", got)
+	}
+
+	requests := fake.asks()
+	if len(requests) != 1 {
+		t.Fatalf("AskQuestion calls = %d, want 1", len(requests))
+	}
+	req := requests[0]
+	if req.ParentThreadID != "thr_parent" {
+		t.Errorf("ParentThreadID = %q, want thr_parent", req.ParentThreadID)
+	}
+	if len(req.Questions) != 2 {
+		t.Fatalf("questions = %+v, want 2", req.Questions)
+	}
+	if !req.Questions[1].IsMultiSelect {
+		t.Errorf("questions[1].IsMultiSelect = false, want true")
+	}
+	if got := req.Questions[0].Options; len(got) != 2 || got[0] != "Blue" {
+		t.Errorf("questions[0].Options = %v, want [Blue Red]", got)
+	}
+}
+
+func TestAskQuestionUnsupported(t *testing.T) {
+	// fakeDelegator does not implement QuestionAsker.
+	h := NewServer(&fakeDelegator{})
+	payload := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ask_question","arguments":{"questions":[{"question":"Q","options":["A"]}]}}}`
+	rec := postRPC(t, h, "/mcp", payload, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	body := decodeBody(t, rec)
+	if _, ok := body["error"]; ok {
+		t.Fatalf("response error = %v, want tool result", body["error"])
+	}
+	text, isError := toolResultOf(t, body)
+	if !isError {
+		t.Errorf("isError = false, want true")
+	}
+	if text == "" {
+		t.Errorf("tool error text is empty")
+	}
+}
+
+func TestAskQuestionErrors(t *testing.T) {
+	tests := []struct {
+		name        string
+		args        string
+		wantCode    int
+		wantToolErr bool
+	}{
+		{
+			name:     "missing questions",
+			args:     `{}`,
+			wantCode: codeInvalidParams,
+		},
+		{
+			name:     "empty questions",
+			args:     `{"questions":[]}`,
+			wantCode: codeInvalidParams,
+		},
+		{
+			name:     "empty question text",
+			args:     `{"questions":[{"question":"  ","options":["A"]}]}`,
+			wantCode: codeInvalidParams,
+		},
+		{
+			name:     "no options",
+			args:     `{"questions":[{"question":"Q","options":[]}]}`,
+			wantCode: codeInvalidParams,
+		},
+		{
+			name:     "empty option",
+			args:     `{"questions":[{"question":"Q","options":["A"," "]}]}`,
+			wantCode: codeInvalidParams,
+		},
+		{
+			name:     "malformed arguments",
+			args:     `"nope"`,
+			wantCode: codeInvalidParams,
+		},
+		{
+			name:        "asker runtime error",
+			args:        `{"questions":[{"question":"Q","options":["A"]}]}`,
+			wantToolErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeAsker{}
+			if tt.wantToolErr {
+				fake.askErr = context.Canceled
+			}
+			h := NewServer(fake)
+			payload := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ask_question","arguments":` + tt.args + `}}`
+			rec := postRPC(t, h, "/mcp", payload, nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rec.Code)
+			}
+			body := decodeBody(t, rec)
+
+			if !tt.wantToolErr {
+				if code := errorCode(t, body); code != tt.wantCode {
+					t.Fatalf("error code = %d, want %d", code, tt.wantCode)
+				}
+				if calls := fake.asks(); len(calls) != 0 {
+					t.Errorf("AskQuestion calls = %d, want 0", len(calls))
+				}
+				return
+			}
+
+			if _, ok := body["error"]; ok {
+				t.Fatalf("response error = %v, want tool result", body["error"])
+			}
+			text, isError := toolResultOf(t, body)
+			if !isError {
+				t.Errorf("isError = false, want true")
+			}
+			if text == "" {
+				t.Errorf("tool error text is empty")
 			}
 		})
 	}

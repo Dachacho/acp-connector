@@ -61,6 +61,8 @@ type Thread struct {
 	OpenCodeSyncedSeq int     `json:"opencodeSyncedSeq"`
 	ACPSyncedSeq      int     `json:"acpSyncedSeq"`
 	Status            string  `json:"status"`
+	Resolved          bool    `json:"resolved"`
+	ResolvedAt        *int64  `json:"resolvedAt,omitempty"`
 	CreatedAt         int64   `json:"createdAt"`
 	UpdatedAt         int64   `json:"updatedAt"`
 	ChildCount        int     `json:"childCount"`
@@ -97,6 +99,7 @@ type UpdateThreadParams struct {
 	ActiveModel    *string `json:"activeModel,omitempty"`
 	WorktreeBranch *string `json:"worktreeBranch,omitempty"`
 	Status         *string `json:"status,omitempty"`
+	Resolved       *bool   `json:"resolved,omitempty"`
 }
 
 // AppendMessageParams appends a message. Seq is assigned by the store.
@@ -106,6 +109,43 @@ type AppendMessageParams struct {
 	Provider string `json:"provider,omitempty"`
 	Model    string `json:"model,omitempty"`
 	Content  string `json:"content"`
+}
+
+// UsageEvent is one provider turn's token/cost telemetry.
+type UsageEvent struct {
+	ID                string  `json:"id"`
+	ThreadID          string  `json:"threadId"`
+	Provider          string  `json:"provider"`
+	Model             string  `json:"model"`
+	InputTokens       int64   `json:"inputTokens"`
+	OutputTokens      int64   `json:"outputTokens"`
+	CachedReadTokens  int64   `json:"cachedReadTokens"`
+	CachedWriteTokens int64   `json:"cachedWriteTokens"`
+	ThoughtTokens     int64   `json:"thoughtTokens"`
+	TotalTokens       int64   `json:"totalTokens"`
+	ContextUsed       int64   `json:"contextUsed"`
+	ContextSize       int64   `json:"contextSize"`
+	CostUSD           float64 `json:"costUsd"`
+	CreatedAt         int64   `json:"createdAt"`
+}
+
+// UsageBucket is an aggregate of usage events over a time window.
+type UsageBucket struct {
+	Turns             int64   `json:"turns"`
+	InputTokens       int64   `json:"inputTokens"`
+	OutputTokens      int64   `json:"outputTokens"`
+	CachedReadTokens  int64   `json:"cachedReadTokens"`
+	CachedWriteTokens int64   `json:"cachedWriteTokens"`
+	ThoughtTokens     int64   `json:"thoughtTokens"`
+	TotalTokens       int64   `json:"totalTokens"`
+	CostUSD           float64 `json:"costUsd"`
+}
+
+// ProviderUsageSummary groups usage by window for one provider.
+type ProviderUsageSummary struct {
+	Today   UsageBucket `json:"today"`
+	Week    UsageBucket `json:"week"`
+	AllTime UsageBucket `json:"allTime"`
 }
 
 // Store is a handle to the SQLite database. It is safe for concurrent use.
@@ -208,6 +248,39 @@ var migrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_threads_parent ON threads(parent_thread_id)`,
 		},
 	},
+	{
+		version: 2,
+		statements: []string{
+			`ALTER TABLE threads ADD COLUMN resolved_at INTEGER`,
+		},
+	},
+	{
+		version: 3,
+		statements: []string{
+			`CREATE TABLE IF NOT EXISTS usage_events (
+				id                  TEXT PRIMARY KEY,
+				thread_id           TEXT NOT NULL,
+				provider            TEXT NOT NULL,
+				model               TEXT NOT NULL,
+				input_tokens        INTEGER NOT NULL DEFAULT 0,
+				output_tokens       INTEGER NOT NULL DEFAULT 0,
+				cached_read_tokens  INTEGER NOT NULL DEFAULT 0,
+				cached_write_tokens INTEGER NOT NULL DEFAULT 0,
+				thought_tokens      INTEGER NOT NULL DEFAULT 0,
+				total_tokens        INTEGER NOT NULL DEFAULT 0,
+				context_used        INTEGER NOT NULL DEFAULT 0,
+				context_size        INTEGER NOT NULL DEFAULT 0,
+				cost_usd            REAL NOT NULL DEFAULT 0,
+				created_at          INTEGER NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_usage_events_created ON usage_events(created_at)`,
+			`CREATE TABLE IF NOT EXISTS settings (
+				key        TEXT PRIMARY KEY,
+				value      TEXT NOT NULL,
+				updated_at INTEGER NOT NULL
+			)`,
+		},
+	},
 }
 
 func migrate(db *sql.DB) error {
@@ -270,7 +343,7 @@ func migrate(db *sql.DB) error {
 
 const threadSelect = `SELECT t.id, t.title, t.cwd, t.worktree_branch, t.parent_thread_id,
 	t.active_provider, t.active_model, t.opencode_session_id, t.acp_session_id,
-	t.opencode_synced_seq, t.acp_synced_seq, t.status, t.created_at, t.updated_at,
+	t.opencode_synced_seq, t.acp_synced_seq, t.status, t.resolved_at, t.created_at, t.updated_at,
 	(SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id)
 	FROM threads t`
 
@@ -280,16 +353,17 @@ type rowScanner interface {
 
 func scanThread(sc rowScanner) (Thread, error) {
 	var (
-		th      Thread
-		branch  sql.NullString
-		parent  sql.NullString
-		ocSess  sql.NullString
-		acpSess sql.NullString
+		th         Thread
+		branch     sql.NullString
+		parent     sql.NullString
+		ocSess     sql.NullString
+		acpSess    sql.NullString
+		resolvedAt sql.NullInt64
 	)
 	if err := sc.Scan(
 		&th.ID, &th.Title, &th.CWD, &branch, &parent,
 		&th.ActiveProvider, &th.ActiveModel, &ocSess, &acpSess,
-		&th.OpenCodeSyncedSeq, &th.ACPSyncedSeq, &th.Status,
+		&th.OpenCodeSyncedSeq, &th.ACPSyncedSeq, &th.Status, &resolvedAt,
 		&th.CreatedAt, &th.UpdatedAt, &th.ChildCount,
 	); err != nil {
 		return Thread{}, err
@@ -298,6 +372,11 @@ func scanThread(sc rowScanner) (Thread, error) {
 	th.ParentThreadID = stringPtr(parent)
 	th.OpenCodeSessionID = stringPtr(ocSess)
 	th.ACPSessionID = stringPtr(acpSess)
+	if resolvedAt.Valid {
+		v := resolvedAt.Int64
+		th.Resolved = true
+		th.ResolvedAt = &v
+	}
 	return th, nil
 }
 
@@ -430,6 +509,14 @@ func (s *Store) UpdateThread(id string, p UpdateThreadParams) (*Thread, error) {
 		}
 		sets = append(sets, "status = ?")
 		args = append(args, *p.Status)
+	}
+	if p.Resolved != nil {
+		if *p.Resolved {
+			sets = append(sets, "resolved_at = ?")
+			args = append(args, nowMillis())
+		} else {
+			sets = append(sets, "resolved_at = NULL")
+		}
 	}
 
 	if len(sets) == 0 {
@@ -779,6 +866,161 @@ func takeRunes(s string, n int) string {
 	}
 	runes := []rune(s)
 	return string(runes[:n])
+}
+
+// --- usage telemetry ----------------------------------------------------
+
+// RecordUsage inserts a usage event. An empty ID is generated, a non-positive
+// CreatedAt is set to now, and a zero TotalTokens is derived from
+// input + output + thought tokens.
+func (s *Store) RecordUsage(ev UsageEvent) error {
+	id := ev.ID
+	if strings.TrimSpace(id) == "" {
+		id = newID("usg")
+	}
+	createdAt := ev.CreatedAt
+	if createdAt <= 0 {
+		createdAt = nowMillis()
+	}
+	total := ev.TotalTokens
+	if total == 0 {
+		total = ev.InputTokens + ev.OutputTokens + ev.ThoughtTokens
+	}
+
+	if _, err := s.db.Exec(`INSERT INTO usage_events (
+		id, thread_id, provider, model, input_tokens, output_tokens,
+		cached_read_tokens, cached_write_tokens, thought_tokens, total_tokens,
+		context_used, context_size, cost_usd, created_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, ev.ThreadID, ev.Provider, ev.Model, ev.InputTokens, ev.OutputTokens,
+		ev.CachedReadTokens, ev.CachedWriteTokens, ev.ThoughtTokens, total,
+		ev.ContextUsed, ev.ContextSize, ev.CostUSD, createdAt,
+	); err != nil {
+		return fmt.Errorf("store: record usage: %w", err)
+	}
+	return nil
+}
+
+// UsageSummary aggregates usage events per provider for today (since local
+// midnight), the last seven days, and all time.
+func (s *Store) UsageSummary() (map[string]ProviderUsageSummary, error) {
+	now := nowMillis()
+
+	today, err := s.usageBucketsSince(startOfLocalDayMillis(now))
+	if err != nil {
+		return nil, err
+	}
+	week, err := s.usageBucketsSince(now - weekMillis)
+	if err != nil {
+		return nil, err
+	}
+	allTime, err := s.usageBucketsSince(0)
+	if err != nil {
+		return nil, err
+	}
+
+	summary := make(map[string]ProviderUsageSummary, len(allTime))
+	for _, buckets := range []map[string]UsageBucket{today, week, allTime} {
+		for provider := range buckets {
+			if _, ok := summary[provider]; !ok {
+				summary[provider] = ProviderUsageSummary{}
+			}
+		}
+	}
+	for provider, bucket := range today {
+		entry := summary[provider]
+		entry.Today = bucket
+		summary[provider] = entry
+	}
+	for provider, bucket := range week {
+		entry := summary[provider]
+		entry.Week = bucket
+		summary[provider] = entry
+	}
+	for provider, bucket := range allTime {
+		entry := summary[provider]
+		entry.AllTime = bucket
+		summary[provider] = entry
+	}
+	return summary, nil
+}
+
+// usageBucketsSince groups usage events at or after since (epoch millis) by
+// provider. A since of 0 means all rows.
+func (s *Store) usageBucketsSince(since int64) (map[string]UsageBucket, error) {
+	query := `SELECT provider,
+		COUNT(*),
+		COALESCE(SUM(input_tokens), 0),
+		COALESCE(SUM(output_tokens), 0),
+		COALESCE(SUM(cached_read_tokens), 0),
+		COALESCE(SUM(cached_write_tokens), 0),
+		COALESCE(SUM(thought_tokens), 0),
+		COALESCE(SUM(total_tokens), 0),
+		COALESCE(SUM(cost_usd), 0)
+		FROM usage_events`
+	args := make([]any, 0, 1)
+	if since > 0 {
+		query += ` WHERE created_at >= ?`
+		args = append(args, since)
+	}
+	query += ` GROUP BY provider`
+
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: usage summary: %w", err)
+	}
+	defer rows.Close()
+
+	buckets := make(map[string]UsageBucket)
+	for rows.Next() {
+		var (
+			provider string
+			bucket   UsageBucket
+		)
+		if err := rows.Scan(&provider, &bucket.Turns, &bucket.InputTokens, &bucket.OutputTokens,
+			&bucket.CachedReadTokens, &bucket.CachedWriteTokens, &bucket.ThoughtTokens,
+			&bucket.TotalTokens, &bucket.CostUSD); err != nil {
+			return nil, fmt.Errorf("store: scan usage summary: %w", err)
+		}
+		buckets[provider] = bucket
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate usage summary: %w", err)
+	}
+	return buckets, nil
+}
+
+func startOfLocalDayMillis(now int64) int64 {
+	t := time.UnixMilli(now).Local()
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location()).UnixMilli()
+}
+
+// weekMillis is the rolling window used by UsageSummary's week bucket.
+const weekMillis int64 = 7 * 24 * 60 * 60 * 1000
+
+// --- settings -----------------------------------------------------------
+
+// GetSetting returns the stored value for key, or "" when it is not set.
+func (s *Store) GetSetting(key string) (string, error) {
+	var value string
+	err := s.db.QueryRow(`SELECT value FROM settings WHERE key = ?`, key).Scan(&value)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", nil
+		}
+		return "", fmt.Errorf("store: get setting %q: %w", key, err)
+	}
+	return value, nil
+}
+
+// SetSetting inserts or replaces a setting value.
+func (s *Store) SetSetting(key, value string) error {
+	if _, err := s.db.Exec(`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+		key, value, nowMillis()); err != nil {
+		return fmt.Errorf("store: set setting %q: %w", key, err)
+	}
+	return nil
 }
 
 // --- helpers ------------------------------------------------------------

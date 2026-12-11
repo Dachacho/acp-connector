@@ -462,6 +462,16 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Sending a message to a resolved thread automatically reopens it.
+	if thread.Resolved {
+		reopen := false
+		if updated, updateErr := s.store.UpdateThread(id, store.UpdateThreadParams{Resolved: &reopen}); updateErr != nil {
+			s.logger.Printf("reopen thread: %v", updateErr)
+		} else {
+			thread = updated
+		}
+	}
+
 	// Mid-thread provider/model switches persist before the handoff is built.
 	if providerName != thread.ActiveProvider || model != thread.ActiveModel {
 		updated, updateErr := s.store.UpdateThread(id, store.UpdateThreadParams{
@@ -498,9 +508,11 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	prompt := content
+	// The transcript keeps exactly what the user typed; slash commands and
+	// skills are expanded only for the provider prompt.
+	prompt := expandSlashPrompt(thread.CWD, content)
 	if handoff != "" {
-		prompt = handoff + content
+		prompt = handoff + prompt
 	}
 
 	go s.runTurn(ctx, turn, thread, providerName, model, prompt, userMsg.Seq)
@@ -579,6 +591,9 @@ func (s *Server) runTurn(
 	_ = s.store.SetThreadStatus(thread.ID, store.StatusRunning)
 
 	emit := func(event provider.StreamEvent) {
+		if event.Type == provider.EventUsage && event.Usage != nil {
+			s.trackUsage(thread.ID, providerName, model, event.Usage)
+		}
 		s.publishTurnEvent(h, turn, event, thread.ID)
 	}
 
@@ -665,6 +680,10 @@ func (s *Server) handleCancelTurn(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	turn := s.turns[id]
 	s.mu.Unlock()
+
+	// A pending ask_question tool blocks the provider turn; unblock it before
+	// cancelling so the agent sees the cancellation instead of hanging.
+	s.cancelPendingQuestion(id)
 
 	if turn != nil {
 		turn.cancel()
@@ -994,6 +1013,9 @@ func (s *Server) runDelegated(ctx context.Context, turn *turnState, task *delega
 
 	progress := &strings.Builder{}
 	emit := func(event provider.StreamEvent) {
+		if event.Type == provider.EventUsage && event.Usage != nil {
+			s.trackUsage(child.ID, store.ProviderOpenCode, model, event.Usage)
+		}
 		// Child turns stream through the same hub + snapshot path as normal
 		// turns, so opening the child thread shows live thoughts and tools.
 		s.publishTurnEvent(h, turn, event, child.ID)
