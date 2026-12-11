@@ -1,0 +1,637 @@
+package provider
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fakeACPConn is an in-process ACP agent speaking NDJSON over io.Pipe.
+type fakeACPConn struct {
+	t *testing.T
+
+	serverRead    *io.PipeReader // agent reads provider requests
+	providerWrite *io.PipeWriter // provider writes requests
+	serverWrite   *io.PipeWriter // agent writes responses/updates
+	providerRead  *io.PipeReader // provider reads agent output
+
+	lines   chan rpcMessage
+	writeMu sync.Mutex
+	killOne sync.Once
+	killed  chan struct{}
+}
+
+func newFakeACPConn(t *testing.T) *fakeACPConn {
+	t.Helper()
+	serverRead, providerWrite := io.Pipe()
+	providerRead, serverWrite := io.Pipe()
+	conn := &fakeACPConn{
+		t:             t,
+		serverRead:    serverRead,
+		providerWrite: providerWrite,
+		serverWrite:   serverWrite,
+		providerRead:  providerRead,
+		lines:         make(chan rpcMessage, 128),
+		killed:        make(chan struct{}),
+	}
+	go conn.readLoop()
+	return conn
+}
+
+func (f *fakeACPConn) transport() *ACPTransport {
+	return &ACPTransport{
+		Stdin:  f.providerWrite,
+		Stdout: f.providerRead,
+		Kill: func() error {
+			f.killOne.Do(func() {
+				close(f.killed)
+				_ = f.providerWrite.Close()
+				_ = f.serverWrite.Close()
+				_ = f.providerRead.Close()
+				_ = f.serverRead.Close()
+			})
+			return nil
+		},
+		Wait: func() error { return nil },
+	}
+}
+
+func (f *fakeACPConn) readLoop() {
+	scanner := bufio.NewScanner(f.serverRead)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var msg rpcMessage
+		if err := json.Unmarshal([]byte(line), &msg); err != nil {
+			f.t.Errorf("fake acp: invalid JSON line %q: %v", line, err)
+			continue
+		}
+		f.lines <- msg
+	}
+	close(f.lines)
+}
+
+func (f *fakeACPConn) next(t *testing.T) rpcMessage {
+	t.Helper()
+	select {
+	case msg, ok := <-f.lines:
+		if !ok {
+			t.Fatal("fake acp: connection closed while waiting for a message")
+		}
+		return msg
+	case <-time.After(5 * time.Second):
+		t.Fatal("fake acp: timed out waiting for a message")
+		return rpcMessage{}
+	}
+}
+
+func (f *fakeACPConn) send(v any) {
+	f.t.Helper()
+	data, err := json.Marshal(v)
+	if err != nil {
+		f.t.Errorf("fake acp: marshal: %v", err)
+		return
+	}
+	data = append(data, '\n')
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+	if _, err := f.serverWrite.Write(data); err != nil {
+		f.t.Errorf("fake acp: write: %v", err)
+	}
+}
+
+func (f *fakeACPConn) reply(id json.RawMessage, result any) {
+	f.send(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+func (f *fakeACPConn) notify(method string, params any) {
+	f.send(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
+}
+
+func (f *fakeACPConn) request(id any, method string, params any) {
+	f.send(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+}
+
+func (f *fakeACPConn) handleInitialize(t *testing.T) {
+	t.Helper()
+	msg := f.next(t)
+	if msg.Method != "initialize" {
+		t.Fatalf("first request method = %q, want initialize", msg.Method)
+	}
+	var params struct {
+		ProtocolVersion int `json:"protocolVersion"`
+		ClientInfo      struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+		} `json:"clientInfo"`
+	}
+	if err := json.Unmarshal(msg.Params, &params); err != nil {
+		t.Fatalf("decode initialize params: %v", err)
+	}
+	if params.ProtocolVersion != 1 {
+		t.Errorf("protocolVersion = %d, want 1", params.ProtocolVersion)
+	}
+	if params.ClientInfo.Name != "acp-connector" || params.ClientInfo.Version != "0.1.0" {
+		t.Errorf("clientInfo = %#v", params.ClientInfo)
+	}
+	f.reply(msg.ID, map[string]any{
+		"protocolVersion": 1,
+		"agentCapabilities": map[string]any{
+			"mcpCapabilities": map[string]any{"http": true},
+		},
+		"agentInfo": map[string]any{"name": "fake-acp", "version": "1.0.0"},
+	})
+}
+
+func (f *fakeACPConn) handleSessionNew(t *testing.T, wantCWD, wantMCPURL string) {
+	t.Helper()
+	msg := f.next(t)
+	if msg.Method != "session/new" {
+		t.Fatalf("request method = %q, want session/new", msg.Method)
+	}
+	var params struct {
+		CWD        string `json:"cwd"`
+		MCPServers []struct {
+			Type string `json:"type"`
+			Name string `json:"name"`
+			URL  string `json:"url"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(msg.Params, &params); err != nil {
+		t.Fatalf("decode session/new params: %v", err)
+	}
+	if params.CWD != wantCWD {
+		t.Errorf("session/new cwd = %q, want %q", params.CWD, wantCWD)
+	}
+	if wantMCPURL == "" {
+		if len(params.MCPServers) != 0 {
+			t.Errorf("mcpServers = %#v, want empty", params.MCPServers)
+		}
+	} else {
+		if len(params.MCPServers) != 1 {
+			t.Fatalf("mcpServers = %#v, want one HTTP server", params.MCPServers)
+		}
+		srv := params.MCPServers[0]
+		if srv.Type != "http" || srv.Name != "acp-connector" || srv.URL != wantMCPURL {
+			t.Errorf("mcpServers[0] = %#v", srv)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(msg.Params, &raw); err != nil {
+			t.Fatalf("decode session/new raw params: %v", err)
+		}
+		servers, _ := raw["mcpServers"].([]any)
+		first, _ := servers[0].(map[string]any)
+		if _, ok := first["headers"]; !ok {
+			t.Error("HTTP mcpServers entry must include a headers field")
+		}
+	}
+	f.reply(msg.ID, map[string]any{
+		"sessionId": "sess-1",
+		"models": map[string]any{
+			"availableModels": []map[string]any{
+				{"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+				{"modelId": "claude-sonnet-5-5-low", "name": "Claude Sonnet 5.5 (Low)"},
+			},
+			"currentModelId": "gemini-4-neon-high",
+		},
+	})
+}
+
+type acpSendResult struct {
+	sessionID string
+	text      string
+	summaries []string
+	err       error
+}
+
+func startACPSend(prov *ACPProvider, params SendParams) (*eventCollector, <-chan acpSendResult) {
+	collector := &eventCollector{}
+	ch := make(chan acpSendResult, 1)
+	go func() {
+		sid, text, summaries, err := prov.Send(context.Background(), params, collector.add)
+		ch <- acpSendResult{sessionID: sid, text: text, summaries: summaries, err: err}
+	}()
+	return collector, ch
+}
+
+type eventCollector struct {
+	mu     sync.Mutex
+	events []StreamEvent
+}
+
+func (c *eventCollector) add(ev StreamEvent) {
+	c.mu.Lock()
+	c.events = append(c.events, ev)
+	c.mu.Unlock()
+}
+
+func (c *eventCollector) snapshot() []StreamEvent {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]StreamEvent(nil), c.events...)
+}
+
+func waitACPResult(t *testing.T, ch <-chan acpSendResult) acpSendResult {
+	t.Helper()
+	select {
+	case res := <-ch:
+		return res
+	case <-time.After(5 * time.Second):
+		t.Fatal("Send did not return")
+		return acpSendResult{}
+	}
+}
+
+func acpUpdate(kind string, fields map[string]any) map[string]any {
+	update := map[string]any{"sessionUpdate": kind}
+	for k, v := range fields {
+		update[k] = v
+	}
+	return map[string]any{"sessionId": "sess-1", "update": update}
+}
+
+func TestDetectACPBinaryPrefersNewestVendored(t *testing.T) {
+	t.Setenv("PATH", "")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	base := filepath.Join(home, ".t3", "tools", "antigravity-acp", "darwin-arm64", "versions")
+	oldBin := filepath.Join(base, "old", "antigravity")
+	newBin := filepath.Join(base, "new", "antigravity")
+	for _, path := range []string{oldBin, newBin} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(path, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+	oldTime := time.Now().Add(-2 * time.Hour)
+	newTime := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(oldBin, oldTime, oldTime); err != nil {
+		t.Fatalf("chtimes old: %v", err)
+	}
+	if err := os.Chtimes(newBin, newTime, newTime); err != nil {
+		t.Fatalf("chtimes new: %v", err)
+	}
+
+	if got := DetectACPBinary(); got != newBin {
+		t.Fatalf("DetectACPBinary = %q, want %q", got, newBin)
+	}
+}
+
+func TestACPSendStreamsUpdatesAndAutoAllowsPermission(t *testing.T) {
+	conn := newFakeACPConn(t)
+	prov := NewACP(ACPConfig{
+		CommandFactory: func() (*ACPTransport, error) { return conn.transport(), nil },
+		IdleTimeout:    time.Hour,
+	})
+	defer prov.Close()
+
+	collector, resultCh := startACPSend(prov, SendParams{
+		ThreadID: "thr_1",
+		CWD:      "/tmp/work",
+		Model:    "claude-sonnet-5-5-low",
+		Prompt:   "say hi",
+		MCPURL:   "http://127.0.0.1:7337/mcp",
+	})
+
+	conn.handleInitialize(t)
+	conn.handleSessionNew(t, "/tmp/work", "http://127.0.0.1:7337/mcp")
+
+	modelMsg := conn.next(t)
+	if modelMsg.Method != "session/set_model" {
+		t.Fatalf("request method = %q, want session/set_model", modelMsg.Method)
+	}
+	var modelParams struct {
+		SessionID string `json:"sessionId"`
+		ModelID   string `json:"modelId"`
+	}
+	if err := json.Unmarshal(modelMsg.Params, &modelParams); err != nil {
+		t.Fatalf("decode set_model params: %v", err)
+	}
+	if modelParams.SessionID != "sess-1" || modelParams.ModelID != "claude-sonnet-5-5-low" {
+		t.Errorf("set_model params = %#v", modelParams)
+	}
+	conn.reply(modelMsg.ID, map[string]any{})
+
+	promptMsg := conn.next(t)
+	if promptMsg.Method != "session/prompt" {
+		t.Fatalf("request method = %q, want session/prompt", promptMsg.Method)
+	}
+	var promptParams struct {
+		SessionID string `json:"sessionId"`
+		Prompt    []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"prompt"`
+	}
+	if err := json.Unmarshal(promptMsg.Params, &promptParams); err != nil {
+		t.Fatalf("decode session/prompt params: %v", err)
+	}
+	if promptParams.SessionID != "sess-1" || len(promptParams.Prompt) != 1 || promptParams.Prompt[0].Text != "say hi" {
+		t.Errorf("session/prompt params = %#v", promptParams)
+	}
+
+	conn.notify("session/update", acpUpdate("agent_thought_chunk", map[string]any{
+		"content": map[string]any{"type": "text", "text": "thinking"},
+	}))
+	conn.notify("session/update", acpUpdate("agent_message_chunk", map[string]any{
+		"content": map[string]any{"type": "text", "text": "Hello"},
+	}))
+	conn.notify("session/update", acpUpdate("tool_call", map[string]any{
+		"toolCallId": "tool-1",
+		"name":       "run_command",
+		"status":     "in_progress",
+		"kind":       "execute",
+		"title":      "echo hi",
+		"args": map[string]any{
+			"CommandLine": "echo hi",
+			"toolSummary": "Echo test",
+		},
+	}))
+
+	conn.request("perm-1", "session/request_permission", map[string]any{
+		"sessionId": "sess-1",
+		"toolCall": map[string]any{
+			"toolCallId": "tool-1",
+			"name":       "run_command",
+			"status":     "pending",
+		},
+		"options": []map[string]any{
+			{"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+			{"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+		},
+	})
+
+	permReply := conn.next(t)
+	if permReply.Method != "" {
+		t.Fatalf("permission reply has method %q, want a response", permReply.Method)
+	}
+	if got := rawIDKey(permReply.ID); got != "perm-1" {
+		t.Fatalf("permission reply id = %q, want perm-1", got)
+	}
+	var permResult struct {
+		Outcome struct {
+			Outcome  string `json:"outcome"`
+			OptionID string `json:"optionId"`
+		} `json:"outcome"`
+	}
+	if err := json.Unmarshal(permReply.Result, &permResult); err != nil {
+		t.Fatalf("decode permission reply: %v", err)
+	}
+	if permResult.Outcome.Outcome != "selected" || permResult.Outcome.OptionID != "allow" {
+		t.Fatalf("permission outcome = %#v", permResult.Outcome)
+	}
+
+	conn.notify("session/update", acpUpdate("tool_call_update", map[string]any{
+		"toolCallId": "tool-1",
+		"name":       "run_command",
+		"status":     "completed",
+		"content": []map[string]any{{
+			"type": "content",
+			"content": map[string]any{
+				"type": "text",
+				"text": "Command exited with code 0.",
+			},
+		}},
+	}))
+	conn.notify("session/update", acpUpdate("agent_message_chunk", map[string]any{
+		"content": map[string]any{"type": "text", "text": " world"},
+	}))
+	conn.reply(promptMsg.ID, map[string]any{"stopReason": "end_turn"})
+
+	res := waitACPResult(t, resultCh)
+	if res.err != nil {
+		t.Fatalf("Send: %v", res.err)
+	}
+	if res.sessionID != "sess-1" {
+		t.Errorf("sessionID = %q", res.sessionID)
+	}
+	if res.text != "Hello world" {
+		t.Errorf("final text = %q, want %q", res.text, "Hello world")
+	}
+	if len(res.summaries) != 1 || !strings.Contains(res.summaries[0], "Echo test") {
+		t.Errorf("toolSummaries = %#v, want one containing Echo test", res.summaries)
+	}
+
+	var sawThought, sawText, sawToolStart, sawToolEnd bool
+	for _, ev := range collector.snapshot() {
+		switch ev.Type {
+		case EventThought:
+			if ev.Text == "thinking" {
+				sawThought = true
+			}
+		case EventTextDelta:
+			if ev.Text == "Hello" || ev.Text == " world" {
+				sawText = true
+			}
+		case EventToolStart:
+			if ev.ToolID == "tool-1" && ev.ToolName == "run_command" {
+				sawToolStart = true
+			}
+		case EventToolEnd:
+			if ev.ToolID == "tool-1" && ev.Status == "completed" {
+				sawToolEnd = true
+			}
+		}
+	}
+	if !sawThought || !sawText || !sawToolStart || !sawToolEnd {
+		t.Fatalf("events missing pieces: thought=%v text=%v toolStart=%v toolEnd=%v (%#v)",
+			sawThought, sawText, sawToolStart, sawToolEnd, collector.snapshot())
+	}
+}
+
+func TestACPModelsAndCancel(t *testing.T) {
+	conn := newFakeACPConn(t)
+	prov := NewACP(ACPConfig{
+		CommandFactory: func() (*ACPTransport, error) { return conn.transport(), nil },
+		IdleTimeout:    time.Hour,
+	})
+	defer prov.Close()
+
+	type modelsResult struct {
+		models []ModelInfo
+		err    error
+	}
+	modelsCh := make(chan modelsResult, 1)
+	go func() {
+		models, err := prov.Models(context.Background(), "/tmp/models")
+		modelsCh <- modelsResult{models: models, err: err}
+	}()
+
+	conn.handleInitialize(t)
+	conn.handleSessionNew(t, "/tmp/models", "")
+
+	var mr modelsResult
+	select {
+	case mr = <-modelsCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Models did not return")
+	}
+	if mr.err != nil {
+		t.Fatalf("Models: %v", mr.err)
+	}
+	if len(mr.models) != 2 {
+		t.Fatalf("Models = %#v, want 2", mr.models)
+	}
+	if mr.models[0].Provider != "acp" || mr.models[0].ID != "gemini-4-neon-high" {
+		t.Errorf("models[0] = %#v", mr.models[0])
+	}
+
+	if err := prov.Cancel(context.Background(), "sess-1"); err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+	cancelMsg := conn.next(t)
+	if cancelMsg.Method != "session/cancel" {
+		t.Fatalf("request method = %q, want session/cancel", cancelMsg.Method)
+	}
+	if rawIDKey(cancelMsg.ID) != "" {
+		t.Errorf("session/cancel must be a notification, got id %s", cancelMsg.ID)
+	}
+	var cancelParams struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(cancelMsg.Params, &cancelParams); err != nil {
+		t.Fatalf("decode session/cancel params: %v", err)
+	}
+	if cancelParams.SessionID != "sess-1" {
+		t.Errorf("session/cancel sessionId = %q", cancelParams.SessionID)
+	}
+}
+
+func TestACPSendCancelOnContextDone(t *testing.T) {
+	conn := newFakeACPConn(t)
+	prov := NewACP(ACPConfig{
+		CommandFactory: func() (*ACPTransport, error) { return conn.transport(), nil },
+		IdleTimeout:    time.Hour,
+	})
+	defer prov.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, _, _, err := prov.Send(ctx, SendParams{
+			CWD:    "/tmp/cancel",
+			Prompt: "long task",
+		}, func(StreamEvent) {})
+		errCh <- err
+	}()
+
+	conn.handleInitialize(t)
+	conn.handleSessionNew(t, "/tmp/cancel", "")
+
+	promptMsg := conn.next(t)
+	if promptMsg.Method != "session/prompt" {
+		t.Fatalf("request method = %q, want session/prompt", promptMsg.Method)
+	}
+
+	cancel()
+
+	cancelMsg := conn.next(t)
+	if cancelMsg.Method != "session/cancel" {
+		t.Fatalf("request method = %q, want session/cancel", cancelMsg.Method)
+	}
+	conn.reply(promptMsg.ID, map[string]any{"stopReason": "cancelled"})
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Send error = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Send did not return after cancellation")
+	}
+}
+
+func TestACPIdleReaperKillsAndRestarts(t *testing.T) {
+	created := make(chan *fakeACPConn, 4)
+	factory := func() (*ACPTransport, error) {
+		conn := newFakeACPConn(t)
+		created <- conn
+		return conn.transport(), nil
+	}
+	reaped := make(chan struct{}, 4)
+	prov := NewACP(ACPConfig{
+		CommandFactory: factory,
+		IdleTimeout:    30 * time.Millisecond,
+		OnReap: func() {
+			select {
+			case reaped <- struct{}{}:
+			default:
+			}
+		},
+	})
+	defer prov.Close()
+
+	recvConn := func() *fakeACPConn {
+		t.Helper()
+		select {
+		case conn := <-created:
+			return conn
+		case <-time.After(5 * time.Second):
+			t.Fatal("provider did not spawn a process")
+			return nil
+		}
+	}
+
+	// First turn: spawn, initialize, prompt, complete.
+	_, resultCh := startACPSend(prov, SendParams{CWD: "/tmp/r1", Prompt: "one"})
+	conn1 := recvConn()
+	conn1.handleInitialize(t)
+	conn1.handleSessionNew(t, "/tmp/r1", "")
+	prompt1 := conn1.next(t)
+	if prompt1.Method != "session/prompt" {
+		t.Fatalf("request method = %q, want session/prompt", prompt1.Method)
+	}
+	conn1.notify("session/update", acpUpdate("agent_message_chunk", map[string]any{
+		"content": map[string]any{"type": "text", "text": "one"},
+	}))
+	conn1.reply(prompt1.ID, map[string]any{"stopReason": "end_turn"})
+
+	if res := waitACPResult(t, resultCh); res.err != nil {
+		t.Fatalf("first Send: %v", res.err)
+	}
+
+	select {
+	case <-reaped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("idle reaper never fired")
+	}
+	select {
+	case <-conn1.killed:
+	default:
+		t.Fatal("idle reaper did not kill the child process")
+	}
+
+	// Second turn with a stale session id: the provider must re-spawn and
+	// create a fresh session because the reaper cleared them.
+	_, resultCh = startACPSend(prov, SendParams{
+		SessionID: "sess-1",
+		CWD:       "/tmp/r2",
+		Prompt:    "two",
+	})
+	conn2 := recvConn()
+	conn2.handleInitialize(t)
+	conn2.handleSessionNew(t, "/tmp/r2", "")
+	prompt2 := conn2.next(t)
+	if prompt2.Method != "session/prompt" {
+		t.Fatalf("request method = %q, want session/prompt", prompt2.Method)
+	}
+	conn2.reply(prompt2.ID, map[string]any{"stopReason": "end_turn"})
+
+	if res := waitACPResult(t, resultCh); res.err != nil {
+		t.Fatalf("second Send: %v", res.err)
+	}
+}

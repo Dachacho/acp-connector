@@ -1,0 +1,596 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+)
+
+type fakeDelegator struct {
+	mu               sync.Mutex
+	delegateRequests []DelegateRequest
+	delegateStatus   DelegateStatus
+	delegateErr      error
+	cancelErr        error
+	cancelled        []string
+	resultStatus     DelegateStatus
+	resultErr        error
+}
+
+func (f *fakeDelegator) DelegateTask(_ context.Context, req DelegateRequest) (DelegateStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.delegateRequests = append(f.delegateRequests, req)
+	return f.delegateStatus, f.delegateErr
+}
+
+func (f *fakeDelegator) CancelTask(_ context.Context, taskID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cancelled = append(f.cancelled, taskID)
+	return f.cancelErr
+}
+
+func (f *fakeDelegator) TaskResult(_ context.Context, _ string) (DelegateStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.resultStatus, f.resultErr
+}
+
+func (f *fakeDelegator) requests() []DelegateRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]DelegateRequest(nil), f.delegateRequests...)
+}
+
+func (f *fakeDelegator) cancelledIDs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.cancelled...)
+}
+
+func postRPC(t *testing.T, h http.Handler, target, body string, headers map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func decodeBody(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
+	t.Helper()
+	if got := rec.Header().Get("Content-Type"); got != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", got)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode response %q: %v", rec.Body.String(), err)
+	}
+	return body
+}
+
+func errorCode(t *testing.T, body map[string]any) int {
+	t.Helper()
+	rpcErr, ok := body["error"].(map[string]any)
+	if !ok {
+		t.Fatalf("response error = %v, want object", body["error"])
+	}
+	code, ok := rpcErr["code"].(float64)
+	if !ok {
+		t.Fatalf("error code = %v, want number", rpcErr["code"])
+	}
+	return int(code)
+}
+
+func toolResultOf(t *testing.T, body map[string]any) (string, bool) {
+	t.Helper()
+	result, ok := body["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("response result = %v, want object", body["result"])
+	}
+	content, ok := result["content"].([]any)
+	if !ok || len(content) == 0 {
+		t.Fatalf("tool content = %v, want non-empty array", result["content"])
+	}
+	first, ok := content[0].(map[string]any)
+	if !ok {
+		t.Fatalf("tool content[0] = %v, want object", content[0])
+	}
+	if kind, _ := first["type"].(string); kind != "text" {
+		t.Errorf("tool content type = %q, want text", kind)
+	}
+	text, ok := first["text"].(string)
+	if !ok {
+		t.Fatalf("tool content text = %v, want string", first["text"])
+	}
+	isError, _ := result["isError"].(bool)
+	return text, isError
+}
+
+func decodeStatus(t *testing.T, text string) DelegateStatus {
+	t.Helper()
+	var status DelegateStatus
+	if err := json.Unmarshal([]byte(text), &status); err != nil {
+		t.Fatalf("decode status %q: %v", text, err)
+	}
+	return status
+}
+
+func TestHandshake(t *testing.T) {
+	tests := []struct {
+		name       string
+		body       string
+		wantStatus int
+		wantEmpty  bool
+		check      func(t *testing.T, body map[string]any)
+	}{
+		{
+			name:       "initialize",
+			body:       `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`,
+			wantStatus: http.StatusOK,
+			check: func(t *testing.T, body map[string]any) {
+				t.Helper()
+				if got, _ := body["jsonrpc"].(string); got != "2.0" {
+					t.Errorf("jsonrpc = %q, want 2.0", got)
+				}
+				if got, _ := body["id"].(float64); got != 1 {
+					t.Errorf("id = %v, want 1", body["id"])
+				}
+				result, ok := body["result"].(map[string]any)
+				if !ok {
+					t.Fatalf("result = %v, want object", body["result"])
+				}
+				if got, _ := result["protocolVersion"].(string); got != "2025-03-26" {
+					t.Errorf("protocolVersion = %q, want %q", got, "2025-03-26")
+				}
+				serverInfo, ok := result["serverInfo"].(map[string]any)
+				if !ok {
+					t.Fatalf("serverInfo = %v, want object", result["serverInfo"])
+				}
+				if got, _ := serverInfo["name"].(string); got != "acp-connector" {
+					t.Errorf("serverInfo.name = %q, want %q", got, "acp-connector")
+				}
+				if got, _ := serverInfo["version"].(string); got != "0.1.0" {
+					t.Errorf("serverInfo.version = %q, want %q", got, "0.1.0")
+				}
+				capabilities, ok := result["capabilities"].(map[string]any)
+				if !ok {
+					t.Fatalf("capabilities = %v, want object", result["capabilities"])
+				}
+				if _, ok := capabilities["tools"].(map[string]any); !ok {
+					t.Errorf("capabilities.tools = %v, want object", capabilities["tools"])
+				}
+			},
+		},
+		{
+			name:       "ping",
+			body:       `{"jsonrpc":"2.0","id":"abc","method":"ping"}`,
+			wantStatus: http.StatusOK,
+			check: func(t *testing.T, body map[string]any) {
+				t.Helper()
+				if got, _ := body["id"].(string); got != "abc" {
+					t.Errorf("id = %v, want abc", body["id"])
+				}
+				if _, ok := body["result"].(map[string]any); !ok {
+					t.Errorf("result = %v, want empty object", body["result"])
+				}
+			},
+		},
+		{
+			name:       "initialized notification",
+			body:       `{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+			wantStatus: http.StatusAccepted,
+			wantEmpty:  true,
+		},
+		{
+			name:       "unknown notification",
+			body:       `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`,
+			wantStatus: http.StatusAccepted,
+			wantEmpty:  true,
+		},
+		{
+			name:       "unknown method",
+			body:       `{"jsonrpc":"2.0","id":2,"method":"resources/list"}`,
+			wantStatus: http.StatusOK,
+			check: func(t *testing.T, body map[string]any) {
+				t.Helper()
+				if code := errorCode(t, body); code != codeMethodNotFound {
+					t.Errorf("error code = %d, want %d", code, codeMethodNotFound)
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := NewServer(&fakeDelegator{})
+			rec := postRPC(t, h, "/mcp", tt.body, nil)
+			if rec.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d", rec.Code, tt.wantStatus)
+			}
+			if tt.wantEmpty {
+				if rec.Body.Len() != 0 {
+					t.Errorf("body = %q, want empty", rec.Body.String())
+				}
+				return
+			}
+			body := decodeBody(t, rec)
+			tt.check(t, body)
+		})
+	}
+}
+
+func TestToolsList(t *testing.T) {
+	h := NewServer(&fakeDelegator{})
+	rec := postRPC(t, h, "/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+
+	body := decodeBody(t, rec)
+	result, ok := body["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("result = %v, want object", body["result"])
+	}
+	tools, ok := result["tools"].([]any)
+	if !ok {
+		t.Fatalf("tools = %v, want array", result["tools"])
+	}
+	if len(tools) != 3 {
+		t.Fatalf("tools len = %d, want 3", len(tools))
+	}
+
+	byName := make(map[string]map[string]any, len(tools))
+	for _, raw := range tools {
+		tool, ok := raw.(map[string]any)
+		if !ok {
+			t.Fatalf("tool = %v, want object", raw)
+		}
+		name, _ := tool["name"].(string)
+		byName[name] = tool
+	}
+	for _, want := range []string{"delegate_task", "cancel_task", "task_result"} {
+		tool, ok := byName[want]
+		if !ok {
+			t.Fatalf("missing tool %q", want)
+		}
+		if desc, _ := tool["description"].(string); desc == "" {
+			t.Errorf("%s description is empty", want)
+		}
+		schema, ok := tool["inputSchema"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s inputSchema = %v, want object", want, tool["inputSchema"])
+		}
+		if kind, _ := schema["type"].(string); kind != "object" {
+			t.Errorf("%s inputSchema.type = %q, want object", want, kind)
+		}
+		if _, ok := schema["properties"].(map[string]any); !ok {
+			t.Errorf("%s inputSchema.properties = %v, want object", want, schema["properties"])
+		}
+		required, ok := schema["required"].([]any)
+		if !ok || len(required) == 0 {
+			t.Errorf("%s inputSchema.required = %v, want non-empty", want, schema["required"])
+		}
+	}
+
+	delegateSchema := byName["delegate_task"]["inputSchema"].(map[string]any)
+	props := delegateSchema["properties"].(map[string]any)
+	for _, field := range []string{"title", "task", "model", "cwd", "wait"} {
+		if _, ok := props[field]; !ok {
+			t.Errorf("delegate_task schema missing %q", field)
+		}
+	}
+	waitSchema, _ := props["wait"].(map[string]any)
+	if kind, _ := waitSchema["type"].(string); kind != "boolean" {
+		t.Errorf("wait schema type = %q, want boolean", kind)
+	}
+}
+
+func TestDelegateTask(t *testing.T) {
+	tests := []struct {
+		name       string
+		target     string
+		headers    map[string]string
+		args       string
+		wantParent string
+		wantWait   bool
+	}{
+		{
+			name:       "parent from query",
+			target:     "/mcp?thread_id=thr_parent",
+			args:       `{"title":"Worker","task":"do work","model":"opencode-go/deepseek-v4.1-flash","cwd":"/work","wait":true}`,
+			wantParent: "thr_parent",
+			wantWait:   true,
+		},
+		{
+			name:       "parent from header",
+			target:     "/mcp",
+			headers:    map[string]string{"X-Thread-ID": "thr_header"},
+			args:       `{"task":"quick job"}`,
+			wantParent: "thr_header",
+			wantWait:   false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeDelegator{
+				delegateStatus: DelegateStatus{
+					TaskID:        "task_1",
+					ChildThreadID: "thr_child",
+					Status:        "running",
+				},
+			}
+			h := NewServer(fake)
+			payload := `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"delegate_task","arguments":` + tt.args + `}}`
+			rec := postRPC(t, h, tt.target, payload, tt.headers)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rec.Code)
+			}
+
+			body := decodeBody(t, rec)
+			text, isError := toolResultOf(t, body)
+			if isError {
+				t.Fatalf("delegate_task isError = true, text = %q", text)
+			}
+			status := decodeStatus(t, text)
+			if status.TaskID != "task_1" || status.ChildThreadID != "thr_child" || status.Status != "running" {
+				t.Errorf("status = %+v, want task_1/thr_child/running", status)
+			}
+
+			requests := fake.requests()
+			if len(requests) != 1 {
+				t.Fatalf("delegate calls = %d, want 1", len(requests))
+			}
+			req := requests[0]
+			if req.ParentThreadID != tt.wantParent {
+				t.Errorf("ParentThreadID = %q, want %q", req.ParentThreadID, tt.wantParent)
+			}
+			if req.Wait != tt.wantWait {
+				t.Errorf("Wait = %v, want %v", req.Wait, tt.wantWait)
+			}
+			if req.Task == "" {
+				t.Errorf("Task is empty")
+			}
+		})
+	}
+}
+
+func TestDelegateTaskAllFields(t *testing.T) {
+	fake := &fakeDelegator{}
+	h := NewServer(fake)
+	payload := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delegate_task","arguments":{"title":"Worker","task":"do work","model":"m","cwd":"/w","wait":true}}}`
+	rec := postRPC(t, h, "/mcp?thread_id=thr_parent", payload, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+
+	requests := fake.requests()
+	if len(requests) != 1 {
+		t.Fatalf("delegate calls = %d, want 1", len(requests))
+	}
+	want := DelegateRequest{
+		ParentThreadID: "thr_parent",
+		Title:          "Worker",
+		Task:           "do work",
+		Model:          "m",
+		CWD:            "/w",
+		Wait:           true,
+	}
+	if requests[0] != want {
+		t.Errorf("request = %+v, want %+v", requests[0], want)
+	}
+}
+
+func TestCancelTask(t *testing.T) {
+	fake := &fakeDelegator{}
+	h := NewServer(fake)
+	rec := postRPC(t, h, "/mcp", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cancel_task","arguments":{"taskId":"task_9"}}}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+
+	body := decodeBody(t, rec)
+	text, isError := toolResultOf(t, body)
+	if isError {
+		t.Fatalf("cancel_task isError = true, text = %q", text)
+	}
+	status := decodeStatus(t, text)
+	if status.TaskID != "task_9" || status.Status != "cancelled" {
+		t.Errorf("status = %+v, want task_9/cancelled", status)
+	}
+	cancelled := fake.cancelledIDs()
+	if len(cancelled) != 1 || cancelled[0] != "task_9" {
+		t.Errorf("cancelled = %v, want [task_9]", cancelled)
+	}
+}
+
+func TestTaskResult(t *testing.T) {
+	fake := &fakeDelegator{
+		resultStatus: DelegateStatus{
+			TaskID:        "task_3",
+			ChildThreadID: "thr_child",
+			Status:        "done",
+			Summary:       "all tests pass",
+		},
+	}
+	h := NewServer(fake)
+	rec := postRPC(t, h, "/mcp", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_result","arguments":{"taskId":"task_3"}}}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+
+	body := decodeBody(t, rec)
+	text, isError := toolResultOf(t, body)
+	if isError {
+		t.Fatalf("task_result isError = true, text = %q", text)
+	}
+	status := decodeStatus(t, text)
+	if status.Status != "done" || status.Summary != "all tests pass" {
+		t.Errorf("status = %+v, want done/all tests pass", status)
+	}
+}
+
+func TestToolErrors(t *testing.T) {
+	tests := []struct {
+		name        string
+		body        string
+		delegator   *fakeDelegator
+		wantCode    int
+		wantToolErr bool
+	}{
+		{
+			name:        "delegate missing task",
+			body:        `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delegate_task","arguments":{"title":"x"}}}`,
+			delegator:   &fakeDelegator{},
+			wantCode:    codeInvalidParams,
+			wantToolErr: false,
+		},
+		{
+			name:        "delegate malformed arguments",
+			body:        `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delegate_task","arguments":"nope"}}`,
+			delegator:   &fakeDelegator{},
+			wantCode:    codeInvalidParams,
+			wantToolErr: false,
+		},
+		{
+			name:        "cancel missing taskId",
+			body:        `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cancel_task","arguments":{}}}`,
+			delegator:   &fakeDelegator{},
+			wantCode:    codeInvalidParams,
+			wantToolErr: false,
+		},
+		{
+			name:        "task result missing taskId",
+			body:        `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"task_result","arguments":{}}}`,
+			delegator:   &fakeDelegator{},
+			wantCode:    codeInvalidParams,
+			wantToolErr: false,
+		},
+		{
+			name:        "missing params",
+			body:        `{"jsonrpc":"2.0","id":1,"method":"tools/call"}`,
+			delegator:   &fakeDelegator{},
+			wantCode:    codeInvalidParams,
+			wantToolErr: false,
+		},
+		{
+			name:        "unknown tool",
+			body:        `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"frobnicate","arguments":{}}}`,
+			delegator:   &fakeDelegator{},
+			wantCode:    codeInvalidParams,
+			wantToolErr: false,
+		},
+		{
+			name:        "delegate runtime error",
+			body:        `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delegate_task","arguments":{"task":"x"}}}`,
+			delegator:   &fakeDelegator{delegateErr: context.Canceled},
+			wantToolErr: true,
+		},
+		{
+			name:        "cancel runtime error",
+			body:        `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cancel_task","arguments":{"taskId":"task_1"}}}`,
+			delegator:   &fakeDelegator{cancelErr: context.Canceled},
+			wantToolErr: true,
+		},
+		{
+			name:        "result runtime error",
+			body:        `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"task_result","arguments":{"taskId":"task_1"}}}`,
+			delegator:   &fakeDelegator{resultErr: context.Canceled},
+			wantToolErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := NewServer(tt.delegator)
+			rec := postRPC(t, h, "/mcp", tt.body, nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rec.Code)
+			}
+			body := decodeBody(t, rec)
+
+			if !tt.wantToolErr {
+				if code := errorCode(t, body); code != tt.wantCode {
+					t.Fatalf("error code = %d, want %d", code, tt.wantCode)
+				}
+				return
+			}
+
+			if _, ok := body["error"]; ok {
+				t.Fatalf("response error = %v, want tool result", body["error"])
+			}
+			text, isError := toolResultOf(t, body)
+			if !isError {
+				t.Errorf("isError = false, want true")
+			}
+			if text == "" {
+				t.Errorf("tool error text is empty")
+			}
+		})
+	}
+}
+
+func TestToolCallsWithoutDelegator(t *testing.T) {
+	h := NewServer(nil)
+	rec := postRPC(t, h, "/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delegate_task","arguments":{"task":"x"}}}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	body := decodeBody(t, rec)
+	if code := errorCode(t, body); code != codeInternalError {
+		t.Errorf("error code = %d, want %d", code, codeInternalError)
+	}
+}
+
+func TestMethodAndEnvelopeValidation(t *testing.T) {
+	h := NewServer(&fakeDelegator{})
+
+	t.Run("GET not allowed", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("status = %d, want 405", rec.Code)
+		}
+		if got := rec.Header().Get("Allow"); got != http.MethodPost {
+			t.Errorf("Allow = %q, want POST", got)
+		}
+	})
+
+	tests := []struct {
+		name       string
+		body       string
+		wantCode   int
+		wantNullID bool
+	}{
+		{name: "malformed JSON", body: `{`, wantCode: codeParseError, wantNullID: true},
+		{name: "missing jsonrpc", body: `{"id":1,"method":"ping"}`, wantCode: codeInvalidRequest},
+		{name: "missing method", body: `{"jsonrpc":"2.0","id":1}`, wantCode: codeInvalidRequest},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := postRPC(t, h, "/mcp", tt.body, nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rec.Code)
+			}
+			body := decodeBody(t, rec)
+			if code := errorCode(t, body); code != tt.wantCode {
+				t.Errorf("error code = %d, want %d", code, tt.wantCode)
+			}
+			if tt.wantNullID {
+				if id, ok := body["id"]; !ok || id != nil {
+					t.Errorf("error id = %v, want null", body["id"])
+				}
+			}
+		})
+	}
+}

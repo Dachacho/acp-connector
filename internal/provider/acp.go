@@ -1,0 +1,981 @@
+package provider
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	defaultACPIdleTimeout = 10 * time.Minute
+	defaultACPAppDataDir  = ".acp-appdata"
+	acpMaxLineBytes       = 4 * 1024 * 1024
+)
+
+// ACPConfig configures the Antigravity ACP stdio adapter.
+type ACPConfig struct {
+	// Binary is the antigravity/agy executable. When empty, DetectACPBinary
+	// resolves it at spawn time.
+	Binary string
+	// Args are the base arguments; defaults to ["acp"].
+	Args []string
+	// AppDataDir is passed to --app-data-dir and MUST be relative
+	// (absolute paths break session/new with JSON-RPC -32603).
+	AppDataDir string
+	// IdleTimeout kills the child process after this long with no active
+	// turns. Defaults to 10m.
+	IdleTimeout time.Duration
+	// OnReap is invoked after an idle child process has been killed so the
+	// caller can mark cached session IDs stale.
+	OnReap func()
+	// CommandFactory overrides process creation, primarily for tests.
+	CommandFactory func() (*ACPTransport, error)
+}
+
+// ACPTransport abstracts the child process pipes so tests can use io.Pipe.
+type ACPTransport struct {
+	Stdin  io.WriteCloser
+	Stdout io.ReadCloser
+	Kill   func() error
+	Wait   func() error
+}
+
+// ACPError is a JSON-RPC error returned by the ACP agent.
+type ACPError struct {
+	Code    int             `json:"code"`
+	Message string          `json:"message"`
+	Data    json.RawMessage `json:"data,omitempty"`
+}
+
+func (e *ACPError) Error() string {
+	if e == nil {
+		return "acp: unknown error"
+	}
+	if e.Code == 0 {
+		return "acp: " + e.Message
+	}
+	return fmt.Sprintf("acp: %s (code %d)", e.Message, e.Code)
+}
+
+// ACPProvider speaks ACP over newline-delimited JSON-RPC 2.0 to a lazily
+// spawned `antigravity acp` child process. One reader goroutine demuxes
+// responses, server-to-client permission requests, and session updates.
+type ACPProvider struct {
+	cfg ACPConfig
+
+	mu          sync.Mutex
+	transport   *ACPTransport
+	writeMu     sync.Mutex
+	nextID      int64
+	pending     map[string]chan acpResponse
+	sessions    map[string]*acpSession
+	subs        map[string]map[uint64]chan acpEnvelope
+	nextSubID   uint64
+	activeTurns int
+	idleTimer   *time.Timer
+	initialized bool
+	closed      bool
+	procDone    chan struct{}
+
+	startMu  sync.Mutex
+	wg       sync.WaitGroup
+	closedCh chan struct{}
+	closeOne sync.Once
+}
+
+type acpSession struct {
+	id    string
+	cwd   string
+	model string
+}
+
+type acpResponse struct {
+	Result json.RawMessage
+	Err    *ACPError
+}
+
+type acpEnvelope struct {
+	sessionID string
+	update    json.RawMessage
+}
+
+type rpcMessage struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
+	Result  json.RawMessage `json:"result"`
+	Error   *ACPError       `json:"error"`
+}
+
+// NewACP returns an ACP adapter. Call Send or Models to lazy-spawn the child.
+func NewACP(cfg ACPConfig) *ACPProvider {
+	if cfg.Args == nil {
+		cfg.Args = []string{"acp"}
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = defaultACPIdleTimeout
+	}
+	if cfg.AppDataDir == "" {
+		cfg.AppDataDir = defaultACPAppDataDir
+	}
+	if cfg.CommandFactory == nil {
+		cfg.CommandFactory = defaultACPCommandFactory(cfg)
+	}
+	return &ACPProvider{
+		cfg:      cfg,
+		pending:  make(map[string]chan acpResponse),
+		sessions: make(map[string]*acpSession),
+		subs:     make(map[string]map[uint64]chan acpEnvelope),
+		closedCh: make(chan struct{}),
+	}
+}
+
+// Name implements Provider.
+func (o *ACPProvider) Name() string { return "acp" }
+
+// DetectACPBinary prefers `agy` on PATH, then the newest vendored T3
+// antigravity binary. It returns "" when nothing usable is found.
+func DetectACPBinary() string {
+	if path, err := exec.LookPath("agy"); err == nil && path != "" {
+		return path
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	pattern := filepath.Join(home, ".t3", "tools", "antigravity-acp", "darwin-arm64", "versions", "*", "antigravity")
+	matches, err := filepath.Glob(pattern)
+	if err != nil {
+		return ""
+	}
+	var best string
+	var bestMod time.Time
+	for _, match := range matches {
+		info, err := os.Stat(match)
+		if err != nil || !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
+			continue
+		}
+		if best == "" || info.ModTime().After(bestMod) {
+			best = match
+			bestMod = info.ModTime()
+		}
+	}
+	return best
+}
+
+// Models initializes the agent, opens a session in cwd, and returns the
+// session's available models.
+func (o *ACPProvider) Models(ctx context.Context, cwd string) ([]ModelInfo, error) {
+	if err := o.beginTurn(); err != nil {
+		return nil, err
+	}
+	defer o.endTurn()
+
+	if err := o.ensureStarted(ctx); err != nil {
+		return nil, err
+	}
+	sid, current, available, err := o.createSession(ctx, cwd, "")
+	if err != nil {
+		return nil, err
+	}
+	o.mu.Lock()
+	o.sessions[sid] = &acpSession{id: sid, cwd: cwd, model: current}
+	o.mu.Unlock()
+
+	models := make([]ModelInfo, 0, len(available))
+	for _, m := range available {
+		id := strings.TrimSpace(m.ModelID)
+		if id == "" {
+			continue
+		}
+		label := strings.TrimSpace(m.Name)
+		if label == "" {
+			label = id
+		}
+		models = append(models, ModelInfo{Provider: "acp", ID: id, Label: label})
+	}
+	return models, nil
+}
+
+// Send runs one prompt turn, streaming session/update notifications.
+func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEvent)) (string, string, []string, error) {
+	if err := o.beginTurn(); err != nil {
+		return p.SessionID, "", nil, err
+	}
+	defer o.endTurn()
+
+	if err := o.ensureStarted(ctx); err != nil {
+		return p.SessionID, "", nil, err
+	}
+
+	sessionID := p.SessionID
+	o.mu.Lock()
+	sess := o.sessions[sessionID]
+	o.mu.Unlock()
+
+	if sessionID == "" || sess == nil {
+		sid, currentModel, _, err := o.createSession(ctx, p.CWD, p.MCPURL)
+		if err != nil {
+			return sessionID, "", nil, err
+		}
+		sessionID = sid
+		sess = &acpSession{id: sid, cwd: p.CWD, model: currentModel}
+		o.mu.Lock()
+		o.sessions[sid] = sess
+		o.mu.Unlock()
+	}
+
+	o.mu.Lock()
+	currentModel := sess.model
+	o.mu.Unlock()
+	if p.Model != "" && p.Model != currentModel {
+		var out json.RawMessage
+		params := map[string]any{"sessionId": sessionID, "modelId": p.Model}
+		if err := o.call(ctx, "session/set_model", params, &out); err != nil {
+			return sessionID, "", nil, fmt.Errorf("acp: set model: %w", err)
+		}
+		o.mu.Lock()
+		sess.model = p.Model
+		o.mu.Unlock()
+	}
+
+	updates, unsubscribe := o.subscribe(sessionID)
+	defer unsubscribe()
+
+	params := map[string]any{
+		"sessionId": sessionID,
+		"prompt": []map[string]string{
+			{"type": "text", "text": p.Prompt},
+		},
+	}
+	_, responses, err := o.sendRequest("session/prompt", params)
+	if err != nil {
+		return sessionID, "", nil, err
+	}
+
+	o.mu.Lock()
+	procDone := o.procDone
+	o.mu.Unlock()
+
+	turn := newACPTurn(p.ThreadID, emit)
+	ctxDone := ctx.Done()
+	cancelled := false
+
+	for {
+		select {
+		case <-ctxDone:
+			_ = o.sendNotification("session/cancel", map[string]any{"sessionId": sessionID})
+			cancelled = true
+			ctxDone = nil
+		case env := <-updates:
+			turn.apply(env.update)
+		case resp := <-responses:
+			// The reader writes updates before the prompt response. If both
+			// are already buffered, drain the updates so the final chunks
+			// are not lost to select ordering.
+			drainUpdates(updates, turn)
+			if resp.Err != nil {
+				return sessionID, turn.text(), turn.summaries, resp.Err
+			}
+			var result struct {
+				StopReason string `json:"stopReason"`
+			}
+			if len(resp.Result) > 0 {
+				_ = json.Unmarshal(resp.Result, &result)
+			}
+			if cancelled {
+				return sessionID, turn.text(), turn.summaries, ctx.Err()
+			}
+			return sessionID, turn.text(), turn.summaries, nil
+		case <-procDone:
+			return sessionID, turn.text(), turn.summaries, errors.New("acp: process exited during turn")
+		case <-o.closedCh:
+			return sessionID, turn.text(), turn.summaries, errProviderClosed
+		}
+	}
+}
+
+// Cancel sends the session/cancel notification (no response is expected).
+func (o *ACPProvider) Cancel(ctx context.Context, sessionID string) error {
+	if sessionID == "" {
+		return nil
+	}
+	err := o.sendNotification("session/cancel", map[string]any{"sessionId": sessionID})
+	if errors.Is(err, errNoProcess) {
+		return nil // nothing spawned, nothing to cancel
+	}
+	return err
+}
+
+// Close stops the idle reaper, kills the child process, and waits for the
+// reader goroutine to exit.
+func (o *ACPProvider) Close() error {
+	o.closeOne.Do(func() {
+		o.mu.Lock()
+		o.closed = true
+		if o.idleTimer != nil {
+			o.idleTimer.Stop()
+			o.idleTimer = nil
+		}
+		transport := o.transport
+		o.transport = nil
+		o.initialized = false
+		o.mu.Unlock()
+
+		close(o.closedCh)
+		killTransport(transport)
+		o.wg.Wait()
+	})
+	return nil
+}
+
+var errNoProcess = errors.New("acp: process not started")
+
+func (o *ACPProvider) beginTurn() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.closed {
+		return errProviderClosed
+	}
+	o.activeTurns++
+	if o.idleTimer != nil {
+		o.idleTimer.Stop()
+		o.idleTimer = nil
+	}
+	return nil
+}
+
+func (o *ACPProvider) endTurn() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.activeTurns > 0 {
+		o.activeTurns--
+	}
+	if o.activeTurns == 0 && !o.closed && o.transport != nil && o.cfg.IdleTimeout > 0 {
+		if o.idleTimer != nil {
+			o.idleTimer.Stop()
+		}
+		o.idleTimer = time.AfterFunc(o.cfg.IdleTimeout, o.reap)
+	}
+}
+
+func (o *ACPProvider) reap() {
+	o.mu.Lock()
+	if o.closed || o.activeTurns > 0 || o.transport == nil {
+		o.idleTimer = nil
+		o.mu.Unlock()
+		return
+	}
+	transport := o.transport
+	o.transport = nil
+	o.initialized = false
+	o.sessions = make(map[string]*acpSession)
+	o.idleTimer = nil
+	o.mu.Unlock()
+
+	killTransport(transport)
+	if o.cfg.OnReap != nil {
+		o.cfg.OnReap()
+	}
+}
+
+func (o *ACPProvider) ensureStarted(ctx context.Context) error {
+	o.startMu.Lock()
+	defer o.startMu.Unlock()
+
+	o.mu.Lock()
+	if o.closed {
+		o.mu.Unlock()
+		return errProviderClosed
+	}
+	if o.transport != nil && o.initialized {
+		o.mu.Unlock()
+		return nil
+	}
+	if o.transport == nil {
+		if err := o.spawnLocked(); err != nil {
+			o.mu.Unlock()
+			return err
+		}
+	}
+	o.mu.Unlock()
+
+	var result json.RawMessage
+	if err := o.call(ctx, "initialize", initializeParams(), &result); err != nil {
+		return fmt.Errorf("acp: initialize: %w", err)
+	}
+
+	o.mu.Lock()
+	o.initialized = true
+	o.mu.Unlock()
+	return nil
+}
+
+// spawnLocked starts the child process and its reader goroutine. The caller
+// must hold o.mu.
+func (o *ACPProvider) spawnLocked() error {
+	transport, err := o.cfg.CommandFactory()
+	if err != nil {
+		return fmt.Errorf("acp: start process: %w", err)
+	}
+	if transport == nil || transport.Stdin == nil || transport.Stdout == nil {
+		return errors.New("acp: command factory returned an invalid transport")
+	}
+	done := make(chan struct{})
+	o.transport = transport
+	o.initialized = false
+	o.procDone = done
+	o.wg.Add(1)
+	go o.readLoop(transport.Stdout, done)
+	return nil
+}
+
+func (o *ACPProvider) readLoop(stdout io.ReadCloser, done chan struct{}) {
+	defer o.wg.Done()
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 64*1024), acpMaxLineBytes)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var msg rpcMessage
+		if err := json.Unmarshal([]byte(line), &msg); err != nil {
+			continue
+		}
+		o.handleMessage(msg)
+	}
+	o.transportExited(done)
+}
+
+func (o *ACPProvider) transportExited(done chan struct{}) {
+	o.mu.Lock()
+	current := o.procDone == done
+	var pending map[string]chan acpResponse
+	if current {
+		o.procDone = nil
+		o.transport = nil
+		o.initialized = false
+		pending = o.pending
+		o.pending = make(map[string]chan acpResponse)
+	}
+	o.mu.Unlock()
+
+	if current {
+		for _, ch := range pending {
+			select {
+			case ch <- acpResponse{Err: &ACPError{Code: -32000, Message: "acp: process exited"}}:
+			default:
+			}
+		}
+	}
+	close(done)
+}
+
+func (o *ACPProvider) handleMessage(msg rpcMessage) {
+	hasID := len(msg.ID) > 0 && string(msg.ID) != "null"
+	if msg.Method != "" {
+		if hasID {
+			o.handleServerRequest(msg)
+			return
+		}
+		if msg.Method == "session/update" {
+			o.handleSessionUpdate(msg.Params)
+		}
+		return
+	}
+	if hasID {
+		o.handleResponse(msg)
+	}
+}
+
+func (o *ACPProvider) handleResponse(msg rpcMessage) {
+	key := rawIDKey(msg.ID)
+	o.mu.Lock()
+	ch := o.pending[key]
+	delete(o.pending, key)
+	o.mu.Unlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- acpResponse{Result: msg.Result, Err: msg.Error}:
+	default:
+	}
+}
+
+func (o *ACPProvider) handleServerRequest(msg rpcMessage) {
+	if msg.Method == "session/request_permission" {
+		// Full-access mode: answer immediately or the tool hangs forever.
+		_ = o.writeMessage(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      msg.ID,
+			"result": map[string]any{
+				"outcome": map[string]string{"outcome": "selected", "optionId": "allow"},
+			},
+		})
+		return
+	}
+	_ = o.writeMessage(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      msg.ID,
+		"error":   map[string]any{"code": -32601, "message": "method not found: " + msg.Method},
+	})
+}
+
+func (o *ACPProvider) handleSessionUpdate(raw json.RawMessage) {
+	var params struct {
+		SessionID string          `json:"sessionId"`
+		Update    json.RawMessage `json:"update"`
+	}
+	if err := json.Unmarshal(raw, &params); err != nil {
+		return
+	}
+	if params.SessionID == "" || len(params.Update) == 0 {
+		return
+	}
+
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, ch := range o.subs[params.SessionID] {
+		select {
+		case ch <- acpEnvelope{sessionID: params.SessionID, update: params.Update}:
+		default:
+		}
+	}
+}
+
+func drainUpdates(updates <-chan acpEnvelope, turn *acpTurn) {
+	for {
+		select {
+		case env := <-updates:
+			turn.apply(env.update)
+		default:
+			return
+		}
+	}
+}
+
+func (o *ACPProvider) subscribe(sessionID string) (<-chan acpEnvelope, func()) {
+	o.mu.Lock()
+	o.nextSubID++
+	id := o.nextSubID
+	ch := make(chan acpEnvelope, 256)
+	if o.subs[sessionID] == nil {
+		o.subs[sessionID] = make(map[uint64]chan acpEnvelope)
+	}
+	o.subs[sessionID][id] = ch
+	o.mu.Unlock()
+
+	unsubscribe := func() {
+		o.mu.Lock()
+		if m := o.subs[sessionID]; m != nil {
+			delete(m, id)
+			if len(m) == 0 {
+				delete(o.subs, sessionID)
+			}
+		}
+		o.mu.Unlock()
+	}
+	return ch, unsubscribe
+}
+
+func (o *ACPProvider) sendRequest(method string, params any) (string, chan acpResponse, error) {
+	o.mu.Lock()
+	if o.transport == nil {
+		o.mu.Unlock()
+		return "", nil, errNoProcess
+	}
+	o.nextID++
+	id := o.nextID
+	key := strconv.FormatInt(id, 10)
+	ch := make(chan acpResponse, 1)
+	o.pending[key] = ch
+	o.mu.Unlock()
+
+	err := o.writeMessage(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  method,
+		"params":  params,
+	})
+	if err != nil {
+		o.removePending(key)
+		return "", nil, err
+	}
+	return key, ch, nil
+}
+
+func (o *ACPProvider) removePending(key string) {
+	o.mu.Lock()
+	delete(o.pending, key)
+	o.mu.Unlock()
+}
+
+func (o *ACPProvider) call(ctx context.Context, method string, params any, out any) error {
+	key, responses, err := o.sendRequest(method, params)
+	if err != nil {
+		return err
+	}
+
+	o.mu.Lock()
+	procDone := o.procDone
+	o.mu.Unlock()
+
+	select {
+	case resp := <-responses:
+		if resp.Err != nil {
+			return resp.Err
+		}
+		if out != nil && len(resp.Result) > 0 {
+			return json.Unmarshal(resp.Result, out)
+		}
+		return nil
+	case <-procDone:
+		o.removePending(key)
+		return errors.New("acp: process exited")
+	case <-ctx.Done():
+		o.removePending(key)
+		return ctx.Err()
+	case <-o.closedCh:
+		o.removePending(key)
+		return errProviderClosed
+	}
+}
+
+func (o *ACPProvider) sendNotification(method string, params any) error {
+	return o.writeMessage(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  method,
+		"params":  params,
+	})
+}
+
+func (o *ACPProvider) writeMessage(value any) error {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+
+	o.mu.Lock()
+	transport := o.transport
+	o.mu.Unlock()
+	if transport == nil || transport.Stdin == nil {
+		return errNoProcess
+	}
+
+	o.writeMu.Lock()
+	defer o.writeMu.Unlock()
+	_, err = transport.Stdin.Write(data)
+	return err
+}
+
+func (o *ACPProvider) createSession(ctx context.Context, cwd, mcpURL string) (string, string, []struct {
+	ModelID string `json:"modelId"`
+	Name    string `json:"name"`
+}, error) {
+	servers := []any{}
+	if mcpURL != "" {
+		servers = append(servers, map[string]any{
+			"type":    "http",
+			"name":    "acp-connector",
+			"url":     mcpURL,
+			"headers": []any{},
+		})
+	}
+	var result struct {
+		SessionID string `json:"sessionId"`
+		Models    struct {
+			AvailableModels []struct {
+				ModelID string `json:"modelId"`
+				Name    string `json:"name"`
+			} `json:"availableModels"`
+			CurrentModelID string `json:"currentModelId"`
+		} `json:"models"`
+	}
+	params := map[string]any{"cwd": cwd, "mcpServers": servers}
+	if err := o.call(ctx, "session/new", params, &result); err != nil {
+		return "", "", nil, err
+	}
+	if result.SessionID == "" {
+		return "", "", nil, errors.New("acp: session/new returned no sessionId")
+	}
+	return result.SessionID, result.Models.CurrentModelID, result.Models.AvailableModels, nil
+}
+
+func initializeParams() map[string]any {
+	return map[string]any{
+		"protocolVersion": 1,
+		"clientCapabilities": map[string]any{
+			"fs": map[string]any{
+				"readTextFile":  true,
+				"writeTextFile": true,
+			},
+			"terminal": true,
+		},
+		"clientInfo": map[string]any{"name": "acp-connector", "version": "0.1.0"},
+	}
+}
+
+func rawIDKey(id json.RawMessage) string {
+	raw := strings.TrimSpace(string(id))
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		var s string
+		if err := json.Unmarshal(id, &s); err == nil {
+			return s
+		}
+	}
+	return raw
+}
+
+func killTransport(t *ACPTransport) {
+	if t == nil {
+		return
+	}
+	if t.Stdin != nil {
+		_ = t.Stdin.Close()
+	}
+	if t.Kill != nil {
+		_ = t.Kill()
+	}
+}
+
+type acpTurn struct {
+	threadID    string
+	emit        func(StreamEvent)
+	builder     strings.Builder
+	summaries   []string
+	toolNames   map[string]string
+	toolSummary map[string]string
+	toolStarted map[string]bool
+}
+
+func newACPTurn(threadID string, emit func(StreamEvent)) *acpTurn {
+	return &acpTurn{
+		threadID:    threadID,
+		emit:        emit,
+		toolNames:   make(map[string]string),
+		toolSummary: make(map[string]string),
+		toolStarted: make(map[string]bool),
+	}
+}
+
+func (t *acpTurn) text() string { return t.builder.String() }
+
+type acpUpdatePayload struct {
+	SessionUpdate string          `json:"sessionUpdate"`
+	Content       json.RawMessage `json:"content"`
+	ToolCallID    string          `json:"toolCallId"`
+	Name          string          `json:"name"`
+	Title         string          `json:"title"`
+	Status        string          `json:"status"`
+	Args          map[string]any  `json:"args"`
+}
+
+func (t *acpTurn) apply(raw json.RawMessage) {
+	var u acpUpdatePayload
+	if err := json.Unmarshal(raw, &u); err != nil {
+		return
+	}
+	switch u.SessionUpdate {
+	case "agent_message_chunk":
+		text := acpContentText(u.Content)
+		if text == "" {
+			return
+		}
+		t.builder.WriteString(text)
+		t.emit(StreamEvent{Type: EventTextDelta, ThreadID: t.threadID, Text: text})
+	case "agent_thought_chunk":
+		text := acpContentText(u.Content)
+		if text == "" {
+			return
+		}
+		t.emit(StreamEvent{Type: EventThought, ThreadID: t.threadID, Text: text})
+	case "tool_call":
+		t.startTool(u)
+	case "tool_call_update":
+		if u.Status == "completed" || u.Status == "failed" {
+			t.finishTool(u)
+		} else if !t.toolStarted[u.ToolCallID] {
+			t.startTool(u)
+		}
+	}
+}
+
+func (t *acpTurn) startTool(u acpUpdatePayload) {
+	name := strings.TrimSpace(u.Name)
+	if name == "" {
+		name = "tool"
+	}
+	summary := acpArgsSummary(u.Args)
+	if summary == "" {
+		summary = truncate(oneLine(u.Title), 160)
+	}
+	if id := strings.TrimSpace(u.ToolCallID); id != "" {
+		t.toolNames[id] = name
+		t.toolSummary[id] = summary
+		t.toolStarted[id] = true
+	}
+	t.emit(StreamEvent{
+		Type:     EventToolStart,
+		ThreadID: t.threadID,
+		ToolID:   u.ToolCallID,
+		ToolName: name,
+		Summary:  summary,
+	})
+}
+
+func (t *acpTurn) finishTool(u acpUpdatePayload) {
+	id := strings.TrimSpace(u.ToolCallID)
+	name := strings.TrimSpace(u.Name)
+	if name == "" {
+		name = t.toolNames[id]
+	}
+	if name == "" {
+		name = "tool"
+	}
+	output := acpToolOutputText(u.Content)
+	emitSummary := truncate(oneLine(output), 200)
+	if emitSummary == "" {
+		emitSummary = truncate(oneLine(u.Title), 200)
+	}
+	t.emit(StreamEvent{
+		Type:     EventToolEnd,
+		ThreadID: t.threadID,
+		ToolID:   u.ToolCallID,
+		ToolName: name,
+		Status:   u.Status,
+		Summary:  emitSummary,
+	})
+
+	line := t.toolSummary[id]
+	if line == "" {
+		line = oneLine(output)
+	}
+	if line == "" {
+		line = "no output"
+	}
+	t.summaries = append(t.summaries, truncate(name+": "+line, 200))
+}
+
+func acpContentText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var content struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(raw, &content); err != nil {
+		return ""
+	}
+	return content.Text
+}
+
+func acpToolOutputText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var parts []struct {
+		Type    string `json:"type"`
+		Content struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(raw, &parts); err != nil {
+		return ""
+	}
+	for _, part := range parts {
+		if part.Content.Text != "" {
+			return part.Content.Text
+		}
+	}
+	return ""
+}
+
+func acpArgsSummary(args map[string]any) string {
+	for _, key := range []string{"toolSummary", "CommandLine", "command", "cmd", "path", "filePath", "pattern", "query"} {
+		if value, ok := args[key].(string); ok && strings.TrimSpace(value) != "" {
+			return truncate(oneLine(value), 160)
+		}
+	}
+	return ""
+}
+
+func defaultACPCommandFactory(cfg ACPConfig) func() (*ACPTransport, error) {
+	return func() (*ACPTransport, error) {
+		binary := cfg.Binary
+		if binary == "" {
+			binary = DetectACPBinary()
+		}
+		if binary == "" {
+			return nil, errors.New("acp: no antigravity binary found (set ACPConfig.Binary)")
+		}
+		appData := cfg.AppDataDir
+		if appData == "" {
+			appData = defaultACPAppDataDir
+		}
+		if filepath.IsAbs(appData) {
+			return nil, fmt.Errorf("acp: --app-data-dir must be relative, got %q", appData)
+		}
+
+		args := append([]string{}, cfg.Args...)
+		args = append(args, "--app-data-dir", appData)
+
+		cmd := exec.Command(binary, args...)
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			return nil, fmt.Errorf("acp: stdin pipe: %w", err)
+		}
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			return nil, fmt.Errorf("acp: stdout pipe: %w", err)
+		}
+		cmd.Stderr = os.Stderr
+		if err := cmd.Start(); err != nil {
+			return nil, fmt.Errorf("acp: start %s: %w", binary, err)
+		}
+
+		var killOne sync.Once
+		kill := func() error {
+			var killErr error
+			killOne.Do(func() {
+				_ = stdin.Close()
+				if cmd.Process == nil {
+					return
+				}
+				_ = cmd.Process.Signal(syscall.SIGTERM)
+				waited := make(chan error, 1)
+				go func() { waited <- cmd.Wait() }()
+				select {
+				case killErr = <-waited:
+				case <-time.After(2 * time.Second):
+					_ = cmd.Process.Kill()
+					killErr = <-waited
+				}
+			})
+			return killErr
+		}
+
+		return &ACPTransport{
+			Stdin:  stdin,
+			Stdout: stdout,
+			Kill:   kill,
+			Wait:   func() error { return nil },
+		}, nil
+	}
+}
