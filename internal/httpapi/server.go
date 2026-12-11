@@ -50,6 +50,9 @@ type Config struct {
 	// PickFolder overrides the native folder picker used by
 	// POST /api/pick-folder. Tests inject a stub so no GUI dialog opens.
 	PickFolder FolderPicker
+	// OpenTarget overrides the local file/folder opener used by POST /api/open.
+	// Tests inject a stub so no GUI application is launched.
+	OpenTarget TargetOpener
 	Logger     *log.Logger
 }
 
@@ -65,6 +68,7 @@ type Server struct {
 
 	projectRoots []string
 	pickFolder   FolderPicker
+	openTarget   TargetOpener
 
 	mu    sync.Mutex
 	hubs  map[string]*hub
@@ -106,6 +110,12 @@ func New(cfg Config) *Server {
 	case runtime.GOOS == "darwin":
 		s.pickFolder = darwinFolderPicker
 	}
+	switch {
+	case cfg.OpenTarget != nil:
+		s.openTarget = cfg.OpenTarget
+	case runtime.GOOS == "darwin" || runtime.GOOS == "linux":
+		s.openTarget = defaultTargetOpener
+	}
 	s.routes()
 	return s
 }
@@ -132,6 +142,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/models", s.handleModels)
 	s.mux.HandleFunc("GET /api/projects", s.handleListProjects)
 	s.mux.HandleFunc("POST /api/pick-folder", s.handlePickFolder)
+	s.mux.HandleFunc("POST /api/open", s.handleOpen)
+	s.mux.HandleFunc("GET /api/file", s.handleReadFile)
 	s.mux.HandleFunc("GET /api/threads", s.handleListThreads)
 	s.mux.HandleFunc("POST /api/threads", s.handleCreateThread)
 	s.mux.HandleFunc("GET /api/threads/{id}", s.handleGetThread)

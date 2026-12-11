@@ -88,7 +88,7 @@
       <div class="subagent-bar" id="subagentBar" hidden aria-label="Delegated tasks"></div>
 
       <form class="composer" id="composer" autocomplete="off">
-        <div class="composer-shell" id="composerShell">
+        <div class="composer-shell">
           <textarea id="promptInput" rows="1" placeholder="Select or create a thread to start…" disabled aria-label="Message"></textarea>
           <div class="composer-tools">
             <div class="composer-left">
@@ -213,6 +213,24 @@
       </div>
     </header>
     <div class="diff-body" id="diffBody"></div>
+  </aside>
+
+  <aside class="drawer drawer-code" id="codeDrawer" aria-label="Code viewer" aria-hidden="true" hidden>
+    <div class="code-tabs" id="codeTabs" role="tablist" aria-label="Open files"></div>
+    <header class="drawer-head">
+      <div class="drawer-title">
+        <h2 id="codeFileName">Code viewer</h2>
+        <span class="drawer-sub" id="codeFilePath"></span>
+      </div>
+      <div class="drawer-actions">
+        <button class="btn btn-ghost code-action-btn" id="copyCodeBtn" type="button" title="Copy file contents">Copy</button>
+        <button class="btn btn-ghost code-action-btn" id="openExternalBtn" type="button" title="Open in external editor">Open in Editor</button>
+        <button class="icon-btn" id="closeCodeBtn" type="button" title="Close" aria-label="Close code viewer">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+    </header>
+    <div class="code-body" id="codeBody"></div>
   </aside>
 
   <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>

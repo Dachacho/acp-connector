@@ -49,9 +49,9 @@ const state = {
   selection: { provider: '', model: '' },
   currentThreadId: null,
   currentThread: null,
+  currentChildren: [],
   loadingId: null,
   loadPromise: null,
-  messages: [],
   detailLoaded: false,
   creating: false,
   /* Running turns are tracked per thread: switching threads while another one
@@ -66,7 +66,6 @@ const state = {
   offsetGaps: new Map(), // threadId -> consecutive offset mismatches
   /* child thread lookup for subagent cards: parentId -> Map(title -> childId) */
   subagentChildren: new Map(),
-  subagentDetails: new Map(), // childId -> { messages, thread, error, loading }
   /* In-flight turn state per thread. Updated on every SSE event, even while the
      thread is in the background, so switching back (or reconnecting) resumes
      the exact stream instead of restarting it. */
@@ -74,7 +73,6 @@ const state = {
   turn: null,
   drafts: new Map(),
   esOpen: false,
-  conn: 'idle',
   health: null,
   healthTimer: 0,
   token: readStored(TOKEN_KEY),
@@ -523,31 +521,165 @@ function loadingNote(text = 'Loading…') {
 const FENCE_RE = /^\s{0,3}(```+|~~~+)\s*([A-Za-z0-9+#._-]*)\s*$/;
 const HEADING_RE = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
 const HR_RE = /^\s{0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/;
-const UL_RE = /^\s{0,3}[-*+]\s+(.*)$/;
-const OL_RE = /^\s{0,3}(\d{1,9})[.)]\s+(.*)$/;
+const LIST_ITEM_RE = /^(\s*)(?:([-*+])|(\d{1,9})[.)])\s+(.*)$/;
+const TASK_RE = /^\[([ xX])\]\s+(.*)$/;
 const QUOTE_RE = /^\s{0,3}>\s?(.*)$/;
+const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
+const BARE_URL_RE = /^https?:\/\/[^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*/i;
 const ESCAPABLE = new Set(['\\', '`', '*', '_', '~', '[', ']', '(', ')', '#', '>', '-', '+', '.', '!', '|', '{', '}']);
 
-function isBlockStart(line) {
+function isTableStart(lines, index) {
+  if (index + 1 >= lines.length) return false;
+  const head = lines[index];
+  const sep = lines[index + 1];
+  if (!head || !head.includes('|') || !TABLE_SEP_RE.test(sep)) return false;
+  return splitTableRow(head).length >= 2;
+}
+
+function splitTableRow(line) {
+  let trimmed = String(line || '').trim();
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith('|') && !trimmed.endsWith('\\|')) trimmed = trimmed.slice(0, -1);
+  const cells = [];
+  let current = '';
+  for (let i = 0; i < trimmed.length; i++) {
+    if (trimmed[i] === '\\' && trimmed[i + 1] === '|') {
+      current += '|';
+      i++;
+      continue;
+    }
+    if (trimmed[i] === '|') {
+      cells.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += trimmed[i];
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function tableAlignments(sepLine) {
+  return splitTableRow(sepLine).map((cell) => {
+    const left = cell.startsWith(':');
+    const right = cell.endsWith(':');
+    if (left && right) return 'center';
+    if (right) return 'right';
+    return 'left';
+  });
+}
+
+function isBlockStart(lines, index) {
+  const line = lines[index];
   return FENCE_RE.test(line) || HEADING_RE.test(line) || HR_RE.test(line)
-    || UL_RE.test(line) || OL_RE.test(line) || QUOTE_RE.test(line);
+    || LIST_ITEM_RE.test(line) || QUOTE_RE.test(line) || isTableStart(lines, index);
 }
 
-function safeHref(raw) {
+/* Classify a markdown link target as external (new tab), local (open via
+   POST /api/open), hash anchor, or rejected (unsafe protocol). */
+function classifyLink(raw) {
   const url = String(raw || '').trim();
-  if (!url) return '';
-  if (/^(https?:|mailto:)/i.test(url)) return url;
-  if (url.startsWith('#') || url.startsWith('/') || url.startsWith('./') || url.startsWith('../')) return url;
-  return '';
+  if (!url || url.startsWith('//')) return null;
+  if (/^(https?:|mailto:)/i.test(url)) return { kind: 'external', href: url };
+  if (/^file:\/\//i.test(url)) return { kind: 'local', target: url };
+  if (url.startsWith('#')) return { kind: 'hash', href: url };
+  /* Reject unknown/unsafe schemes like javascript:, data:, vbscript:. */
+  if (/^[a-z][a-z0-9+.-]*:/i.test(url) && !/^[a-z]:[\\/]/i.test(url)) return null;
+  if (url.startsWith('/') || url.startsWith('./') || url.startsWith('../') || url.startsWith('~/')
+    || /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._@+-]+)*(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)?$/.test(url)) {
+    return { kind: 'local', target: url };
+  }
+  return null;
 }
 
-function anchorFor(href, labelText) {
+function anchorFor(rawHref, labelText, titleText = '') {
+  const info = classifyLink(rawHref);
+  if (!info) return null;
   const link = el('a');
-  link.href = href;
-  link.target = '_blank';
-  link.rel = 'noopener noreferrer';
+  if (info.kind === 'local') {
+    link.href = '#';
+    link.className = 'md-file-link';
+    link.dataset.openTarget = info.target;
+    link.title = titleText || `Open ${info.target}`;
+  } else if (info.kind === 'external') {
+    link.href = info.href;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    if (titleText) link.title = titleText;
+  } else {
+    link.href = info.href;
+    if (titleText) link.title = titleText;
+  }
   link.textContent = labelText;
   return link;
+}
+
+async function openExternalTarget(target) {
+  if (!target) return;
+  try {
+    await api('/api/open', {
+      method: 'POST',
+      body: { target, cwd: state.currentThread?.cwd || '' },
+    });
+  } catch (err) {
+    toast(err.message || `Could not open ${target}`, 'error');
+  }
+}
+
+const CODE_KEYWORDS = new Set([
+  'async', 'await', 'break', 'case', 'catch', 'chan', 'class', 'const', 'continue',
+  'def', 'default', 'defer', 'del', 'elif', 'else', 'enum', 'export', 'extends',
+  'fallthrough', 'false', 'finally', 'for', 'from', 'func', 'function', 'go', 'if',
+  'import', 'in', 'interface', 'let', 'map', 'match', 'new', 'nil', 'None', 'not',
+  'null', 'or', 'package', 'pass', 'private', 'pub', 'public', 'raise', 'range',
+  'return', 'select', 'self', 'static', 'struct', 'switch', 'this', 'throw', 'true',
+  'True', 'False', 'try', 'type', 'typeof', 'undefined', 'var', 'void', 'while', 'with', 'yield',
+]);
+
+/* Zero-dependency syntax highlighter emitting plain text & span nodes only. */
+function highlightCode(code, lang) {
+  const frag = document.createDocumentFragment();
+  const text = String(code ?? '');
+  if (!text) return frag;
+
+  if (lang === 'diff' || lang === 'patch') {
+    const lines = text.split('\n');
+    lines.forEach((line, i) => {
+      if (i) frag.appendChild(document.createTextNode('\n'));
+      if (line.startsWith('@@')) frag.appendChild(el('span', 'tok-hunk', line));
+      else if (line.startsWith('+') && !line.startsWith('+++')) frag.appendChild(el('span', 'tok-add', line));
+      else if (line.startsWith('-') && !line.startsWith('---')) frag.appendChild(el('span', 'tok-del', line));
+      else frag.appendChild(document.createTextNode(line));
+    });
+    return frag;
+  }
+
+  const hashComments = new Set(['py', 'python', 'sh', 'bash', 'zsh', 'shell', 'yaml', 'yml', 'toml', 'rb', 'ruby', 'r']);
+  const tokenRe = hashComments.has(lang)
+    ? /(#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g
+    : /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|`(?:\\.|[^`\\])*`|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+
+  let last = 0;
+  let match;
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > last) frag.appendChild(document.createTextNode(text.slice(last, match.index)));
+    const tok = match[0];
+    const ch = tok[0];
+    if (ch === '#' || tok.startsWith('//') || tok.startsWith('/*')) {
+      frag.appendChild(el('span', 'tok-com', tok));
+    } else if (ch === '"' || ch === "'" || ch === '`') {
+      frag.appendChild(el('span', 'tok-str', tok));
+    } else if (ch >= '0' && ch <= '9') {
+      frag.appendChild(el('span', 'tok-num', tok));
+    } else if (CODE_KEYWORDS.has(tok)) {
+      frag.appendChild(el('span', 'tok-kw', tok));
+    } else {
+      frag.appendChild(document.createTextNode(tok));
+    }
+    last = tokenRe.lastIndex;
+  }
+  if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+  return frag;
 }
 
 function codeBlock(code, lang) {
@@ -561,7 +693,12 @@ function codeBlock(code, lang) {
   head.append(el('span', 'code-lang', safeLang), button);
 
   const pre = el('pre');
-  const codeEl = el('code', `language-${safeLang}`, code);
+  const codeEl = el('code', `language-${safeLang}`);
+  if (safeLang !== 'text' && safeLang !== 'txt' && safeLang !== 'plain' && String(code).length <= 24000) {
+    codeEl.appendChild(highlightCode(code, safeLang));
+  } else {
+    codeEl.textContent = code;
+  }
   pre.appendChild(codeEl);
   wrap.append(head, pre);
   return wrap;
@@ -671,12 +808,13 @@ function renderInline(parent, text) {
     }
 
     if (ch === '[') {
-      const match = /^\[([^\]\n]+)\]\(\s*(<[^>\n]*>|[^)\s]+)(?:\s+"[^"]*")?\s*\)/.exec(text.slice(index));
+      const match = /^\[([^\]\n]+)\]\(\s*(<[^>\n]*>|[^)\s]+)(?:\s+"([^"]*)")?\s*\)/.exec(text.slice(index));
       if (match) {
-        const href = safeHref(match[2].replace(/^<|>$/g, ''));
-        if (href) {
+        const rawHref = match[2].replace(/^<|>$/g, '');
+        const link = anchorFor(rawHref, match[1], match[3] || '');
+        if (link) {
           flush();
-          parent.appendChild(anchorFor(href, match[1]));
+          parent.appendChild(link);
           index += match[0].length;
           continue;
         }
@@ -687,12 +825,30 @@ function renderInline(parent, text) {
     }
 
     if (ch === '<') {
-      const match = /^<(https?:\/\/[^\s>]+)>/.exec(text.slice(index));
+      const match = /^<((?:https?:\/\/|mailto:|file:\/\/)[^\s>]+)>/i.exec(text.slice(index));
       if (match) {
-        flush();
-        parent.appendChild(anchorFor(match[1], match[1]));
-        index += match[0].length;
-        continue;
+        const link = anchorFor(match[1], match[1].replace(/^mailto:/i, ''));
+        if (link) {
+          flush();
+          parent.appendChild(link);
+          index += match[0].length;
+          continue;
+        }
+      }
+    }
+
+    if ((ch === 'h' || ch === 'H') && (index === 0 || !/[A-Za-z0-9_]/.test(text[index - 1]))) {
+      const match = BARE_URL_RE.exec(text.slice(index));
+      if (match) {
+        let url = match[0];
+        while (/[.,;:!?]$/.test(url)) url = url.slice(0, -1);
+        const link = anchorFor(url, url);
+        if (link) {
+          flush();
+          parent.appendChild(link);
+          index += url.length;
+          continue;
+        }
       }
     }
 
@@ -700,6 +856,88 @@ function renderInline(parent, text) {
     index++;
   }
   flush();
+}
+
+function renderListBlock(lines, startIndex) {
+  const first = LIST_ITEM_RE.exec(lines[startIndex]);
+  const baseIndent = first[1].replace(/\t/g, '  ').length;
+  const ordered = Boolean(first[3]);
+  const list = el(ordered ? 'ol' : 'ul', 'md-list');
+  if (ordered && Number(first[3]) > 1) list.start = Number(first[3]);
+
+  let index = startIndex;
+  while (index < lines.length) {
+    const match = LIST_ITEM_RE.exec(lines[index]);
+    if (!match) break;
+    const indent = match[1].replace(/\t/g, '  ').length;
+    const itemOrdered = Boolean(match[3]);
+    if (indent < baseIndent) break;
+    if (indent > baseIndent) {
+      const parentLi = list.lastElementChild;
+      const nested = renderListBlock(lines, index);
+      if (parentLi) parentLi.appendChild(nested.node);
+      else list.appendChild(nested.node);
+      index = nested.nextIndex;
+      continue;
+    }
+    if (itemOrdered !== ordered) break;
+
+    const li = el('li');
+    const content = match[4];
+    const task = !ordered ? TASK_RE.exec(content) : null;
+    if (task) {
+      li.className = 'md-task-item';
+      const box = el('input', 'md-task-box');
+      box.type = 'checkbox';
+      box.disabled = true;
+      box.checked = task[1].toLowerCase() === 'x';
+      const label = el('span');
+      renderInline(label, task[2]);
+      li.append(box, label);
+    } else {
+      renderInline(li, content);
+    }
+    list.appendChild(li);
+    index++;
+  }
+  return { node: list, nextIndex: index };
+}
+
+function renderTableBlock(lines, startIndex) {
+  const headers = splitTableRow(lines[startIndex]);
+  const aligns = tableAlignments(lines[startIndex + 1]);
+  const wrap = el('div', 'md-table-wrap');
+  const table = el('table', 'md-table');
+
+  const thead = el('thead');
+  const headRow = el('tr');
+  headers.forEach((cell, col) => {
+    const th = el('th');
+    if (aligns[col] && aligns[col] !== 'left') th.style.textAlign = aligns[col];
+    renderInline(th, cell);
+    headRow.appendChild(th);
+  });
+  thead.appendChild(headRow);
+  table.appendChild(thead);
+
+  const tbody = el('tbody');
+  let index = startIndex + 2;
+  while (index < lines.length && lines[index].trim() && lines[index].includes('|')) {
+    if (FENCE_RE.test(lines[index])) break;
+    const cells = splitTableRow(lines[index]);
+    const tr = el('tr');
+    for (let col = 0; col < headers.length; col++) {
+      const td = el('td');
+      if (aligns[col] && aligns[col] !== 'left') td.style.textAlign = aligns[col];
+      renderInline(td, cells[col] || '');
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+    index++;
+  }
+  if (tbody.children.length) table.appendChild(tbody);
+  wrap.appendChild(table);
+  return { node: wrap, nextIndex: index };
 }
 
 function renderMarkdown(text) {
@@ -750,23 +988,17 @@ function renderMarkdown(text) {
       continue;
     }
 
-    if (UL_RE.test(line) || OL_RE.test(line)) {
-      const ordered = !UL_RE.test(line);
-      const list = el(ordered ? 'ol' : 'ul', 'md-list');
-      const matcher = ordered ? OL_RE : UL_RE;
-      const startMatch = ordered ? OL_RE.exec(line) : null;
-      if (startMatch && Number(startMatch[1]) > 1) list.start = Number(startMatch[1]);
-      let items = 0;
-      while (index < lines.length) {
-        const item = matcher.exec(lines[index]);
-        if (!item) break;
-        const li = el('li');
-        renderInline(li, ordered ? item[2] : item[1]);
-        list.appendChild(li);
-        items++;
-        index++;
-      }
-      if (items) fragment.appendChild(list);
+    if (isTableStart(lines, index)) {
+      const tbl = renderTableBlock(lines, index);
+      fragment.appendChild(tbl.node);
+      index = tbl.nextIndex;
+      continue;
+    }
+
+    if (LIST_ITEM_RE.test(line)) {
+      const lst = renderListBlock(lines, index);
+      fragment.appendChild(lst.node);
+      index = lst.nextIndex;
       continue;
     }
 
@@ -785,7 +1017,7 @@ function renderMarkdown(text) {
     }
 
     const paragraph = [];
-    while (index < lines.length && lines[index].trim() && !isBlockStart(lines[index])) {
+    while (index < lines.length && lines[index].trim() && !isBlockStart(lines, index)) {
       paragraph.push(lines[index].trim());
       index++;
     }
@@ -1341,7 +1573,6 @@ function renderProviderChips(providers) {
 }
 
 function setConn(kind, label) {
-  state.conn = kind;
   if (!dom.connState) return;
   dom.connState.className = `conn is-${kind}`;
   const text = dom.connState.querySelector('.conn-text');
@@ -1483,7 +1714,10 @@ function threadRow(thread) {
     sub.appendChild(el('span', '', '·'));
     sub.appendChild(el('span', '', relativeTime(thread.updatedAt)));
   }
-  if (thread.childCount > 0) {
+  const runningSubs = runningSubagentsFor(thread.id);
+  if (runningSubs.length > 0) {
+    sub.appendChild(el('span', 'tasks-live', `· ${runningSubs.length} subagent${runningSubs.length === 1 ? '' : 's'} running`));
+  } else if (thread.childCount > 0) {
     sub.appendChild(el('span', 'tasks', `· ${thread.childCount} task${thread.childCount === 1 ? '' : 's'}`));
   }
   open.appendChild(sub);
@@ -1875,12 +2109,7 @@ function renderMessage(message, fallbackProvider = '') {
   }
 
   if (message.role === 'tool_summary' || message.role === 'tool') {
-    const pill = el('div', 'tool-summary');
-    pill.appendChild(el('span', 'dot'));
-    pill.appendChild(el('span', 'label', 'tool'));
-    pill.appendChild(el('span', 'txt', message.content));
-    pill.title = message.content;
-    return pill;
+    return renderPersistedToolGroup([message]);
   }
 
   const article = el('article', 'msg msg-assistant');
@@ -1892,6 +2121,13 @@ function renderMessage(message, fallbackProvider = '') {
     meta.appendChild(el('span', 'model', modelLabel(provider, message.model)));
   }
   if (message.createdAt) meta.appendChild(el('span', 'time', formatClock(message.createdAt)));
+  if (message.content) {
+    const copyBtn = el('button', 'msg-copy-btn', 'Copy');
+    copyBtn.type = 'button';
+    copyBtn.title = 'Copy message';
+    copyBtn.addEventListener('click', () => copyText(message.content, copyBtn));
+    meta.appendChild(copyBtn);
+  }
   article.appendChild(meta);
 
   const body = el('div', 'md');
@@ -1900,13 +2136,114 @@ function renderMessage(message, fallbackProvider = '') {
   return article;
 }
 
+const TOOL_VERBS = {
+  read_file: 'Read',
+  read: 'Read',
+  view_file: 'Read',
+  edit_file: 'Edited',
+  write_file: 'Wrote',
+  write: 'Wrote',
+  replace_file_content: 'Edited',
+  multi_replace_file_content: 'Edited',
+  run_command: 'Ran',
+  bash: 'Ran',
+  shell: 'Ran',
+  execute: 'Ran',
+  grep: 'Searched',
+  grep_search: 'Searched',
+  ripgrep: 'Searched',
+  search: 'Searched',
+  glob: 'Listed',
+  find_by_name: 'Listed',
+  list_dir: 'Listed',
+  ls: 'Listed',
+  search_web: 'Searched web',
+  web_search: 'Searched web',
+  delegate_task: 'Delegated',
+  cancel_task: 'Cancelled',
+};
+
+function shortenToolDetail(raw) {
+  let text = String(raw || '').trim();
+  if (!text || text === 'no output') return '';
+  const cwd = state.currentThread?.cwd || '';
+  if (cwd && text.startsWith(cwd)) {
+    let rel = text.slice(cwd.length).replace(/^\/+/, '');
+    if (rel) text = rel;
+  }
+  return text.length > 90 ? `${text.slice(0, 89)}…` : text;
+}
+
+function formatToolLabel(name) {
+  const key = String(name || 'tool').trim().toLowerCase();
+  if (TOOL_VERBS[key]) return TOOL_VERBS[key];
+  return String(name || 'tool').replace(/_/g, ' ');
+}
+
+function describeTool(name, detail) {
+  const verb = formatToolLabel(name);
+  const short = shortenToolDetail(detail);
+  return short ? `${verb} ${short}` : verb;
+}
+
+function parseToolSummaryLine(content) {
+  const raw = String(content || '').trim();
+  const idx = raw.indexOf(':');
+  if (idx > 0 && idx < 40 && !/\s/.test(raw.slice(0, idx))) {
+    return { name: raw.slice(0, idx).trim(), detail: raw.slice(idx + 1).trim() };
+  }
+  return { name: 'tool', detail: raw };
+}
+
+function renderPersistedToolGroup(items) {
+  const group = el('details', 'tool-group is-done');
+  const head = el('summary', 'tool-group-head');
+  const parsed = items.map((m) => parseToolSummaryLine(m.content));
+  const labelText = parsed.length === 1
+    ? describeTool(parsed[0].name, parsed[0].detail)
+    : `Used ${parsed.length} tools`;
+  head.append(
+    el('span', 'status-dot'),
+    el('span', 'tool-group-label', labelText),
+    el('span', 'tool-group-chev', '▸'),
+  );
+  const body = el('div', 'tool-group-body');
+  for (const item of parsed) {
+    const row = el('div', 'tool-row-static');
+    row.append(el('span', 'status-dot'), el('span', 'tool-name', formatToolLabel(item.name)));
+    const short = shortenToolDetail(item.detail);
+    if (short) {
+      const det = el('span', 'tool-detail', short);
+      det.title = item.detail;
+      row.appendChild(det);
+    }
+    body.appendChild(row);
+  }
+  group.append(head, body);
+  return group;
+}
+
 function renderMessages(messages) {
   const fragment = document.createDocumentFragment();
   persistedSubCards = new Map();
   collectingPersistedSubs = true;
   try {
     if (!messages.length) fragment.appendChild(renderEmptyConversation());
-    for (const message of messages) fragment.appendChild(renderMessage(message));
+    let toolBatch = [];
+    const flushToolBatch = () => {
+      if (!toolBatch.length) return;
+      fragment.appendChild(renderPersistedToolGroup(toolBatch));
+      toolBatch = [];
+    };
+    for (const message of messages) {
+      if (message.role === 'tool_summary' || message.role === 'tool') {
+        toolBatch.push(message);
+        continue;
+      }
+      flushToolBatch();
+      fragment.appendChild(renderMessage(message));
+    }
+    flushToolBatch();
   } finally {
     collectingPersistedSubs = false;
   }
@@ -2129,6 +2466,7 @@ function seedLiveTurn(live, stickThread = true) {
   if (!turn.root.querySelector('.stream-dot')) {
     turn.meta.appendChild(el('span', 'stream-dot'));
   }
+  syncTurnWaitingBanner(turn);
   if (stickThread) scrollToBottom();
   return turn;
 }
@@ -2156,26 +2494,107 @@ function registerChildren(children, parentId = state.currentThreadId) {
   }
 }
 
+function mergedSubagentsFor(threadId, explicitChildren) {
+  const byKey = new Map();
+  const add = (item) => {
+    if (!item) return;
+    const childId = String(item.childThreadId || item.id || '');
+    const taskId = String(item.taskId || '');
+    const key = childId || taskId || String(item.title || '').toLowerCase();
+    if (!key) return;
+    const prev = byKey.get(key);
+    byKey.set(key, {
+      id: childId || prev?.id || '',
+      taskId: taskId || prev?.taskId || '',
+      title: item.title || prev?.title || childId || taskId || 'Subagent',
+      status: item.status || prev?.status || 'running',
+    });
+  };
+
+  const baseChildren = explicitChildren !== undefined
+    ? explicitChildren
+    : (threadId === state.currentThreadId ? state.currentChildren : []);
+  for (const child of baseChildren || []) add(child);
+
+  const live = threadId ? state.liveTurns.get(threadId) : null;
+  if (live?.subs) {
+    for (const sub of live.subs.values()) add(sub);
+  }
+  return [...byKey.values()];
+}
+
+function runningSubagentsFor(threadId) {
+  return mergedSubagentsFor(threadId).filter((sub) => subStatusClass(sub.status) === 'running');
+}
+
+function syncTurnWaitingBanner(turn = state.turn) {
+  if (!turn?.waitBanner) return;
+  if (turn.finished) {
+    turn.waitBanner.hidden = true;
+    return;
+  }
+  const running = runningSubagentsFor(state.currentThreadId);
+  if (!running.length) {
+    turn.waitBanner.hidden = true;
+    return;
+  }
+  turn.waitBanner.hidden = false;
+  const count = running.length;
+  turn.waitLabel.textContent = `Waiting on ${count} subagent${count === 1 ? '' : 's'}…`;
+  turn.waitNames.textContent = running.map((sub) => sub.title).filter(Boolean).join(' · ');
+}
+
+function syncCurrentChildStatus(event) {
+  if (!event || !state.currentThreadId) return;
+  const childId = String(event.childThreadId || event.childThreadID || '');
+  const title = String(event.toolName || event.title || '').trim();
+  const status = String(event.status || 'running');
+  if (!childId && !title) return;
+
+  const existing = state.currentChildren.find((c) => (childId && c.id === childId)
+    || (!childId && title && c.title === title));
+  if (existing) {
+    existing.status = status;
+    if (title) existing.title = title;
+  } else if (childId) {
+    state.currentChildren.push({ id: childId, title: title || childId, status });
+  }
+}
+
 function renderSubagentBar(children) {
+  if (children !== undefined) state.currentChildren = (children || []).filter(Boolean);
   dom.subagentBar.replaceChildren();
-  const list = (children || []).filter(Boolean);
-  registerChildren(list);
-  if (!list.length) {
+  const list = mergedSubagentsFor(state.currentThreadId);
+  registerChildren(list.filter((item) => item.id));
+
+  const running = list.filter((item) => subStatusClass(item.status) === 'running');
+  if (!running.length) {
+    dom.subagentBar.classList.remove('is-waiting');
     dom.subagentBar.hidden = true;
     return;
   }
-  dom.subagentBar.hidden = false;
-  dom.subagentBar.appendChild(el('span', 'bar-label', 'Delegated'));
 
-  for (const child of list) {
-    const card = el(child.id ? 'button' : 'span', 'bar-card');
+  const parentRunning = isThreadRunning(state.currentThreadId);
+  dom.subagentBar.classList.add('is-waiting');
+  dom.subagentBar.hidden = false;
+
+  const pill = el('span', 'bar-wait-pill');
+  pill.appendChild(el('span', 'status-dot is-running'));
+  const label = parentRunning
+    ? `Waiting on ${running.length} subagent${running.length === 1 ? '' : 's'}…`
+    : `${running.length} subagent${running.length === 1 ? '' : 's'} running`;
+  pill.appendChild(el('span', '', label));
+  dom.subagentBar.appendChild(pill);
+
+  for (const child of running) {
+    const card = el(child.id ? 'button' : 'span', 'bar-card is-running');
     if (child.id) {
       card.type = 'button';
       card.addEventListener('click', () => selectThread(child.id));
     }
-    card.appendChild(el('span', `status-dot is-${subStatusClass(child.status)}`));
+    card.appendChild(el('span', 'status-dot is-running'));
     card.appendChild(el('span', 't', child.title || child.id));
-    card.title = child.title || child.id;
+    card.title = `${child.title || child.id} (running)`;
     dom.subagentBar.appendChild(card);
   }
 }
@@ -2314,8 +2733,8 @@ function clearThread() {
   if (state.currentThreadId) state.drafts.delete(state.currentThreadId);
   state.currentThreadId = null;
   state.currentThread = null;
+  state.currentChildren = [];
   state.loadingId = null;
-  state.messages = [];
   state.detailLoaded = false;
   state.turn = null;
   state.selection = { provider: '', model: '' };
@@ -2361,7 +2780,7 @@ async function selectThread(id) {
   state.currentThreadId = id;
   state.loadingId = id;
   state.currentThread = listThread || null;
-  state.messages = [];
+  state.currentChildren = [];
   state.detailLoaded = false;
   state.turn = null;
   state.selection = { provider: listThread?.provider || '', model: listThread?.model || '' };
@@ -2425,7 +2844,7 @@ async function loadThreadDetail(id) {
   if (!thread) throw new Error('Thread not found.');
 
   state.currentThread = thread;
-  state.messages = messages;
+  state.currentChildren = children || [];
   state.detailLoaded = true;
 
   const selection = {
@@ -2489,6 +2908,13 @@ function createAssistantTurn(selection) {
   meta.appendChild(el('span', 'time', formatClock(Date.now())));
   root.appendChild(meta);
 
+  const waitBanner = el('div', 'turn-wait-banner');
+  waitBanner.hidden = true;
+  const waitLabel = el('span', 'wait-label');
+  const waitNames = el('span', 'wait-names');
+  waitBanner.append(el('span', 'status-dot is-running'), waitLabel, waitNames);
+  root.appendChild(waitBanner);
+
   const thought = el('details', 'thought');
   thought.hidden = true;
   const summary = el('summary');
@@ -2504,6 +2930,9 @@ function createAssistantTurn(selection) {
   return {
     root,
     meta,
+    waitBanner,
+    waitLabel,
+    waitNames,
     flow,
     thought,
     thoughtBody,
@@ -2599,20 +3028,55 @@ function appendTurnThought(turn, text) {
 
 function toolsContainer(turn) {
   if (!turn.toolsWrap) {
-    turn.toolsWrap = el('div', 'tools-list');
-    turn.flow.appendChild(turn.toolsWrap);
+    const group = el('details', 'tool-group is-running');
+    const head = el('summary', 'tool-group-head');
+    const label = el('span', 'tool-group-label', 'Working…');
+    head.append(el('span', 'status-dot'), label, el('span', 'tool-group-chev', '▸'));
+    const body = el('div', 'tool-group-body');
+    group.append(head, body);
+    turn.flow.appendChild(group);
+    turn.toolsWrap = { group, label, body, items: [] };
   }
   return turn.toolsWrap;
 }
 
-function createToolPill(name) {
+function syncToolGroupHeader(wrap) {
+  if (!wrap) return;
+  const items = wrap.items;
+  const total = items.length;
+  const running = items.filter((t) => t.state === 'running');
+  const failed = items.filter((t) => t.state === 'failed');
+
+  wrap.group.classList.remove('is-running', 'is-done', 'is-failed');
+  if (running.length) {
+    wrap.group.classList.add('is-running');
+    const current = running[running.length - 1];
+    const desc = describeTool(current.name, current.detail);
+    wrap.label.textContent = total > 1 ? `${desc}… (${total} steps)` : `${desc}…`;
+  } else if (failed.length) {
+    wrap.group.classList.add('is-failed');
+    wrap.label.textContent = total === 1
+      ? `${describeTool(items[0].name, items[0].detail)} (failed)`
+      : `Used ${total} tools (${failed.length} failed)`;
+  } else {
+    wrap.group.classList.add('is-done');
+    wrap.label.textContent = total === 1
+      ? describeTool(items[0].name, items[0].detail)
+      : `Used ${total} tools`;
+  }
+}
+
+function createToolPill(name, detail = '') {
   const details = el('details', 'tool-pill is-running');
   const head = el('summary', 'tool-head');
+  const nameEl = el('span', 'tool-name', formatToolLabel(name));
+  const detailEl = el('span', 'tool-detail', shortenToolDetail(detail));
+  if (detail) detailEl.title = detail;
   const status = el('span', 'tool-status', 'running');
-  head.append(el('span', 'status-dot'), el('span', 'tool-name', name || 'tool'), status);
+  head.append(el('span', 'status-dot'), nameEl, detailEl, status);
   const output = el('pre', 'tool-output');
   details.append(head, output);
-  return { details, status, output };
+  return { details, nameEl, detailEl, status, output };
 }
 
 function toolStateFromStatus(status) {
@@ -2628,14 +3092,21 @@ function handleToolStart(turn, event) {
   if (!tool) {
     flushTextBoundary(turn);
     const stick = isNearBottom();
-    const pill = createToolPill(event.toolName || 'tool');
-    toolsContainer(turn).appendChild(pill.details);
-    tool = { ...pill, label: event.toolName || 'tool' };
+    const wrap = toolsContainer(turn);
+    const name = event.toolName || 'tool';
+    const detail = event.summary || '';
+    const pill = createToolPill(name, detail);
+    wrap.body.appendChild(pill.details);
+    tool = { ...pill, name, detail, state: 'running', wrap };
+    wrap.items.push(tool);
     turn.tools.set(id, tool);
-    if (event.summary) tool.output.textContent = event.summary;
+    syncToolGroupHeader(wrap);
     if (stick) scrollToBottom();
   } else if (event.summary) {
-    tool.output.textContent = event.summary;
+    tool.detail = event.summary;
+    tool.detailEl.textContent = shortenToolDetail(event.summary);
+    tool.detailEl.title = event.summary;
+    syncToolGroupHeader(tool.wrap);
   }
   return tool;
 }
@@ -2649,23 +3120,31 @@ function lastTool(turn) {
 function handleToolEnd(turn, event) {
   let tool = event.toolId ? turn.tools.get(event.toolId) : lastTool(turn);
   if (!tool) {
-    const pill = createToolPill(event.toolName || 'tool');
-    toolsContainer(turn).appendChild(pill.details);
-    tool = { ...pill, label: event.toolName || 'tool' };
+    const wrap = toolsContainer(turn);
+    const name = event.toolName || 'tool';
+    const pill = createToolPill(name, '');
+    wrap.body.appendChild(pill.details);
+    tool = { ...pill, name, detail: '', state: 'running', wrap };
+    wrap.items.push(tool);
     turn.tools.set(event.toolId || `tool-${++turnSeq}`, tool);
   }
 
   const stateClass = toolStateFromStatus(event.status);
+  tool.state = stateClass;
   tool.details.classList.remove('is-running', 'is-done', 'is-failed', 'is-cancelled');
   tool.details.classList.add(`is-${stateClass}`);
   tool.status.textContent = event.status || (stateClass === 'done' ? 'done' : stateClass);
 
-  const detail = event.summary || event.error || event.text || '';
-  if (detail) tool.output.textContent = detail;
-  if (stateClass === 'failed') {
-    tool.details.open = true;
-    if (isNearBottom()) scrollToBottom();
+  const out = event.summary || event.error || event.text || '';
+  if (out) {
+    tool.output.textContent = out;
+    if (!tool.detail) {
+      tool.detail = out;
+      tool.detailEl.textContent = shortenToolDetail(out);
+      tool.detailEl.title = out;
+    }
   }
+  syncToolGroupHeader(tool.wrap);
 }
 
 function subStatusFromEvent(status) {
@@ -2852,9 +3331,13 @@ function handleSubagentUpdate(turn, event) {
   const id = String(event.toolId || event.childThreadId || event.threadId || event.toolName || 'subagent');
   const childId = String(event.childThreadId || event.childThreadID || '');
   const stick = isNearBottom();
+  syncCurrentChildStatus(event);
 
   /* Dedupe against persisted cards: the transcript already owns this task. */
   if (syncPersistedSubagent(event)) {
+    syncTurnWaitingBanner(turn);
+    renderSubagentBar();
+    renderThreads();
     if (stick) scrollToBottom();
     return;
   }
@@ -2877,6 +3360,9 @@ function handleSubagentUpdate(turn, event) {
     summary: event.summary || event.text || event.error || '',
     childThreadId: childId,
   });
+  syncTurnWaitingBanner(turn);
+  renderSubagentBar();
+  renderThreads();
   if (stick) scrollToBottom();
 }
 
@@ -2995,7 +3481,17 @@ function finishTurn(turn) {
 
   const live = turn.root.querySelector('.stream-dot');
   if (live) live.remove();
+  if (turn.waitBanner) turn.waitBanner.hidden = true;
   turn.root.classList.remove('is-streaming');
+
+  if (turn.fullText.trim() && !turn.meta.querySelector('.msg-copy-btn')) {
+    const copyBtn = el('button', 'msg-copy-btn', 'Copy');
+    copyBtn.type = 'button';
+    copyBtn.title = 'Copy message';
+    const textToCopy = turn.fullText;
+    copyBtn.addEventListener('click', () => copyText(textToCopy, copyBtn));
+    turn.meta.appendChild(copyBtn);
+  }
 
   const hasContent = turn.flow.children.length > 0;
   if (!hasContent) {
@@ -3020,6 +3516,7 @@ function endRunning(threadId, status = 'idle') {
   if (id === state.currentThreadId) {
     setRunningUI();
     renderThreadMeta();
+    renderSubagentBar();
   }
   renderThreads();
   scheduleThreadsRefresh();
@@ -3409,6 +3906,7 @@ function handleBackgroundStreamEvent(threadId, event) {
   }
 
   markThreadRunning(threadId);
+  if (type === 'subagent_update') renderThreads();
 }
 
 /* ------------------------------------------------------------ conversation */
@@ -3769,6 +4267,7 @@ async function loadDiff() {
 
 function openDiff() {
   if (!state.currentThreadId) return;
+  closeCodeViewer(true);
   clearTimeout(drawerTimer);
   dom.diffDrawer.hidden = false;
   dom.drawerBackdrop.hidden = false;
@@ -3780,16 +4279,240 @@ function openDiff() {
   loadDiff();
 }
 
-function closeDiff() {
+function closeDiff(keepBackdrop = false) {
   if (!dom.diffDrawer || dom.diffDrawer.hidden) return;
   dom.diffDrawer.classList.remove('is-open');
-  dom.drawerBackdrop.classList.remove('is-open');
+  if (!keepBackdrop) dom.drawerBackdrop.classList.remove('is-open');
   dom.diffDrawer.setAttribute('aria-hidden', 'true');
   clearTimeout(drawerTimer);
   drawerTimer = setTimeout(() => {
     dom.diffDrawer.hidden = true;
-    dom.drawerBackdrop.hidden = true;
+    if (!keepBackdrop && dom.codeDrawer?.hidden) dom.drawerBackdrop.hidden = true;
   }, 260);
+}
+
+/* ----------------------------------------------------------- code viewer */
+
+const MAX_CODE_TABS = 12;
+const codeViewer = {
+  tabs: [], /* [{ path, name, lang, line, endLine, content, truncated, binary, isDir, entries, size }] */
+  activePath: '',
+  timer: null,
+};
+
+function showCodeDrawer() {
+  closeDiff(true);
+  clearTimeout(codeViewer.timer);
+  dom.codeDrawer.hidden = false;
+  dom.drawerBackdrop.hidden = false;
+  dom.codeDrawer.setAttribute('aria-hidden', 'false');
+  requestAnimationFrame(() => {
+    dom.drawerBackdrop.classList.add('is-open');
+    dom.codeDrawer.classList.add('is-open');
+  });
+}
+
+function closeCodeViewer(keepBackdrop = false) {
+  if (!dom.codeDrawer || dom.codeDrawer.hidden) return;
+  dom.codeDrawer.classList.remove('is-open');
+  if (!keepBackdrop) dom.drawerBackdrop.classList.remove('is-open');
+  dom.codeDrawer.setAttribute('aria-hidden', 'true');
+  clearTimeout(codeViewer.timer);
+  codeViewer.timer = setTimeout(() => {
+    dom.codeDrawer.hidden = true;
+    if (!keepBackdrop && dom.diffDrawer?.hidden) dom.drawerBackdrop.hidden = true;
+  }, 260);
+}
+
+function activeCodeTab() {
+  return codeViewer.tabs.find((t) => t.path === codeViewer.activePath) || null;
+}
+
+function renderCodeTabs() {
+  const frag = document.createDocumentFragment();
+  for (const tab of codeViewer.tabs) {
+    const btn = el('div', 'code-tab');
+    btn.setAttribute('role', 'tab');
+    btn.tabIndex = 0;
+    const isActive = tab.path === codeViewer.activePath;
+    if (isActive) btn.classList.add('is-active');
+    btn.setAttribute('aria-selected', String(isActive));
+    btn.title = tab.path;
+
+    btn.appendChild(el('span', 'code-tab-name', tab.name || tab.path));
+    if (tab.line > 0) {
+      const range = tab.endLine > tab.line ? `L${tab.line}-${tab.endLine}` : `L${tab.line}`;
+      btn.appendChild(el('span', 'code-tab-line', range));
+    }
+    const closeBtn = el('button', 'code-tab-close', '×');
+    closeBtn.type = 'button';
+    closeBtn.title = `Close ${tab.name}`;
+    closeBtn.setAttribute('aria-label', `Close ${tab.name}`);
+    closeBtn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      closeCodeTab(tab.path);
+    });
+    btn.appendChild(closeBtn);
+
+    btn.addEventListener('click', () => {
+      codeViewer.activePath = tab.path;
+      renderCodeViewer();
+    });
+    btn.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        codeViewer.activePath = tab.path;
+        renderCodeViewer();
+      }
+    });
+    frag.appendChild(btn);
+  }
+  dom.codeTabs.replaceChildren(frag);
+}
+
+function closeCodeTab(path) {
+  const idx = codeViewer.tabs.findIndex((t) => t.path === path);
+  if (idx < 0) return;
+  codeViewer.tabs.splice(idx, 1);
+  if (!codeViewer.tabs.length) {
+    codeViewer.activePath = '';
+    closeCodeViewer();
+    return;
+  }
+  if (codeViewer.activePath === path) {
+    const next = codeViewer.tabs[Math.min(idx, codeViewer.tabs.length - 1)];
+    codeViewer.activePath = next.path;
+  }
+  renderCodeViewer();
+}
+
+function renderCodeViewer() {
+  renderCodeTabs();
+  const tab = activeCodeTab();
+  if (!tab) return;
+
+  dom.codeFileName.textContent = tab.name || 'File';
+  dom.codeFilePath.textContent = tab.line > 0
+    ? `${tab.path}:${tab.line}${tab.endLine > tab.line ? `-${tab.endLine}` : ''}`
+    : tab.path;
+  dom.codeFilePath.title = tab.path;
+  dom.copyCodeBtn.hidden = Boolean(tab.isDir || tab.binary || !tab.content);
+
+  const frag = document.createDocumentFragment();
+  if (tab.isDir) {
+    if (tab.truncated) {
+      frag.appendChild(el('div', 'code-banner', 'Showing first 200 directory entries.'));
+    }
+    const list = el('ul', 'code-dir-list');
+    const sorted = [...(tab.entries || [])].sort((a, b) => {
+      if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+    for (const entry of sorted) {
+      const li = el('li');
+      const item = el('button', 'code-dir-item');
+      item.type = 'button';
+      item.appendChild(el('span', '', entry.isDir ? `${entry.name}/` : entry.name));
+      item.appendChild(el('span', 'dir-tag', entry.isDir ? 'dir' : 'file'));
+      item.addEventListener('click', () => openCodeTarget(entry.path));
+      li.appendChild(item);
+      list.appendChild(li);
+    }
+    if (!sorted.length) {
+      list.appendChild(el('li', 'diff-empty', 'Directory is empty.'));
+    }
+    frag.appendChild(list);
+    dom.codeBody.replaceChildren(frag);
+    return;
+  }
+
+  if (tab.binary) {
+    const box = el('div', 'diff-empty');
+    box.appendChild(el('span', 'big', 'BIN'));
+    box.appendChild(document.createTextNode(`Binary file (${tab.size || 0} bytes). Use "Open in Editor" to inspect it externally.`));
+    frag.appendChild(box);
+    dom.codeBody.replaceChildren(frag);
+    return;
+  }
+
+  if (tab.truncated) {
+    frag.appendChild(el('div', 'code-banner', 'Large file truncated at 512 KB for preview. Use "Open in Editor" for the full file.'));
+  }
+
+  const lines = String(tab.content || '').split('\n');
+  const startLine = tab.line > 0 ? tab.line : 0;
+  const endLine = tab.endLine >= startLine && startLine > 0 ? tab.endLine : startLine;
+
+  const table = el('table', 'code-table');
+  const tbody = el('tbody');
+  let targetRow = null;
+  for (let i = 0; i < lines.length; i++) {
+    const ln = i + 1;
+    const tr = el('tr', 'code-row');
+    if (startLine > 0 && ln >= startLine && ln <= endLine) {
+      tr.classList.add('is-hl');
+      if (ln === startLine) targetRow = tr;
+    }
+    const tdLn = el('td', 'code-ln', String(ln));
+    const tdSrc = el('td', 'code-src');
+    if (lines[i].length) {
+      tdSrc.appendChild(highlightCode(lines[i], tab.lang || ''));
+    } else {
+      tdSrc.textContent = ' ';
+    }
+    tr.append(tdLn, tdSrc);
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  frag.appendChild(table);
+  dom.codeBody.replaceChildren(frag);
+
+  if (targetRow) {
+    requestAnimationFrame(() => targetRow.scrollIntoView({ block: 'center' }));
+  } else {
+    dom.codeBody.scrollTop = 0;
+  }
+}
+
+async function openCodeTarget(target) {
+  if (!target) return;
+  showCodeDrawer();
+  dom.codeFileName.textContent = 'Loading…';
+  dom.codeFilePath.textContent = target;
+  dom.codeBody.replaceChildren(el('div', 'diff-empty', 'Loading file…'));
+
+  try {
+    const qs = new URLSearchParams({ target, cwd: state.currentThread?.cwd || '' });
+    const data = await api(`/api/file?${qs.toString()}`);
+    const entry = {
+      path: data.path,
+      name: data.name || data.path.split('/').pop(),
+      lang: data.lang || '',
+      line: data.line || 0,
+      endLine: data.endLine || 0,
+      content: data.content || '',
+      truncated: Boolean(data.truncated),
+      binary: Boolean(data.binary),
+      isDir: Boolean(data.isDir),
+      entries: data.entries || [],
+      size: data.size || 0,
+    };
+    const existingIdx = codeViewer.tabs.findIndex((t) => t.path === entry.path);
+    if (existingIdx >= 0) {
+      codeViewer.tabs[existingIdx] = entry;
+    } else {
+      codeViewer.tabs.push(entry);
+      if (codeViewer.tabs.length > MAX_CODE_TABS) codeViewer.tabs.shift();
+    }
+    codeViewer.activePath = entry.path;
+    renderCodeViewer();
+  } catch (err) {
+    const box = el('div', 'diff-empty');
+    box.appendChild(el('span', 'big', '!'));
+    box.appendChild(document.createTextNode(err.message || `Could not load ${target}`));
+    dom.codeBody.replaceChildren(box);
+    toast(err.message || `Could not open ${target}`, 'error');
+  }
 }
 
 /* --------------------------------------------------------------- sidebar */
@@ -3839,7 +4562,7 @@ function toast(message, kind = 'info', duration = 4200) {
 
 function cacheDom() {
   const ids = [
-    'app', 'sidebar', 'scrim', 'menuBtn', 'newThreadBtn', 'refreshThreadsBtn',
+    'sidebar', 'scrim', 'menuBtn', 'newThreadBtn', 'refreshThreadsBtn',
     'threadList', 'threadCount', 'threadEmpty', 'rssBadge', 'rssText', 'providerChips',
     'connState', 'threadTitle', 'threadMeta', 'diffBtn', 'cancelBtn',
     'modelPicker', 'modelPillBtn', 'modelPillDot', 'modelPillLabel', 'modelPillEffort',
@@ -3849,7 +4572,9 @@ function cacheDom() {
     'ntProjectsField', 'ntCwd', 'browseCwdBtn', 'ntProvider', 'ntModel', 'ntWorktree',
     'ntBranch', 'ntBranchField', 'ntError', 'createThreadBtn', 'closeNewThreadBtn',
     'cancelNewThreadBtn', 'diffDrawer', 'diffBody', 'diffCwd', 'drawerBackdrop',
-    'refreshDiffBtn', 'closeDiffBtn', 'toasts',
+    'refreshDiffBtn', 'closeDiffBtn',
+    'codeDrawer', 'codeTabs', 'codeFileName', 'codeFilePath', 'codeBody',
+    'copyCodeBtn', 'openExternalBtn', 'closeCodeBtn', 'toasts',
   ];
   dom = {};
   for (const id of ids) dom[id] = document.getElementById(id);
@@ -3923,6 +4648,14 @@ function wireEvents() {
     closeModelPicker();
   });
 
+  dom.messages.addEventListener('click', (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    const link = target?.closest('a.md-file-link[data-open-target]');
+    if (!link) return;
+    event.preventDefault();
+    openCodeTarget(link.dataset.openTarget);
+  });
+
   dom.composer.addEventListener('submit', (event) => {
     event.preventDefault();
     sendMessage();
@@ -3946,9 +4679,23 @@ function wireEvents() {
   dom.cancelBtn.addEventListener('click', cancelTurn);
   dom.diffBtn.addEventListener('click', openDiff);
   dom.composerDiffBtn?.addEventListener('click', openDiff);
-  dom.closeDiffBtn.addEventListener('click', closeDiff);
+  dom.closeDiffBtn.addEventListener('click', () => closeDiff());
   dom.refreshDiffBtn.addEventListener('click', loadDiff);
-  dom.drawerBackdrop.addEventListener('click', closeDiff);
+  dom.closeCodeBtn.addEventListener('click', () => closeCodeViewer());
+  dom.copyCodeBtn.addEventListener('click', () => {
+    const tab = activeCodeTab();
+    if (tab?.content) copyText(tab.content, dom.copyCodeBtn);
+  });
+  dom.openExternalBtn.addEventListener('click', () => {
+    const tab = activeCodeTab();
+    if (!tab) return;
+    const target = tab.line > 0 ? `${tab.path}:${tab.line}` : tab.path;
+    openExternalTarget(target);
+  });
+  dom.drawerBackdrop.addEventListener('click', () => {
+    closeDiff();
+    closeCodeViewer();
+  });
 
   dom.closeNewThreadBtn.addEventListener('click', closeNewThread);
   dom.cancelNewThreadBtn.addEventListener('click', closeNewThread);
@@ -3972,6 +4719,10 @@ function wireEvents() {
     if (modelPick.open) {
       closeModelPicker();
       dom.prompt?.focus();
+      return;
+    }
+    if (dom.codeDrawer?.classList.contains('is-open')) {
+      closeCodeViewer();
       return;
     }
     if (dom.diffDrawer.classList.contains('is-open')) {

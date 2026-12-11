@@ -991,7 +991,14 @@ func acpToolOutputText(raw json.RawMessage) string {
 }
 
 func acpArgsSummary(args map[string]any) string {
-	for _, key := range []string{"toolSummary", "CommandLine", "command", "cmd", "path", "filePath", "pattern", "query"} {
+	for _, key := range []string{
+		"toolSummary", "CommandLine", "command", "cmd",
+		"Path", "path", "filePath", "file_path",
+		"Target", "target", "pattern", "Pattern",
+		"query", "Query", "url", "Url", "URL",
+		"Directory", "directory", "Prompt", "prompt",
+		"Description", "description",
+	} {
 		if value, ok := args[key].(string); ok && strings.TrimSpace(value) != "" {
 			return truncate(oneLine(value), 160)
 		}
