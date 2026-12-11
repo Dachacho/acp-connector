@@ -1,0 +1,715 @@
+# Verified wire protocols: OpenCode v2 HTTP API and Antigravity ACP
+
+Captured live on this macOS machine on 2026-12-11. Everything below was observed,
+not inferred from docs. Versions:
+
+| Backend | Version | Binary |
+|---|---|---|
+| OpenCode | `2.4.6` | `/Users/mr.mgeli/.opencode/bin/opencode` |
+| Antigravity | `1.5.27` | `/Users/mr.mgeli/.t3/tools/antigravity-acp/darwin-arm64/versions/3a6b3b50c27d2977439518818bfedb18f76df7248be7b0a9fe8cfdc2fd70e1fd/antigravity` |
+
+`agy` is **not on PATH** on this machine. T3 Code launches the vendored
+`antigravity` binary above with `acp ...`.
+
+---
+
+## 1. OpenCode (`opencode serve`) — v2 HTTP API
+
+### 1.1 Launch and auth
+
+`opencode serve --help` (v2.4.6):
+
+```
+USAGE
+  opencode serve [flags]
+FLAGS
+  --hostname string
+  --port integer
+  --cors string        Additional allowed CORS origin (repeatable)
+  --service
+  --stdio
+```
+
+Startup log:
+
+```
+server listening on http://127.0.0.1:14096
+```
+
+**Auth is HTTP Basic, and the username must literally be `opencode`.**
+Password is the value of `$OPENCODE_PASSWORD` in the server's environment.
+
+```bash
+curl -u "opencode:$OPENCODE_PASSWORD" http://127.0.0.1:14096/api/info
+# 200 ... (username "x" or wrong password => 401)
+```
+
+Unauthenticated response:
+
+```
+HTTP/1.1 401 Unauthorized
+www-authenticate: Basic realm="Secure Area"
+content-type: application/json
+
+{"_tag":"UnauthorizedError","message":"Authentication required"}
+```
+
+Gotchas:
+
+- `$OPENCODE_SERVER_PASSWORD` did **not** authenticate against a server launched
+  with `$OPENCODE_PASSWORD` set (401). Use `OPENCODE_PASSWORD`.
+- The OpenAPI `"security": []` annotations do **not** mean public: all `/api/*`
+  and `/openapi.json` calls require Basic auth in practice.
+- `/doc` is the web UI HTML, not the spec. Authenticated `GET /openapi.json`
+  returns the full 557 KB OpenAPI 3.1 document (`title: opencode HttpApi`,
+  ~172 paths). Fetch it at adapter build time; do not hardcode the whole surface.
+- This is the **v2** API. The old v1 routes (`POST /session`, `GET /event`,
+  `POST /session/:id/message`) do not exist. SSE moved to `/api/event`.
+
+A pre-existing server was already running for T3:
+`opencode serve --hostname=127.0.0.1 --port=53450`.
+
+### 1.2 Endpoint map (verified)
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/info` | server identity, urls, capabilities |
+| GET | `/api/provider` | configured providers + models settings |
+| GET | `/api/credential` | stored credentials (OAuth tokens!) |
+| GET | `/api/model?location[directory]=<abs>` | chat models (`data: []` possible, see gotcha) |
+| GET | `/api/model/default?location[directory]=<abs>` | default model ref |
+| GET | `/api/agent?location[directory]=<abs>` | agents (`build`, `general`, ...) |
+| POST | `/api/session` | create session |
+| GET | `/api/session/{id}` | session state (`outcome`, `time.busy/idle`) |
+| GET | `/api/session/{id}/message` | message list, newest first |
+| POST | `/api/session/{id}/model` | select model |
+| POST | `/api/session/{id}/prompt` | enqueue user message + start run |
+| POST | `/api/session/{id}/interrupt` | abort current run |
+| POST | `/api/experimental/session/{id}/wait` | completion wait (returned empty in probe; prefer events) |
+| GET | `/api/event` | SSE event stream (server-wide) |
+
+**Location encoding:** query parameters use deepObject form,
+`location[directory]=/abs/path` (URL-encoded as
+`location%5Bdirectory%5D=%2Fabs%2Fpath`). A bare `directory=` did *not* filter
+(returned an empty agent list). Session creation takes the directory in the body.
+
+### 1.3 Session creation
+
+```http
+POST /api/session
+Content-Type: application/json
+
+{"title":"probe","location":{"directory":"/abs/workdir"}}
+```
+
+Response (`data` wrapper):
+
+```json
+{
+  "data": {
+    "id": "ses_d997b08bbffeyc8pe7LWhsIivO",
+    "projectID": "8186fe1f974776895da54b54a6335a3a75af767c",
+    "cost": 0,
+    "tokens": {"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+    "time": {"created":1797016319816,"updated":1797016319816},
+    "title": "probe",
+    "location": {"directory":"/abs/workdir"}
+  }
+}
+```
+
+Optional body fields per spec: `id` (idempotent create), `parentID`, `agent`,
+`model` (`{"providerID":"opencode-go","id":"deepseek-v4.1-flash"}`), `metadata`,
+`permissions`. `additionalProperties: false` — unknown fields are rejected.
+
+ID prefixes: `ses...`, `msg_...`, `evt_...`, tool call ids `call_...`.
+
+### 1.4 Model selection
+
+```http
+POST /api/session/ses_.../model
+{"model":{"providerID":"opencode-go","id":"deepseek-v4.1-flash"}}
+```
+
+Returns **HTTP 200 with an empty body**. Confirmation arrives as an SSE
+`session.model.selected` event. Model list items carry `providerID`, `id`,
+`modelID`, `name`, `variants`, `capabilities`, `limit`, etc.
+
+Gotcha observed: `/api/model` returned `data: []` even though `/api/provider`
+and `/api/config` listed `opencode-go` models and switching worked. Do not gate
+session creation on a non-empty `/api/model`; fall back to
+`/api/model/default`, `/api/provider`, or an explicitly configured ref.
+
+### 1.5 Prompt (async) and abort
+
+```http
+POST /api/session/ses_.../prompt
+{"text":"Reply with exactly: PONG. Do not use tools."}
+```
+
+Immediate response — this only means *queued*, not finished:
+
+```json
+{"data":{"id":"msg_266850204001ya73FqaC62z2C0",
+         "sessionID":"ses_...",
+         "time":{"created":1797016322565},
+         "type":"user",
+         "payload":{"text":"Reply with exactly: PONG. Do not use tools."},
+         "delivery":"steer"}}
+```
+
+Body fields: `text` (required), `id` (idempotency key, `^msg_`), `files`,
+`agents`, `skills`, `metadata`, `delivery`, `resume` (`false` = enqueue only).
+
+Abort:
+
+```http
+POST /api/session/ses_.../interrupt
+-> {"interrupted":true}      # a run was active in this server process
+-> {"interrupted":false}     # nothing running
+```
+
+`interrupt` is per-process: a session running under another `opencode serve`
+process is not aborted.
+
+Completion shapes:
+
+- SSE `session.execution.succeeded` / `session.execution.failed` /
+  `session.execution.interrupted` (`data.reason: "user"`).
+- `GET /api/session/{id}` then shows `"outcome":"succeeded"|"interrupted"|...`
+  and `time.idle`.
+- `GET /api/session/{id}/message` (newest first) gets a synthetic
+  `{"type":"idle","outcome":"succeeded"}` message, plus the assistant message.
+
+### 1.6 SSE stream (`GET /api/event`)
+
+```
+Content-Type: text/event-stream
+
+data: {"id":"evt_...","type":"server.connected","data":{"stream":"<uuid>"}}
+
+: heartbeat
+
+data: {"id":"evt_...","created":1797016319816,"type":"session.created","location":{"directory":"/abs/workdir"},"data":{...},"durable":{"aggregateID":"ses_...","seq":0,"version":1}}
+
+```
+
+Framing: standard SSE, `data: <single-line JSON>` followed by a blank line;
+`: heartbeat` comment lines are sent periodically (keep-alive). No `event:` field
+is used — dispatch on the JSON `type`.
+
+Envelope:
+
+```json
+{"id":"evt_...","created":<epoch-ms>,"type":"<event>","location":{"directory":"/abs"},"data":{...},"durable":{"aggregateID":"ses_...","seq":12,"version":1}}
+```
+
+`created`, `location`, and `durable` are optional per event kind (`created` was
+missing on `server.connected`; `session.usage.updated` had no `location`).
+`seq` is per-session and monotonically increasing — usable for gap detection.
+
+Optional filter: `GET /api/event?types=session.text.delta&types=session.tool.called`
+(the spec allows a single value, an array, or repeated values; subscribe to
+`rpc.*` for plugin events).
+
+#### One successful text-only turn (exact order observed)
+
+1. `server.connected`
+2. `session.created`
+3. `session.model.selected`
+4. `session.inbox.enqueued`
+5. `session.execution.started`
+6. `session.instructions.updated`
+7. `session.inbox.delivered`
+8. `session.step.started`
+9. `session.step.first-token`
+10. `session.text.started`
+11. `session.text.delta` (0..n)
+12. `session.text.ended`
+13. `session.step.streamed`
+14. `session.step.ended` (`finish`, `tokens`, `cost`)
+15. `session.usage.updated`
+16. `session.execution.succeeded`
+
+An idle record is then present in the message list; **no `session.idle` event was
+observed**, even though `session.idle` exists in the enum. Treat
+`session.execution.succeeded|failed|interrupted` as the terminal signal.
+
+#### Exact payloads
+
+```json
+{"id":"evt_...","created":1797016324324,"type":"session.text.started","location":{"directory":"/abs"},"data":{"sessionID":"ses_...","assistantMessageID":"msg_...","ordinal":0},"durable":{"aggregateID":"ses_...","seq":8,"version":1}}
+
+{"id":"evt_...","created":1797016324327,"type":"session.text.delta","data":{"sessionID":"ses_...","assistantMessageID":"msg_...","ordinal":0,"delta":"PONG."}}
+
+{"id":"evt_...","type":"session.text.ended","data":{"sessionID":"ses_...","assistantMessageID":"msg_...","ordinal":0,"text":"PONG.","native":{"itemId":"msg_b840..."}}}
+
+{"id":"evt_...","type":"session.step.ended","data":{"sessionID":"ses_...","assistantMessageID":"msg_...","finish":"stop","native":{"responseId":"resp_ws_..."},"tokens":{"input":3738,"output":5,"reasoning":0,"cache":{"read":1408,"write":0}},"cost":0}}
+
+{"id":"evt_...","type":"session.execution.succeeded","data":{"sessionID":"ses_..."}}
+
+{"id":"evt_...","type":"session.execution.interrupted","data":{"sessionID":"ses_...","reason":"user"}}
+
+{"id":"evt_...","type":"session.text.delta","data":{"sessionID":"ses_...","assistantMessageID":"msg_...","ordinal":1,"delta":" more"}}
+```
+
+`ordinal` increments per text part (a turn can emit several). Accumulate deltas
+per `assistantMessageID` + `ordinal`; `session.text.ended` carries the final text
+for that part.
+
+#### Tool calls
+
+```json
+{"type":"session.tool.input.started","data":{"sessionID":"ses_...","assistantMessageID":"msg_...","id":"call_...","...": "..."}}
+{"type":"session.tool.input.delta", ...}
+{"type":"session.tool.input.ended", ...}
+
+{"type":"session.tool.called","data":{
+  "sessionID":"ses_...","assistantMessageID":"msg_...",
+  "id":"call_6bb512f4455245e6b872a0af",
+  "input":{"command":"echo TOOLPROBE_42"},
+  "executed":false,
+  "native":{"itemId":"fc_..."}}}
+
+{"type":"session.tool.progress","data":{...}}
+
+{"type":"session.tool.success","data":{
+  "sessionID":"ses_...","assistantMessageID":"msg_...",
+  "id":"call_6bb512f4455245e6b872a0af",
+  "content":[{"type":"text","text":"TOOLPROBE_42\n"}],
+  "metadata":{"status":"completed","truncated":false,"exit":0},
+  "executed":false}}
+
+{"type":"session.tool.failed","data":{...}}
+```
+
+`input` is tool-specific (here bash `{"command": "..."}`). The tool name is not
+on these events; it lives on the persisted assistant message content part
+(`Session.Message.Assistant.Tool`, with `ToolState.Streaming|Running|Completed|Error`).
+If the adapter must show tool names live, map them from the assistant message via
+`GET /api/session/{id}/message` or from `native`.
+
+Other lifecycle events you must tolerate: `session.reasoning.started|delta|ended`,
+`session.step.failed`, `session.retry.scheduled`, `session.compaction.*`,
+`permission.asked` / `permission.replied`, `filesystem.changed`,
+`session.inbox.*`, `shell.created|exited`, `experimental.job.updated`.
+
+#### Persisted message list
+
+```http
+GET /api/session/ses_.../message
+```
+
+```json
+{"data":[
+  {"id":"msg_...","time":{"created":1797016324338},"type":"idle","outcome":"succeeded"},
+  {"id":"msg_...","time":{"created":...,"firstToken":...,"streamed":...,"completed":...},
+   "type":"assistant","agent":"build",
+   "model":{"id":"deepseek-v4.1-flash","providerID":"opencode-go","variant":"default"},
+   "content":[{"type":"text","text":"PONG.","native":{"itemId":"msg_b840..."}}],
+   "finish":"stop","native":{"responseId":"resp_ws_..."},
+   "cost":0,"tokens":{"input":3738,"output":5,"reasoning":0,"cache":{"read":1408,"write":0}}},
+  {"id":"msg_...","time":{"created":...},"text":"Reply with exactly: PONG. Do not use tools.","type":"user"},
+  {"id":"msg_...","time":{"created":...},"type":"model-switched","model":{"id":"deepseek-v4.1-flash","providerID":"opencode-go"}}
+],
+ "cursor":{"previous":"...","next":"..."}}
+```
+
+Order defaults to newest first (`desc`). Assistant `content[]` parts are
+`text` | `reasoning` | tool. Note the prompt response nests user text under
+`payload.text`, while the persisted message stores it top-level as `text`.
+
+### 1.7 OpenCode adapter gotchas
+
+- Prompt is fire-and-forget. Do not block on its HTTP response for completion.
+- Events are **server-wide and cross-location**: filter on `data.sessionID` and
+  track `durable.seq` for gaps.
+- SSE is documented as volatile: a slow consumer overflows and the stream fails;
+  events during disconnection are missed. On (re)connect, reconcile via
+  `GET /api/session/{id}/message`.
+- Use the SSE `types` filter to cut volume, but keep `session.execution.*`.
+- HTTP Basic username must be `opencode`; password from `OPENCODE_PASSWORD`.
+- Send `Accept: text/event-stream` for `/api/event` and read with no buffering.
+- Interrupt only works in the process that owns the run.
+- `/api/session/{id}/model` returns an empty 200 body — treat empty as success.
+- All bodies are strict (`additionalProperties:false`); omit unknown fields.
+- Timestamps are epoch **milliseconds**.
+
+---
+
+## 2. Antigravity (`antigravity acp`) — ACP over stdio
+
+### 2.1 Launch
+
+```bash
+antigravity acp [flags]
+```
+
+Relevant flags (from `--help`):
+
+```
+--agent <name>                  Agent for the ACP session
+--app-data-dir <path>           default antigravity-cli   (must be RELATIVE)
+--gemini-dir <path>             default .gemini          (may be absolute)
+--add-dir <path>                repeatable workspace dir
+--dangerously-skip-permissions  auto-approve tool permissions
+--disable-telemetry
+--login                         log in with Google interactively, then exit
+--sandbox
+--process-per-session
+--stdio                         default transport
+--worker                        internal
+```
+
+T3 Code's live invocation observed via `ps`:
+
+```
+antigravity acp \
+  --gemini-dir /Users/<u>/.t3/userdata/providers/antigravity/<hash> \
+  --app-data-dir antigravity-acp
+```
+
+**Critical gotcha:** `--app-data-dir` must be a *relative* path. An absolute path
+fails session creation with:
+
+```json
+{"jsonrpc":"2.0","error":{"code":-32603,
+ "message":"Failed to start Antigravity: language server failed to start: must not be absolute: /abs/path"},"id":2}
+```
+
+Run with a working directory you control, e.g. `cwd=<state dir>`,
+`--app-data-dir antigravity-acp`. `--gemini-dir` may be absolute and contains
+the Google OAuth state shared with T3.
+
+### 2.2 Framing
+
+- Transport: **stdio, newline-delimited JSON** (NDJSON), one complete JSON-RPC
+  2.0 object per line, in both directions. No `Content-Length` headers.
+- stdout is protocol-only; logs go to stderr and to `--log-file`.
+- Go: use a line scanner with a large max token size (tool outputs can be large;
+  64 KB default will truncate). Serialize writes behind a mutex.
+- The server sends **requests** toward the client (permission prompts) and
+  **notifications** (`session/update`), not just responses. Your reader loop must
+  dispatch on `method` + presence of `id`.
+
+### 2.3 `initialize`
+
+Request:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+  "protocolVersion":1,
+  "clientCapabilities":{
+    "fs":{"readTextFile":true,"writeTextFile":true},
+    "terminal":true
+  },
+  "clientInfo":{"name":"acp-connector","version":"0.1.0"}
+}}
+```
+
+Exact response (v1.5.27, this machine):
+
+```json
+{"jsonrpc":"2.0","id":1,"result":{
+  "protocolVersion":1,
+  "agentCapabilities":{
+    "loadSession":true,
+    "load_session":true,
+    "promptCapabilities":{"image":true,"audio":true,"embeddedContext":true},
+    "sessionCapabilities":{"resume":{},"close":{},"load":{},"list":{},"additionalDirectories":{},"fork":{}},
+    "session_capabilities":{"resume":{},"close":{},"load":{},"list":{},"additionalDirectories":{},"fork":{}},
+    "mcpCapabilities":{"http":true},
+    "mcp_capabilities":{"http":true},
+    "auth":{"logout":{}},
+    "_meta":{"antigravity":{"tier":true,"systemPrompt":{"append":true},"autoReview":true}}
+  },
+  "agentInfo":{"name":"Antigravity ACP Server","version":"1.5.27"},
+  "authMethods":[
+    {"id":"oauth-personal","name":"Log in with Google","description":"Log in with your Google account"},
+    {"id":"oauth-business","name":"Log in with Gemini Enterprise","description":"Log in with your Gemini Enterprise account"},
+    {"id":"gemini-api-key","name":"Gemini API key","description":"Use an API key with Gemini Developer API"},
+    {"id":"agent-platform","name":"Gemini Enterprise Agent Platform","description":"Use Gemini Enterprise Agent Platform (formerly Vertex AI) with Application Default Credentials"}
+  ]
+}}
+```
+
+Notes:
+
+- Note the duplicated snake_case aliases (`loadSession`/`load_session`, etc.).
+  Accept either; emit camelCase.
+- `protocolVersion` is `1`.
+- `authMethods` is always present. If the shared `--gemini-dir` already has
+  OAuth state, no auth call is needed. Otherwise call:
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"authenticate","params":{"methodId":"oauth-personal"}}
+```
+
+  An unknown method returns:
+
+```json
+{"jsonrpc":"2.0","error":{"code":-32602,"message":"Unsupported auth method: \"no-such-method\""},"id":2}
+```
+
+  (The interactive login is `antigravity acp --login`, which exits after login.)
+
+### 2.4 `session/new`
+
+Request:
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"session/new","params":{
+  "cwd":"/absolute/workdir",
+  "mcpServers":[]
+}}
+```
+
+`cwd` is required and absolute. `mcpServers` is required (may be empty).
+
+Verified `mcpServers` shapes:
+
+```json
+[
+  {"name":"probe-stdio","command":"/bin/cat","args":[],
+   "env":[{"name":"FOO","value":"bar"}]},
+  {"type":"http","name":"probe-http","url":"http://127.0.0.1:9/mcp",
+   "headers":[{"name":"X-Test","value":"1"}]}
+]
+```
+
+- stdio: `name`, `command`, `args`, `env` (array of `{name,value}`; **not** a map).
+- http: `type:"http"`, `name`, `url`, `headers` (array of `{name,value}`).
+- The server advertises `mcpCapabilities.http: true`; `sse` is also part of ACP.
+- Unreachable servers did not fail `session/new`.
+
+Response:
+
+```json
+{"jsonrpc":"2.0","id":2,"result":{
+  "sessionId":"83477a4e-1855-4bfb-aa35-029ca6c3e349",
+  "models":{
+    "availableModels":[
+      {"modelId":"gemini-4-neon-high","name":"Gemini 4 Neon (High)"},
+      {"modelId":"gemini-4-neon-medium","name":"Gemini 4 Neon (Medium)"},
+      {"modelId":"gemini-4-carbon-high","name":"Gemini 4 Carbon (High)"},
+      {"modelId":"claude-opus-5-5-high","name":"Claude Opus 5.5 (High)"},
+      {"modelId":"claude-sonnet-5-5-low","name":"Claude Sonnet 5.5 (Low)"}
+    ],
+    "currentModelId":"gemini-4-neon-high"
+  },
+  "modes":{
+    "currentModeId":"default",
+    "availableModes":[
+      {"id":"default","name":"Default","description":"Ask before edits and commands, per your permission settings."},
+      {"id":"accept-edits","name":"Accept edits","description":"Approve file edits in the workspace without asking."},
+      {"id":"auto","name":"Auto","description":"Approve edits and safe commands; ask before irreversible actions."},
+      {"id":"plan","name":"Plan","description":"Plan carefully before executing a task."}
+    ]
+  },
+  "configOptions":[
+    {"id":"model","name":"Model","category":"model","type":"select",
+     "currentValue":"gemini-4-neon",
+     "options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"},
+                {"value":"claude-sonnet-5-5","name":"Claude Sonnet 5.5"}]},
+    {"id":"thought_level","name":"Thinking Level","category":"thought_level","type":"select",
+     "currentValue":"low",
+     "options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]},
+    {"id":"mode","name":"Mode","category":"mode","type":"select",
+     "currentValue":"default",
+     "options":[{"value":"default","name":"Default"},{"value":"plan","name":"Plan"}]}
+  ],
+  "_meta":{"antigravity":{"tier":{"name":"Google AI Pro","id":"g1-pro-tier",
+           "upgradeUri":"https://antigravity.google/g1-upgrade"}}}
+}}
+```
+
+Immediately after the response, the server also emits notifications:
+`session/update` with `available_commands_update` and `usage_update`.
+
+### 2.5 `session/prompt`
+
+Request:
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{
+  "sessionId":"83477a4e-...",
+  "prompt":[{"type":"text","text":"Run bash: echo ACP_TOOL_7."}]
+}}
+```
+
+The response arrives only when the turn ends:
+
+```json
+{"jsonrpc":"2.0","id":4,"result":{
+  "stopReason":"end_turn",
+  "usage":{"inputTokens":6323,"outputTokens":135,
+           "cachedReadTokens":22951,"cachedWriteTokens":0,
+           "thoughtTokens":0,"totalTokens":29409}}}
+```
+
+`stopReason` values observed: `end_turn`, `cancelled`. ACP also defines
+`max_tokens` and `refusal`.
+
+Prompt content blocks: `{"type":"text","text":...}` (also image/audio/
+resource supported per `promptCapabilities`).
+
+### 2.6 `session/update` notifications
+
+All streaming is notifications, never responses:
+
+```json
+{"jsonrpc":"2.0","method":"session/update","params":{
+  "sessionId":"83477a4e-...",
+  "update":{"sessionUpdate":"<kind>", "...":"..."}}}
+```
+
+Kinds observed:
+
+```json
+{"sessionUpdate":"session_info_update","title":"Execute Bash Command ACP_TOOL_7"}
+
+{"sessionUpdate":"usage_update","used":14676,"size":1000000}
+
+{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ACP_TOOL"}}
+{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"_7"}}
+
+{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"I'm going"}}
+
+{"sessionUpdate":"tool_call","toolCallId":"toolu_vrtx_...","name":"run_command",
+ "args":{"CommandLine":"echo ACP_TOOL_7","WaitMsBeforeAsync":5000,"toolSummary":"Echo test"},
+ "status":"in_progress","kind":"execute","title":"echo ACP_TOOL_7",
+ "rawInput":{"CommandLine":"echo ACP_TOOL_7","WaitMsBeforeAsync":5000,"toolSummary":"Echo test"}}
+
+{"sessionUpdate":"tool_call_update","toolCallId":"toolu_vrtx_...","name":"run_command",
+ "args":{"CommandLine":"echo ACP_TOOL_7","WaitMsBeforeAsync":5000,"toolSummary":"Echo test"},
+ "status":"completed","kind":"execute","title":"echo ACP_TOOL_7",
+ "rawOutput":{"output":"Command exited with code 0.\n\nCommand output:\nACP_TOOL_7\r\n","exit_code":0},
+ "content":[{"type":"content","content":{"type":"text","text":"Command exited with code 0.\n\nCommand output:\nACP_TOOL_7\r\n"}}]}
+
+{"sessionUpdate":"config_option_update","configOptions":[ ...same shape as session/new... ]}
+
+{"sessionUpdate":"current_mode_update","currentModeId":"plan"}
+
+{"sessionUpdate":"available_commands_update","availableCommands":[
+  {"name":"goal","description":"Run until the specified goal is completely finished."},
+  {"name":"plan","description":"Plan carefully before executing a task."}
+]}
+```
+
+Tool-call gotchas:
+
+- `tool_call_update.status`: `pending` → (permission) → `in_progress` →
+  `completed` | `failed`.
+- `args` is tool-specific and uses **PascalCase** keys (`CommandLine`,
+  `WaitMsBeforeAsync`, `NotificationTimeoutSeconds`, `toolSummary`). Do not
+  assume camelCase.
+- `content` on `tool_call_update` is an array of wrapper objects:
+  `[{"type":"content","content":{"type":"text","text":"..."}}]` (note the double
+  nesting).
+- Text deltas are incremental chunks; concatenate `agent_message_chunk.content.text`
+  per turn. Thought chunks are separate (`agent_thought_chunk`).
+
+### 2.7 Permissions (server → client request)
+
+With `default`/`plan` mode (no `--dangerously-skip-permissions`), the agent sends
+a request and blocks:
+
+```json
+{"jsonrpc":"2.0","method":"session/request_permission","id":"1","params":{
+  "sessionId":"83477a4e-...",
+  "toolCall":{
+    "sessionUpdate":"tool_call","toolCallId":"toolu_vrtx_...",
+    "name":"run_command",
+    "args":{"CommandLine":"echo PERM_TEST","WaitMsBeforeAsync":3000,"toolSummary":"Echo test string"},
+    "status":"pending","kind":"execute","title":"echo PERM_TEST",
+    "rawInput":{...}},
+  "options":[
+    {"optionId":"allow","name":"Allow","kind":"allow_once"},
+    {"optionId":"deny","name":"Deny","kind":"reject_once"}
+  ]}}
+```
+
+Reply, echoing the **same id** (here a string, `"1"` — ids are not required to be
+numeric):
+
+```json
+{"jsonrpc":"2.0","id":"1","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}
+```
+
+Other ACP outcomes are `{"outcome":"cancelled"}`. The request id space is
+separate from client request ids, but ids can collide numerically; match on the
+raw id value and direction.
+
+### 2.8 Cancel
+
+`session/cancel` is a **notification** (no `id`, no response):
+
+```json
+{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"83477a4e-..."}}
+```
+
+Observed effect:
+
+- Running tool call emits `tool_call_update` with `status:"failed"`.
+- The pending `session/prompt` request resolves normally with
+  `{"stopReason":"cancelled","usage":{...}}`.
+
+### 2.9 Model and mode selection
+
+Two working mechanisms:
+
+**A. `session/set_model`** (accepts the suffixed variant ids from
+`models.availableModels`):
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"session/set_model",
+ "params":{"sessionId":"83477a4e-...","modelId":"claude-sonnet-5-5-low"}}
+-> {"jsonrpc":"2.0","id":3,"result":{}}
+```
+
+Followed by `config_option_update` (and, when relevant, `usage_update`) with
+`model.currentValue = "claude-sonnet-5-5"` and
+`thought_level.currentValue = "low"`. The suffix is normalized into a base model
+plus a thinking level.
+
+**B. `session/set_config_option`** (base ids and non-model settings):
+
+```json
+{"jsonrpc":"2.0","id":10,"method":"session/set_config_option",
+ "params":{"sessionId":"83477a4e-...","configId":"model","value":"claude-sonnet-5-5"}}
+-> {"jsonrpc":"2.0","id":10,"result":{"configOptions":[ ...updated array... ]}}
+
+{"jsonrpc":"2.0","method":"session/set_config_option",
+ "params":{"sessionId":"...","configId":"thought_level","value":"high"}}
+
+{"jsonrpc":"2.0","method":"session/set_config_option",
+ "params":{"sessionId":"...","configId":"mode","value":"plan"}}
+```
+
+`mode` changes additionally emit `current_mode_update` (and an
+`available_commands_update` may follow, e.g. in plan mode).
+
+Model-id gotcha: `availableModels` uses variant ids
+(`claude-sonnet-5-5-low|medium|high`, `gemini-4-neon-high|xhigh|medium|low`),
+while `configOptions[model].options` uses base ids (`claude-sonnet-5-5`,
+`gemini-4-neon`) and exposes reasoning via `thought_level`. If your Go adapter
+shows a single model picker, use `set_model` with the variant id; if it shows
+model + thinking level separately, use `set_config_option` on `model` and
+`thought_level`.
+
+### 2.10 ACP adapter gotchas
+
+- `--app-data-dir` **must be relative**; absolute fails with JSON-RPC -32603.
+- NDJSON only; stdout must be read line-by-line with a large buffer.
+- Handle server-initiated `session/request_permission` requests and reply, or
+  tool calls hang forever in default/plan mode.
+- `session/cancel` is a notification; completion is the pending prompt's
+  `result.stopReason` (`"cancelled"`), not an error.
+- `session/new` emits `available_commands_update` and `usage_update` before the
+  first prompt; ignore or surface them but don't mistake them for turn output.
+- Duplicated camelCase/snake_case capability fields exist; accept both.
+- `sessionId` is a UUID (not prefixed).
+- Multiple concurrent prompts on one session are not a thing: serialize turns
+  per session.
+- To shut down cleanly, close stdin then SIGTERM, then SIGKILL; do not leave
+  orphan `antigravity acp` workers (`--process-per-session` can spawn workers).
