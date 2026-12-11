@@ -53,6 +53,10 @@ const state = {
   /* child thread lookup for subagent cards: parentId -> Map(title -> childId) */
   subagentChildren: new Map(),
   subagentDetails: new Map(), // childId -> { messages, thread, error, loading }
+  /* In-flight turn state per thread. Updated on every SSE event, even while the
+     thread is in the background, so switching back (or reconnecting) resumes
+     the exact stream instead of restarting it. */
+  liveTurns: new Map(), // threadId -> live turn record
   turn: null,
   drafts: new Map(),
   esOpen: false,
@@ -269,6 +273,46 @@ function normalizeThreads(raw) {
     .sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
+function normalizeActiveTool(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  return {
+    id: String(pick(raw, 'id', 'toolId', 'tool_id') || ''),
+    name: String(pick(raw, 'name', 'toolName', 'tool_name') || 'tool'),
+    status: String(pick(raw, 'status', 'state') || 'running'),
+    summary: String(pick(raw, 'summary', 'output') || ''),
+  };
+}
+
+function normalizeActiveSubagent(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const taskId = pick(raw, 'taskId', 'task_id', 'toolId', 'tool_id', 'id');
+  const childThreadId = pick(raw, 'childThreadId', 'child_thread_id', 'threadId', 'thread_id');
+  if (!taskId && !childThreadId) return null;
+  return {
+    taskId: String(taskId || childThreadId),
+    childThreadId: String(childThreadId || ''),
+    title: String(pick(raw, 'title', 'toolName', 'tool_name', 'name') || ''),
+    status: String(pick(raw, 'status', 'state') || 'running'),
+    summary: String(pick(raw, 'summary', 'text') || ''),
+  };
+}
+
+function normalizeActiveTurn(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const tools = (Array.isArray(raw.tools) ? raw.tools : []).map(normalizeActiveTool).filter(Boolean);
+  const subs = (Array.isArray(raw.subagents) ? raw.subagents
+    : (Array.isArray(raw.subs) ? raw.subs : [])).map(normalizeActiveSubagent).filter(Boolean);
+  return {
+    text: contentText(pick(raw, 'text', 'content') || ''),
+    thought: contentText(pick(raw, 'thought', 'thinking') || ''),
+    tools,
+    subs,
+    provider: String(pick(raw, 'provider') || ''),
+    model: String(pick(raw, 'model') || ''),
+    startedAt: toMs(pick(raw, 'startedAt', 'started_at')),
+  };
+}
+
 function normalizeThreadDetail(raw, fallbackId) {
   const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const data = obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data) ? obj.data : null;
@@ -285,6 +329,10 @@ function normalizeThreadDetail(raw, fallbackId) {
     ?? pick(threadRaw, 'children', 'subagents', 'tasks')
     ?? pick(data, 'children', 'subagents', 'tasks')
     ?? [];
+  const activeTurnRaw = pick(obj, 'activeTurn', 'active_turn')
+    ?? pick(threadRaw, 'activeTurn', 'active_turn')
+    ?? pick(data, 'activeTurn', 'active_turn')
+    ?? null;
 
   const messages = (Array.isArray(messagesRaw) ? messagesRaw : [])
     .map(normalizeMessage)
@@ -295,6 +343,7 @@ function normalizeThreadDetail(raw, fallbackId) {
     thread: normalizeThread(threadRaw),
     messages,
     children: (Array.isArray(childrenRaw) ? childrenRaw : []).map(normalizeThread).filter(Boolean),
+    activeTurn: normalizeActiveTurn(activeTurnRaw),
   };
 }
 
@@ -1525,6 +1574,44 @@ function renderThreadMeta() {
   dom.threadMeta.replaceChildren(...parts);
 }
 
+/* When a delegated child thread is open, offer an explicit way back to the
+   parent conversation (and mark the pane as a child thread). */
+function renderChildBanner() {
+  const banner = dom.childBanner;
+  if (!banner) return;
+  const thread = state.currentThread;
+  const parentId = thread?.parentId || '';
+  if (!parentId) {
+    banner.hidden = true;
+    banner.replaceChildren();
+    delete banner.dataset.parentId;
+    return;
+  }
+
+  const parent = state.threads.find((item) => item.id === parentId);
+  const title = parent?.title || '';
+  banner.hidden = false;
+  banner.dataset.parentId = parentId;
+  banner.replaceChildren();
+
+  const back = el('button', 'child-back');
+  back.type = 'button';
+  back.title = 'Back to the parent conversation';
+  back.appendChild(el('span', 'arrow', '←'));
+  const label = el('span', '', title ? `Back to ${title}` : 'Back to parent thread');
+  back.appendChild(label);
+  back.addEventListener('click', () => selectThread(parentId));
+  banner.appendChild(back);
+  banner.appendChild(el('span', 'child-badge', 'child thread'));
+
+  if (!title) {
+    fetchThreadDetail(parentId).then(({ thread: parentThread }) => {
+      if (banner.dataset.parentId !== parentId || state.currentThread?.parentId !== parentId) return;
+      if (parentThread?.title) label.textContent = `Back to ${parentThread.title}`;
+    }).catch(() => { /* keep the generic label */ });
+  }
+}
+
 function titleFromResponse(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return '';
   const inner = raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data) ? raw.data : null;
@@ -1734,6 +1821,199 @@ function renderMessages(messages) {
   scrollToBottom();
 }
 
+/* -------------------------------------------------------------- live turns */
+
+function newLiveTurn(threadId, provider = '', model = '') {
+  return {
+    threadId,
+    provider,
+    model,
+    startedAt: Date.now(),
+    text: '',
+    thought: '',
+    tools: [],
+    subs: [],
+    toolIndex: new Map(),
+    subIndex: new Map(),
+  };
+}
+
+function liveTurnFor(threadId) {
+  let live = state.liveTurns.get(threadId);
+  if (!live) {
+    live = newLiveTurn(threadId);
+    state.liveTurns.set(threadId, live);
+  }
+  return live;
+}
+
+function isFinalToolStatus(status) {
+  return Boolean(status) && !/running|start|pending|queued/i.test(String(status));
+}
+
+function upsertLiveTool(live, raw) {
+  const id = String(raw.id || raw.toolId || raw.name || `tool-${live.tools.length + 1}`);
+  const at = live.toolIndex.get(id);
+  const previous = at === undefined ? null : live.tools[at];
+  const next = {
+    id,
+    name: String(raw.name || raw.toolName || previous?.name || 'tool'),
+    status: String(raw.status || previous?.status || 'running'),
+    summary: raw.summary !== undefined && raw.summary !== null && raw.summary !== ''
+      ? String(raw.summary)
+      : (previous?.summary || ''),
+  };
+  if (at === undefined) {
+    live.toolIndex.set(id, live.tools.length);
+    live.tools.push(next);
+  } else {
+    live.tools[at] = next;
+  }
+  return id;
+}
+
+function upsertLiveSub(live, raw) {
+  const taskId = String(raw.taskId || raw.id || raw.toolId || raw.childThreadId || '');
+  const childThreadId = String(raw.childThreadId || '');
+  const key = taskId || childThreadId;
+  if (!key) return '';
+  const at = live.subIndex.get(key);
+  const previous = at === undefined ? null : live.subs[at];
+  const next = {
+    taskId: taskId || previous?.taskId || key,
+    childThreadId: childThreadId || previous?.childThreadId || '',
+    title: String(raw.title || raw.toolName || previous?.title || 'subagent'),
+    status: String(raw.status || previous?.status || 'running'),
+    summary: raw.summary !== undefined && raw.summary !== null && raw.summary !== ''
+      ? String(raw.summary)
+      : (previous?.summary || ''),
+  };
+  if (at === undefined) {
+    live.subIndex.set(key, live.subs.length);
+    live.subs.push(next);
+  } else {
+    live.subs[at] = next;
+  }
+  return key;
+}
+
+/* Fold one SSE event into the per-thread cache. This runs for background
+   threads too, which is what makes switching back lossless. */
+function applyLiveEvent(live, event) {
+  switch (String(event.type || '')) {
+    case 'text_delta':
+      live.text += String(event.text || '');
+      break;
+    case 'thought_delta':
+      live.thought += String(event.text || '');
+      break;
+    case 'tool_start':
+      upsertLiveTool(live, {
+        id: event.toolId,
+        name: event.toolName,
+        status: 'running',
+        summary: event.summary || '',
+      });
+      break;
+    case 'tool_end':
+      upsertLiveTool(live, {
+        id: event.toolId,
+        name: event.toolName,
+        status: event.status || 'done',
+        summary: event.summary || event.error || event.text || '',
+      });
+      break;
+    case 'subagent_update':
+      upsertLiveSub(live, {
+        taskId: event.toolId,
+        childThreadId: event.childThreadId,
+        title: event.toolName,
+        status: event.status || 'running',
+        summary: event.summary || event.text || '',
+      });
+      break;
+    default:
+      break;
+  }
+}
+
+function liveHasContent(live) {
+  return Boolean(live) && (Boolean(live.text) || Boolean(live.thought)
+    || live.tools.length > 0 || live.subs.length > 0);
+}
+
+function liveTurnFromSnapshot(snapshot, thread, threadId) {
+  const live = newLiveTurn(threadId, snapshot?.provider || thread?.provider || '', snapshot?.model || thread?.model || '');
+  if (snapshot?.startedAt) live.startedAt = snapshot.startedAt;
+  live.text = snapshot?.text || '';
+  live.thought = snapshot?.thought || '';
+  for (const tool of snapshot?.tools || []) upsertLiveTool(live, tool);
+  for (const sub of snapshot?.subs || []) upsertLiveSub(live, sub);
+  return live;
+}
+
+/* Snapshot fetches and SSE deltas can race. Prefer whichever copy is further
+   along so hydrating never truncates text that already streamed in. */
+function mergeLiveTurn(remote, local) {
+  if (!local) return remote;
+  const drift = remote.startedAt && local.startedAt
+    ? Math.abs(remote.startedAt - local.startedAt)
+    : 0;
+  if (drift > 2500) return remote; // a different turn: the snapshot wins
+  if (String(local.text || '').length > String(remote.text || '').length) remote.text = local.text;
+  if (String(local.thought || '').length > String(remote.thought || '').length) remote.thought = local.thought;
+  /* Only add entries the snapshot lacks: the snapshot may already hold a newer
+     terminal status than the cache, and statuses must never move backwards. */
+  for (const tool of local.tools) {
+    if (!remote.toolIndex.has(tool.id)) upsertLiveTool(remote, tool);
+  }
+  for (const sub of local.subs) {
+    const key = sub.taskId || sub.childThreadId;
+    if (key && !remote.subIndex.has(key)) upsertLiveSub(remote, sub);
+  }
+  return remote;
+}
+
+/* Build the streaming assistant turn in the DOM from a live cache entry.
+   Used both when switching to a running thread and after an SSE reconnect. */
+function seedLiveTurn(live, stickThread = true) {
+  if (!live) return null;
+  removeEmptyNote();
+  const turn = createAssistantTurn({
+    provider: live.provider || state.currentThread?.provider || '',
+    model: live.model || state.currentThread?.model || '',
+  });
+  dom.messagesInner.appendChild(turn.root);
+  state.turn = turn;
+
+  if (live.thought) appendTurnThought(turn, live.thought);
+  if (live.text) appendTurnText(turn, live.text);
+
+  for (const tool of live.tools) {
+    handleToolStart(turn, { toolId: tool.id, toolName: tool.name, summary: tool.summary });
+    if (isFinalToolStatus(tool.status)) {
+      handleToolEnd(turn, { toolId: tool.id, toolName: tool.name, status: tool.status, summary: tool.summary });
+    }
+  }
+
+  for (const sub of live.subs) {
+    handleSubagentUpdate(turn, {
+      toolId: sub.taskId,
+      toolName: sub.title,
+      status: sub.status,
+      summary: sub.summary,
+      childThreadId: sub.childThreadId,
+    });
+  }
+
+  if (!turn.root.querySelector('.stream-dot')) {
+    turn.meta.appendChild(el('span', 'stream-dot'));
+  }
+  if (stickThread) scrollToBottom();
+  return turn;
+}
+
+
 function subStatusClass(status) {
   const value = String(status || '').toLowerCase();
   if (/fail|error/.test(value)) return 'error';
@@ -1803,7 +2083,7 @@ async function resolveChildThreadId(title) {
 function openThreadRow(childId, title) {
   const button = el('button', 'subagent-open');
   button.type = 'button';
-  button.appendChild(el('span', '', `Open ${title || 'thread'}`));
+  button.appendChild(el('span', '', `Open chat${title ? ` — ${title}` : ''}`));
   button.appendChild(el('span', 'arrow', '→'));
   button.addEventListener('click', (event) => {
     event.preventDefault();
@@ -1814,34 +2094,60 @@ function openThreadRow(childId, title) {
 }
 
 async function ensureSubagentDetail(card) {
-  if (!card || card.loading || card.loaded) return;
+  if (!card || card.loading) return;
+
+  if (!card.childId) {
+    card.loading = true;
+    card.detail.replaceChildren(loadingNote('Loading delegated thread…'));
+    try { card.childId = await resolveChildThreadId(card.title); } catch { card.childId = ''; }
+    card.loading = false;
+  }
+  if (!card.childId) {
+    card.detail.replaceChildren(el('div', 'subagent-hint',
+      'This child thread has not been created yet. Reopen the card in a moment.'));
+    return;
+  }
+
+  const childId = card.childId;
+  openThreadStream(childId);
+  if (card.loaded && card.loadedFor === childId) {
+    refreshSubagentLive(card);
+    return;
+  }
+
   card.loading = true;
-  const detail = card.detail;
-  detail.replaceChildren(loadingNote('Loading delegated thread…'));
+  card.detail.replaceChildren(loadingNote('Loading delegated thread…'));
 
   try {
-    const childId = await resolveChildThreadId(card.title);
-    if (!childId) {
-      detail.replaceChildren(el('div', 'subagent-hint',
-        'This child thread has not been created yet. Reopen the card in a moment.'));
-      card.loading = false;
-      return;
-    }
-    const { messages, thread } = await fetchThreadDetail(childId);
-    card.childId = childId;
+    const { messages, thread, activeTurn } = await fetchThreadDetail(childId);
     card.loaded = true;
+    card.loadedFor = childId;
     card.loading = false;
 
-    if (!messages.length) {
-      detail.replaceChildren(el('div', 'subagent-hint', 'The delegated thread has no messages yet.'));
+    if (activeTurn) {
+      const remote = liveTurnFromSnapshot(activeTurn, thread, childId);
+      state.liveTurns.set(childId, mergeLiveTurn(remote, state.liveTurns.get(childId)));
+      markThreadRunning(childId);
+    }
+    refreshSubagentLive(card);
+
+    const live = state.liveTurns.get(childId);
+    if (!messages.length && !liveHasContent(live)) {
+      card.detail.replaceChildren(el('div', 'subagent-hint', 'The delegated thread has no messages yet.'));
       return;
     }
-    const wrap = el('div', 'subagent-messages');
-    for (const message of messages) wrap.appendChild(renderMessage(message, thread?.provider || 'opencode'));
-    detail.replaceChildren(wrap, openThreadRow(childId, thread?.title || card.title));
+
+    const parts = [];
+    if (messages.length) {
+      const wrap = el('div', 'subagent-messages');
+      for (const message of messages) wrap.appendChild(renderMessage(message, thread?.provider || 'opencode'));
+      parts.push(wrap);
+    }
+    parts.push(openThreadRow(childId, thread?.title || card.title));
+    card.detail.replaceChildren(...parts);
   } catch (err) {
     card.loading = false;
-    detail.replaceChildren(el('div', 'error-note', err.message || 'Could not load the delegated thread.'));
+    card.detail.replaceChildren(el('div', 'error-note', err.message || 'Could not load the delegated thread.'));
   }
 }
 
@@ -1897,6 +2203,7 @@ function clearThread() {
   dom.threadTitle.textContent = 'Select a thread';
   dom.threadTitle.classList.remove('is-renamable');
   dom.threadMeta.replaceChildren();
+  renderChildBanner();
   dom.diffBtn.disabled = true;
   closeModelPicker();
   renderModelPill();
@@ -1959,6 +2266,13 @@ async function selectThread(id) {
   setConn('connecting', 'connecting');
   dom.messagesInner.replaceChildren(loadingNote('Loading thread…'));
 
+  /* Subscribe before fetching when we already know the turn is live, so no
+     delta can slip through the gap between the snapshot GET and the stream. */
+  const knownRunning = isThreadRunning(id)
+    || listThread?.status === 'running'
+    || state.liveTurns.has(id);
+  if (knownRunning) connectEvents(id);
+
   let loaded = false;
   const pending = loadThreadDetail(id);
   state.loadPromise = pending;
@@ -1985,7 +2299,7 @@ async function fetchThreadDetail(id) {
 }
 
 async function loadThreadDetail(id) {
-  const { thread, messages, children } = await fetchThreadDetail(id);
+  const { thread, messages, children, activeTurn } = await fetchThreadDetail(id);
   if (state.currentThreadId !== id) return;
   if (!thread) throw new Error('Thread not found.');
 
@@ -2004,14 +2318,27 @@ async function loadThreadDetail(id) {
   }
   state.selection = selection;
 
-  if (thread.status === 'running' || isThreadRunning(id)) markThreadRunning(id);
+  /* The REST snapshot is the source of truth for a running turn: it survives
+     thread switches, EventSource reconnects, and full page reloads. Merge with
+     any cache already warm from a background stream so a slow fetch never
+     truncates newer deltas. */
+  if (activeTurn) {
+    const remote = liveTurnFromSnapshot(activeTurn, thread, id);
+    state.liveTurns.set(id, mergeLiveTurn(remote, state.liveTurns.get(id)));
+  } else if (thread.status !== 'running') {
+    state.liveTurns.delete(id);
+  }
+  if (thread.status === 'running' || activeTurn || isThreadRunning(id)) markThreadRunning(id);
   else state.runningThreads.delete(id);
   state.cancelling.delete(id);
 
   registerChildren(children, id);
   renderModelPill();
   renderMessages(messages);
+  const live = state.liveTurns.get(id);
+  if (live && (activeTurn || isThreadRunning(id))) seedLiveTurn(live);
   renderThreadMeta();
+  renderChildBanner();
   renderSubagentBar(children);
   setRunningUI();
   autosize();
@@ -2228,9 +2555,10 @@ function subStatusFromEvent(status) {
 const SUB_BADGES = { running: 'running', done: 'done', error: 'failed', cancelled: 'cancelled' };
 
 function handleSubagentUpdate(turn, event) {
-  const id = String(event.toolId || event.threadId || event.toolName || 'subagent');
+  const id = String(event.toolId || event.childThreadId || event.threadId || event.toolName || 'subagent');
   let card = turn.subs.get(id);
   const stick = isNearBottom();
+  const childId = String(event.childThreadId || event.childThreadID || '');
 
   if (!card) {
     flushTextBoundary(turn);
@@ -2245,29 +2573,67 @@ function handleSubagentUpdate(turn, event) {
     head.appendChild(el('span', 'status-dot'));
     head.appendChild(el('span', 'subagent-name', event.toolName || 'subagent'));
     if (id) head.appendChild(el('span', 'subagent-id', id.length > 22 ? `${id.slice(0, 22)}…` : id));
+    const inlineOpen = el('span', 'subagent-open-inline', 'Open →');
+    inlineOpen.setAttribute('role', 'button');
+    inlineOpen.tabIndex = 0;
+    inlineOpen.title = 'Open this child chat';
+    head.appendChild(inlineOpen);
     const badge = el('span', 'subagent-badge', 'running');
     head.appendChild(badge);
+
     const body = el('div', 'subagent-body');
+    const actions = el('div', 'subagent-actions');
+    const openBtn = el('button', 'subagent-open-btn', 'Open chat →');
+    openBtn.type = 'button';
+    actions.appendChild(openBtn);
     const summary = el('div', 'subagent-summary');
+    const liveWrap = el('div', 'subagent-live');
     const detail = el('div', 'subagent-detail');
-    body.append(summary, detail);
+    body.append(actions, summary, liveWrap, detail);
     root.append(head, body);
     turn.subsWrap.appendChild(root);
+
     card = {
       root,
       badge,
       body,
       summary,
       detail,
+      liveWrap,
+      openBtn,
+      childId,
       lastText: '',
       title: String(event.toolName || ''),
       loading: false,
       loaded: false,
+      loadedFor: '',
     };
     turn.subs.set(id, card);
-    root.addEventListener('toggle', () => {
-      if (root.open) ensureSubagentDetail(card);
+
+    const open = (clickEvent) => {
+      clickEvent.preventDefault();
+      clickEvent.stopPropagation();
+      openSubagentChat(card);
+    };
+    openBtn.addEventListener('click', open);
+    inlineOpen.addEventListener('click', open);
+    inlineOpen.addEventListener('keydown', (keyEvent) => {
+      if (keyEvent.key === 'Enter' || keyEvent.key === ' ') open(keyEvent);
     });
+    root.addEventListener('toggle', () => {
+      if (root.open) {
+        ensureSubagentStream(card);
+        ensureSubagentDetail(card);
+      } else if (card.childId && !isThreadRunning(card.childId)) {
+        closeThreadStream(card.childId);
+      }
+    });
+  }
+
+  if (childId && card.childId !== childId) {
+    card.childId = childId;
+    card.loaded = false;
+    card.loadedFor = '';
   }
 
   const statusClass = subStatusFromEvent(event.status);
@@ -2286,8 +2652,96 @@ function handleSubagentUpdate(turn, event) {
     card.summary.textContent = text;
     card.lastText = text;
   }
-  if (statusClass !== 'running' && card.root.open) ensureSubagentDetail(card);
+  if (card.root.open) {
+    ensureSubagentStream(card);
+    refreshSubagentLive(card);
+  }
+  if (statusClass !== 'running') {
+    /* Terminal update: refetch the transcript so the final message lands
+       inline instead of relying on the (now-cleared) live cache. */
+    card.loaded = false;
+    card.loadedFor = '';
+    if (card.root.open) ensureSubagentDetail(card);
+  }
   if (stick) scrollToBottom();
+}
+
+/* Open a delegated thread in the main chat pane, subscribing to its live
+   stream so thoughts/tools/output continue to render in real time. */
+function openSubagentChat(card) {
+  if (!card) return;
+  const run = async () => {
+    let childId = card.childId;
+    if (!childId) childId = await resolveChildThreadId(card.title);
+    if (!childId) {
+      toast('This delegated thread has not been created yet.', 'error');
+      return;
+    }
+    card.childId = childId;
+    await selectThread(childId);
+  };
+  run().catch(() => { /* navigation is best-effort */ });
+}
+
+/* Expanding a card subscribes to the child's hub (deduped by state.streams)
+   so its live thoughts and tools show inline too. */
+function ensureSubagentStream(card) {
+  if (!card?.childId) return;
+  openThreadStream(card.childId);
+  refreshSubagentLive(card);
+}
+
+function refreshSubagentLive(card) {
+  if (!card?.liveWrap) return;
+  const live = card.childId ? state.liveTurns.get(card.childId) : null;
+  renderLiveInline(card.liveWrap, live);
+}
+
+/* Re-render open subagent cards when their child thread streams. */
+function refreshOpenSubagentLive(threadId) {
+  const turn = state.turn;
+  if (!turn?.subs?.size) return;
+  for (const card of turn.subs.values()) {
+    if (card.childId === threadId && card.root.open) refreshSubagentLive(card);
+  }
+}
+
+function renderLiveInline(container, live) {
+  container.replaceChildren();
+  if (!live || !liveHasContent(live)) return;
+  const wrap = el('div', 'subagent-live-body');
+
+  if (live.thought) {
+    const thought = el('details', 'thought');
+    thought.open = false;
+    const summary = el('summary');
+    summary.append(el('span', 'chev'), el('span', 'thought-label', 'Live thought'));
+    const body = el('div', 'thought-body', live.thought);
+    thought.append(summary, body);
+    wrap.appendChild(thought);
+  }
+
+  if (live.tools.length) {
+    const tools = el('div', 'tools-list');
+    for (const tool of live.tools) {
+      const pill = createToolPill(tool.name);
+      const cls = isFinalToolStatus(tool.status) ? toolStateFromStatus(tool.status) : 'running';
+      pill.details.classList.remove('is-running');
+      pill.details.classList.add(`is-${cls}`);
+      pill.status.textContent = tool.status || cls;
+      if (tool.summary) pill.output.textContent = tool.summary;
+      tools.appendChild(pill.details);
+    }
+    wrap.appendChild(tools);
+  }
+
+  if (live.text) {
+    const md = el('div', 'md');
+    renderMarkdownInto(md, live.text);
+    wrap.appendChild(md);
+  }
+
+  container.appendChild(wrap);
 }
 
 function finishTurn(turn) {
@@ -2332,6 +2786,7 @@ function endRunning(threadId, status = 'idle') {
   if (!id) return;
   state.runningThreads.delete(id);
   state.cancelling.delete(id);
+  state.liveTurns.delete(id);
   /* Keep the current thread's stream open for the next turn. */
   if (id !== state.currentThreadId) closeThreadStream(id);
 
@@ -2443,7 +2898,7 @@ function openThreadStream(threadId) {
 
   const query = state.token ? `?token=${encodeURIComponent(state.token)}` : '';
   const source = new EventSource(`/api/threads/${encodeURIComponent(threadId)}/events${query}`);
-  const rec = { id: threadId, es: source, open: false, reconnected: false };
+  const rec = { id: threadId, es: source, open: false, reconnected: false, synced: false };
   state.streams.set(threadId, rec);
 
   const onEvent = (message) => {
@@ -2457,14 +2912,25 @@ function openThreadStream(threadId) {
 
   source.onopen = () => {
     rec.open = true;
-    if (threadId !== state.currentThreadId) return;
+    const reconnected = rec.reconnected;
+    rec.reconnected = false;
+    if (threadId !== state.currentThreadId) {
+      /* A background stream may have missed deltas while reconnecting (SSE has
+         no replay); refill its live cache from the REST snapshot. */
+      if (reconnected && isThreadRunning(threadId)) refreshLiveFromDetail(threadId);
+      return;
+    }
     state.esOpen = true;
     setConn('live', 'stream live');
-    if (rec.reconnected) {
-      rec.reconnected = false;
-      if (!isThreadRunning(threadId)) {
-        loadThreadDetail(threadId).catch(() => { /* non-fatal */ });
-      }
+    if (reconnected) {
+      if (isThreadRunning(threadId)) reconcileLiveTurn(threadId);
+      else loadThreadDetail(threadId).catch(() => { /* non-fatal */ });
+    } else if (!rec.synced && isThreadRunning(threadId)) {
+      /* First subscription to a running thread: close the snapshot/GET gap. */
+      rec.synced = true;
+      reconcileLiveTurn(threadId);
+    } else {
+      rec.synced = true;
     }
   };
 
@@ -2477,7 +2943,6 @@ function openThreadStream(threadId) {
   };
 
   source.onmessage = onEvent;
-  for (const type of STREAM_TYPES) source.addEventListener(type, onEvent);
   return rec;
 }
 
@@ -2495,11 +2960,72 @@ function routeStreamEvent(streamId, event) {
   const threadId = String(event.threadId || streamId || '');
   if (!threadId) return;
 
+  /* Keep the per-thread cache hot for every event, including threads that are
+     not on screen. Terminal events clear it (the transcript is persisted). */
+  if (type !== 'thread_updated' && type !== 'done' && type !== 'error') {
+    const live = liveTurnFor(threadId);
+    if (!live.provider || !live.model) {
+      const listed = state.threads.find((thread) => thread.id === threadId);
+      const source = listed || (state.currentThread?.id === threadId ? state.currentThread : null);
+      if (source) {
+        live.provider = live.provider || source.provider || '';
+        live.model = live.model || source.model || '';
+      }
+    }
+    applyLiveEvent(live, event);
+    refreshOpenSubagentLive(threadId);
+  }
+
   if (state.currentThreadId === threadId) {
     handleStreamEvent(event);
     return;
   }
   handleBackgroundStreamEvent(threadId, event);
+}
+
+/* Rebuild the on-screen streaming turn from the authoritative REST snapshot.
+   Called after an EventSource reconnect, where deltas may have been lost. */
+function reconcileLiveTurn(threadId) {
+  fetchThreadDetail(threadId).then(({ thread, activeTurn }) => {
+    if (state.currentThreadId !== threadId) return;
+    if (state.loadingId === threadId) return; // hydration merges the snapshot itself
+    if (!activeTurn) {
+      state.liveTurns.delete(threadId);
+      if (!thread || thread.status !== 'running') {
+        endRunning(threadId, thread?.status === 'error' ? 'error' : 'idle');
+      }
+      return;
+    }
+    const live = mergeLiveTurn(
+      liveTurnFromSnapshot(activeTurn, thread, threadId),
+      state.liveTurns.get(threadId),
+    );
+    state.liveTurns.set(threadId, live);
+    if (!isThreadRunning(threadId)) markThreadRunning(threadId);
+
+    const stick = isNearBottom();
+    const existing = state.turn && !state.turn.finished ? state.turn : null;
+    if (existing) {
+      existing.root.remove();
+      state.turn = null;
+    }
+    seedLiveTurn(live, stick);
+  }).catch(() => { /* keep whatever already streamed */ });
+}
+
+/* Refill a background thread's cache after its stream reconnects. */
+function refreshLiveFromDetail(threadId) {
+  fetchThreadDetail(threadId).then(({ thread, activeTurn }) => {
+    if (state.currentThreadId === threadId) return;
+    if (activeTurn) {
+      const remote = liveTurnFromSnapshot(activeTurn, thread, threadId);
+      state.liveTurns.set(threadId, mergeLiveTurn(remote, state.liveTurns.get(threadId)));
+      markThreadRunning(threadId);
+      return;
+    }
+    state.liveTurns.delete(threadId);
+    if (isThreadRunning(threadId)) endRunning(threadId, thread?.status === 'error' ? 'error' : 'idle');
+  }).catch(() => { /* non-fatal */ });
 }
 
 function handleBackgroundStreamEvent(threadId, event) {
@@ -2512,6 +3038,7 @@ function handleBackgroundStreamEvent(threadId, event) {
     if (listed && listed.title !== title) {
       listed.title = title;
       renderThreads();
+      if (state.currentThread?.parentId === threadId) renderChildBanner();
     }
     return;
   }
@@ -2568,6 +3095,9 @@ async function sendMessage() {
   autosize();
   removeEmptyNote();
   appendUserMessage(content);
+  /* A new turn starts from a clean cache; the server snapshot takes over once
+     the first delta/reload happens. */
+  state.liveTurns.delete(threadId);
   const turn = beginTurn(selection);
   state.drafts.delete(threadId);
 
@@ -2953,7 +3483,7 @@ function cacheDom() {
     'connState', 'threadTitle', 'threadMeta', 'diffBtn', 'cancelBtn',
     'modelPicker', 'modelPillBtn', 'modelPillDot', 'modelPillLabel', 'modelPillEffort',
     'modelPop', 'modelSearch', 'modelList', 'modelCount',
-    'messages', 'messagesInner', 'subagentBar', 'composer', 'promptInput', 'sendBtn',
+    'messages', 'messagesInner', 'subagentBar', 'childBanner', 'composer', 'promptInput', 'sendBtn',
     'composerDiffBtn', 'tokenBtn', 'newThreadDialog', 'newThreadForm', 'ntProjects',
     'ntProjectsField', 'ntCwd', 'browseCwdBtn', 'ntProvider', 'ntModel', 'ntWorktree',
     'ntBranch', 'ntBranchField', 'ntError', 'createThreadBtn', 'closeNewThreadBtn',
@@ -3193,8 +3723,9 @@ async function boot() {
   startHealthTimer();
 
   const requested = threadIdFromHash();
-  if (requested && state.threads.some((thread) => thread.id === requested)) {
+  if (requested) {
     await selectThread(requested);
+    if (!state.currentThreadId) clearThread();
   } else {
     clearThread();
   }

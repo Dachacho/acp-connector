@@ -1194,6 +1194,251 @@ func TestIsPlaceholderTitle(t *testing.T) {
 	}
 }
 
+func TestGetThreadReturnsActiveTurnSnapshot(t *testing.T) {
+	env := newTestEnv(t, "")
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce sync.Once
+	var releaseOnce sync.Once
+	releaseTurn := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseTurn)
+
+	env.opencode.setSend(func(ctx context.Context, p provider.SendParams, emit func(provider.StreamEvent)) (string, string, []string, error) {
+		emit(provider.StreamEvent{Type: provider.EventThought, ThreadID: p.ThreadID, Text: "pondering"})
+		emit(provider.StreamEvent{Type: provider.EventTextDelta, ThreadID: p.ThreadID, Text: "partial "})
+		emit(provider.StreamEvent{Type: provider.EventToolStart, ThreadID: p.ThreadID, ToolID: "tool-1", ToolName: "grep"})
+		startOnce.Do(func() { close(started) })
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return p.ThreadID, "", nil, ctx.Err()
+		}
+		emit(provider.StreamEvent{Type: provider.EventTextDelta, ThreadID: p.ThreadID, Text: "answer"})
+		return "oc-live", "partial answer", nil, nil
+	})
+
+	thread := env.createThread(t, map[string]any{
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+	scanner, closeSSE := env.openSSE(t, thread.ID)
+	defer closeSSE()
+
+	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{
+		"content": "stream slowly",
+	}, "")
+	if resp.StatusCode != http.StatusAccepted {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("send status = %d: %s", resp.StatusCode, payload)
+	}
+	resp.Body.Close()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("provider never started streaming")
+	}
+
+	detail := decodeResponse[struct {
+		Thread     store.Thread        `json:"thread"`
+		Messages   []store.Message     `json:"messages"`
+		ActiveTurn *ActiveTurnSnapshot `json:"activeTurn"`
+	}](t, env.do(t, http.MethodGet, "/api/threads/"+thread.ID, nil, ""))
+	if detail.ActiveTurn == nil {
+		t.Fatal("activeTurn missing while the turn is mid-stream")
+	}
+	snapshot := detail.ActiveTurn
+	if snapshot.Provider != store.ProviderOpenCode || snapshot.Model != store.DefaultOpenCodeModel {
+		t.Errorf("snapshot provider/model = %q/%q", snapshot.Provider, snapshot.Model)
+	}
+	if snapshot.StartedAt == 0 {
+		t.Error("snapshot startedAt = 0, want a unix-ms timestamp")
+	}
+	if !strings.Contains(snapshot.Text, "partial ") {
+		t.Errorf("snapshot text = %q, want the in-flight text", snapshot.Text)
+	}
+	if !strings.Contains(snapshot.Thought, "pondering") {
+		t.Errorf("snapshot thought = %q, want the in-flight thought", snapshot.Thought)
+	}
+	if len(snapshot.Tools) != 1 || snapshot.Tools[0].ID != "tool-1" || snapshot.Tools[0].Name != "grep" {
+		t.Errorf("snapshot tools = %+v, want one running grep", snapshot.Tools)
+	}
+	// In-flight text must not be persisted early; it only lives in the snapshot.
+	if len(detail.Messages) != 1 || detail.Messages[0].Role != store.RoleUser {
+		t.Errorf("messages during the turn = %+v, want only the user prompt", detail.Messages)
+	}
+
+	releaseTurn()
+	events := readUntil(t, scanner, isDone)
+	if last := events[len(events)-1]; last.Type != provider.EventDone {
+		t.Fatalf("terminal event = %+v, want done", last)
+	}
+
+	after := decodeResponse[struct {
+		ActiveTurn *ActiveTurnSnapshot `json:"activeTurn"`
+	}](t, env.do(t, http.MethodGet, "/api/threads/"+thread.ID, nil, ""))
+	if after.ActiveTurn != nil {
+		t.Fatalf("activeTurn after completion = %+v, want omitted", after.ActiveTurn)
+	}
+}
+
+func TestDelegatedChildStreamsLiveEvents(t *testing.T) {
+	env := newTestEnv(t, "")
+	parent := env.createThread(t, map[string]any{
+		"title":    "Parent",
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+
+	entered := make(chan struct{}, 1)
+	releaseEmit := make(chan struct{})
+	finishSend := make(chan struct{})
+	var releaseEmitOnce, finishOnce sync.Once
+	releaseTurn := func() { releaseEmitOnce.Do(func() { close(releaseEmit) }) }
+	finishTurn := func() { finishOnce.Do(func() { close(finishSend) }) }
+	t.Cleanup(releaseTurn)
+	t.Cleanup(finishTurn)
+
+	env.opencode.setSend(func(ctx context.Context, p provider.SendParams, emit func(provider.StreamEvent)) (string, string, []string, error) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-releaseEmit:
+		case <-ctx.Done():
+			return p.ThreadID, "", nil, ctx.Err()
+		}
+		emit(provider.StreamEvent{Type: provider.EventThought, ThreadID: p.ThreadID, Text: "child thinking"})
+		emit(provider.StreamEvent{Type: provider.EventTextDelta, ThreadID: p.ThreadID, Text: "child working"})
+		emit(provider.StreamEvent{Type: provider.EventToolStart, ThreadID: p.ThreadID, ToolID: "tool-child", ToolName: "grep"})
+		emit(provider.StreamEvent{Type: provider.EventToolEnd, ThreadID: p.ThreadID, ToolID: "tool-child", ToolName: "grep", Status: "done", Summary: "3 matches"})
+		select {
+		case <-finishSend:
+		case <-ctx.Done():
+			return p.ThreadID, "", nil, ctx.Err()
+		}
+		return "oc-child", "child working done", nil, nil
+	})
+
+	parentScanner, closeParent := env.openSSE(t, parent.ID)
+	defer closeParent()
+
+	resp := env.do(t, http.MethodPost, "/mcp?thread_id="+parent.ID, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "delegate_task",
+			"arguments": map[string]any{"title": "Child", "task": "do child work", "wait": false},
+		},
+	}, "")
+	status := toolStatus(t, decodeResponse[map[string]any](t, resp))
+	childID := status.ChildThreadID
+	if childID == "" {
+		t.Fatalf("delegate status missing childThreadId: %+v", status)
+	}
+
+	childScanner, closeChild := env.openSSE(t, childID)
+	defer closeChild()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("child provider never started")
+	}
+	releaseTurn()
+
+	// The parent hears about the delegated child with a usable childThreadId.
+	parentEvents := readUntil(t, parentScanner, func(event provider.StreamEvent) bool {
+		return event.Type == provider.EventSubagent && event.ChildThreadID == childID
+	})
+	found := false
+	for _, event := range parentEvents {
+		if event.Type != provider.EventSubagent {
+			continue
+		}
+		if event.ToolID == "" {
+			t.Errorf("subagent_update missing ToolID: %+v", event)
+		}
+		if event.ChildThreadID == childID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no subagent_update with childThreadId %s: %+v", childID, parentEvents)
+	}
+
+	// The child turn streams its own thoughts/text/tools on its own hub.
+	childEvents := readUntil(t, childScanner, func(event provider.StreamEvent) bool {
+		return event.Type == provider.EventToolEnd
+	})
+	var sawThought, sawText bool
+	for _, event := range childEvents {
+		switch event.Type {
+		case provider.EventThought:
+			sawThought = sawThought || strings.Contains(event.Text, "child thinking")
+		case provider.EventTextDelta:
+			sawText = sawText || strings.Contains(event.Text, "child working")
+		}
+	}
+	if !sawThought || !sawText {
+		t.Fatalf("child stream missing thought/text: %+v", childEvents)
+	}
+
+	// GET the child mid-stream: it is a real thread with a parent + snapshot.
+	childDetail := decodeResponse[struct {
+		Thread     store.Thread        `json:"thread"`
+		Messages   []store.Message     `json:"messages"`
+		ActiveTurn *ActiveTurnSnapshot `json:"activeTurn"`
+	}](t, env.do(t, http.MethodGet, "/api/threads/"+childID, nil, ""))
+	if childDetail.Thread.ParentThreadID == nil || *childDetail.Thread.ParentThreadID != parent.ID {
+		t.Fatalf("child parentThreadId = %v, want %s", childDetail.Thread.ParentThreadID, parent.ID)
+	}
+	if childDetail.ActiveTurn == nil {
+		t.Fatal("child activeTurn missing while the delegated turn runs")
+	}
+	if !strings.Contains(childDetail.ActiveTurn.Text, "child working") {
+		t.Errorf("child snapshot text = %q", childDetail.ActiveTurn.Text)
+	}
+	if !strings.Contains(childDetail.ActiveTurn.Thought, "child thinking") {
+		t.Errorf("child snapshot thought = %q", childDetail.ActiveTurn.Thought)
+	}
+	if len(childDetail.ActiveTurn.Tools) != 1 || childDetail.ActiveTurn.Tools[0].Status != "done" {
+		t.Errorf("child snapshot tools = %+v", childDetail.ActiveTurn.Tools)
+	}
+
+	finishTurn()
+	done := readUntil(t, childScanner, isDone)
+	if last := done[len(done)-1]; last.Type != provider.EventDone {
+		t.Fatalf("child terminal event = %+v, want done", last)
+	}
+
+	after := decodeResponse[struct {
+		Thread     store.Thread        `json:"thread"`
+		Messages   []store.Message     `json:"messages"`
+		ActiveTurn *ActiveTurnSnapshot `json:"activeTurn"`
+	}](t, env.do(t, http.MethodGet, "/api/threads/"+childID, nil, ""))
+	if after.ActiveTurn != nil {
+		t.Fatalf("child activeTurn after completion = %+v, want omitted", after.ActiveTurn)
+	}
+	if after.Thread.Status != store.StatusIdle {
+		t.Errorf("child status = %q, want idle", after.Thread.Status)
+	}
+	var assistant string
+	for _, message := range after.Messages {
+		if message.Role == store.RoleAssistant {
+			assistant = message.Content
+		}
+	}
+	if assistant != "child working done" {
+		t.Errorf("child assistant message = %q", assistant)
+	}
+}
+
 func TestAutoThreadTitleOnFirstMessage(t *testing.T) {
 	env := newTestEnv(t, "")
 	thread := env.createThread(t, map[string]any{

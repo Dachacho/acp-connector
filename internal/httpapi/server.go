@@ -433,11 +433,17 @@ func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	response := map[string]any{
 		"thread":   thread,
 		"messages": messages,
 		"children": children,
-	})
+	}
+	// A running turn's in-flight text/tools/thoughts are not persisted yet, so
+	// clients that switch back to (or reload on) this thread hydrate from here.
+	if active := s.activeTurn(id); active != nil {
+		response["activeTurn"] = active
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 type patchThreadRequest struct {

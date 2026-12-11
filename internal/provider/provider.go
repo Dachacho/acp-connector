@@ -23,6 +23,9 @@ type StreamEvent struct {
 	Status   string    `json:"status,omitempty"`
 	Summary  string    `json:"summary,omitempty"`
 	Error    string    `json:"error,omitempty"`
+	// ChildThreadID names the delegated thread a subagent_update describes.
+	// ToolID stays populated (with the task id) so older clients keep working.
+	ChildThreadID string `json:"childThreadId,omitempty"`
 }
 
 type ModelInfo struct {
