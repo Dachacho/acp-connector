@@ -28,6 +28,12 @@ gofmt -l .                               # must output nothing
 - `internal/httpapi/` — REST API, SSE multiplexer, `git worktree` helper, embedded `web/` static handler.
 - `web/` — Vanilla HTML/CSS/JS embedded via `//go:embed`. Zero Node, zero Vite, zero bundlers.
 
+## Skills
+
+- `.opencode/skills/go-testing/` — table tests, `t.TempDir()`, `-race`, deterministic sync.
+- `.opencode/skills/sqlite-migrations/` — additive migrations, WAL/foreign keys, pure-Go driver.
+- `.opencode/skills/protocol-conformance/` — wire changes gated by `docs/PROTOCOL.md`.
+
 ## Hard Rules
 
 - **Memory budget first:** Never add Electron, Node build steps, heavy JS frameworks, or unbounded in-memory caches. Keep the Go binary under ~30 MB RSS and the browser tab under ~60 MB.

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+
+  // Lean project kit: no named role agents, custom providers, MCP servers, or
+  // permission overrides. Provider behavior stays in Go and docs/PROTOCOL.md.
+  "providers": {},
+  "permissions": [],
+  "mcp": {},
+
+  // Single sources of truth for wire behavior and package contracts.
+  "references": {
+    "protocol": {
+      "path": "../docs/PROTOCOL.md",
+      "description": "Verified OpenCode v2 and Antigravity ACP wire behavior. Read before touching internal/provider."
+    },
+    "spec": {
+      "path": "../SPEC.md",
+      "description": "Package boundaries, Go interfaces, SQLite schema, and REST/SSE routes. Read before structural changes."
+    }
+  }
+}
