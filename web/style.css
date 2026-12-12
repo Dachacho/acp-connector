@@ -648,13 +648,14 @@ kbd {
 .topbar-controls { display: flex; align-items: center; gap: var(--sp-2); flex: none; }
 .topbar-controls .btn { height: 26px; padding: 0 var(--sp-4); font-size: var(--fs-xs); }
 .topbar-controls .icon-btn { width: 28px; height: 28px; }
-.topbar-collapse,
-.topbar-usage { display: none; }
-.topbar-collapse .ic { transition: transform 120ms var(--ease-out); }
-.app:not(.is-sidebar-collapsed) .topbar-collapse .ic { transform: rotate(180deg); }
+/* Expand + usage only live in the topbar while the sidebar is hidden; when
+   it is open, the sidebar head and footer carry those affordances. The
+   compound selectors outrank .icon-btn's display so the buttons stay hidden. */
+.topbar-controls .topbar-collapse,
+.topbar-controls .topbar-usage { display: none; }
 @media (min-width: 769px) {
-  .app.is-sidebar-collapsed .topbar-collapse,
-  .app.is-sidebar-collapsed .topbar-usage {
+  .app.is-sidebar-collapsed .topbar-controls .topbar-collapse,
+  .app.is-sidebar-collapsed .topbar-controls .topbar-usage {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -3533,8 +3534,8 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
     height: auto;
     min-height: 44px;
   }
-  .topbar-collapse { display: none; }
-  .topbar-usage {
+  .topbar-controls .topbar-collapse { display: none; }
+  .topbar-controls .topbar-usage {
     display: inline-flex;
     align-items: center;
     justify-content: center;
