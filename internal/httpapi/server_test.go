@@ -433,7 +433,7 @@ func TestStaticAssets(t *testing.T) {
 		want        string
 	}{
 		{path: "/", contentType: "text/html", want: "<!DOCTYPE html>"},
-		{path: "/app.js", contentType: "text/javascript", want: "EventSource"},
+		{path: "/js/main.js", contentType: "text/javascript", want: "boot"},
 		{path: "/style.css", contentType: "text/css", want: ":root"},
 	}
 	for _, tc := range tests {
@@ -454,6 +454,29 @@ func TestStaticAssets(t *testing.T) {
 				t.Errorf("body missing %q", tc.want)
 			}
 		})
+	}
+}
+
+// The mux normalizes dot-segments before the handler runs, so exercise the
+// static handler directly with hostile paths to prove traversal is rejected.
+func TestStaticPathTraversal(t *testing.T) {
+	env := newTestEnv(t, "")
+
+	for _, path := range []string{
+		"/js/../index.html",
+		"/js/state.js/extra",
+		"/js/",
+		"/js/nested/state.js",
+		"/js/state.css",
+		"/app.js",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://example.test/", nil)
+		req.URL.Path = path
+		rec := httptest.NewRecorder()
+		env.server.handleStatic(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("GET %s = %d, want 404", path, rec.Code)
+		}
 	}
 }
 

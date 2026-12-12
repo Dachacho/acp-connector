@@ -1,0 +1,759 @@
+/* acp-connector web UI — markdown module. Native ES module, zero build step. */
+import { el, state, toast } from './state.js';
+import { api } from './api.js';
+
+export const FENCE_RE = /^\s{0,3}(```+|~~~+)\s*(.*)$/;
+
+export const HEADING_RE = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
+
+export const HR_RE = /^\s{0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/;
+
+export const LIST_ITEM_RE = /^(\s*)(?:([-*+])|(\d{1,9})[.)])\s+(.*)$/;
+
+export const TASK_RE = /^\[([ xX])\]\s+(.*)$/;
+
+export const QUOTE_RE = /^\s{0,3}>\s?(.*)$/;
+
+export const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
+
+export const BARE_URL_RE = /^https?:\/\/[^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*/i;
+
+export const ESCAPABLE = new Set(['\\', '`', '*', '_', '~', '[', ']', '(', ')', '#', '>', '-', '+', '.', '!', '|', '{', '}']);
+
+export const MAX_MD_DEPTH = 24;
+
+export function isTableStart(lines, index) {
+  if (index + 1 >= lines.length) return false;
+  const head = lines[index];
+  const sep = lines[index + 1];
+  if (!head || !head.includes('|') || !TABLE_SEP_RE.test(sep)) return false;
+  return splitTableRow(head).length >= 2;
+}
+
+export function splitTableRow(line) {
+  let trimmed = String(line || '').trim();
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith('|') && !trimmed.endsWith('\\|')) trimmed = trimmed.slice(0, -1);
+  const cells = [];
+  let current = '';
+  for (let i = 0; i < trimmed.length; i++) {
+    if (trimmed[i] === '\\' && trimmed[i + 1] === '|') {
+      current += '|';
+      i++;
+      continue;
+    }
+    if (trimmed[i] === '`') {
+      let run = 1;
+      while (trimmed[i + run] === '`') run++;
+      const close = trimmed.indexOf('`'.repeat(run), i + run);
+      if (close > i + run) {
+        current += trimmed.slice(i, close + run);
+        i = close + run - 1;
+        continue;
+      }
+      /* Unclosed run: copy it verbatim and skip ahead in one step. */
+      current += trimmed.slice(i, i + run);
+      i += run - 1;
+      continue;
+    }
+    if (trimmed[i] === '|') {
+      cells.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += trimmed[i];
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+export function tableAlignments(sepLine) {
+  return splitTableRow(sepLine).map((cell) => {
+    const left = cell.startsWith(':');
+    const right = cell.endsWith(':');
+    if (left && right) return 'center';
+    if (right) return 'right';
+    return 'left';
+  });
+}
+
+export function isBlockStart(lines, index) {
+  const line = lines[index];
+  return FENCE_RE.test(line) || HEADING_RE.test(line) || HR_RE.test(line)
+    || LIST_ITEM_RE.test(line) || QUOTE_RE.test(line) || isTableStart(lines, index);
+}
+
+/* Classify a markdown link target as external (new tab), local (open via
+   POST /api/open), hash anchor, or rejected (unsafe protocol). */
+export function classifyLink(raw) {
+  const url = String(raw || '').trim();
+  if (!url || url.startsWith('//')) return null;
+  if (/^(https?:|mailto:)/i.test(url)) return { kind: 'external', href: url };
+  if (/^file:\/\//i.test(url)) return { kind: 'local', target: url };
+  if (url.startsWith('#')) return { kind: 'hash', href: url };
+  /* Reject unknown/unsafe schemes like javascript:, data:, vbscript:. */
+  if (/^[a-z][a-z0-9+.-]*:/i.test(url) && !/^[a-z]:[\\/]/i.test(url)) return null;
+  if (url.startsWith('/') || url.startsWith('./') || url.startsWith('../') || url.startsWith('~/')
+    || /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._@+-]+)*(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)?$/.test(url)) {
+    return { kind: 'local', target: url };
+  }
+  return null;
+}
+
+export function anchorFor(rawHref, labelText, titleText = '') {
+  const info = classifyLink(rawHref);
+  if (!info) return null;
+  const link = el('a');
+  if (info.kind === 'local') {
+    link.href = '#';
+    link.className = 'md-file-link';
+    link.dataset.openTarget = info.target;
+    link.title = titleText || `Open ${info.target}`;
+  } else if (info.kind === 'external') {
+    link.href = info.href;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    if (titleText) link.title = titleText;
+  } else {
+    link.href = info.href;
+    if (titleText) link.title = titleText;
+  }
+  link.textContent = labelText;
+  return link;
+}
+
+export async function openExternalTarget(target) {
+  if (!target) return;
+  try {
+    await api('/api/open', {
+      method: 'POST',
+      body: { target, cwd: state.currentThread?.cwd || '' },
+    });
+  } catch (err) {
+    toast(err.message || `Could not open ${target}`, 'error');
+  }
+}
+
+export const CODE_KEYWORDS = new Set([
+  'async', 'await', 'break', 'case', 'catch', 'chan', 'class', 'const', 'continue',
+  'def', 'default', 'defer', 'del', 'elif', 'else', 'enum', 'export', 'extends',
+  'fallthrough', 'false', 'finally', 'for', 'from', 'func', 'function', 'go', 'if',
+  'import', 'in', 'interface', 'let', 'map', 'match', 'new', 'nil', 'None', 'not',
+  'null', 'or', 'package', 'pass', 'private', 'pub', 'public', 'raise', 'range',
+  'return', 'select', 'self', 'static', 'struct', 'switch', 'this', 'throw', 'true',
+  'True', 'False', 'try', 'type', 'typeof', 'undefined', 'var', 'void', 'while', 'with', 'yield',
+]);
+
+/* Zero-dependency syntax highlighter emitting plain text & span nodes only.
+   A hand-written scanner keeps it linear on pathological input: an unclosed
+   block comment or string no longer makes the engine rescan the rest of the
+   file from every candidate position (the old /\/\*[\s\S]*?\*\// was O(N^2)). */
+export function highlightCode(code, lang) {
+  const frag = document.createDocumentFragment();
+  const text = String(code ?? '');
+  if (!text) return frag;
+
+  if (lang === 'diff' || lang === 'patch') {
+    const lines = text.split('\n');
+    lines.forEach((line, i) => {
+      if (i) frag.appendChild(document.createTextNode('\n'));
+      if (line.startsWith('@@')) frag.appendChild(el('span', 'tok-hunk', line));
+      else if (line.startsWith('+') && !line.startsWith('+++')) frag.appendChild(el('span', 'tok-add', line));
+      else if (line.startsWith('-') && !line.startsWith('---')) frag.appendChild(el('span', 'tok-del', line));
+      else frag.appendChild(document.createTextNode(line));
+    });
+    return frag;
+  }
+
+  const hashComments = new Set(['py', 'python', 'sh', 'bash', 'zsh', 'shell', 'yaml', 'yml', 'toml', 'rb', 'ruby', 'r']);
+  const hashLang = hashComments.has(lang);
+  const n = text.length;
+  const isWord = (c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c === '_';
+  const isDigit = (c) => c >= '0' && c <= '9';
+
+  let last = 0;
+  let i = 0;
+  const flushText = (end) => {
+    if (end > last) frag.appendChild(document.createTextNode(text.slice(last, end)));
+  };
+
+  while (i < n) {
+    const ch = text[i];
+    const next = text[i + 1];
+
+    /* Line comments: // (JS family) and # (hash-comment languages). */
+    if ((!hashLang && ch === '/' && next === '/') || (hashLang && ch === '#')) {
+      flushText(i);
+      let end = i + (ch === '#' ? 1 : 2);
+      while (end < n && text[end] !== '\n') end++;
+      frag.appendChild(el('span', 'tok-com', text.slice(i, end)));
+      i = end;
+      last = i;
+      continue;
+    }
+
+    /* Block comments, scanned once to the closing (or EOF if unclosed). */
+    if (!hashLang && ch === '/' && next === '*') {
+      flushText(i);
+      let end = i + 2;
+      while (end < n && !(text[end] === '*' && text[end + 1] === '/')) end++;
+      if (end < n) end += 2;
+      frag.appendChild(el('span', 'tok-com', text.slice(i, end)));
+      i = end;
+      last = i;
+      continue;
+    }
+
+    /* Strings: ' " ` (backtick only in the JS family). */
+    if (ch === '"' || ch === "'" || (ch === '`' && !hashLang)) {
+      flushText(i);
+      let end = i + 1;
+      while (end < n) {
+        const c = text[end];
+        if (c === '\\') { end += 2; continue; }
+        if (c === ch) { end++; break; }
+        /* Template literals are the only JS string that may span lines. */
+        if (c === '\n' && ch !== '`') break;
+        end++;
+      }
+      frag.appendChild(el('span', 'tok-str', text.slice(i, end)));
+      i = end;
+      last = i;
+      continue;
+    }
+
+    /* Numbers. */
+    if (isDigit(ch)) {
+      flushText(i);
+      let end = i;
+      while (end < n && isDigit(text[end])) end++;
+      if (text[end] === '.' && isDigit(text[end + 1])) {
+        end++;
+        while (end < n && isDigit(text[end])) end++;
+      }
+      frag.appendChild(el('span', 'tok-num', text.slice(i, end)));
+      i = end;
+      last = i;
+      continue;
+    }
+
+    /* Identifiers & keywords. */
+    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_') {
+      flushText(i);
+      let end = i + 1;
+      while (end < n && isWord(text[end])) end++;
+      const word = text.slice(i, end);
+      if (CODE_KEYWORDS.has(word)) frag.appendChild(el('span', 'tok-kw', word));
+      else frag.appendChild(document.createTextNode(word));
+      i = end;
+      last = i;
+      continue;
+    }
+
+    i++;
+  }
+
+  flushText(n);
+  return frag;
+}
+
+export function codeBlock(code, lang) {
+  const wrap = el('div', 'code-block');
+  const head = el('div', 'code-head');
+  const safeLang = String(lang || 'text').toLowerCase().replace(/[^a-z0-9+#._-]/g, '') || 'text';
+  const button = el('button', 'code-copy', 'Copy');
+  button.type = 'button';
+  button.setAttribute('aria-label', 'Copy code');
+  button.addEventListener('click', () => copyText(code, button));
+  head.append(el('span', 'code-lang', safeLang), button);
+
+  const pre = el('pre');
+  const codeEl = el('code', `language-${safeLang}`);
+  if (safeLang !== 'text' && safeLang !== 'txt' && safeLang !== 'plain' && String(code).length <= 24000) {
+    codeEl.appendChild(highlightCode(code, safeLang));
+  } else {
+    codeEl.textContent = code;
+  }
+  pre.appendChild(codeEl);
+  wrap.append(head, pre);
+  return wrap;
+}
+
+export async function copyText(text, button) {
+  let ok = false;
+  try {
+    await navigator.clipboard.writeText(text);
+    ok = true;
+  } catch {
+    try {
+      const area = el('textarea');
+      area.value = text;
+      area.setAttribute('readonly', '');
+      area.style.position = 'fixed';
+      area.style.opacity = '0';
+      document.body.appendChild(area);
+      area.select();
+      ok = document.execCommand('copy');
+      area.remove();
+    } catch { ok = false; }
+  }
+  if (!ok) return;
+  const previous = button.textContent;
+  button.textContent = 'Copied';
+  button.classList.add('is-copied');
+  setTimeout(() => {
+    button.textContent = previous;
+    button.classList.remove('is-copied');
+  }, 1400);
+}
+
+/* Find the closing occurrence of `marker` starting at `from`, skipping
+   escaped characters and backtick code spans so a delimiter inside
+   `\`code\`` is never mistaken for the real closer. */
+export function findInlineClose(text, marker, from) {
+  const ch = marker[0];
+  let i = from;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === '\\' && i + 1 < text.length && ESCAPABLE.has(text[i + 1])) {
+      i += 2;
+      continue;
+    }
+    if (c === '`') {
+      let run = 1;
+      while (text[i + run] === '`') run++;
+      const close = text.indexOf('`'.repeat(run), i + run);
+      if (close > i + run) {
+        i = close + run;
+        continue;
+      }
+      i += run;
+      continue;
+    }
+    if (text.startsWith(marker, i)) {
+      /* Intraword underscores (snake_case) are neither openers nor closers. */
+      if (ch === '_') {
+        const prev = i > 0 ? text[i - 1] : '';
+        const next = text[i + marker.length] || '';
+        if (/\w/.test(prev) && /\w/.test(next)) {
+          i += marker.length;
+          continue;
+        }
+      }
+      return i;
+    }
+    i++;
+  }
+  return -1;
+}
+
+/* Parse `[label](dest "title")` starting at `start`, balancing parentheses in
+   the destination so Wikipedia-style `Foo_(bar)` URLs survive intact. Returns
+   null when the text at `start` is not a well-formed link. */
+export const MAX_LINK_LABEL = 512;
+
+export const MAX_LINK_DEST = 1024;
+
+export const MAX_LINK_TITLE = 256;
+
+export function parseLink(text, start) {
+  if (text[start] !== '[') return null;
+  let i = start + 1;
+  let label = '';
+  while (i < text.length && text[i] !== ']' && text[i] !== '\n' && label.length < MAX_LINK_LABEL) {
+    label += text[i];
+    i++;
+  }
+  if (text[i] !== ']' || !label) return null;
+  i++;
+  if (text[i] !== '(') return null;
+  i++;
+
+  while (i < text.length && /\s/.test(text[i])) i++;
+  let href = '';
+  if (text[i] === '<') {
+    let end = i + 1;
+    const limit = Math.min(text.length, end + MAX_LINK_DEST);
+    while (end < limit && text[end] !== '>') end++;
+    if (text[end] !== '>') return null;
+    href = text.slice(i + 1, end);
+    i = end + 1;
+  } else {
+    let depth = 0;
+    let length = 0;
+    while (i < text.length && length < MAX_LINK_DEST) {
+      const c = text[i];
+      if (c === ')') {
+        if (depth === 0) break;
+        depth--;
+      } else if (c === '(') {
+        depth++;
+      } else if (c === ' ' || c === '\t' || c === '\n') {
+        break;
+      }
+      href += c;
+      length++;
+      i++;
+    }
+    if (length >= MAX_LINK_DEST) return null;
+  }
+
+  while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i++;
+  let title = '';
+  if (text[i] === '"' || text[i] === "'") {
+    const q = text[i];
+    let end = i + 1;
+    const limit = Math.min(text.length, end + MAX_LINK_TITLE);
+    while (end < limit && text[end] !== q) end++;
+    if (text[end] === q) {
+      title = text.slice(i + 1, end);
+      i = end + 1;
+    }
+  }
+  while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i++;
+  if (text[i] !== ')') return null;
+
+  return { label, href, title, length: i - start + 1 };
+}
+
+export function renderInline(parent, text) {
+  let index = 0;
+  let buffer = '';
+  const flush = () => {
+    if (buffer) {
+      parent.appendChild(document.createTextNode(buffer));
+      buffer = '';
+    }
+  };
+
+  while (index < text.length) {
+    const ch = text[index];
+
+    if (ch === '\\' && index + 1 < text.length && ESCAPABLE.has(text[index + 1])) {
+      buffer += text[index + 1];
+      index += 2;
+      continue;
+    }
+
+    if (ch === '`') {
+      let run = 1;
+      while (text[index + run] === '`') run++;
+      const close = text.indexOf('`'.repeat(run), index + run);
+      if (close > index + run) {
+        flush();
+        parent.appendChild(el('code', 'inline-code', text.slice(index + run, close).replace(/^ | $/g, '')));
+        index = close + run;
+        continue;
+      }
+      /* No matching run: the whole opener is literal. Advancing by the run
+         (not one char) keeps runs of unmatched backticks linear. */
+      buffer += text.slice(index, index + run);
+      index += run;
+      continue;
+    }
+
+    if (ch === '*' || ch === '_' || ch === '~') {
+      const doubled = text[index + 1] === ch;
+      const tripled = ch !== '~' && doubled && text[index + 2] === ch;
+      if (ch === '~' && !doubled) {
+        buffer += ch;
+        index++;
+        continue;
+      }
+      if (ch === '_' && index > 0 && /\w/.test(text[index - 1] || '') && /\w/.test(text[index + 1] || '')) {
+        buffer += ch;
+        index++;
+        continue;
+      }
+      const markerLength = tripled ? 3 : (doubled ? 2 : 1);
+      const innerStart = index + markerLength;
+      const afterOpen = text[innerStart] || '';
+      if (!afterOpen || /\s/.test(afterOpen)) {
+        buffer += ch;
+        index++;
+        continue;
+      }
+      const marker = ch.repeat(markerLength);
+      const close = findInlineClose(text, marker, innerStart);
+      if (close < 0) {
+        buffer += ch;
+        index++;
+        continue;
+      }
+      const inner = text.slice(innerStart, close);
+      if (!inner.trim()) {
+        buffer += ch;
+        index++;
+        continue;
+      }
+      flush();
+      if (tripled) {
+        const em = el('em');
+        renderInline(em, inner);
+        const strong = el('strong');
+        strong.appendChild(em);
+        parent.appendChild(strong);
+      } else {
+        const node = doubled ? el(ch === '~' ? 'del' : 'strong') : el('em');
+        renderInline(node, inner);
+        parent.appendChild(node);
+      }
+      index = close + markerLength;
+      continue;
+    }
+
+    if (ch === '[') {
+      const link = parseLink(text, index);
+      if (link) {
+        const anchor = anchorFor(link.href, link.label, link.title);
+        if (anchor) {
+          flush();
+          parent.appendChild(anchor);
+          index += link.length;
+          continue;
+        }
+      }
+      buffer += ch;
+      index++;
+      continue;
+    }
+
+    if (ch === '<') {
+      const match = /^<((?:https?:\/\/|mailto:|file:\/\/)[^\s>]+)>/i.exec(text.slice(index));
+      if (match) {
+        const link = anchorFor(match[1], match[1].replace(/^mailto:/i, ''));
+        if (link) {
+          flush();
+          parent.appendChild(link);
+          index += match[0].length;
+          continue;
+        }
+      }
+    }
+
+    if ((ch === 'h' || ch === 'H') && (index === 0 || !/[A-Za-z0-9_]/.test(text[index - 1]))) {
+      const match = BARE_URL_RE.exec(text.slice(index));
+      if (match) {
+        let url = match[0];
+        while (/[.,;:!?]$/.test(url)) url = url.slice(0, -1);
+        const link = anchorFor(url, url);
+        if (link) {
+          flush();
+          parent.appendChild(link);
+          index += url.length;
+          continue;
+        }
+      }
+    }
+
+    buffer += ch;
+    index++;
+  }
+  flush();
+}
+
+export function renderListBlock(lines, startIndex, depth = 0) {
+  const first = LIST_ITEM_RE.exec(lines[startIndex]);
+  const baseIndent = first[1].replace(/\t/g, '  ').length;
+  const ordered = Boolean(first[3]);
+  const list = el(ordered ? 'ol' : 'ul', 'md-list');
+  if (ordered && Number(first[3]) > 1) list.start = Number(first[3]);
+
+  let index = startIndex;
+  while (index < lines.length) {
+    const match = LIST_ITEM_RE.exec(lines[index]);
+    if (!match) break;
+    const indent = match[1].replace(/\t/g, '  ').length;
+    const itemOrdered = Boolean(match[3]);
+    if (indent < baseIndent) break;
+    if (indent > baseIndent) {
+      if (depth >= MAX_MD_DEPTH) {
+        const li = el('li');
+        renderInline(li, match[4]);
+        list.appendChild(li);
+        index++;
+        continue;
+      }
+      const parentLi = list.lastElementChild;
+      const nested = renderListBlock(lines, index, depth + 1);
+      if (parentLi) parentLi.appendChild(nested.node);
+      else list.appendChild(nested.node);
+      index = nested.nextIndex;
+      continue;
+    }
+    if (itemOrdered !== ordered) break;
+
+    const li = el('li');
+    const content = match[4];
+    const task = !ordered ? TASK_RE.exec(content) : null;
+    if (task) {
+      li.className = 'md-task-item';
+      const box = el('input', 'md-task-box');
+      box.type = 'checkbox';
+      box.disabled = true;
+      box.checked = task[1].toLowerCase() === 'x';
+      const label = el('span');
+      renderInline(label, task[2]);
+      li.append(box, label);
+    } else {
+      renderInline(li, content);
+    }
+    list.appendChild(li);
+    index++;
+  }
+  return { node: list, nextIndex: index };
+}
+
+export function renderTableBlock(lines, startIndex) {
+  const headers = splitTableRow(lines[startIndex]);
+  const aligns = tableAlignments(lines[startIndex + 1]);
+  const wrap = el('div', 'md-table-wrap');
+  const table = el('table', 'md-table');
+
+  const thead = el('thead');
+  const headRow = el('tr');
+  headers.forEach((cell, col) => {
+    const th = el('th');
+    if (aligns[col] && aligns[col] !== 'left') th.style.textAlign = aligns[col];
+    renderInline(th, cell);
+    headRow.appendChild(th);
+  });
+  thead.appendChild(headRow);
+  table.appendChild(thead);
+
+  const tbody = el('tbody');
+  let index = startIndex + 2;
+  while (index < lines.length && lines[index].trim() && lines[index].includes('|')) {
+    if (FENCE_RE.test(lines[index])) break;
+    const cells = splitTableRow(lines[index]);
+    const tr = el('tr');
+    for (let col = 0; col < headers.length; col++) {
+      const td = el('td');
+      if (aligns[col] && aligns[col] !== 'left') td.style.textAlign = aligns[col];
+      renderInline(td, cells[col] || '');
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+    index++;
+  }
+  if (tbody.children.length) table.appendChild(tbody);
+  wrap.appendChild(table);
+  return { node: wrap, nextIndex: index };
+}
+
+/* Extract the language token from a fenced code block info string. Accepts an
+   arbitrary info string (`ts title="app.ts"`, `{.python}`) and returns the
+   first whitespace-delimited token with quotes/braces stripped. */
+export function fenceLang(info) {
+  const token = String(info || '').trim().split(/\s+/)[0] || '';
+  let lang = token.replace(/^["']+|["']+$/g, '');
+  const cls = /^\{\.([\w+#._-]+)/.exec(lang);
+  if (cls) lang = cls[1];
+  return lang;
+}
+
+export function renderMarkdown(text, depth = 0) {
+  const fragment = document.createDocumentFragment();
+  const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
+  let index = 0;
+
+  while (index < lines.length) {
+    const line = lines[index];
+
+    if (!line.trim()) {
+      index++;
+      continue;
+    }
+
+    const fence = FENCE_RE.exec(line);
+    if (fence) {
+      const marker = fence[1][0];
+      const minLength = fence[1].length;
+      const body = [];
+      index++;
+      while (index < lines.length) {
+        const close = /^\s{0,3}(```+|~~~+)\s*$/.exec(lines[index]);
+        if (close && close[1][0] === marker && close[1].length >= minLength) {
+          index++;
+          break;
+        }
+        body.push(lines[index]);
+        index++;
+      }
+      fragment.appendChild(codeBlock(body.join('\n'), fenceLang(fence[2])));
+      continue;
+    }
+
+    const heading = HEADING_RE.exec(line);
+    if (heading) {
+      const level = Math.min(heading[1].length, 4);
+      const node = el(`h${level}`);
+      renderInline(node, heading[2]);
+      fragment.appendChild(node);
+      index++;
+      continue;
+    }
+
+    if (HR_RE.test(line)) {
+      fragment.appendChild(el('hr'));
+      index++;
+      continue;
+    }
+
+    if (isTableStart(lines, index)) {
+      const tbl = renderTableBlock(lines, index);
+      fragment.appendChild(tbl.node);
+      index = tbl.nextIndex;
+      continue;
+    }
+
+    if (LIST_ITEM_RE.test(line)) {
+      const lst = renderListBlock(lines, index, depth);
+      fragment.appendChild(lst.node);
+      index = lst.nextIndex;
+      continue;
+    }
+
+    if (QUOTE_RE.test(line)) {
+      const quoted = [];
+      while (index < lines.length) {
+        const quote = QUOTE_RE.exec(lines[index]);
+        if (!quote) break;
+        quoted.push(quote[1]);
+        index++;
+      }
+      const box = el('blockquote');
+      if (depth >= MAX_MD_DEPTH) {
+        const p = el('p', 'md-p');
+        renderInline(p, quoted.join('\n'));
+        box.appendChild(p);
+      } else {
+        box.appendChild(renderMarkdown(quoted.join('\n'), depth + 1));
+      }
+      fragment.appendChild(box);
+      continue;
+    }
+
+    const paragraph = [];
+    while (index < lines.length && lines[index].trim() && !isBlockStart(lines, index)) {
+      paragraph.push(lines[index].trim());
+      index++;
+    }
+    if (!paragraph.length) {
+      index++;
+      continue;
+    }
+    const p = el('p', 'md-p');
+    paragraph.forEach((chunk, i) => {
+      if (i) p.appendChild(document.createElement('br'));
+      renderInline(p, chunk);
+    });
+    fragment.appendChild(p);
+  }
+
+  return fragment;
+}
+
+export function renderMarkdownInto(container, text) {
+  container.replaceChildren(renderMarkdown(text));
+}

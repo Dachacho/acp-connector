@@ -165,7 +165,7 @@ Exposes 4 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1
 
 ## 5. HTTP & SSE API (`internal/httpapi/`)
 
-- `GET /` — serves embedded `web/index.html` (+ `app.js`, `style.css`).
+- `GET /` — serves embedded `web/index.html` (+ `js/*.js` ES modules, `style.css`).
 - `GET /api/health` — `{ ok, rssMB, providers }`.
 - `GET /api/models` — unified model list across `opencode` + `acp`.
 - `GET /api/threads` — list top-level threads (with child task counts).
@@ -201,7 +201,7 @@ Security invariants:
 
 ## 6. Web UI (`web/`)
 
-Vanilla HTML + CSS + ES modules (`web/index.html`, `web/style.css`, `web/app.js`). Zero build step, zero frameworks.
+Vanilla HTML + CSS + native ES modules (`web/index.html`, `web/style.css`, `web/js/*.js`), split into focused modules (`state`, `api`, `markdown`, `timeline`, `sidebar`, `composer`, `drawers`, `main`). Zero build step, zero frameworks.
 - Dark, minimal, fast, mobile-responsive (collapsing sidebar for Android over Tailscale).
 - Features:
   - Thread sidebar + "New Thread" modal (`cwd`, optional `git worktree` branch)

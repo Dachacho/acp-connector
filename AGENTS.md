@@ -28,7 +28,7 @@ node --test web/tests/*.test.mjs         # web UI smoke tests (zero deps)
 - `internal/mcp/` — Minimal HTTP MCP server (`/mcp`) exposing `delegate_task` and `cancel_task` so ACP agents (Gemini) can fan out async OpenCode (DeepSeek) workers.
 - `internal/httpapi/` — REST API, SSE multiplexer, `git worktree` helper, embedded `web/` static handler.
 - `web/` — Vanilla HTML/CSS/JS embedded via `//go:embed`. Zero Node, zero Vite, zero bundlers.
-- `web/tests/` — Node smoke tests only; `harness.mjs` loads `app.js` in a VM with a DOM shim, no build step.
+- `web/tests/` — Node smoke tests only; `harness.mjs` loads `web/js/*.js` in topological order in a VM with a DOM shim, no build step.
 
 ## Skills
 

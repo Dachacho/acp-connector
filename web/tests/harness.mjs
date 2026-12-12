@@ -1,5 +1,10 @@
-/* Minimal DOM shim that loads the real web/app.js in Node so pure-ish UI
-   helpers can be smoke-tested without a browser or a build step.
+/* Minimal DOM shim that loads the real web/js/*.js modules in Node so
+   pure-ish UI helpers can be smoke-tested without a browser or a build step.
+
+   The modules are native ES modules, but this harness concatenates them in
+   dependency order inside one VM context: stripping the import/export syntax
+   keeps every module's top-level declarations in a single shared scope, which
+   is exactly what the browser's live bindings provide at runtime.
 
    Usage:
      import { loadApp, textOf } from './harness.mjs';
@@ -12,7 +17,20 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const SOURCE = readFileSync(join(here, '..', 'app.js'), 'utf8');
+/* Topological order: dependencies first. Must stay in lockstep with the real
+   /js/main.js import graph. */
+const MODULE_ORDER = ['state', 'api', 'markdown', 'timeline', 'sidebar', 'composer', 'drawers', 'main'];
+
+function readModules() {
+  const chunks = MODULE_ORDER.map((name) => (
+    readFileSync(join(here, '..', 'js', `${name}.js`), 'utf8')
+  ));
+  return chunks.join('\n')
+    .replace(/^import\b[^\n]*\n/gm, '')
+    .replace(/^export\s+/gm, '');
+}
+
+const SOURCE = readModules();
 
 class ClassList {
   constructor(node) {
@@ -97,6 +115,17 @@ class FakeNode {
       if (node === null || node === undefined) continue;
       this.appendChild(typeof node === 'string' ? this.ownerDocument.createTextNode(node) : node);
     }
+  }
+
+  insertBefore(node, reference) {
+    if (!reference) return this.appendChild(node);
+    const idx = this.childNodes.indexOf(reference);
+    if (idx < 0) return this.appendChild(node);
+    if (node.parentNode) node.parentNode.removeChild(node);
+    node.parentNode = this;
+    this._text = '';
+    this.childNodes.splice(idx, 0, node);
+    return node;
   }
 
   replaceChildren(...nodes) {
@@ -212,11 +241,11 @@ export function textOf(node) {
   return node.childNodes.map((child) => (child.tagName ? textOf(child) : child.textContent || '')).join('');
 }
 
-/* Render the real app.js and expose the helpers tests care about. The final
-   boot() call is stripped: it needs the full DOM and a live server. */
+/* Render the real web/js modules and expose the helpers tests care about. The
+   final boot() call is stripped: it needs the full DOM and a live server. */
 export function loadApp() {
   const trimmed = SOURCE.replace(/boot\(\)\.catch\(\(err\) => \{[\s\S]*$/, '');
-  if (trimmed === SOURCE) throw new Error('harness: could not strip boot() from app.js');
+  if (trimmed === SOURCE) throw new Error('harness: could not strip boot() from web/js/main.js');
 
   const document = makeDocument();
   const storage = new Map();
@@ -271,11 +300,12 @@ export function loadApp() {
     'normalizeUsageSummary', 'normalizeQuotaWindow', 'normalizeQuotaBudget', 'normalizeQuotaInfo',
     'quotaMeterState', 'quotaMeterEntries', 'shortQuotaLabel', 'formatResetCountdown',
     'quotaMeterTitle', 'safeHttpUrl', 'buildUsageQuotaBlock',
+    'activitySummary', 'foldActivity', 'updateJumpButton', 'el',
   ];
   const trailer = `\n;globalThis.__testApp = { ${exposure.join(', ')} };\n`;
 
   vm.createContext(sandbox);
-  vm.runInContext(trimmed + trailer, sandbox, { filename: 'web/app.js' });
+  vm.runInContext(trimmed + trailer, sandbox, { filename: 'web/js/main.js' });
 
   return {
     ...sandbox.__testApp,

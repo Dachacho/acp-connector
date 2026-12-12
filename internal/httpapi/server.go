@@ -465,17 +465,25 @@ func (s *Server) authorized(r *http.Request) bool {
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	name := ""
 	contentType := ""
-	switch r.URL.Path {
-	case "/", "/index.html":
+	switch {
+	case r.URL.Path == "/" || r.URL.Path == "/index.html":
 		name = "index.html"
 		contentType = "text/html; charset=utf-8"
-	case "/app.js":
-		name = "app.js"
+	case strings.HasPrefix(r.URL.Path, "/js/"):
+		// Native ES modules are served as flat, single-segment files only:
+		// no subdirectories, no dot-segments, so the embed FS cannot be walked.
+		asset := strings.TrimPrefix(r.URL.Path, "/js/")
+		if asset == "" || asset == "." || asset == ".." ||
+			strings.ContainsAny(asset, `/\`) || !strings.HasSuffix(asset, ".js") {
+			http.NotFound(w, r)
+			return
+		}
+		name = "js/" + asset
 		contentType = "text/javascript; charset=utf-8"
-	case "/style.css":
+	case r.URL.Path == "/style.css":
 		name = "style.css"
 		contentType = "text/css; charset=utf-8"
-	case "/favicon.ico":
+	case r.URL.Path == "/favicon.ico":
 		w.WriteHeader(http.StatusNoContent)
 		return
 	default:
