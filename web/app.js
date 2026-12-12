@@ -60,6 +60,10 @@ const state = {
   runningThreads: new Set(),
   cancelling: new Set(),
   streams: new Map(), // threadId -> { es, open, reconnected, retry, closed }
+  /* Child threads streamed solely because an expanded subagent card needs live
+     inline updates. Kept apart from main/background streams so lifecycle
+     operations can tear them down without touching running threads. */
+  subagentStreams: new Set(), // childThreadId
   activeStreamId: null,
   /* Resume cursors: `after` on EventSource + idempotent drop of replays. */
   lastSeq: new Map(), // threadId -> highest seq applied
@@ -1325,7 +1329,7 @@ function modelGroups() {
       group.provider,
       PROVIDER_SECTIONS[group.provider] || '',
       providerLabel(group.provider),
-      ...group.variants.values().flatMap((model) => [model.id, model.label]),
+      ...[...group.variants.values()].flatMap((model) => [model.id, model.label]),
     ].join(' ').toLowerCase();
     out.push(group);
   }
@@ -1505,6 +1509,8 @@ function renderModelList() {
 
   dom.modelList.replaceChildren();
   modelPick.rows = [];
+  modelPick.active = -1;
+  if (dom.modelSearch) dom.modelSearch.removeAttribute('aria-activedescendant');
 
   if (!state.currentThreadId) {
     dom.modelList.appendChild(el('div', 'model-empty', 'Select a thread to choose a model.'));
@@ -1558,6 +1564,7 @@ function setModelPickActive(index, scroll = true) {
   const rows = [...dom.modelList.querySelectorAll('.model-row')];
   if (!rows.length) {
     modelPick.active = -1;
+    if (dom.modelSearch) dom.modelSearch.removeAttribute('aria-activedescendant');
     return;
   }
   const next = Math.max(0, Math.min(index, rows.length - 1));
@@ -1956,6 +1963,9 @@ function threadRow(thread) {
 }
 
 function renderThreads() {
+  /* A background refresh (SSE, poll) must not clobber an in-progress inline
+     rename; the rename's own finish path removes the input and re-renders. */
+  if (dom.threadList?.querySelector('.thread-rename')) return;
   dom.threadList.replaceChildren();
   let activeRow = null;
 
@@ -2016,7 +2026,7 @@ function syncRunningFromList() {
   const listed = new Set(state.threads.map((thread) => thread.id));
   for (const thread of state.threads) {
     if (thread.status === 'running') state.runningThreads.add(thread.id);
-    else if (!state.streams.has(thread.id)) state.runningThreads.delete(thread.id);
+    else if (!state.liveTurns.has(thread.id)) state.runningThreads.delete(thread.id);
   }
   for (const id of [...state.streams.keys()]) {
     if (id !== state.currentThreadId && !listed.has(id)) closeThreadStream(id);
@@ -2325,6 +2335,33 @@ async function toggleResolveThread(id) {
   }
 }
 
+/* Drop every piece of per-thread client state so a deleted (or replaced)
+   thread never leaks streams, caches, or sidebar "running" dots. */
+function pruneThreadState(id) {
+  if (!id) return;
+  state.runningThreads.delete(id);
+  state.cancelling.delete(id);
+  state.liveTurns.delete(id);
+  state.lastSeq.delete(id);
+  state.drafts.delete(id);
+  state.pendingQuestions.delete(id);
+  state.resyncAt.delete(id);
+  state.offsetGaps.delete(id);
+  state.threadUsage.delete(id);
+  /* Remove id both as a parent key and as a child value of any other parent. */
+  state.subagentChildren.delete(id);
+  for (const children of state.subagentChildren.values()) {
+    for (const [key, childId] of children) {
+      if (childId === id) children.delete(key);
+    }
+  }
+  for (const [key, card] of persistedSubCards) {
+    if (card?.childId === id) persistedSubCards.delete(key);
+  }
+  state.subagentStreams.delete(id);
+  closeThreadStream(id);
+}
+
 async function deleteThread(id) {
   const thread = state.threads.find((item) => item.id === id);
   const title = thread?.title || 'this thread';
@@ -2332,7 +2369,7 @@ async function deleteThread(id) {
   try {
     await api(`/api/threads/${encodeURIComponent(id)}`, { method: 'DELETE' });
     state.threads = state.threads.filter((item) => item.id !== id);
-    state.threadUsage.delete(id);
+    pruneThreadState(id);
     renderThreads();
     if (state.currentThreadId === id) clearThread();
     toast('Thread deleted');
@@ -2543,20 +2580,22 @@ function startSidebarRename(id) {
   input.select();
 
   let done = false;
+  const finish = async (commit) => {
+    if (done) return;
+    done = true;
+    const value = input.value.trim();
+    input.remove();
+    if (commit && value && value !== thread.title) await renameThread(id, value);
+    else renderThreads();
+  };
   input.addEventListener('click', (event) => event.stopPropagation());
   input.addEventListener('dblclick', (event) => event.stopPropagation());
   input.addEventListener('keydown', (event) => {
     event.stopPropagation();
-    if (event.key === 'Enter') { event.preventDefault(); input.blur(); }
-    else if (event.key === 'Escape') { event.preventDefault(); done = true; renderThreads(); }
+    if (event.key === 'Enter') { event.preventDefault(); finish(true); }
+    else if (event.key === 'Escape') { event.preventDefault(); finish(false); }
   });
-  input.addEventListener('blur', async () => {
-    if (done) return;
-    done = true;
-    const value = input.value.trim();
-    if (value && value !== thread.title) await renameThread(id, value);
-    else renderThreads();
-  });
+  input.addEventListener('blur', () => finish(true));
 }
 
 function projectCard(project, onPick) {
@@ -3199,13 +3238,34 @@ function mergeLiveTurn(remote, local) {
   if (String(local.text || '').length >= String(remote.text || '').length) remote.text = local.text;
   if (String(local.thought || '').length > String(remote.thought || '').length) remote.thought = local.thought;
   /* Only add entries the snapshot lacks: the snapshot may already hold a newer
-     terminal status than the cache, and statuses must never move backwards. */
+     terminal status than the cache, and statuses must never move backwards.
+     When the snapshot *does* already know the tool/sub, a local terminal status
+     or a non-empty local summary still wins over a remote running/empty one. */
   for (const tool of local.tools) {
-    if (!remote.toolIndex.has(tool.id)) upsertLiveTool(remote, tool);
+    const at = remote.toolIndex.get(tool.id);
+    if (at === undefined) {
+      upsertLiveTool(remote, tool);
+      continue;
+    }
+    const remoteTool = remote.tools[at];
+    if (isFinalToolStatus(tool.status) && !isFinalToolStatus(remoteTool.status)) {
+      remoteTool.status = tool.status;
+    }
+    if (!remoteTool.summary && tool.summary) remoteTool.summary = tool.summary;
   }
   for (const sub of local.subs) {
     const key = sub.taskId || sub.childThreadId;
-    if (key && !remote.subIndex.has(key)) upsertLiveSub(remote, sub);
+    if (!key) continue;
+    const at = remote.subIndex.get(key);
+    if (at === undefined) {
+      upsertLiveSub(remote, sub);
+      continue;
+    }
+    const remoteSub = remote.subs[at];
+    if (isFinalToolStatus(sub.status) && !isFinalToolStatus(remoteSub.status)) {
+      remoteSub.status = sub.status;
+    }
+    if (!remoteSub.summary && sub.summary) remoteSub.summary = sub.summary;
   }
   return remote;
 }
@@ -3510,6 +3570,7 @@ function setRunningUI() {
 
 function clearThread() {
   closeEvents();
+  closeSubagentStreams();
   if (state.currentThreadId) state.drafts.delete(state.currentThreadId);
   state.currentThreadId = null;
   state.currentThread = null;
@@ -3559,6 +3620,8 @@ async function selectThread(id) {
   if (state.activeStreamId && state.activeStreamId !== id && !isThreadRunning(state.activeStreamId)) {
     closeThreadStream(state.activeStreamId);
   }
+  /* Leaving this thread drops its expanded subagent cards; tear down idle ones. */
+  closeSubagentStreams();
   /* Drafts are per thread so switching never carries text across conversations. */
   if (state.currentThreadId) state.drafts.set(state.currentThreadId, dom.prompt.value);
   state.currentThreadId = id;
@@ -3668,7 +3731,7 @@ async function loadThreadDetail(id) {
   } else if (thread.status !== 'running') {
     state.liveTurns.delete(id);
   }
-  if (thread.status === 'running' || activeTurn || isThreadRunning(id)) markThreadRunning(id);
+  if (thread.status === 'running' || activeTurn) markThreadRunning(id);
   else state.runningThreads.delete(id);
   state.cancelling.delete(id);
 
@@ -4017,8 +4080,8 @@ function createSubagentCard(seed = {}) {
     if (root.open) {
       ensureSubagentStream(card);
       ensureSubagentDetail(card);
-    } else if (card.childId && !isThreadRunning(card.childId)) {
-      closeThreadStream(card.childId);
+    } else {
+      closeSubagentStream(card.childId);
     }
   });
 
@@ -4185,7 +4248,21 @@ function openSubagentChat(card) {
 function ensureSubagentStream(card) {
   if (!card?.childId) return;
   openThreadStream(card.childId);
+  state.subagentStreams.add(card.childId);
   refreshSubagentLive(card);
+}
+
+/* Close one expanded subagent's stream. A still-running child is a background
+   thread whose stream the sidebar still needs, so only idle ones tear down. */
+function closeSubagentStream(childId) {
+  if (!childId) return;
+  state.subagentStreams.delete(childId);
+  if (childId === state.currentThreadId || isThreadRunning(childId)) return;
+  closeThreadStream(childId);
+}
+
+function closeSubagentStreams() {
+  for (const childId of [...state.subagentStreams]) closeSubagentStream(childId);
 }
 
 function refreshSubagentLive(card) {
@@ -4319,6 +4396,19 @@ function endRunning(threadId, status = 'idle') {
   scheduleThreadsRefresh();
 }
 
+/* A done/error for a *previous* turn (a late or replayed event that lands after
+   a follow-up turn started) must not finish the active turn or stop the thread.
+   Only ignore when both sides carry an id; a missing id on either side means we
+   cannot disambiguate and must let the turn finish normally. */
+function isStaleTurnEvent(threadId, event) {
+  const eventTurn = String(event?.turnId || '');
+  if (!eventTurn) return false;
+  const live = state.liveTurns.get(threadId);
+  const current = live ? String(live.turnId || '') : '';
+  if (!current) return false;
+  return current !== eventTurn;
+}
+
 function handleStreamEvent(event) {
   if (!event || typeof event !== 'object') return;
   const type = String(event.type || '');
@@ -4360,6 +4450,7 @@ function handleStreamEvent(event) {
       handleSubagentUpdate(ensureTurn(), event);
       break;
     case 'done': {
+      if (isStaleTurnEvent(state.currentThreadId, event)) return;
       const turn = state.turn && !state.turn.finished ? state.turn : null;
       const empty = !turn || (!turn.fullText.trim() && turn.tools.size === 0 && turn.subs.size === 0);
       const threadId = state.currentThreadId;
@@ -4374,6 +4465,7 @@ function handleStreamEvent(event) {
       break;
     }
     case 'error': {
+      if (isStaleTurnEvent(state.currentThreadId, event)) return;
       const message = event.error || event.text || 'The turn failed.';
       const turn = state.turn && !state.turn.finished ? state.turn : null;
       if (turn) {
@@ -4393,6 +4485,7 @@ function handleStreamEvent(event) {
    status (and the persisted transcript) honest while you look elsewhere. */
 function closeThreadStream(threadId) {
   const rec = state.streams.get(threadId);
+  state.subagentStreams.delete(threadId);
   if (!rec) return;
   state.streams.delete(threadId);
   rec.closed = true;
@@ -4725,6 +4818,7 @@ function handleBackgroundStreamEvent(threadId, event) {
   }
 
   if (type === 'done' || type === 'error') {
+    if (isStaleTurnEvent(threadId, event)) return;
     endRunning(threadId, type === 'error' ? 'error' : 'idle');
     return;
   }
@@ -5714,6 +5808,16 @@ function cacheDom() {
   dom.cancelBtnText = dom.cancelBtn?.querySelector('span') || null;
 }
 
+/* Global shortcuts must never fire while the user is typing in a rename field,
+   the model search, a modal input, etc. The main prompt keeps ⌘N on purpose. */
+function isEditableTarget(target) {
+  if (!target) return false;
+  if (target === dom.prompt) return false;
+  const tag = String(target.tagName || '').toLowerCase();
+  if (tag === 'input' || tag === 'textarea' || tag === 'select') return true;
+  return Boolean(target.isContentEditable);
+}
+
 function wireEvents() {
   dom.newThreadBtn.addEventListener('click', openNewThread);
   dom.refreshThreadsBtn.addEventListener('click', loadThreads);
@@ -5889,6 +5993,7 @@ function wireEvents() {
   document.addEventListener('keydown', (event) => {
     if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey
       && String(event.key).toLowerCase() === 'n') {
+      if (isEditableTarget(event.target)) return;
       event.preventDefault();
       openNewThread();
       return;
