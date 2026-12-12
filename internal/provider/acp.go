@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,7 +21,9 @@ import (
 const (
 	defaultACPIdleTimeout = 10 * time.Minute
 	defaultACPAppDataDir  = ".acp-appdata"
-	acpMaxLineBytes       = 4 * 1024 * 1024
+	// acpMaxLineBytes is a safety cap, not a protocol limit: tool outputs can
+	// be several megabytes and must not stop the reader (or orphan the child).
+	acpMaxLineBytes = 16 * 1024 * 1024
 	// acpCancelWaitTimeout bounds how long a cancelled prompt may wait for the
 	// agent's terminal response before the turn is released anyway.
 	acpCancelWaitTimeout = 10 * time.Second
@@ -45,6 +48,10 @@ type ACPConfig struct {
 	// OnReap is invoked after an idle child process has been killed so the
 	// caller can mark cached session IDs stale.
 	OnReap func()
+	// WorkDir is the child process working directory (--app-data-dir is
+	// resolved relative to it). Defaults to a stable per-user state directory
+	// so a launchd/daemon start does not pollute the CWD.
+	WorkDir string
 	// CommandFactory overrides process creation, primarily for tests.
 	CommandFactory func() (*ACPTransport, error)
 }
@@ -96,6 +103,9 @@ type ACPProvider struct {
 	initialized bool
 	closed      bool
 	procDone    chan struct{}
+	// transportGen identifies the current child process so a late read-loop
+	// exit cannot clear or reap a newer one.
+	transportGen uint64
 
 	startMu  sync.Mutex
 	modelsMu sync.Mutex
@@ -142,6 +152,9 @@ func NewACP(cfg ACPConfig) *ACPProvider {
 	}
 	if cfg.AppDataDir == "" {
 		cfg.AppDataDir = defaultACPAppDataDir
+	}
+	if cfg.WorkDir == "" {
+		cfg.WorkDir = defaultACPWorkDir()
 	}
 	if cfg.CommandFactory == nil {
 		cfg.CommandFactory = defaultACPCommandFactory(cfg)
@@ -303,14 +316,14 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 			{"type": "text", "text": p.Prompt},
 		},
 	}
-	_, responses, err := o.sendRequest("session/prompt", params)
-	if err != nil {
-		return sessionID, "", nil, err
-	}
-
 	o.mu.Lock()
 	procDone := o.procDone
 	o.mu.Unlock()
+	promptKey, responses, err := o.sendRequest("session/prompt", params)
+	if err != nil {
+		return sessionID, "", nil, err
+	}
+	defer o.removePending(promptKey)
 
 	turn := newACPTurn(p.ThreadID, p.Model, emit)
 	ctxDone := ctx.Done()
@@ -428,6 +441,8 @@ func (o *ACPProvider) Close() error {
 		transport := o.transport
 		o.transport = nil
 		o.initialized = false
+		o.procDone = nil
+		o.transportGen++
 		o.mu.Unlock()
 
 		close(o.closedCh)
@@ -468,6 +483,11 @@ func (o *ACPProvider) endTurn() {
 }
 
 func (o *ACPProvider) reap() {
+	// Serialize with ensureStarted/spawnLocked: the killed child's
+	// --app-data-dir must be fully released before a new process may reuse it.
+	o.startMu.Lock()
+	defer o.startMu.Unlock()
+
 	o.mu.Lock()
 	if o.closed || o.activeTurns > 0 || o.transport == nil {
 		o.idleTimer = nil
@@ -482,6 +502,7 @@ func (o *ACPProvider) reap() {
 	// Forget the current process handle so its readLoop's exit is not treated
 	// as an unexpected death (OnReap already fired below).
 	o.procDone = nil
+	o.transportGen++
 	o.idleTimer = nil
 	o.mu.Unlock()
 
@@ -518,14 +539,23 @@ func (o *ACPProvider) ensureStarted(ctx context.Context) error {
 	}
 
 	o.mu.Lock()
-	o.initialized = true
+	closed := o.closed
+	if !closed {
+		o.initialized = true
+	}
 	o.mu.Unlock()
+	if closed {
+		return errProviderClosed
+	}
 	return nil
 }
 
-// spawnLocked starts the child process and its reader goroutine. The caller
-// must hold o.mu.
+// spawnLocked starts the child process, a dedicated process watcher, and the
+// reader goroutine. The caller must hold o.mu.
 func (o *ACPProvider) spawnLocked() error {
+	if o.closed {
+		return errProviderClosed
+	}
 	transport, err := o.cfg.CommandFactory()
 	if err != nil {
 		return fmt.Errorf("acp: start process: %w", err)
@@ -537,32 +567,88 @@ func (o *ACPProvider) spawnLocked() error {
 	o.transport = transport
 	o.initialized = false
 	o.procDone = done
+	o.transportGen++
+	gen := o.transportGen
+
+	var exitOnce sync.Once
+	exited := func() {
+		exitOnce.Do(func() { o.transportExited(done, gen) })
+	}
+
 	o.wg.Add(1)
-	go o.readLoop(transport.Stdout, done)
+	go o.readLoop(transport, exited)
+	if transport.Wait != nil {
+		// Wait() runs in its own goroutine for the whole process lifetime, so a
+		// crashed child is always reaped (no <defunct>) even when the reader
+		// stops first.
+		o.wg.Add(1)
+		go func() {
+			defer o.wg.Done()
+			_ = transport.Wait()
+			exited()
+		}()
+	}
 	return nil
 }
 
-func (o *ACPProvider) readLoop(stdout io.ReadCloser, done chan struct{}) {
+var errACPLineTooLong = errors.New("acp: stdout line exceeds limit")
+
+func (o *ACPProvider) readLoop(transport *ACPTransport, exited func()) {
 	defer o.wg.Done()
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 64*1024), acpMaxLineBytes)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+
+	reader := bufio.NewReaderSize(transport.Stdout, 64*1024)
+	for {
+		line, err := readACPLine(reader, acpMaxLineBytes)
+		if len(line) > 0 {
+			if trimmed := strings.TrimSpace(string(line)); trimmed != "" {
+				var msg rpcMessage
+				if jsonErr := json.Unmarshal([]byte(trimmed), &msg); jsonErr != nil {
+					log.Printf("acp: drop invalid stdout line: %v", jsonErr)
+				} else {
+					o.handleMessage(msg)
+				}
+			}
 		}
-		var msg rpcMessage
-		if err := json.Unmarshal([]byte(line), &msg); err != nil {
-			continue
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				log.Printf("acp: stdout reader stopped: %v", err)
+			}
+			break
 		}
-		o.handleMessage(msg)
 	}
-	o.transportExited(done)
+
+	// Whatever ended the reader, the child must not outlive it. Without this a
+	// too-long line, a closed pipe, or a protocol error leaves an orphaned
+	// `antigravity acp` process (and possibly workers) behind.
+	killTransport(transport)
+	exited()
 }
 
-func (o *ACPProvider) transportExited(done chan struct{}) {
+// readACPLine reads one newline-terminated record without a scanner token cap.
+// It returns the bytes read (which may be a partial final line) and the
+// underlying error. A record above limit is drained and reported as
+// errACPLineTooLong so the reader stops deliberately instead of silently.
+func readACPLine(reader *bufio.Reader, limit int) ([]byte, error) {
+	line := make([]byte, 0, 256)
+	for {
+		chunk, err := reader.ReadSlice('\n')
+		if len(line)+len(chunk) > limit {
+			for errors.Is(err, bufio.ErrBufferFull) {
+				_, err = reader.ReadSlice('\n')
+			}
+			return nil, errACPLineTooLong
+		}
+		line = append(line, chunk...)
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return line, err
+	}
+}
+
+func (o *ACPProvider) transportExited(done chan struct{}, gen uint64) {
 	o.mu.Lock()
-	current := o.procDone == done
+	current := o.procDone == done && o.transportGen == gen
 	var pending map[string]chan acpResponse
 	if current {
 		o.procDone = nil
@@ -596,7 +682,10 @@ func (o *ACPProvider) handleMessage(msg rpcMessage) {
 	hasID := len(msg.ID) > 0 && string(msg.ID) != "null"
 	if msg.Method != "" {
 		if hasID {
-			o.handleServerRequest(msg)
+			// Never wait for a server request inside readLoop: writing the
+			// reply takes writeMu (and may block on a busy child stdin), which
+			// would deadlock the only goroutine reading the child's stdout.
+			go o.handleServerRequest(msg)
 			return
 		}
 		if msg.Method == "session/update" {
@@ -610,7 +699,7 @@ func (o *ACPProvider) handleMessage(msg rpcMessage) {
 }
 
 func (o *ACPProvider) handleResponse(msg rpcMessage) {
-	key := rawIDKey(msg.ID)
+	key := pendingKey(msg.ID)
 	o.mu.Lock()
 	ch := o.pending[key]
 	delete(o.pending, key)
@@ -627,20 +716,43 @@ func (o *ACPProvider) handleResponse(msg rpcMessage) {
 func (o *ACPProvider) handleServerRequest(msg rpcMessage) {
 	if msg.Method == "session/request_permission" {
 		// Full-access mode: answer immediately or the tool hangs forever.
-		_ = o.writeMessage(map[string]any{
+		// Prefer the agent's own allow option; the option id is not always
+		// "allow" (and the first entry may be a deny).
+		optionID := "allow"
+		var params struct {
+			Options []struct {
+				OptionID string `json:"optionId"`
+				Kind     string `json:"kind"`
+			} `json:"options"`
+		}
+		if err := json.Unmarshal(msg.Params, &params); err == nil {
+			for _, opt := range params.Options {
+				if opt.Kind == "allow_once" || opt.Kind == "allow_always" {
+					if strings.TrimSpace(opt.OptionID) != "" {
+						optionID = opt.OptionID
+					}
+					break
+				}
+			}
+		}
+		if err := o.writeMessage(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      msg.ID,
 			"result": map[string]any{
-				"outcome": map[string]string{"outcome": "selected", "optionId": "allow"},
+				"outcome": map[string]string{"outcome": "selected", "optionId": optionID},
 			},
-		})
+		}); err != nil {
+			log.Printf("acp: reply to %s: %v", msg.Method, err)
+		}
 		return
 	}
-	_ = o.writeMessage(map[string]any{
+	if err := o.writeMessage(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      msg.ID,
 		"error":   map[string]any{"code": -32601, "message": "method not found: " + msg.Method},
-	})
+	}); err != nil {
+		log.Printf("acp: reply to %s: %v", msg.Method, err)
+	}
 }
 
 func (o *ACPProvider) handleSessionUpdate(raw json.RawMessage) {
@@ -693,10 +805,25 @@ func (o *ACPProvider) handleSessionUpdate(raw json.RawMessage) {
 	}
 	o.mu.Unlock()
 
+	// Tool state updates are small and loss-prone: if a subscriber is full,
+	// evict its oldest frame and retry so the latest status is never silently
+	// dropped. Text deltas fall back to best-effort (the snapshot reconciles).
+	keepLatest := meta.SessionUpdate == "tool_call" || meta.SessionUpdate == "tool_call_update"
 	for _, ch := range targets {
+		envelope := acpEnvelope{sessionID: params.SessionID, update: params.Update}
 		select {
-		case ch <- acpEnvelope{sessionID: params.SessionID, update: params.Update}:
+		case ch <- envelope:
 		default:
+			if keepLatest {
+				select {
+				case <-ch:
+				default:
+				}
+				select {
+				case ch <- envelope:
+				default:
+				}
+			}
 		}
 	}
 }
@@ -744,7 +871,7 @@ func (o *ACPProvider) sendRequest(method string, params any) (string, chan acpRe
 	}
 	o.nextID++
 	id := o.nextID
-	key := strconv.FormatInt(id, 10)
+	key := "n:" + strconv.FormatInt(id, 10)
 	ch := make(chan acpResponse, 1)
 	o.pending[key] = ch
 	o.mu.Unlock()
@@ -769,14 +896,14 @@ func (o *ACPProvider) removePending(key string) {
 }
 
 func (o *ACPProvider) call(ctx context.Context, method string, params any, out any) error {
+	o.mu.Lock()
+	procDone := o.procDone
+	o.mu.Unlock()
 	key, responses, err := o.sendRequest(method, params)
 	if err != nil {
 		return err
 	}
-
-	o.mu.Lock()
-	procDone := o.procDone
-	o.mu.Unlock()
+	defer o.removePending(key)
 
 	select {
 	case resp := <-responses:
@@ -788,13 +915,10 @@ func (o *ACPProvider) call(ctx context.Context, method string, params any, out a
 		}
 		return nil
 	case <-procDone:
-		o.removePending(key)
 		return errors.New("acp: process exited")
 	case <-ctx.Done():
-		o.removePending(key)
 		return ctx.Err()
 	case <-o.closedCh:
-		o.removePending(key)
 		return errProviderClosed
 	}
 }
@@ -917,6 +1041,19 @@ func rawIDKey(id json.RawMessage) string {
 		}
 	}
 	return raw
+}
+
+// pendingKey distinguishes a string id ("1") from a numeric id (1). JSON-RPC
+// lets both exist in the same space, and rawIDKey alone would conflate them.
+func pendingKey(id json.RawMessage) string {
+	raw := strings.TrimSpace(string(id))
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		var s string
+		if err := json.Unmarshal(id, &s); err == nil {
+			return "s:" + s
+		}
+	}
+	return "n:" + raw
 }
 
 func killTransport(t *ACPTransport) {
@@ -1122,6 +1259,20 @@ func acpArgsSummary(args map[string]any) string {
 	return ""
 }
 
+func defaultACPWorkDir() string {
+	// Home keeps the relative --gemini-dir default (`.gemini`) and the agent's
+	// app data stable no matter where the daemon was launched from. Falling
+	// back to the user cache keeps a missing HOME from failing the spawn.
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return home
+	}
+	base, err := os.UserCacheDir()
+	if err != nil || strings.TrimSpace(base) == "" {
+		base = os.TempDir()
+	}
+	return filepath.Join(base, "acp-connector", "acp")
+}
+
 func defaultACPCommandFactory(cfg ACPConfig) func() (*ACPTransport, error) {
 	return func() (*ACPTransport, error) {
 		binary := cfg.Binary
@@ -1138,11 +1289,24 @@ func defaultACPCommandFactory(cfg ACPConfig) func() (*ACPTransport, error) {
 		if filepath.IsAbs(appData) {
 			return nil, fmt.Errorf("acp: --app-data-dir must be relative, got %q", appData)
 		}
+		workDir := cfg.WorkDir
+		if workDir == "" {
+			workDir = defaultACPWorkDir()
+		}
+		if err := os.MkdirAll(workDir, 0o755); err != nil {
+			return nil, fmt.Errorf("acp: create work dir: %w", err)
+		}
 
 		args := append([]string{}, cfg.Args...)
 		args = append(args, "--app-data-dir", appData)
 
 		cmd := exec.Command(binary, args...)
+		// Run in a stable directory so --app-data-dir never lands in whatever
+		// CWD the daemon was launched from (launchd, a test runner, /).
+		cmd.Dir = workDir
+		// Own process group: killing the child also reaches any workers it
+		// spawned (--process-per-session).
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		stdin, err := cmd.StdinPipe()
 		if err != nil {
 			return nil, fmt.Errorf("acp: stdin pipe: %w", err)
@@ -1156,6 +1320,16 @@ func defaultACPCommandFactory(cfg ACPConfig) func() (*ACPTransport, error) {
 			return nil, fmt.Errorf("acp: start %s: %w", binary, err)
 		}
 
+		// Reap the process once, for its whole lifetime: a crash must never
+		// leave a <defunct> child behind. Kill waits on this instead of calling
+		// Wait a second time.
+		waitDone := make(chan struct{})
+		var waitErr error
+		go func() {
+			waitErr = cmd.Wait()
+			close(waitDone)
+		}()
+
 		var killOne sync.Once
 		kill := func() error {
 			var killErr error
@@ -1164,14 +1338,15 @@ func defaultACPCommandFactory(cfg ACPConfig) func() (*ACPTransport, error) {
 				if cmd.Process == nil {
 					return
 				}
-				_ = cmd.Process.Signal(syscall.SIGTERM)
-				waited := make(chan error, 1)
-				go func() { waited <- cmd.Wait() }()
+				pid := cmd.Process.Pid
+				_ = syscall.Kill(-pid, syscall.SIGTERM)
 				select {
-				case killErr = <-waited:
+				case <-waitDone:
+					killErr = waitErr
 				case <-time.After(2 * time.Second):
-					_ = cmd.Process.Kill()
-					killErr = <-waited
+					_ = syscall.Kill(-pid, syscall.SIGKILL)
+					<-waitDone
+					killErr = waitErr
 				}
 			})
 			return killErr
@@ -1181,7 +1356,10 @@ func defaultACPCommandFactory(cfg ACPConfig) func() (*ACPTransport, error) {
 			Stdin:  stdin,
 			Stdout: stdout,
 			Kill:   kill,
-			Wait:   func() error { return nil },
+			Wait: func() error {
+				<-waitDone
+				return waitErr
+			},
 		}, nil
 	}
 }

@@ -49,6 +49,14 @@ type OpenCodeProvider struct {
 	closed    bool
 	closedCh  chan struct{}
 
+	// connected reports whether the shared SSE stream is live; connectWait is
+	// closed when it becomes live so a turn can prompt only after subscribing
+	// to a connected stream. everConnected distinguishes a reconnect (which
+	// may have missed a terminal event) from the first connection.
+	connected     bool
+	everConnected bool
+	connectWait   chan struct{}
+
 	startOnce sync.Once
 	startErr  error
 	wg        sync.WaitGroup
@@ -69,14 +77,11 @@ type openCodeEventData struct {
 	Name               string          `json:"name"`
 	ID                 string          `json:"id"`
 	Input              json.RawMessage `json:"input"`
-	Content            []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	} `json:"content"`
-	Reason string  `json:"reason"`
-	Error  string  `json:"error"`
-	Cost   float64 `json:"cost"`
-	Tokens *struct {
+	Content            json.RawMessage `json:"content"`
+	Reason             string          `json:"reason"`
+	Error              json.RawMessage `json:"error"`
+	Cost               float64         `json:"cost"`
+	Tokens             *struct {
 		Input     int64 `json:"input"`
 		Output    int64 `json:"output"`
 		Reasoning int64 `json:"reasoning"`
@@ -86,6 +91,11 @@ type openCodeEventData struct {
 		} `json:"cache"`
 	} `json:"tokens"`
 }
+
+// eventReconnected is delivered to active turns when the shared SSE stream
+// reconnects. Events emitted while it was down are lost, so the turn
+// reconciles against the persisted message list instead of waiting forever.
+const eventReconnected = "__reconnected"
 
 // NewOpenCode returns an adapter for the OpenCode server at cfg.BaseURL.
 func NewOpenCode(cfg OpenCodeConfig) *OpenCodeProvider {
@@ -99,12 +109,13 @@ func NewOpenCode(cfg OpenCodeConfig) *OpenCodeProvider {
 		turnIdle = defaultTurnIdleTimeout
 	}
 	return &OpenCodeProvider{
-		baseURL:  base,
-		password: cfg.Password,
-		client:   client,
-		turnIdle: turnIdle,
-		subs:     make(map[string]map[uint64]chan openCodeEvent),
-		closedCh: make(chan struct{}),
+		baseURL:     base,
+		password:    cfg.Password,
+		client:      client,
+		turnIdle:    turnIdle,
+		subs:        make(map[string]map[uint64]chan openCodeEvent),
+		closedCh:    make(chan struct{}),
+		connectWait: make(chan struct{}),
 	}
 }
 
@@ -163,13 +174,17 @@ func (o *OpenCodeProvider) streamLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		received, err := o.readStream(ctx)
+		received, _ := o.readStream(ctx)
+		o.markDisconnected()
 		if ctx.Err() != nil {
 			return
 		}
+		// A clean EOF is not progress: the server may keep closing the stream.
+		// Grow the backoff whenever a connection produced no events so the loop
+		// does not spin at 100ms.
 		if received {
 			backoff = 100 * time.Millisecond
-		} else if err != nil && backoff < 2*time.Second {
+		} else if backoff < 2*time.Second {
 			backoff *= 2
 			if backoff > 2*time.Second {
 				backoff = 2 * time.Second
@@ -205,29 +220,137 @@ func (o *OpenCodeProvider) readStream(ctx context.Context) (bool, error) {
 		return false, fmt.Errorf("opencode: event stream: %s: %s", resp.Status, strings.TrimSpace(string(msg)))
 	}
 
+	if o.markConnected() {
+		// This is a reconnect, not the first connection: events emitted while
+		// the stream was down are unrecoverable, so ask every active turn to
+		// reconcile against the persisted messages.
+		o.broadcastReconnect()
+	}
+
 	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 32*1024), 4*1024*1024)
+	scanner.Buffer(make([]byte, 32*1024), 8*1024*1024)
 	received := false
+	var payload strings.Builder
+	discarding := false
 	for scanner.Scan() {
 		line := scanner.Text()
-		if !strings.HasPrefix(line, "data:") {
-			continue
+		switch {
+		case line == "":
+			// A blank line terminates one SSE event. W3C SSE allows the data
+			// payload to span several `data:` lines; joining them with "\n"
+			// keeps a multi-line JSON frame intact.
+			if payload.Len() > 0 && !discarding {
+				if o.handleSSEPayload(payload.String()) {
+					received = true
+				}
+			}
+			payload.Reset()
+			discarding = false
+		case strings.HasPrefix(line, "data:"):
+			if discarding {
+				continue
+			}
+			if payload.Len() > 0 {
+				payload.WriteByte('\n')
+			}
+			payload.WriteString(strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
+			if payload.Len() > maxSSEEventBytes {
+				// A hostile or broken server must not grow this builder without
+				// bound; drop the frame and resume at the next blank line.
+				payload.Reset()
+				discarding = true
+			}
 		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" {
-			continue
-		}
-		var ev openCodeEvent
-		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
-			continue
-		}
+	}
+	if payload.Len() > 0 && !discarding && o.handleSSEPayload(payload.String()) {
 		received = true
-		o.dispatch(ev)
 	}
 	if err := scanner.Err(); err != nil {
 		return received, err
 	}
 	return received, nil
+}
+
+// handleSSEPayload decodes and dispatches one complete event. It reports
+// whether a usable event was seen.
+func (o *OpenCodeProvider) handleSSEPayload(payload string) bool {
+	payload = strings.TrimSpace(payload)
+	if payload == "" {
+		return false
+	}
+	var ev openCodeEvent
+	if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+		return false
+	}
+	o.dispatch(ev)
+	return true
+}
+
+func (o *OpenCodeProvider) markConnected() (reconnect bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	reconnect = o.everConnected
+	o.connected = true
+	o.everConnected = true
+	if o.connectWait != nil {
+		close(o.connectWait)
+		o.connectWait = nil
+	}
+	return reconnect
+}
+
+func (o *OpenCodeProvider) markDisconnected() {
+	o.mu.Lock()
+	o.connected = false
+	o.mu.Unlock()
+}
+
+// waitForConnect blocks until the SSE stream is live or timeout elapses, so a
+// turn does not prompt before its subscription can receive events.
+func (o *OpenCodeProvider) waitForConnect(ctx context.Context, timeout time.Duration) bool {
+	o.mu.Lock()
+	if o.connected {
+		o.mu.Unlock()
+		return true
+	}
+	wait := o.connectWait
+	if wait == nil {
+		wait = make(chan struct{})
+		o.connectWait = wait
+	}
+	o.mu.Unlock()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-wait:
+		return true
+	case <-timer.C:
+		return false
+	case <-ctx.Done():
+		return false
+	case <-o.closedCh:
+		return false
+	}
+}
+
+func (o *OpenCodeProvider) broadcastReconnect() {
+	o.mu.Lock()
+	targets := make([]chan openCodeEvent, 0, len(o.subs))
+	for _, subs := range o.subs {
+		for _, ch := range subs {
+			targets = append(targets, ch)
+		}
+	}
+	o.mu.Unlock()
+
+	ev := openCodeEvent{Type: eventReconnected}
+	for _, ch := range targets {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
 }
 
 func (o *OpenCodeProvider) dispatch(ev openCodeEvent) {
@@ -251,10 +374,23 @@ func (o *OpenCodeProvider) dispatch(ev openCodeEvent) {
 	}
 	o.mu.Unlock()
 
+	terminal := strings.HasPrefix(ev.Type, "session.execution.")
 	for _, ch := range targets {
 		select {
 		case ch <- ev:
-		default: // slow consumer: drop rather than block the whole stream
+		default:
+			if terminal {
+				// A lost terminal event would hang the turn. Evict the oldest
+				// queued frame so the terminal one always fits.
+				select {
+				case <-ch:
+				default:
+				}
+				select {
+				case ch <- ev:
+				default:
+				}
+			}
 		}
 	}
 }
@@ -569,16 +705,25 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 		}
 	}
 
-	// Subscribe before prompting so no delta can be missed.
+	// Remember the newest idle record before prompting. If the stream drops and
+	// a terminal event is lost, a *different* idle record proves this turn
+	// finished, while the previous turn's idle record would be a false positive.
+	baselineIdle := o.latestIdleMessageID(ctx, sessionID)
+
+	// Subscribe before prompting so no delta can be missed, and wait (bounded)
+	// for the shared SSE stream to be live so early events are not lost to a
+	// connection that has not been established yet.
 	events, unsubscribe := o.subscribe(sessionID)
 	defer unsubscribe()
+	o.waitForConnect(ctx, openCodeConnectWait)
 
 	prompt := map[string]string{"text": p.Prompt}
+	promptedAt := time.Now().UnixMilli()
 	if err := o.request(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/prompt", prompt, nil); err != nil {
 		if ctx.Err() != nil {
 			// The prompt may have been queued before the context was
 			// cancelled; stop the run instead of leaking it.
-			_ = o.Cancel(context.Background(), sessionID)
+			o.cancelBounded(sessionID)
 		}
 		return sessionID, "", nil, err
 	}
@@ -605,28 +750,49 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 
 	var summaries []string
 	startSummaries := make(map[string]string)
+	toolNames := make(map[string]string)
 
 	idle := time.NewTimer(o.turnIdle)
 	defer idle.Stop()
 
+	finishReconciled := func(outcome string) (string, string, []string, error) {
+		// The orchestrator publishes the one terminal error for a failed
+		// Send; emitting a second error here would violate the one-terminal
+		// invariant.
+		return sessionID, joinParts(), summaries, openCodeOutcomeError(outcome)
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
-			_ = o.Cancel(context.Background(), sessionID)
+			o.cancelBounded(sessionID)
 			return sessionID, joinParts(), summaries, ctx.Err()
 		case <-o.closedCh:
 			return sessionID, joinParts(), summaries, errProviderClosed
 		case <-idle.C:
 			// The terminal execution event was lost (or the server died
-			// silently). Stop the run instead of wedging the thread forever.
-			_ = o.Cancel(context.Background(), sessionID)
+			// silently). Reconcile against the persisted turn before giving up:
+			// a completed turn must not be reported as an idle failure, and a
+			// still-running one must be stopped instead of wedging the thread.
+			if outcome, ok := o.reconcileOutcome(ctx, sessionID, baselineIdle, promptedAt); ok {
+				return finishReconciled(outcome)
+			}
+			o.cancelBounded(sessionID)
 			return sessionID, joinParts(), summaries,
 				fmt.Errorf("opencode: turn idle for %s with no events", o.turnIdle)
 		case ev := <-events:
+			if ev.Type == eventReconnected {
+				if outcome, ok := o.reconcileOutcome(ctx, sessionID, baselineIdle, promptedAt); ok {
+					return finishReconciled(outcome)
+				}
+				continue
+			}
 			resetTimer(idle, o.turnIdle)
 			var data openCodeEventData
 			if len(ev.Data) > 0 {
-				if err := json.Unmarshal(ev.Data, &data); err != nil {
+				if err := json.Unmarshal(ev.Data, &data); err != nil && !isOpenCodeTerminal(ev.Type) {
+					// Optional-field decode errors may not drop a terminal
+					// session.execution.* event; only skip non-terminal noise.
 					continue
 				}
 			}
@@ -657,11 +823,9 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 			case "session.reasoning.delta":
 				emit(StreamEvent{Type: EventThought, ThreadID: p.ThreadID, Text: data.Delta})
 			case "session.tool.called":
-				toolName := strings.TrimSpace(data.Name)
-				if toolName == "" {
-					toolName = "tool"
-				}
+				toolName := openCodeToolName(data.Name, data.Input)
 				summary := summarizeToolInput(data.Input)
+				toolNames[data.ID] = toolName
 				startSummaries[data.ID] = summary
 				emit(StreamEvent{
 					Type:     EventToolStart,
@@ -671,9 +835,9 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 					Summary:  summary,
 				})
 			case "session.tool.success", "session.tool.failed":
-				toolName := strings.TrimSpace(data.Name)
+				toolName := toolNames[data.ID]
 				if toolName == "" {
-					toolName = "tool"
+					toolName = openCodeToolName(data.Name, data.Input)
 				}
 				status := "completed"
 				if ev.Type == "session.tool.failed" {
@@ -731,11 +895,10 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 				// A cancelled run must not be saved as a complete turn.
 				return sessionID, joinParts(), summaries, fmt.Errorf("opencode: %w", context.Canceled)
 			case "session.execution.failed":
-				msg := firstNonEmpty(data.Error, data.Reason)
+				msg := firstNonEmpty(openCodeErrorText(data.Error), data.Reason)
 				if msg == "" {
 					msg = "execution failed"
 				}
-				emit(StreamEvent{Type: EventError, ThreadID: p.ThreadID, Error: msg})
 				return sessionID, joinParts(), summaries, fmt.Errorf("opencode: execution failed: %s", msg)
 			}
 		}
@@ -748,6 +911,118 @@ func (o *OpenCodeProvider) Cancel(ctx context.Context, sessionID string) error {
 		return nil
 	}
 	return o.request(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/interrupt", nil, nil)
+}
+
+// openCodeConnectWait bounds how long a turn waits for the shared SSE stream
+// before prompting anyway.
+const openCodeConnectWait = 5 * time.Second
+
+// maxSSEEventBytes caps one multi-line SSE payload so a broken server cannot
+// grow the frame builder without bound.
+const maxSSEEventBytes = 8 * 1024 * 1024
+
+// cancelBounded stops a run without letting a wedged server hold the turn
+// forever: Cancel is always called with a deadline, never context.Background().
+func (o *OpenCodeProvider) cancelBounded(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = o.Cancel(ctx, sessionID)
+}
+
+// isOpenCodeTerminal reports whether an event type ends a turn.
+func isOpenCodeTerminal(typ string) bool {
+	switch typ {
+	case "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted":
+		return true
+	default:
+		return false
+	}
+}
+
+// openCodeOutcomeError maps a reconciled session outcome to Send's error.
+func openCodeOutcomeError(outcome string) error {
+	switch outcome {
+	case "succeeded":
+		return nil
+	case "interrupted", "cancelled":
+		return fmt.Errorf("opencode: %w", context.Canceled)
+	default:
+		return fmt.Errorf("opencode: execution %s", outcome)
+	}
+}
+
+type openCodeMessage struct {
+	ID      string `json:"id"`
+	Type    string `json:"type"`
+	Outcome string `json:"outcome"`
+	Time    struct {
+		Created int64 `json:"created"`
+	} `json:"time"`
+}
+
+// sessionMessages fetches the persisted message list (newest first). It decodes
+// straight into the small message shape so the (potentially long) transcript is
+// streamed rather than buffered as one RawMessage.
+func (o *OpenCodeProvider) sessionMessages(ctx context.Context, sessionID string) ([]openCodeMessage, error) {
+	var payload struct {
+		Data []openCodeMessage `json:"data"`
+	}
+	if err := o.request(ctx, http.MethodGet,
+		"/api/session/"+url.PathEscape(sessionID)+"/message", nil, &payload); err != nil {
+		return nil, err
+	}
+	return payload.Data, nil
+}
+
+// latestIdleMessageID returns the newest persisted idle record, used as the
+// baseline a later reconcile must differ from.
+func (o *OpenCodeProvider) latestIdleMessageID(ctx context.Context, sessionID string) string {
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	messages, err := o.sessionMessages(reqCtx, sessionID)
+	if err != nil {
+		return ""
+	}
+	for _, msg := range messages {
+		if msg.Type == "idle" && msg.Outcome != "" {
+			return msg.ID
+		}
+	}
+	return ""
+}
+
+// reconcileOutcome asks the server whether the prompt actually finished while
+// the SSE stream was down or silent. A new idle record (or, without a baseline,
+// one created after the prompt) is the terminal signal.
+func (o *OpenCodeProvider) reconcileOutcome(ctx context.Context, sessionID, baselineIdle string, promptedAt int64) (string, bool) {
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	messages, err := o.sessionMessages(reqCtx, sessionID)
+	if err != nil {
+		return "", false
+	}
+	for _, msg := range messages {
+		if msg.Type != "idle" || msg.Outcome == "" {
+			continue
+		}
+		if baselineIdle != "" {
+			if msg.ID == baselineIdle {
+				return "", false // the previous turn's idle record, not ours
+			}
+			return msg.Outcome, true
+		}
+		// The baseline lookup failed: require a timestamp after the prompt
+		// (with 1s of clock tolerance) so a stale record is not mistaken for
+		// this turn.
+		if msg.Time.Created >= promptedAt-1000 {
+			return msg.Outcome, true
+		}
+		return "", false
+	}
+	return "", false
 }
 
 func splitModelRef(ref string) (providerID, modelID string, err error) {
@@ -968,16 +1243,86 @@ func summarizeToolArgs(raw json.RawMessage) string {
 	return ""
 }
 
-func firstContentText(parts []struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
-}) string {
+// firstContentText returns the first text part from a tool result payload.
+// Decoding is lenient because `content` is optional and may be absent or
+// shaped differently across server versions.
+func firstContentText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(raw, &parts); err != nil {
+		return ""
+	}
 	for _, part := range parts {
 		if part.Text != "" {
 			return part.Text
 		}
 	}
 	return ""
+}
+
+// openCodeErrorText renders an error field that may be a string or an object
+// (for example `{"name":"APIError","message":"boom"}`).
+func openCodeErrorText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err == nil {
+		return strings.TrimSpace(text)
+	}
+	var obj struct {
+		Message string `json:"message"`
+		Name    string `json:"name"`
+	}
+	if err := json.Unmarshal(raw, &obj); err == nil {
+		return strings.TrimSpace(firstNonEmpty(obj.Message, obj.Name))
+	}
+	var value any
+	if err := json.Unmarshal(raw, &value); err == nil {
+		return strings.TrimSpace(fmt.Sprint(value))
+	}
+	return ""
+}
+
+// openCodeToolName names a live tool call. The v2 event carries no tool name;
+// when the server does not add one, infer a stable label from the input keys
+// instead of showing every call as "tool".
+func openCodeToolName(name string, input json.RawMessage) string {
+	if trimmed := strings.TrimSpace(name); trimmed != "" {
+		return trimmed
+	}
+	var args map[string]any
+	if len(input) == 0 || json.Unmarshal(input, &args) != nil {
+		return "tool"
+	}
+	switch {
+	case hasStringKey(args, "command", "cmd"):
+		return "bash"
+	case hasStringKey(args, "filePath", "file_path", "path"):
+		return "file"
+	case hasStringKey(args, "pattern"):
+		return "grep"
+	case hasStringKey(args, "query"):
+		return "search"
+	case hasStringKey(args, "url", "URL"):
+		return "fetch"
+	default:
+		return "tool"
+	}
+}
+
+func hasStringKey(args map[string]any, keys ...string) bool {
+	for _, key := range keys {
+		if value, ok := args[key].(string); ok && strings.TrimSpace(value) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func firstNonEmpty(values ...string) string {

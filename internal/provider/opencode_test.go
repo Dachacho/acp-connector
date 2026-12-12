@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -684,6 +685,251 @@ func TestOpenCodeInterruptedReturnsContextCanceled(t *testing.T) {
 	}
 	if finalText != "half" {
 		t.Errorf("partial text = %q, want half", finalText)
+	}
+}
+
+func TestOpenCodeSSEMultilineData(t *testing.T) {
+	const (
+		password  = "pw"
+		sessionID = "ses_multiline"
+	)
+	frames := make(chan string, 4)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ocRequireAuth(t, w, r, password) {
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/session/"+sessionID+"/message":
+			ocWriteJSON(w, map[string]any{"data": []any{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/"+sessionID+"/prompt":
+			ocWriteJSON(w, map[string]any{"data": map[string]any{"id": "msg_user"}})
+			frames <- "data: {\"type\":\"session.text.delta\",\n" +
+				"data: \"data\":{\"sessionID\":\"" + sessionID + "\",\"assistantMessageID\":\"msg_a\",\"ordinal\":0,\"delta\":\"multi\"}}\n\n"
+			frames <- "data: " + ocSSE("session.execution.succeeded", sessionID, nil) + "\n\n"
+		case r.Method == http.MethodGet && r.URL.Path == "/api/event":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				t.Error("response writer is not a flusher")
+				return
+			}
+			flusher.Flush()
+			for {
+				select {
+				case frame := <-frames:
+					if _, err := io.WriteString(w, frame); err != nil {
+						return
+					}
+					flusher.Flush()
+				case <-r.Context().Done():
+					return
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := NewOpenCode(OpenCodeConfig{BaseURL: srv.URL, Password: password})
+	defer p.Close()
+
+	_, finalText, _, err := p.Send(context.Background(), SendParams{
+		SessionID: sessionID,
+		CWD:       t.TempDir(),
+		Prompt:    "multi",
+	}, func(StreamEvent) {})
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if finalText != "multi" {
+		t.Errorf("finalText = %q, want %q (multi-line data frame was dropped)", finalText, "multi")
+	}
+}
+
+func TestOpenCodeObjectShapedExecutionError(t *testing.T) {
+	const (
+		password  = "pw"
+		sessionID = "ses_objerr"
+	)
+	events := make(chan string, 4)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ocRequireAuth(t, w, r, password) {
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/session/"+sessionID+"/message":
+			ocWriteJSON(w, map[string]any{"data": []any{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/"+sessionID+"/prompt":
+			ocWriteJSON(w, map[string]any{"data": map[string]any{"id": "msg_user"}})
+			events <- ocSSE("session.execution.failed", sessionID, map[string]any{
+				"error": map[string]any{"name": "APIError", "message": "boom"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/event":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				t.Error("response writer is not a flusher")
+				return
+			}
+			flusher.Flush()
+			for {
+				select {
+				case ev := <-events:
+					if _, err := fmt.Fprintf(w, "data: %s\n\n", ev); err != nil {
+						return
+					}
+					flusher.Flush()
+				case <-r.Context().Done():
+					return
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := NewOpenCode(OpenCodeConfig{
+		BaseURL:         srv.URL,
+		Password:        password,
+		TurnIdleTimeout: 200 * time.Millisecond,
+	})
+	defer p.Close()
+
+	_, _, _, err := p.Send(context.Background(), SendParams{
+		SessionID: sessionID,
+		CWD:       t.TempDir(),
+		Prompt:    "fail",
+	}, func(StreamEvent) {})
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("Send error = %v, want an execution error mentioning boom", err)
+	}
+}
+
+func TestOpenCodeIdleTimeoutReconcilesCompletedTurn(t *testing.T) {
+	const (
+		password  = "pw"
+		sessionID = "ses_reconcile"
+	)
+
+	var mu sync.Mutex
+	messageCalls := 0
+	interrupted := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ocRequireAuth(t, w, r, password) {
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/session/"+sessionID+"/message":
+			mu.Lock()
+			messageCalls++
+			call := messageCalls
+			mu.Unlock()
+			if call == 1 {
+				ocWriteJSON(w, map[string]any{"data": []any{}}) // baseline: nothing finished yet
+				return
+			}
+			ocWriteJSON(w, map[string]any{"data": []map[string]any{{
+				"id": "msg_idle", "type": "idle", "outcome": "succeeded",
+				"time": map[string]any{"created": time.Now().UnixMilli()},
+			}}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/"+sessionID+"/prompt":
+			ocWriteJSON(w, map[string]any{"data": map[string]any{"id": "msg_user"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/"+sessionID+"/interrupt":
+			mu.Lock()
+			interrupted = true
+			mu.Unlock()
+			ocWriteJSON(w, map[string]any{"interrupted": true})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/event":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := NewOpenCode(OpenCodeConfig{
+		BaseURL:         srv.URL,
+		Password:        password,
+		TurnIdleTimeout: 100 * time.Millisecond,
+	})
+	defer p.Close()
+
+	_, _, _, err := p.Send(context.Background(), SendParams{
+		SessionID: sessionID,
+		CWD:       t.TempDir(),
+		Prompt:    "finish silently",
+	}, func(StreamEvent) {})
+	if err != nil {
+		t.Fatalf("Send error = %v, want a reconciled success", err)
+	}
+	mu.Lock()
+	gotInterrupt := interrupted
+	mu.Unlock()
+	if gotInterrupt {
+		t.Error("reconciled completed turn was interrupted")
+	}
+}
+
+func TestOpenCodeDispatchKeepsTerminalEventOnFullQueue(t *testing.T) {
+	p := NewOpenCode(OpenCodeConfig{BaseURL: "http://127.0.0.1:1"})
+	defer p.Close()
+
+	events, unsubscribe := p.subscribe("ses_full")
+	defer unsubscribe()
+
+	data, _ := json.Marshal(map[string]any{"sessionID": "ses_full"})
+	for i := 0; i < 256; i++ {
+		p.dispatch(openCodeEvent{Type: "session.text.delta", Data: data})
+	}
+	p.dispatch(openCodeEvent{Type: "session.execution.succeeded", Data: data})
+
+	received := 0
+	last := ""
+	for len(events) > 0 {
+		ev := <-events
+		received++
+		last = ev.Type
+	}
+	if received != 256 {
+		t.Fatalf("received %d events, want a bounded queue of 256", received)
+	}
+	if last != "session.execution.succeeded" {
+		t.Errorf("last event = %q, want the terminal event", last)
+	}
+}
+
+func TestOpenCodeToolNameInference(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "explicit", input: `{}`, want: "explicit"},
+		{name: "bash", input: `{"command":"echo hi"}`, want: "bash"},
+		{name: "file", input: `{"filePath":"/tmp/x"}`, want: "file"},
+		{name: "grep", input: `{"pattern":"TODO"}`, want: "grep"},
+		{name: "unknown", input: `{"other":1}`, want: "tool"},
+	}
+	for _, tt := range tests {
+		explicit := ""
+		if tt.name == "explicit" {
+			explicit = "explicit"
+		}
+		if got := openCodeToolName(explicit, json.RawMessage(tt.input)); got != tt.want {
+			t.Errorf("openCodeToolName(%s) = %q, want %q", tt.input, got, tt.want)
+		}
 	}
 }
 

@@ -5,11 +5,14 @@
 package store
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
+	"net/url"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -161,26 +164,20 @@ func Open(path string) (*Store, error) {
 		return nil, errors.New("store: database path is required")
 	}
 
-	db, err := sql.Open("sqlite", path)
+	// Bind the pragmas to the DSN so every physical connection is configured
+	// before it is used. Executing them one by one is racy: a concurrent opener
+	// can reach journal_mode=WAL before busy_timeout is in effect and fail with
+	// SQLITE_BUSY. `_txlock=immediate` also makes `BEGIN` take the write lock up
+	// front, avoiding SQLITE_BUSY_SNAPSHOT on cross-connection writers.
+	db, err := sql.Open("sqlite", sqliteDSN(path))
 	if err != nil {
 		return nil, fmt.Errorf("store: open sqlite: %w", err)
 	}
 
 	// A single connection serializes SQLite writes and keeps the per-connection
-	// pragmas below in effect for every statement.
+	// DSN pragmas in effect for every statement.
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-
-	for _, pragma := range []string{
-		"PRAGMA journal_mode=WAL;",
-		"PRAGMA foreign_keys=ON;",
-		"PRAGMA busy_timeout=5000;",
-	} {
-		if _, err := db.Exec(pragma); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("store: %s: %w", pragma, err)
-		}
-	}
 
 	if err := migrate(db); err != nil {
 		_ = db.Close()
@@ -188,6 +185,23 @@ func Open(path string) (*Store, error) {
 	}
 
 	return &Store{db: db, path: path}, nil
+}
+
+// sqliteDSN appends the connection pragmas the daemon depends on. It works for
+// both a plain file name and a `file:` URI (the driver peels the query off a
+// plain name before opening it).
+func sqliteDSN(path string) string {
+	query := url.Values{}
+	query.Add("_pragma", "busy_timeout(5000)")
+	query.Add("_pragma", "foreign_keys(1)")
+	query.Add("_pragma", "journal_mode(WAL)")
+	query.Set("_txlock", "immediate")
+
+	separator := "?"
+	if strings.Contains(path, "?") {
+		separator = "&"
+	}
+	return path + separator + query.Encode()
 }
 
 // Close releases the database handle.
@@ -284,7 +298,17 @@ var migrations = []migration{
 }
 
 func migrate(db *sql.DB) error {
-	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
+	// Check and apply the migrations inside one immediate transaction. A
+	// concurrent opener blocks on the busy timeout and then observes the
+	// committed schema_migrations rows instead of re-running ALTER TABLE and
+	// failing with "duplicate column name".
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: begin migrations: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
 		version    INTEGER PRIMARY KEY,
 		applied_at INTEGER NOT NULL
 	)`); err != nil {
@@ -292,7 +316,7 @@ func migrate(db *sql.DB) error {
 	}
 
 	applied := make(map[int]bool)
-	rows, err := db.Query(`SELECT version FROM schema_migrations`)
+	rows, err := tx.Query(`SELECT version FROM schema_migrations`)
 	if err != nil {
 		return fmt.Errorf("store: read schema_migrations: %w", err)
 	}
@@ -308,7 +332,7 @@ func migrate(db *sql.DB) error {
 		_ = rows.Close()
 		return fmt.Errorf("store: iterate schema_migrations: %w", err)
 	}
-	// Close before opening a transaction: the pool has exactly one connection.
+	// Close the rows before issuing more statements on the single connection.
 	if err := rows.Close(); err != nil {
 		return fmt.Errorf("store: close schema_migrations: %w", err)
 	}
@@ -317,25 +341,19 @@ func migrate(db *sql.DB) error {
 		if applied[m.version] {
 			continue
 		}
-		tx, err := db.Begin()
-		if err != nil {
-			return fmt.Errorf("store: begin migration %d: %w", m.version, err)
-		}
 		for _, stmt := range m.statements {
 			if _, err := tx.Exec(stmt); err != nil {
-				_ = tx.Rollback()
 				return fmt.Errorf("store: migration %d: %w", m.version, err)
 			}
 		}
 		if _, err := tx.Exec(`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`, m.version, nowMillis()); err != nil {
-			_ = tx.Rollback()
 			return fmt.Errorf("store: record migration %d: %w", m.version, err)
-		}
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("store: commit migration %d: %w", m.version, err)
 		}
 	}
 
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit migrations: %w", err)
+	}
 	return nil
 }
 
@@ -783,20 +801,9 @@ func (s *Store) listMessages(query string, args ...any) ([]Message, error) {
 
 	messages := make([]Message, 0)
 	for rows.Next() {
-		var (
-			msg      Message
-			provider sql.NullString
-			model    sql.NullString
-		)
-		if err := rows.Scan(&msg.ID, &msg.ThreadID, &msg.Seq, &msg.Role, &provider, &model,
-			&msg.Content, &msg.CreatedAt); err != nil {
+		msg, err := scanMessage(rows)
+		if err != nil {
 			return nil, fmt.Errorf("store: scan message: %w", err)
-		}
-		if provider.Valid {
-			msg.Provider = provider.String
-		}
-		if model.Valid {
-			msg.Model = model.String
 		}
 		messages = append(messages, msg)
 	}
@@ -804,6 +811,25 @@ func (s *Store) listMessages(query string, args ...any) ([]Message, error) {
 		return nil, fmt.Errorf("store: iterate messages: %w", err)
 	}
 	return messages, nil
+}
+
+func scanMessage(sc rowScanner) (Message, error) {
+	var (
+		msg      Message
+		provider sql.NullString
+		model    sql.NullString
+	)
+	if err := sc.Scan(&msg.ID, &msg.ThreadID, &msg.Seq, &msg.Role, &provider, &model,
+		&msg.Content, &msg.CreatedAt); err != nil {
+		return Message{}, err
+	}
+	if provider.Valid {
+		msg.Provider = provider.String
+	}
+	if model.Valid {
+		msg.Model = model.String
+	}
+	return msg, nil
 }
 
 // --- delta handoff ------------------------------------------------------
@@ -818,8 +844,10 @@ const (
 //
 // The cursor is targetProvider's synced_seq, except that an empty session id
 // (first use or after the idle reaper cleared it) forces a full handoff from
-// seq 0. No new messages yields "". When the newest messages exceed maxChars
-// (default DefaultHandoffChars), the oldest are dropped and marked.
+// seq 0. No new messages yields "". Messages are read newest-first and stop as
+// soon as the rune budget is exhausted, so a long transcript can never be
+// loaded into memory just to be truncated. When older messages do not fit they
+// are dropped and marked.
 func (s *Store) BuildDeltaHandoff(threadID, targetProvider string, maxChars int) (string, error) {
 	if strings.TrimSpace(threadID) == "" {
 		return "", errors.New("store: thread id is required")
@@ -832,11 +860,19 @@ func (s *Store) BuildDeltaHandoff(threadID, targetProvider string, maxChars int)
 		maxChars = DefaultHandoffChars
 	}
 
+	// One read transaction keeps the cursor and the messages on the same
+	// snapshot even if another connection appends while the handoff is built.
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return "", fmt.Errorf("store: begin handoff: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var (
 		sessionID sql.NullString
 		syncedSeq int
 	)
-	err = s.db.QueryRow(`SELECT `+sessionCol+`, `+seqCol+` FROM threads WHERE id = ?`,
+	err = tx.QueryRow(`SELECT `+sessionCol+`, `+seqCol+` FROM threads WHERE id = ?`,
 		threadID).Scan(&sessionID, &syncedSeq)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -848,45 +884,95 @@ func (s *Store) BuildDeltaHandoff(threadID, targetProvider string, maxChars int)
 		syncedSeq = 0
 	}
 
-	messages, err := s.listMessages(
-		messageSelect+` WHERE m.thread_id = ? AND m.seq > ? ORDER BY m.seq ASC`,
-		threadID, syncedSeq)
-	if err != nil {
-		return "", err
-	}
-	if len(messages) == 0 {
+	overhead := utf8.RuneCountInString(handoffOpen) + utf8.RuneCountInString(handoffClose)
+	budget := maxChars - overhead
+	if budget <= 0 {
 		return "", nil
 	}
 
-	return renderHandoff(messages, maxChars), nil
+	rows, err := tx.Query(
+		messageSelect+` WHERE m.thread_id = ? AND m.seq > ? ORDER BY m.seq DESC`,
+		threadID, syncedSeq)
+	if err != nil {
+		return "", fmt.Errorf("store: list handoff messages: %w", err)
+	}
+	defer rows.Close()
+
+	// entries is newest-first while reading; it is reversed before rendering.
+	entries := make([]string, 0, 16)
+	used := 0
+	truncated := false
+	var newest string
+	haveNewest := false
+
+	for rows.Next() {
+		msg, err := scanMessage(rows)
+		if err != nil {
+			return "", fmt.Errorf("store: scan handoff message: %w", err)
+		}
+		entry := renderHandoffEntry(msg)
+		if !haveNewest {
+			newest = entry
+			haveNewest = true
+		}
+		cost := utf8.RuneCountInString(entry)
+		if len(entries) > 0 {
+			cost++ // newline separator
+		}
+		if used+cost > budget {
+			truncated = true
+			break
+		}
+		entries = append(entries, entry)
+		used += cost
+	}
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("store: iterate handoff messages: %w", err)
+	}
+	if !haveNewest {
+		return "", nil
+	}
+	if len(entries) == 0 {
+		// Even the newest message is larger than the budget.
+		entries = append(entries, newest)
+	}
+
+	reverseStrings(entries)
+	return renderHandoffEntries(entries, maxChars, truncated), nil
 }
 
-func renderHandoff(messages []Message, maxChars int) string {
+// renderHandoffEntries renders chronological entries within maxChars runes. It
+// never exceeds the budget: the newest entry is clipped on a rune boundary when
+// the truncation marker and earlier entries do not fit.
+func renderHandoffEntries(entries []string, maxChars int, truncated bool) string {
 	overhead := utf8.RuneCountInString(handoffOpen) + utf8.RuneCountInString(handoffClose)
-	if maxChars <= overhead {
+	if len(entries) == 0 || maxChars <= overhead {
 		return ""
 	}
 
-	entries := make([]string, len(messages))
-	for i, msg := range messages {
-		entries[i] = renderHandoffEntry(msg)
-	}
-
-	body, complete := fitNewestEntries(entries, maxChars-overhead)
-	prefix := ""
-	if !complete {
-		prefix = handoffTruncated
-		budget := maxChars - overhead - utf8.RuneCountInString(prefix)
-		var fits bool
-		body, fits = fitNewestEntries(entries, budget)
-		if !fits {
-			// Even the newest message is too large: keep its start.
-			body = takeRunes(entries[len(entries)-1], budget)
+	budget := maxChars - overhead
+	marker := ""
+	if truncated {
+		// At very small budgets the marker itself does not fit; drop it rather
+		// than exceed the caller's cap or split a rune.
+		if markerLen := utf8.RuneCountInString(handoffTruncated); budget > markerLen {
+			marker = handoffTruncated
 		}
 	}
 
+	bodyBudget := budget - utf8.RuneCountInString(marker)
+	if bodyBudget <= 0 {
+		return handoffOpen + marker + handoffClose
+	}
+
+	body, _ := fitNewestEntries(entries, bodyBudget)
+	if strings.TrimSpace(body) == "" {
+		// Even the newest entry does not fit: keep its start.
+		body = takeRunes(entries[len(entries)-1], bodyBudget)
+	}
+
 	body = strings.TrimRight(body, "\n")
-	return handoffOpen + prefix + body + handoffClose
+	return handoffOpen + marker + body + handoffClose
 }
 
 func renderHandoffEntry(msg Message) string {
@@ -944,7 +1030,9 @@ func takeRunes(s string, n int) string {
 
 // RecordUsage inserts a usage event. An empty ID is generated, a non-positive
 // CreatedAt is set to now, and a zero TotalTokens is derived from
-// input + output + thought tokens.
+// input + output + thought tokens. Negative counters and non-finite or negative
+// costs are clamped so a single bad provider reading cannot poison the totals
+// or make GET /api/usage fail to encode.
 func (s *Store) RecordUsage(ev UsageEvent) error {
 	id := ev.ID
 	if strings.TrimSpace(id) == "" {
@@ -954,9 +1042,16 @@ func (s *Store) RecordUsage(ev UsageEvent) error {
 	if createdAt <= 0 {
 		createdAt = nowMillis()
 	}
-	total := ev.TotalTokens
+	input := sanitizeCount(ev.InputTokens)
+	output := sanitizeCount(ev.OutputTokens)
+	thought := sanitizeCount(ev.ThoughtTokens)
+	cachedRead := sanitizeCount(ev.CachedReadTokens)
+	cachedWrite := sanitizeCount(ev.CachedWriteTokens)
+	contextUsed := sanitizeCount(ev.ContextUsed)
+	contextSize := sanitizeCount(ev.ContextSize)
+	total := sanitizeCount(ev.TotalTokens)
 	if total == 0 {
-		total = ev.InputTokens + ev.OutputTokens + ev.ThoughtTokens
+		total = input + output + thought
 	}
 
 	if _, err := s.db.Exec(`INSERT INTO usage_events (
@@ -964,13 +1059,31 @@ func (s *Store) RecordUsage(ev UsageEvent) error {
 		cached_read_tokens, cached_write_tokens, thought_tokens, total_tokens,
 		context_used, context_size, cost_usd, created_at
 	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, ev.ThreadID, ev.Provider, ev.Model, ev.InputTokens, ev.OutputTokens,
-		ev.CachedReadTokens, ev.CachedWriteTokens, ev.ThoughtTokens, total,
-		ev.ContextUsed, ev.ContextSize, ev.CostUSD, createdAt,
+		id, ev.ThreadID, ev.Provider, ev.Model, input, output,
+		cachedRead, cachedWrite, thought, total,
+		contextUsed, contextSize, sanitizeCost(ev.CostUSD), createdAt,
 	); err != nil {
 		return fmt.Errorf("store: record usage: %w", err)
 	}
 	return nil
+}
+
+// sanitizeCount clamps negative token counters to zero.
+func sanitizeCount(value int64) int64 {
+	if value < 0 {
+		return 0
+	}
+	return value
+}
+
+// sanitizeCost clamps negative, NaN, and infinite costs to zero. SQLite accepts
+// all of them, but encoding +Inf or NaN as JSON fails and permanently breaks
+// GET /api/usage.
+func sanitizeCost(value float64) float64 {
+	if value < 0 || math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0
+	}
+	return value
 }
 
 // UsageSummary aggregates usage events per provider for today (since local

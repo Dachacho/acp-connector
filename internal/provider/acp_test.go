@@ -54,7 +54,10 @@ func (f *fakeACPConn) transport() *ACPTransport {
 			f.kill()
 			return nil
 		},
-		Wait: func() error { return nil },
+		Wait: func() error {
+			<-f.killed
+			return nil
+		},
 	}
 }
 
@@ -558,6 +561,170 @@ func TestACPSendCancelOnContextDone(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Send did not return after cancellation")
+	}
+
+	prov.mu.Lock()
+	pending := len(prov.pending)
+	prov.mu.Unlock()
+	if pending != 0 {
+		t.Errorf("pending requests after cancellation = %d, want 0", pending)
+	}
+}
+
+func TestACPPermissionChoosesAgentAllowOption(t *testing.T) {
+	conn := newFakeACPConn(t)
+	prov := NewACP(ACPConfig{
+		CommandFactory: func() (*ACPTransport, error) { return conn.transport(), nil },
+		IdleTimeout:    time.Hour,
+	})
+	defer prov.Close()
+
+	prov.mu.Lock()
+	prov.transport = conn.transport()
+	prov.mu.Unlock()
+
+	prov.handleServerRequest(rpcMessage{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`"perm-9"`),
+		Method:  "session/request_permission",
+		Params: json.RawMessage(`{
+			"sessionId":"sess-1",
+			"options":[
+				{"optionId":"deny","name":"Deny","kind":"reject_once"},
+				{"optionId":"yes","name":"Allow","kind":"allow_once"}
+			]
+		}`),
+	})
+
+	reply := conn.next(t)
+	var result struct {
+		Outcome struct {
+			Outcome  string `json:"outcome"`
+			OptionID string `json:"optionId"`
+		} `json:"outcome"`
+	}
+	if err := json.Unmarshal(reply.Result, &result); err != nil {
+		t.Fatalf("decode permission reply: %v", err)
+	}
+	if result.Outcome.Outcome != "selected" || result.Outcome.OptionID != "yes" {
+		t.Errorf("permission outcome = %#v, want selected/yes", result.Outcome)
+	}
+}
+
+func TestACPPendingKeyDistinguishesStringAndNumberIDs(t *testing.T) {
+	if got := pendingKey(json.RawMessage(`"1"`)); got != "s:1" {
+		t.Errorf("pendingKey(\"1\") = %q, want s:1", got)
+	}
+	if got := pendingKey(json.RawMessage(`1`)); got != "n:1" {
+		t.Errorf("pendingKey(1) = %q, want n:1", got)
+	}
+}
+
+func TestACPReadLineHandlesLargeAndOversizedRecords(t *testing.T) {
+	const limit = 16
+
+	t.Run("long line within the cap", func(t *testing.T) {
+		line, err := readACPLine(bufio.NewReader(strings.NewReader("123456789012345\n")), limit)
+		if err != nil {
+			t.Fatalf("readACPLine() error = %v", err)
+		}
+		if string(line) != "123456789012345\n" {
+			t.Errorf("readACPLine() = %q", line)
+		}
+	})
+
+	t.Run("line over the cap", func(t *testing.T) {
+		_, err := readACPLine(bufio.NewReader(strings.NewReader("1234567890123456\n")), limit)
+		if !errors.Is(err, errACPLineTooLong) {
+			t.Fatalf("readACPLine() error = %v, want errACPLineTooLong", err)
+		}
+	})
+
+	t.Run("four and a half megabytes is accepted", func(t *testing.T) {
+		payload := strings.Repeat("a", 4*1024*1024+512*1024) + "\n"
+		line, err := readACPLine(bufio.NewReader(strings.NewReader(payload)), acpMaxLineBytes)
+		if err != nil {
+			t.Fatalf("readACPLine() error = %v, want a large line to be accepted", err)
+		}
+		if len(line) != len(payload) {
+			t.Errorf("readACPLine() length = %d, want %d", len(line), len(payload))
+		}
+	})
+}
+
+type acpErrorReader struct{ err error }
+
+func (r acpErrorReader) Read([]byte) (int, error) { return 0, r.err }
+func (r acpErrorReader) Close() error             { return nil }
+
+type acpNopWriteCloser struct{}
+
+func (acpNopWriteCloser) Write(p []byte) (int, error) { return len(p), nil }
+func (acpNopWriteCloser) Close() error                { return nil }
+
+func TestACPDefaultFactoryRunsInWorkDir(t *testing.T) {
+	root := t.TempDir()
+	script := filepath.Join(root, "fake-acp")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\npwd\ncat > /dev/null\n"), 0o755); err != nil {
+		t.Fatalf("write fake acp: %v", err)
+	}
+	workDir := filepath.Join(t.TempDir(), "acp-work")
+
+	transport, err := defaultACPCommandFactory(ACPConfig{
+		Binary:     script,
+		Args:       []string{},
+		AppDataDir: ".appdata",
+		WorkDir:    workDir,
+	})()
+	if err != nil {
+		t.Fatalf("factory: %v", err)
+	}
+	defer func() { _ = transport.Kill() }()
+
+	lines := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(transport.Stdout).ReadString('\n')
+		lines <- line
+	}()
+
+	select {
+	case line := <-lines:
+		if got := strings.TrimSpace(line); got != workDir {
+			t.Errorf("child cwd = %q, want %q", got, workDir)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("child never reported its working directory")
+	}
+}
+
+func TestACPReadLoopKillsTransportOnReaderFailure(t *testing.T) {
+	prov := NewACP(ACPConfig{CommandFactory: func() (*ACPTransport, error) {
+		return nil, errors.New("unused")
+	}})
+
+	killed := make(chan struct{})
+	transport := &ACPTransport{
+		Stdin:  acpNopWriteCloser{},
+		Stdout: acpErrorReader{err: errors.New("stdout exploded")},
+		Kill: func() error {
+			close(killed)
+			return nil
+		},
+	}
+
+	exited := make(chan struct{})
+	prov.wg.Add(1)
+	go prov.readLoop(transport, func() { close(exited) })
+
+	select {
+	case <-killed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("readLoop did not kill the transport after a reader failure")
+	}
+	select {
+	case <-exited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("readLoop did not report exit")
 	}
 }
 

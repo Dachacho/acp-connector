@@ -196,7 +196,9 @@ data: {"id":"evt_...","created":1797016319816,"type":"session.created","location
 
 Framing: standard SSE, `data: <single-line JSON>` followed by a blank line;
 `: heartbeat` comment lines are sent periodically (keep-alive). No `event:` field
-is used — dispatch on the JSON `type`.
+is used — dispatch on the JSON `type`. A frame's `data:` payload can span
+multiple `data:` lines (live-verified); join them with `\n` and parse the whole
+frame only at the terminating blank line.
 
 Envelope:
 
@@ -327,6 +329,9 @@ Order defaults to newest first (`desc`). Assistant `content[]` parts are
 - SSE is documented as volatile: a slow consumer overflows and the stream fails;
   events during disconnection are missed. On (re)connect, reconcile via
   `GET /api/session/{id}/message`.
+- A failed execution can carry `"error": {"name": ..., "message": ...}` (object,
+  not string). Decode terminal `session.execution.*` events leniently: an
+  optional-field decode error must never drop the terminal event.
 - Use the SSE `types` filter to cut volume, but keep `session.execution.*`.
 - HTTP Basic username must be `opencode`; password from `OPENCODE_PASSWORD`.
 - Send `Accept: text/event-stream` for `/api/event` and read with no buffering.
@@ -386,8 +391,10 @@ the Google OAuth state shared with T3.
 - Transport: **stdio, newline-delimited JSON** (NDJSON), one complete JSON-RPC
   2.0 object per line, in both directions. No `Content-Length` headers.
 - stdout is protocol-only; logs go to stderr and to `--log-file`.
-- Go: use a line scanner with a large max token size (tool outputs can be large;
-  64 KB default will truncate). Serialize writes behind a mutex.
+- Go: read newline-delimited records without `bufio.Scanner`'s token cap (use
+  `bufio.Reader.ReadSlice`/`ReadBytes` with a generous safety limit). Tool
+  outputs can be several MB; a 4 MiB cap stops the reader and orphans the child.
+  Serialize writes behind a mutex.
 - The server sends **requests** toward the client (permission prompts) and
   **notifications** (`session/update`), not just responses. Your reader loop must
   dispatch on `method` + presence of `id`.
@@ -711,5 +718,6 @@ model + thinking level separately, use `set_config_option` on `model` and
 - `sessionId` is a UUID (not prefixed).
 - Multiple concurrent prompts on one session are not a thing: serialize turns
   per session.
-- To shut down cleanly, close stdin then SIGTERM, then SIGKILL; do not leave
-  orphan `antigravity acp` workers (`--process-per-session` can spawn workers).
+- To shut down cleanly, close stdin then SIGTERM, then SIGKILL; signal the whole
+  process group (start with `Setpgid`) so `--process-per-session` workers die
+  with the parent. Reap with `cmd.Wait` for the child's whole lifetime.

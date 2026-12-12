@@ -23,7 +23,10 @@ Graceful shutdown on `SIGINT`/`SIGTERM`: cancel active turns, close ACP child pr
 
 ## 2. SQLite Data Model (`internal/store/`)
 
-Pure Go `modernc.org/sqlite`, `PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;`.
+Pure Go `modernc.org/sqlite`. Connection pragmas are bound via the DSN
+(`busy_timeout(5000)`, `foreign_keys(1)`, `journal_mode(WAL)`) and transactions
+use `_txlock=immediate`, so a concurrent `Open()` cannot race the WAL switch or
+migration check-and-apply.
 
 ```sql
 CREATE TABLE IF NOT EXISTS threads (
@@ -59,7 +62,9 @@ CREATE TABLE IF NOT EXISTS messages (
 ### Mid-thread Handoff Rule (`BuildDeltaHandoff`)
 When sending a user message to `targetProvider` (`opencode` or `acp`):
 1. If `targetProvider`'s session ID is empty (first use or after idle-reap), treat `synced_seq = 0`.
-2. Query `messages WHERE thread_id = ? AND seq > synced_seq ORDER BY seq ASC`.
+2. Query `messages WHERE thread_id = ? AND seq > synced_seq ORDER BY seq DESC`
+   in a read transaction, stopping once the rune budget is reached (the
+   transcript is never fully loaded to be truncated).
 3. If rows exist, format a compact `<context_handoff>` block (newest messages kept, capped to **16,000 chars**, oldest dropped with `[...earlier context truncated]`) and prepend it before the new user prompt.
 4. On turn completion, append the assistant reply (plus compact 1-line `tool_summary` rows for tool calls) and update `<targetProvider>_synced_seq = latest_seq`.
 
@@ -117,15 +122,17 @@ type Provider interface {
 
 ### Provider 1: `internal/provider/opencode.go`
 - HTTP Basic Auth (`opencode:<password>`).
-- Single shared background SSE reader on `GET /api/event` dispatching events by `data.sessionID` to active turn subscribers (with reconnect backoff).
+- Single shared background SSE reader on `GET /api/event` dispatching events by `data.sessionID` to active turn subscribers (with reconnect backoff). Multi-line `data:` frames are joined per the SSE spec; a reconnect triggers reconciliation of active turns against `GET /api/session/{id}/message`, as does the idle timeout before a turn is failed.
+- `Send` waits (bounded to 5s) for the SSE stream to be connected before prompting.
 - `Send`: if `SessionID == ""`, `POST /api/session` with `{"title":..., "location":{"directory": p.CWD}}`. Then `POST /api/session/{id}/model` (split `providerID/modelID` on first `/`), then `POST /api/session/{id}/prompt` with `{"text": p.Prompt}`. Wait for `session.execution.succeeded|failed|interrupted`.
 - `Cancel`: `POST /api/session/{id}/interrupt`.
 - `Models`: try `GET /api/provider` + `GET /api/model/default` with fallback list (`opencode-go/deepseek-v4.1-flash`, `opencode-go/deepseek-v4-pro`).
 
 ### Provider 2: `internal/provider/acp.go`
-- Lazy-spawns `antigravity acp` (or `agy acp`) with **relative** `--app-data-dir` (e.g. `.acp-appdata` inside the process working dir, or default if `agy` doesn't need it).
+- Lazy-spawns `antigravity acp` (or `agy acp`) with **relative** `--app-data-dir` (e.g. `.acp-appdata` inside a stable per-user work directory, not the daemon CWD).
+- NDJSON records are read with `bufio.Reader` under a generous 16 MiB safety cap (never `bufio.Scanner`), and `cmd.Wait` runs in a process watcher for the child's lifetime. Leaving the reader kills the child's process group, so a failed read or a crash cannot orphan `antigravity acp` or its workers.
 - Single persistent NDJSON JSON-RPC 2.0 connection over stdin/stdout with request ID demuxing and mutex-guarded stdin writes.
-- Auto-replies to server→client `session/request_permission` requests with `{"outcome":{"outcome":"selected","optionId":"allow"}}`.
+- Auto-replies asynchronously (never from the read loop) to server→client `session/request_permission` requests, selecting the first `allow_once`/`allow_always` option with `"allow"` as fallback.
 - `session/new` passes `cwd` and, when `MCPURL != ""`, `mcpServers: [{"type":"http","name":"acp-connector","url": p.MCPURL, "headers":[]}]`.
 - Sets model via `session/set_model` when `Model != ""` and different from current session model.
 - Streams `session/update` (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`) until `session/prompt` returns.

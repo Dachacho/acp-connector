@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"math"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -152,6 +153,32 @@ func TestOpen(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestOpenConcurrent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+
+	const openers = 8
+	start := make(chan struct{})
+	results := make(chan error, openers)
+	for i := 0; i < openers; i++ {
+		go func() {
+			<-start
+			s, err := Open(path)
+			if err != nil {
+				results <- err
+				return
+			}
+			results <- s.Close()
+		}()
+	}
+	close(start)
+
+	for i := 0; i < openers; i++ {
+		if err := <-results; err != nil {
+			t.Errorf("concurrent Open() error = %v", err)
+		}
+	}
 }
 
 func TestCreateThreadDefaults(t *testing.T) {
@@ -784,6 +811,29 @@ func TestBuildDeltaHandoff(t *testing.T) {
 			maxRunes: 120,
 		},
 		{
+			name: "keeps several newest messages when the oldest are dropped",
+			build: func(t *testing.T, s *Store) (string, string, int) {
+				th := mustCreateThread(t, s, CreateThreadParams{CWD: "/work"})
+				mustAppendMessage(t, s, AppendMessageParams{ThreadID: th.ID, Role: RoleUser, Content: longOldest})
+				mustAppendMessage(t, s, AppendMessageParams{ThreadID: th.ID, Role: RoleUser, Content: "older-message-0001"})
+				mustAppendMessage(t, s, AppendMessageParams{ThreadID: th.ID, Role: RoleUser, Content: "middle-message-001"})
+				mustAppendMessage(t, s, AppendMessageParams{ThreadID: th.ID, Role: RoleUser, Content: "newest-message-001"})
+				return th.ID, ProviderOpenCode, 121
+			},
+			contains: []string{"middle-message-001", "newest-message-001", "[...earlier context truncated]"},
+			missing:  []string{"old-context", "older-message-0001"},
+			maxRunes: 121,
+		},
+		{
+			name: "tiny budget stays within cap without a marker",
+			build: func(t *testing.T, s *Store) (string, string, int) {
+				th := mustCreateThread(t, s, CreateThreadParams{CWD: "/work"})
+				mustAppendMessage(t, s, AppendMessageParams{ThreadID: th.ID, Role: RoleUser, Content: strings.Repeat("héllo ", 100)})
+				return th.ID, ProviderOpenCode, 40
+			},
+			maxRunes: 40,
+		},
+		{
 			name: "default budget keeps short transcript",
 			build: func(t *testing.T, s *Store) (string, string, int) {
 				th := mustCreateThread(t, s, CreateThreadParams{CWD: "/work"})
@@ -1188,6 +1238,49 @@ func checkUsageBucket(t *testing.T, label string, got, want UsageBucket) {
 	}
 	if diff := got.CostUSD - want.CostUSD; diff > 1e-9 || diff < -1e-9 {
 		t.Errorf("%s cost = %v, want %v", label, got.CostUSD, want.CostUSD)
+	}
+}
+
+func TestRecordUsageSanitizesInvalidValues(t *testing.T) {
+	s := newTestStore(t)
+
+	for _, ev := range []UsageEvent{
+		{
+			ThreadID: "thr_1", Provider: ProviderOpenCode, Model: DefaultOpenCodeModel,
+			InputTokens: -5, OutputTokens: -1, ThoughtTokens: -2, TotalTokens: -9,
+			CachedReadTokens: -3, CachedWriteTokens: -4, ContextUsed: -10,
+			ContextSize: -20, CostUSD: math.Inf(1),
+		},
+		{
+			ThreadID: "thr_1", Provider: ProviderOpenCode, Model: DefaultOpenCodeModel,
+			InputTokens: 4, CostUSD: math.NaN(),
+		},
+	} {
+		if err := s.RecordUsage(ev); err != nil {
+			t.Fatalf("RecordUsage() error = %v", err)
+		}
+	}
+
+	var (
+		negativeInput, negativeTotal, negativeContext int64
+		negativeCost                                  float64
+	)
+	if err := s.db.QueryRow(`SELECT input_tokens, total_tokens, context_size, cost_usd
+		FROM usage_events WHERE input_tokens = 0`).Scan(
+		&negativeInput, &negativeTotal, &negativeContext, &negativeCost); err != nil {
+		t.Fatalf("query sanitized event: %v", err)
+	}
+	if negativeInput != 0 || negativeTotal != 0 || negativeContext != 0 || negativeCost != 0 {
+		t.Errorf("sanitized event = input %d total %d context %d cost %v; want all zero",
+			negativeInput, negativeTotal, negativeContext, negativeCost)
+	}
+
+	summary, err := s.UsageSummary()
+	if err != nil {
+		t.Fatalf("UsageSummary() error = %v", err)
+	}
+	if _, err := json.Marshal(summary); err != nil {
+		t.Fatalf("UsageSummary() is not JSON-encodable after bad cost readings: %v", err)
 	}
 }
 
