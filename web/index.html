@@ -22,9 +22,6 @@
           <span class="brand-text"><span class="brand-name">acp-connector</span></span>
         </div>
         <div class="sidebar-head-actions">
-          <button class="icon-btn" id="refreshThreadsBtn" type="button" title="Refresh threads" aria-label="Refresh threads">
-            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
-          </button>
           <button class="icon-btn" id="sidebarToggleBtn" type="button" title="Collapse sidebar (⌘B)" aria-label="Collapse sidebar">
             <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"/><path d="M4 5v14"/></svg>
           </button>
@@ -36,24 +33,10 @@
       </button>
 
       <div class="thread-list-wrap">
-        <div class="list-label"><span>Recents</span></div>
+        <div class="list-label"><span>Recents</span><span class="resolved-count" id="resolvedCount" title="" hidden></span></div>
         <ul class="thread-list" id="threadList" role="list"></ul>
         <p class="empty-note" id="threadEmpty" hidden>No threads yet. Create one to start.</p>
       </div>
-
-      <footer class="sidebar-foot">
-        <button class="quota-meters" id="quotaMeters" type="button" hidden aria-label="Subscription quota" title="Subscription quota — click for usage">
-          <span class="quota-meter-list" id="quotaMeterList"></span>
-        </button>
-        <div class="foot-row foot-status">
-          <span class="conn is-idle" id="connState" title="Server and event stream status"><span class="conn-text">connecting</span></span>
-          <div class="foot-status-right">
-            <button class="icon-btn tiny" id="notifyBtn" type="button" title="Mute notifications" aria-label="Mute notifications" aria-pressed="true">
-              <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>
-            </button>
-          </div>
-        </div>
-      </footer>
     </aside>
 
     <div class="scrim" id="scrim" hidden></div>
@@ -72,9 +55,30 @@
         </div>
 
         <div class="topbar-controls">
-          <button class="icon-btn topbar-usage" id="topUsageBtn" type="button" title="Usage" aria-label="Usage">
-            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19V9M10 19V5M16 19v-7M22 19H2"/></svg>
+          <button class="quota-meters" id="quotaMeters" type="button" hidden aria-label="Subscription quota" title="Subscription quota — click for usage">
+            <span class="quota-meter-list" id="quotaMeterList"></span>
           </button>
+          <div class="settings-wrap">
+            <button class="icon-btn settings-trigger" id="settingsBtn" type="button" title="Settings &amp; status" aria-label="Settings and status" aria-haspopup="dialog" aria-expanded="false" aria-controls="settingsPop">
+              <svg class="ic" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+            </button>
+            <div class="settings-pop" id="settingsPop" role="dialog" aria-label="Settings and status" hidden>
+              <div class="settings-row">
+                <span class="settings-meta">
+                  <span class="settings-label">Notifications</span>
+                  <span class="settings-hint">Chime + desktop alert when an agent needs input</span>
+                </span>
+                <button class="settings-switch" id="notifySwitch" type="button" role="switch" aria-checked="true" aria-label="Notifications"><span class="settings-knob"></span></button>
+              </div>
+              <div class="settings-row">
+                <span class="settings-meta">
+                  <span class="settings-label">Connection</span>
+                  <span class="settings-hint">Daemon health + live event stream</span>
+                </span>
+                <span class="settings-status"><span class="settings-conn-text is-idle" id="settingsConnText">Connecting…</span></span>
+              </div>
+            </div>
+          </div>
         </div>
       </header>
 

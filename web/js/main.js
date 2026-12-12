@@ -6,7 +6,7 @@ import { appendTurnText, appendTurnThought, closeLightbox, closeSubagentStreams,
 import { applySidebarState, applyThreadTitle, closeSidebar, closeThreadMenu, loadHealth, loadProjects, loadThreads, openThreadMenu, projectCard, renameThread, renderThreads, setConn, startSidebarRename, toggleResolveThread, toggleSidebar } from './sidebar.js';
 import { addFilesToComposer, applyUserMessageEvent, autosize, browseDraftFolder, cancelQuestion, cancelTurn, clearPendingAttachments, clearPendingUserEchoes, closeDraft, closeDraftFolderPop, closeModelPicker, closeSlashPop, currentCommandCwd, discardDraft, draftFolderOpen, handleModelSearchKey, handleQuestionEvent, handleQuestionKey, handleSlashKey, loadCommands, openDraftThread, removeQuickReplies, renderContextMeter, renderModelList, renderModelPill, renderQuestionModal, renderQueueBar, renderQuickReplies, sendMessage, setDraftBranch, setDraftCwd, setDraftWorktree, submitQuestion, syncCommandsForThread, toggleDraftFolderPop, toggleModelPicker, updateSlashPop } from './composer.js';
 import { activeCodeTab, closeCodeViewer, closeUsageDrawer, loadUsage, openCodeTarget, openUsageDrawer, resetCodeViewer, scheduleUsageRefresh, toggleCodeWrap } from './drawers.js';
-import { installAudioUnlock, refreshAttention, renderNotifyButton, toggleNotifications } from './notify.js';
+import { closeSettingsPop, installAudioUnlock, refreshAttention, renderNotifyButton, toggleNotifications, toggleSettingsPop } from './notify.js';
 
 export async function loadModels() {
   let fallback = false;
@@ -571,16 +571,16 @@ export function handleStreamEvent(event) {
 
 export function cacheDom() {
   const ids = [
-    'app', 'sidebar', 'scrim', 'menuBtn', 'newThreadBtn', 'refreshThreadsBtn',
-    'sidebarToggleBtn', 'sidebarCollapseBtn', 'topUsageBtn', 'jumpBtn',
-    'threadList', 'threadEmpty', 'rssBadge', 'rssText', 'providerChips',
-    'connState', 'threadTitle', 'cancelBtn',
+    'app', 'sidebar', 'scrim', 'menuBtn', 'newThreadBtn',
+    'sidebarToggleBtn', 'sidebarCollapseBtn', 'jumpBtn',
+    'threadList', 'threadEmpty', 'resolvedCount', 'rssBadge', 'rssText', 'providerChips',
+    'threadTitle', 'cancelBtn',
     'modelPicker', 'modelPillBtn', 'modelPillLabel', 'modelPillEffort',
     'modelPop', 'modelSearch', 'modelList', 'modelCount',
     'messages', 'messagesInner', 'subagentBar', 'childBanner', 'composer', 'queueBar', 'promptInput', 'sendBtn',
     'composerShell', 'attachmentTray', 'attachBtn', 'attachInput',
     'lightbox', 'lightboxImg', 'lightboxClose',
-    'notifyBtn', 'drawerBackdrop',
+    'settingsBtn', 'settingsPop', 'notifySwitch', 'settingsConnText', 'drawerBackdrop',
     'draftBar', 'draftCwdBtn', 'draftCwdLabel', 'draftWorktreeBadge',
     'draftFolderPop', 'draftProjects', 'draftCwdInput', 'draftBrowseBtn',
     'draftWorktree', 'draftBranchField', 'draftBranch',
@@ -610,8 +610,9 @@ export function isEditableTarget(target) {
 
 export function wireEvents() {
   dom.newThreadBtn.addEventListener('click', () => openDraftThread());
-  dom.refreshThreadsBtn.addEventListener('click', loadThreads);
-  dom.notifyBtn?.addEventListener('click', toggleNotifications);
+  dom.notifySwitch?.addEventListener('click', toggleNotifications);
+  dom.settingsBtn?.addEventListener('click', (event) => { event.stopPropagation(); toggleSettingsPop(); });
+  dom.settingsPop?.addEventListener('click', (event) => event.stopPropagation());
 
   dom.menuBtn.addEventListener('click', toggleSidebar);
   dom.sidebarToggleBtn?.addEventListener('click', toggleSidebar);
@@ -801,7 +802,6 @@ export function wireEvents() {
   dom.messages?.addEventListener('scroll', updateJumpButton, { passive: true });
 
   dom.ctxMeter?.addEventListener('click', openUsageDrawer);
-  dom.topUsageBtn?.addEventListener('click', openUsageDrawer);
   dom.quotaMeters?.addEventListener('click', openUsageDrawer);
   dom.refreshUsageBtn?.addEventListener('click', loadUsage);
   dom.closeUsageBtn?.addEventListener('click', () => closeUsageDrawer());
@@ -849,6 +849,12 @@ export function wireEvents() {
     if (target && dom.draftBar?.contains(target)) return;
     closeDraftFolderPop();
   });
+  document.addEventListener('click', (event) => {
+    if (!dom.settingsPop || dom.settingsPop.hidden) return;
+    const target = event.target instanceof Node ? event.target : null;
+    if (target && dom.settingsPop.contains(target)) return;
+    closeSettingsPop();
+  });
 
   document.addEventListener('keydown', (event) => {
     if (handleQuestionKey(event)) return;
@@ -869,6 +875,11 @@ export function wireEvents() {
     if (event.key !== 'Escape') return;
     if (document.querySelector('.thread-menu')) {
       closeThreadMenu();
+      return;
+    }
+    if (dom.settingsPop && !dom.settingsPop.hidden) {
+      closeSettingsPop();
+      dom.settingsBtn?.focus?.();
       return;
     }
     if (dom.lightbox && !dom.lightbox.hidden) {

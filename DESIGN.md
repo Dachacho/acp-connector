@@ -63,7 +63,7 @@ Supporting rules:
 │  projects    │        messages, 16px gaps                   │
 │  threads     │                                              │
 │              │        ┌ composer dock ─────────────┐         │
-│  footer 2row │        └─────────────────────────────┘         │
+│              │        └─────────────────────────────┘         │
 └──────────────┴──────────────────────────────────────────────┘
                                        drawers slide from right
 ```
@@ -73,16 +73,16 @@ Supporting rules:
 - Collapsible via header toggle and `⌘B` / `Ctrl+B`; collapsed state persists.
 - Groups: project/CWD headings with thread rows underneath.
 - Thread rows are **single line**: title + status dot + short relative time. No previews, no badges beyond the dot.
+- Resolved threads collapse into a "Resolved" section at the bottom; its header carries the count, and the Recents label shows a `✓ N resolved` tally whenever N > 0 so progress is visible without scrolling.
 - No per-row action clutter; rename/delete live in a row context menu.
-- **Footer is exactly two rows:**
-  1. Compact quota/usage meter (one line, tabular numbers).
-  2. Minimal connection/token row (provider state + auth/connection indicator).
-- RSS and provider chips are **not** in the footer; they belong in the Usage drawer header.
+- **No footer.** Quota lives in the topbar; connection state lives behind the topbar overflow trigger. RSS and provider chips belong in the Usage drawer header.
 
 ### Topbar — `46px`, single row
 
 - Compact sans thread title on the left (ellipsis, no subtitle).
-- Right-side actions: **Diff**, **Usage**, and sidebar-collapse. Icon-first, labels where space allows.
+- Right side, left to right: **quota readout** (quiet mono numbers over a hairline meter, one per provider; color only when a window runs low), then a single **overflow trigger** (`⋯`) that opens the settings/status popover.
+- Connection state is never its own topbar element: the trigger tints amber while reconnecting and red while offline/auth, a toast announces a dropped live stream, and the popover spells the state out. No status dots in the topbar.
+- Sidebar-collapse stays in the sidebar head; when the sidebar is collapsed its expand affordance joins the topbar.
 - No breadcrumbs, no tabs, no second row.
 
 ### Timeline
@@ -117,7 +117,7 @@ Supporting rules:
   - `state.js` — app/store state, thread + turn snapshots, persistence.
   - `api.js` — REST + SSE client, retries, `Last-Event-ID` resume.
   - `markdown.js` — streaming-safe markdown renderer (code, inline code, emphasis, lists, links).
-  - `sidebar.js` — groups, thread rows, collapse, quota footer.
+  - `sidebar.js` — groups, thread rows, collapse, quota readout, connection status.
   - `timeline.js` — messages, activity groups, subagent chips, attachments, lightbox, jump pill.
   - `composer.js` — dock, queue, model/effort picker, slash popover, send/queue/stop.
   - `drawers.js` — Diff, Code Viewer, Usage, `ask_question` modal.

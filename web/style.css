@@ -256,6 +256,23 @@ kbd {
   color: var(--faint);
 }
 
+/* Resolved tally in the Recents label: visible without scrolling to the
+   collapsed Resolved section at the bottom of the list. */
+.resolved-count {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-variant-numeric: tabular-nums;
+}
+.resolved-count-check {
+  width: 11px;
+  height: 11px;
+  color: var(--sage);
+}
+.resolved-count-num {
+  color: var(--dim);
+}
+
 .thread-list {
   list-style: none;
   margin: 0;
@@ -454,6 +471,18 @@ kbd {
 .resolved-toggle.is-open .resolved-chev {
   transform: rotate(90deg);
 }
+.resolved-toggle .resolved-count-badge {
+  margin-left: auto;
+  padding: var(--sp-1) var(--sp-3);
+  border-radius: var(--r-pill);
+  background: var(--accent-soft);
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--lh-none);
+}
+.resolved-toggle:hover .resolved-count-badge {
+  color: var(--text);
+}
 .empty-note {
   padding: var(--sp-7) var(--sp-5);
   font-size: var(--fs-sm);
@@ -461,16 +490,6 @@ kbd {
   color: var(--faint);
   text-align: center;
 }
-
-.sidebar-foot {
-  border-top: 1px solid var(--line);
-  padding: var(--sp-4) var(--sp-1) var(--sp-1);
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-3);
-}
-.foot-row { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); min-height: 24px; }
-.foot-status-right { display: flex; align-items: center; gap: var(--sp-2); flex: none; }
 
 .rss-badge {
   display: inline-flex;
@@ -492,50 +511,52 @@ kbd {
 .rss-badge.is-bad { border-color: rgba(223, 107, 107, 0.34); color: var(--danger); }
 .rss-badge.is-muted { color: var(--faint); }
 
+/* Topbar quota readout: the one quick-glance usage affordance. Quiet mono
+   numbers over a hairline meter; only a low window earns color. */
 .quota-meters {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  justify-content: center;
-  width: 100%;
-  padding: var(--sp-3) var(--sp-4);
-  border: 1px solid var(--line);
+  height: 26px;
+  padding: 0 var(--sp-3);
+  border: 0;
   border-radius: var(--r-sm);
-  background: var(--surface);
+  background: transparent;
   overflow: hidden;
   line-height: var(--lh-none);
-  transition: background 120ms var(--ease-out), border-color 120ms var(--ease-out);
+  cursor: pointer;
+  transition: background 120ms var(--ease-out);
 }
-.quota-meters:hover { background: var(--surface-2); border-color: var(--line-strong); }
-.quota-meters.is-warn { border-color: rgba(217, 169, 89, 0.34); }
-.quota-meters.is-danger { border-color: rgba(223, 107, 107, 0.36); }
+.quota-meters:hover { background: var(--hover); }
 .quota-meter-list {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-4);
-  width: 100%;
+  gap: var(--sp-6);
   min-width: 0;
   overflow: hidden;
 }
 .quota-chip {
-  display: inline-flex;
+  display: inline-grid;
+  grid-template-columns: auto auto;
+  grid-template-rows: auto 2px;
   align-items: center;
-  gap: var(--sp-3);
+  column-gap: var(--sp-3);
+  row-gap: 3px;
   min-width: 0;
   font-family: var(--mono);
   font-size: var(--fs-2xs);
   line-height: var(--lh-none);
-  color: var(--dim);
   white-space: nowrap;
 }
-.quota-chip + .quota-chip {
-  padding-left: var(--sp-4);
-  border-left: 1px solid var(--line);
+.quota-chip.is-tier {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-3);
+  color: var(--faint);
+  max-width: 16rem;
 }
 .quota-chip-name {
   color: var(--faint);
   font-weight: 500;
-  ;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -545,9 +566,24 @@ kbd {
   font-weight: 550;
   color: var(--dim);
 }
+.quota-chip-bar {
+  grid-column: 1 / -1;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--line);
+  overflow: hidden;
+}
+.quota-chip-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--faint);
+}
 .quota-chip.is-ok .quota-chip-val { color: var(--dim); }
 .quota-chip.is-warn .quota-chip-val { color: var(--warn); }
+.quota-chip.is-warn .quota-chip-fill { background: var(--warn); }
 .quota-chip.is-crit .quota-chip-val { color: var(--danger); }
+.quota-chip.is-crit .quota-chip-fill { background: var(--danger); }
 .quota-meter.is-tier {
   display: inline-flex;
   align-items: center;
@@ -588,23 +624,6 @@ kbd {
 }
 .chip.is-ok { color: var(--emerald); border-color: rgba(110, 200, 155, 0.25); }
 .chip.is-bad { color: var(--danger); border-color: rgba(223, 107, 107, 0.3); text-decoration: line-through; text-decoration-thickness: 1px; }
-
-.conn {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--sp-3);
-  font-size: var(--fs-2xs);
-  line-height: var(--lh-none);
-  font-family: var(--mono);
-  color: var(--faint);
-  white-space: nowrap;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.conn.is-live { color: var(--dim); }
-.conn.is-reconnecting { color: var(--warn); }
-.conn.is-offline, .conn.is-auth { color: var(--danger); }
 
 /* ---------------------------------------------------------------- topbar */
 
@@ -659,19 +678,87 @@ kbd {
 .topbar-controls { display: flex; align-items: center; gap: var(--sp-2); flex: none; }
 .topbar-controls .btn { height: 26px; padding: 0 var(--sp-4); font-size: var(--fs-xs); }
 .topbar-controls .icon-btn { width: 28px; height: 28px; }
-/* Expand + usage only live in the topbar while the sidebar is hidden; when
-   it is open, the sidebar head and footer carry those affordances. The
-   compound selectors outrank .icon-btn's display so the buttons stay hidden. */
-.topbar .topbar-collapse,
-.topbar-controls .topbar-usage { display: none; }
+/* Expand lives in the topbar only while the sidebar is hidden; quota and
+   connection status moved here permanently so they survive collapsing. The
+   compound selectors outrank .icon-btn's display so the button stays hidden. */
+.topbar .topbar-collapse { display: none; }
 @media (min-width: 769px) {
-  .app.is-sidebar-collapsed .topbar .topbar-collapse,
-  .app.is-sidebar-collapsed .topbar-controls .topbar-usage {
+  .app.is-sidebar-collapsed .topbar .topbar-collapse {
     display: inline-flex;
     align-items: center;
     justify-content: center;
   }
 }
+
+/* ---------------------------------------------------------------- settings */
+
+.settings-wrap { position: relative; flex: none; }
+/* The trigger is the only connection chrome in the topbar: silent while
+   healthy, tinted while degraded. The popover carries the detail. */
+.topbar-controls .settings-trigger.is-warn { color: var(--warn); }
+.topbar-controls .settings-trigger.is-danger { color: var(--danger); }
+.settings-pop {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 8px);
+  width: min(300px, calc(100vw - 32px));
+  padding: var(--sp-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  background: var(--surface-2);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-lg);
+  z-index: 60;
+  animation: model-pop-in 120ms var(--ease-out);
+}
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-6);
+  padding: var(--sp-3) var(--sp-4);
+}
+.settings-meta { display: flex; flex-direction: column; gap: var(--sp-1); min-width: 0; }
+.settings-label { font-size: var(--fs-sm); font-weight: 550; color: var(--text); }
+.settings-hint { font-size: var(--fs-2xs); color: var(--faint); line-height: var(--lh-relaxed); }
+.settings-status {
+  display: inline-flex;
+  align-items: center;
+  font-family: var(--mono);
+  font-size: var(--fs-2xs);
+  color: var(--dim);
+  white-space: nowrap;
+  flex: none;
+}
+.settings-conn-text.is-live { color: var(--emerald); }
+.settings-conn-text.is-reconnecting { color: var(--warn); }
+.settings-conn-text.is-offline, .settings-conn-text.is-auth { color: var(--danger); }
+.settings-switch {
+  flex: none;
+  width: 34px;
+  height: 20px;
+  padding: 0;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  position: relative;
+  cursor: pointer;
+  transition: background 120ms var(--ease-out), border-color 120ms var(--ease-out);
+}
+.settings-switch .settings-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--dim);
+  transition: transform 120ms var(--ease-out), background 120ms var(--ease-out);
+}
+.settings-switch[aria-checked="true"] { background: var(--accent); border-color: transparent; }
+.settings-switch[aria-checked="true"] .settings-knob { transform: translateX(14px); background: var(--accent-ink); }
 
 /* --------------------------------------------------------------- buttons */
 
@@ -3668,11 +3755,9 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
     min-height: 44px;
   }
   .topbar .topbar-collapse { display: none; }
-  .topbar-controls .topbar-usage {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-  }
+  /* Keep just the percentages on narrow topbars; names live in the drawer. */
+  .quota-chip-name { display: none; }
+  .quota-meter-list { gap: var(--sp-4); }
   .thread-heading { gap: var(--sp-3); }
   .thread-heading h1 { max-width: 70%; font-size: var(--fs-base); }
 

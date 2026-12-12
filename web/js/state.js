@@ -185,8 +185,6 @@ export const ICONS = {
   check: ['M20 6L9 17l-5-5'],
   reopen: ['M3 12a9 9 0 1 0 3-6.7L3 8', 'M3 3v5h5'],
   chevron: ['M9 6l6 6-6 6'],
-  bell: ['M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9', 'M13.7 21a2 2 0 0 1-3.4 0'],
-  bellOff: ['M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9', 'M13.7 21a2 2 0 0 1-3.4 0', 'M3 3l18 18'],
 };
 
 export function svgIcon(name, cls = 'ic') {

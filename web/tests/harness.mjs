@@ -300,7 +300,7 @@ export function loadApp() {
     'normalizeUsageSummary', 'normalizeQuotaWindow', 'normalizeQuotaBudget', 'normalizeQuotaInfo',
     'quotaMeterState', 'quotaMeterEntries', 'shortQuotaLabel', 'formatResetCountdown',
     'quotaMeterTitle', 'safeHttpUrl', 'buildUsageQuotaBlock', 'buildUsageOverviewSection',
-    'buildUsageQuotasSection', 'selectPrimaryQuotaMeters',
+    'buildUsageQuotasSection', 'selectPrimaryQuotaMeters', 'renderQuotaMeters',
     'normalizeProjects', 'projectsFromThreads', 'threadGroups', 'threadRow', 'renderThreads', 'syncRunningFromList', 'renderSubagentBar', 'dom',
     'draftSelection', 'openDraftThread', 'closeDraft', 'discardDraft', 'renderDraftBar', 'renderDraftState',
     'setDraftCwd', 'setDraftWorktree', 'setDraftBranch', 'openDraftFolderPop', 'closeDraftFolderPop', 'draftFolderOpen',
@@ -309,7 +309,8 @@ export function loadApp() {
     'createAssistantTurn', 'appendTurnThought', 'handleToolStart',
     'NATIVE_COMMANDS', 'isSupportedCommand', 'filterCommands',
     'notificationsEnabled', 'pendingAttentionCount', 'attentionTitle', 'refreshAttention',
-    'renderNotifyButton', 'toggleNotifications', 'normalizeThread', 'normalizeThreads',
+    'renderNotifyButton', 'toggleNotifications', 'toggleSettingsPop', 'closeSettingsPop', 'setConn',
+    'normalizeThread', 'normalizeThreads',
     'handleQuestionEvent', 'playChime', 'notifyQuestion',
   ];
   const trailer = `\n;globalThis.__testApp = { ${exposure.join(', ')} };\n`;

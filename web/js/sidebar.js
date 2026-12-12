@@ -34,11 +34,38 @@ export function renderProviderChips(providers) {
   }
 }
 
+const CONN_LABELS = {
+  'stream live': 'Live',
+  online: 'Live',
+  connecting: 'Connecting…',
+  reconnecting: 'Reconnecting…',
+  offline: 'Offline',
+  'no SSE': 'Offline',
+  'auth required': 'Auth required',
+};
+
+let lastConnKind = '';
+
+/* Connection state never adds chrome to the topbar: the overflow trigger
+   tints amber/red when degraded, the popover spells it out, and a toast
+   interrupts only a user who was already connected. */
 export function setConn(kind, label) {
-  if (!dom.connState) return;
-  dom.connState.className = `conn is-${kind}`;
-  const text = dom.connState.querySelector('.conn-text');
-  if (text) text.textContent = label;
+  const friendly = CONN_LABELS[label] || label;
+  if (dom.settingsConnText) {
+    dom.settingsConnText.textContent = friendly;
+    dom.settingsConnText.className = `settings-conn-text is-${kind}`;
+  }
+  if (dom.settingsBtn) {
+    dom.settingsBtn.classList.toggle('is-warn', kind === 'reconnecting');
+    dom.settingsBtn.classList.toggle('is-danger', kind === 'offline' || kind === 'auth');
+    const title = kind === 'live' ? 'Settings & status' : `Settings & status — ${friendly}`;
+    dom.settingsBtn.title = title;
+    dom.settingsBtn.setAttribute('aria-label', title);
+  }
+  if (lastConnKind === 'live' && (kind === 'reconnecting' || kind === 'offline' || kind === 'auth')) {
+    toast(kind === 'reconnecting' ? 'Connection lost — reconnecting…' : `Connection lost — ${friendly.toLowerCase()}`, 'error');
+  }
+  lastConnKind = kind;
 }
 
 export function renderHealth(health) {
@@ -286,6 +313,7 @@ export function renderThreads() {
     toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
     toggle.appendChild(svgIcon('chevron', 'ic resolved-chev'));
     toggle.appendChild(el('span', 'resolved-label', 'Resolved'));
+    toggle.appendChild(el('span', 'resolved-count-badge', String(resolvedThreads.length)));
     head.appendChild(toggle);
     dom.threadList.appendChild(head);
 
@@ -299,10 +327,22 @@ export function renderThreads() {
   }
 
   dom.threadEmpty.hidden = state.threads.length > 0;
-  if (dom.threadCount) {
-    dom.threadCount.textContent = activeThreads.length
-      ? String(activeThreads.length)
-      : (state.threads.length ? '0' : '');
+  /* The tally lives in the Recents label, above the scroll area, so the
+     resolved score is visible at a glance instead of only at the bottom
+     of the list where the collapsed Resolved section sits. */
+  if (dom.resolvedCount) {
+    const count = resolvedThreads.length;
+    dom.resolvedCount.hidden = count === 0;
+    if (count > 0) {
+      dom.resolvedCount.replaceChildren(
+        svgIcon('check', 'ic resolved-count-check'),
+        el('span', 'resolved-count-num', `${count} resolved`),
+      );
+      dom.resolvedCount.title = `${count} resolved ${count === 1 ? 'thread' : 'threads'}`;
+    } else {
+      dom.resolvedCount.replaceChildren();
+      dom.resolvedCount.title = '';
+    }
   }
   if (activeRow) {
     try { activeRow.scrollIntoView({ block: 'nearest' }); } catch { /* ignore */ }
@@ -414,7 +454,8 @@ export async function toggleResolveThread(id) {
       renderThreadMeta();
     }
     renderThreads();
-    toast(next ? 'Thread marked resolved' : 'Thread reopened', 'info', 2200);
+    const resolvedCount = state.threads.filter((item) => item.resolved).length;
+    toast(next ? `Thread marked resolved · ${resolvedCount} resolved` : 'Thread reopened', 'info', 2200);
   } catch (err) {
     toast(err.message || 'Could not update thread.', 'error');
   }
@@ -589,8 +630,9 @@ export function selectPrimaryQuotaMeters(entries) {
   return picked.slice(0, 2);
 }
 
-/* Compact provider-labeled quota chips in the sidebar footer. Hidden unless a
-   provider reported live quota windows or an observed tier. Clicking opens the drawer. */
+/* Compact provider-labeled quota chips in the topbar — the one quick-glance
+   usage affordance. Hidden unless a provider reported live quota windows or
+   an observed tier. Clicking opens the drawer. */
 export function renderQuotaMeters() {
   const button = dom.quotaMeters;
   const list = dom.quotaMeterList;
@@ -600,15 +642,8 @@ export function renderQuotaMeters() {
   if (!entries.length) {
     button.hidden = true;
     list.replaceChildren();
-    button.classList.remove('is-warn', 'is-danger');
     button.title = 'Subscription quota — click for usage';
     return;
-  }
-
-  let severity = '';
-  for (const entry of entries) {
-    if (entry.state === 'danger') severity = 'danger';
-    else if (entry.state === 'warn' && severity !== 'danger') severity = 'warn';
   }
 
   const visible = selectPrimaryQuotaMeters(entries);
@@ -624,14 +659,17 @@ export function renderQuotaMeters() {
     } else {
       const pct = Math.round(clampPercent(entry.remaining));
       chip.appendChild(el('span', 'quota-chip-val', `${pct}%`));
+      const bar = el('span', 'quota-chip-bar');
+      const fill = el('span', 'quota-chip-fill');
+      fill.style.width = `${pct}%`;
+      bar.appendChild(fill);
+      chip.appendChild(bar);
     }
     nodes.push(chip);
   }
 
   list.replaceChildren(...nodes);
   button.hidden = false;
-  button.classList.toggle('is-warn', severity === 'warn');
-  button.classList.toggle('is-danger', severity === 'danger');
   button.title = entries.map(quotaMeterTitle).join(' · ');
 }
 

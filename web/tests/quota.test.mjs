@@ -166,7 +166,7 @@ test('safeHttpUrl only allows http(s) links', () => {
   assert.equal(app.safeHttpUrl(''), '');
 });
 
-test('selectPrimaryQuotaMeters caps sidebar meters to 2 distinct lowest-remaining windows', () => {
+test('selectPrimaryQuotaMeters caps topbar meters to 2 distinct lowest-remaining windows', () => {
   const app = loadApp();
   const picked = app.selectPrimaryQuotaMeters([
     { kind: 'window', label: 'Gemini · 5-hour', remaining: 90 },
@@ -178,6 +178,30 @@ test('selectPrimaryQuotaMeters caps sidebar meters to 2 distinct lowest-remainin
   assert.equal(picked.length, 2);
   assert.equal(picked[0].label, 'Claude · Weekly');
   assert.equal(picked[1].label, 'Claude · 5-hour');
+});
+
+test('renderQuotaMeters builds a hairline meter sized to the remaining window', () => {
+  const app = loadApp();
+  app.dom.quotaMeters = app.document.createElement('button');
+  app.dom.quotaMeterList = app.document.createElement('span');
+  app.state.usageSummary = app.normalizeUsageSummary({
+    providers: {
+      opencode: {
+        quota: { provider: 'opencode', source: 'live', windows: [{ label: 'Rolling', remainingPercent: 75 }] },
+      },
+    },
+  });
+
+  app.renderQuotaMeters();
+
+  assert.equal(app.dom.quotaMeters.hidden, false);
+  const chip = app.dom.quotaMeterList.querySelector('.quota-chip');
+  assert.ok(chip);
+  assert.equal(chip.querySelector('.quota-chip-val').textContent, '75%');
+  assert.equal(chip.querySelector('.quota-chip-fill').style.width, '75%');
+  assert.equal(chip.querySelector('.quota-chip-bar').parentNode, chip);
+  delete app.dom.quotaMeters;
+  delete app.dom.quotaMeterList;
 });
 
 test('normalizeProjects and threadGroups deduplicate paths case-insensitively', () => {

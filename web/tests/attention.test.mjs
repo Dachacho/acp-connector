@@ -103,6 +103,67 @@ test('notifications default on and the toggle persists the mute', () => {
   assert.equal(app.notificationsEnabled(), true);
 });
 
+test('the settings switch mirrors the persisted notification mute', () => {
+  reset();
+  const sw = app.document.createElement('button');
+  app.dom.notifySwitch = sw;
+  app.renderNotifyButton();
+  assert.equal(sw.getAttribute('aria-checked'), 'true');
+  assert.ok(sw.classList.contains('is-on'));
+
+  app.toggleNotifications();
+  assert.equal(sw.getAttribute('aria-checked'), 'false');
+  assert.ok(!sw.classList.contains('is-on'));
+  app.toggleNotifications();
+  delete app.dom.notifySwitch;
+});
+
+test('the settings popover toggles and reports expanded state', () => {
+  reset();
+  const pop = app.document.createElement('div');
+  pop.hidden = true;
+  const btn = app.document.createElement('button');
+  app.dom.settingsPop = pop;
+  app.dom.settingsBtn = btn;
+
+  app.toggleSettingsPop();
+  assert.equal(pop.hidden, false);
+  assert.equal(btn.getAttribute('aria-expanded'), 'true');
+  app.closeSettingsPop();
+  assert.equal(pop.hidden, true);
+  assert.equal(btn.getAttribute('aria-expanded'), 'false');
+  delete app.dom.settingsPop;
+  delete app.dom.settingsBtn;
+});
+
+test('setConn tints the trigger, mirrors the label, and toasts on a dropped live stream', () => {
+  reset();
+  const text = app.document.createElement('span');
+  const btn = app.document.createElement('button');
+  app.dom.settingsConnText = text;
+  app.dom.settingsBtn = btn;
+  app.dom.toasts = app.document.createElement('div');
+
+  app.setConn('live', 'stream live');
+  assert.equal(text.textContent, 'Live');
+  assert.ok(!btn.classList.contains('is-warn'));
+
+  app.setConn('offline', 'offline');
+  assert.equal(text.textContent, 'Offline');
+  assert.equal(text.className, 'settings-conn-text is-offline');
+  assert.ok(btn.classList.contains('is-danger'));
+  assert.match(btn.title, /Offline/);
+  assert.equal(app.dom.toasts.querySelectorAll('.toast').length, 1);
+
+  app.setConn('reconnecting', 'reconnecting');
+  assert.equal(text.textContent, 'Reconnecting…');
+  assert.ok(btn.classList.contains('is-warn'));
+
+  delete app.dom.settingsConnText;
+  delete app.dom.settingsBtn;
+  delete app.dom.toasts;
+});
+
 test('question events update the pending map for background threads too', () => {
   reset();
   app.state.currentThreadId = 't2';

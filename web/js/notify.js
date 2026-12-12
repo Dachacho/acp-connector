@@ -2,7 +2,7 @@
    zero build step. Sounds are synthesized with Web Audio (no assets) and
    desktop notifications are optional, guarded, and only fire while the tab is
    hidden. */
-import { NOTIFY_KEY, dom, readStored, state, svgIcon, writeStored } from './state.js';
+import { NOTIFY_KEY, dom, readStored, state, writeStored } from './state.js';
 
 let audioCtx = null;
 
@@ -103,16 +103,27 @@ export function refreshAttention() {
   document.title = attentionTitle(base);
 }
 
+/* Syncs the settings popover switch with the persisted mute. Kept under its
+   historical name: it is the single render path for the notification toggle. */
 export function renderNotifyButton() {
-  const btn = dom.notifyBtn;
-  if (!btn) return;
+  const sw = dom.notifySwitch;
+  if (!sw) return;
   const on = notificationsEnabled();
-  btn.classList.toggle('is-off', !on);
-  btn.setAttribute('aria-pressed', String(on));
-  const label = on ? 'Mute notifications' : 'Enable notifications';
-  btn.title = label;
-  btn.setAttribute('aria-label', label);
-  btn.replaceChildren(svgIcon(on ? 'bell' : 'bellOff', 'ic'));
+  sw.setAttribute('aria-checked', String(on));
+  sw.classList.toggle('is-on', on);
+}
+
+export function closeSettingsPop() {
+  if (!dom.settingsPop || dom.settingsPop.hidden) return;
+  dom.settingsPop.hidden = true;
+  dom.settingsBtn?.setAttribute('aria-expanded', 'false');
+}
+
+export function toggleSettingsPop() {
+  if (!dom.settingsPop) return;
+  const opening = dom.settingsPop.hidden;
+  dom.settingsPop.hidden = !opening;
+  dom.settingsBtn?.setAttribute('aria-expanded', String(opening));
 }
 
 export function toggleNotifications() {

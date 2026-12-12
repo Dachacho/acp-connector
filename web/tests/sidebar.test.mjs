@@ -15,6 +15,8 @@ function reset() {
   app.state.currentThread = null;
   app.dom.threadList = app.document.createElement('ul');
   app.dom.threadEmpty = app.document.createElement('p');
+  app.dom.resolvedCount = app.document.createElement('span');
+  app.dom.resolvedCount.hidden = true;
 }
 
 function thread(overrides = {}) {
@@ -44,6 +46,29 @@ test('resolved threads offer reopen instead of resolve', () => {
   const resolve = row.querySelector('.thread-resolve-btn');
   assert.ok(resolve.classList.contains('is-resolved'));
   assert.match(resolve.title, /Reopen/);
+});
+
+test('resolved count shows beside Recents and on the Resolved toggle', () => {
+  reset();
+  app.state.threads = [
+    thread({ id: 'a' }),
+    thread({ id: 'b', resolved: true, resolvedAt: 2 }),
+    thread({ id: 'c', resolved: true, resolvedAt: 3 }),
+  ];
+  app.renderThreads();
+  assert.equal(app.dom.resolvedCount.hidden, false);
+  assert.match(app.dom.resolvedCount.textContent, /\b2 resolved\b/);
+  const badge = app.dom.threadList.querySelector('.resolved-count-badge');
+  assert.ok(badge);
+  assert.equal(badge.textContent, '2');
+});
+
+test('no resolved tally when nothing is resolved', () => {
+  reset();
+  app.state.threads = [thread()];
+  app.renderThreads();
+  assert.equal(app.dom.resolvedCount.hidden, true);
+  assert.equal(app.dom.threadList.querySelector('.resolved-toggle'), null);
 });
 
 test('child threads hide the resolve action but keep the row menu', () => {
