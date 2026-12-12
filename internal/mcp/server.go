@@ -5,10 +5,12 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 )
@@ -30,6 +32,14 @@ const (
 )
 
 const maxRequestBody = 1 << 20 // 1 MiB
+
+// Bounds for ask_question input, mirroring the published tool schema.
+const (
+	maxQuestions          = 8
+	maxOptionsPerQuestion = 12
+	maxQuestionBytes      = 2000
+	maxOptionBytes        = 500
+)
 
 // DelegateRequest asks a Delegator to run a child task.
 type DelegateRequest struct {
@@ -151,9 +161,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body := http.MaxBytesReader(w, r.Body, maxRequestBody)
 	defer body.Close()
 
+	dec := json.NewDecoder(body)
 	var req rpcRequest
-	if err := json.NewDecoder(body).Decode(&req); err != nil {
+	if err := dec.Decode(&req); err != nil {
 		writeError(w, nil, codeParseError, "parse error: "+err.Error())
+		return
+	}
+	var trailing json.RawMessage
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		writeError(w, nil, codeParseError, "parse error: unexpected data after request")
+		return
+	}
+
+	notification, validID := classifyID(req.ID)
+	if !validID {
+		writeError(w, nil, codeInvalidRequest, "invalid JSON-RPC id: must be a string, number, or null")
 		return
 	}
 	if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
@@ -161,7 +183,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if isNotification(req.ID) {
+	if notification {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
@@ -232,7 +254,7 @@ func (s *Server) callDelegateTask(ctx context.Context, raw json.RawMessage, pare
 		CWD   string `json:"cwd"`
 		Wait  bool   `json:"wait"`
 	}
-	if err := json.Unmarshal(raw, &args); err != nil {
+	if err := decodeArguments(raw, &args); err != nil {
 		return nil, invalidParams("invalid delegate_task arguments: " + err.Error())
 	}
 	if strings.TrimSpace(args.Task) == "" {
@@ -291,7 +313,7 @@ func (s *Server) callAskQuestion(ctx context.Context, raw json.RawMessage, paren
 	var args struct {
 		Questions []QuestionItem `json:"questions"`
 	}
-	if err := json.Unmarshal(raw, &args); err != nil {
+	if err := decodeArguments(raw, &args); err != nil {
 		return nil, invalidParams("invalid ask_question arguments: " + err.Error())
 	}
 	if err := validateQuestions(args.Questions); err != nil {
@@ -321,16 +343,28 @@ func validateQuestions(questions []QuestionItem) error {
 	if len(questions) == 0 {
 		return errors.New("questions is required")
 	}
+	if len(questions) > maxQuestions {
+		return fmt.Errorf("questions must contain at most %d items", maxQuestions)
+	}
 	for i, q := range questions {
 		if strings.TrimSpace(q.Question) == "" {
 			return fmt.Errorf("questions[%d].question is required", i)
 		}
+		if len(q.Question) > maxQuestionBytes {
+			return fmt.Errorf("questions[%d].question must be at most %d bytes", i, maxQuestionBytes)
+		}
 		if len(q.Options) == 0 {
 			return fmt.Errorf("questions[%d].options must contain at least 1 item", i)
+		}
+		if len(q.Options) > maxOptionsPerQuestion {
+			return fmt.Errorf("questions[%d].options must contain at most %d items", i, maxOptionsPerQuestion)
 		}
 		for j, opt := range q.Options {
 			if strings.TrimSpace(opt) == "" {
 				return fmt.Errorf("questions[%d].options[%d] must not be empty", i, j)
+			}
+			if len(opt) > maxOptionBytes {
+				return fmt.Errorf("questions[%d].options[%d] must be at most %d bytes", i, j, maxOptionBytes)
 			}
 		}
 	}
@@ -341,7 +375,7 @@ func taskIDArgument(raw json.RawMessage, tool string) (string, *rpcError) {
 	var args struct {
 		TaskID string `json:"taskId"`
 	}
-	if err := json.Unmarshal(raw, &args); err != nil {
+	if err := decodeArguments(raw, &args); err != nil {
 		return "", invalidParams("invalid " + tool + " arguments: " + err.Error())
 	}
 	taskID := strings.TrimSpace(args.TaskID)
@@ -483,8 +517,44 @@ func parentThreadID(r *http.Request) string {
 }
 
 func isNotification(id json.RawMessage) bool {
-	trimmed := strings.TrimSpace(string(id))
-	return trimmed == "" || trimmed == "null"
+	return len(bytes.TrimSpace(id)) == 0
+}
+
+// classifyID inspects a request id before dispatch. Missing ids mark a
+// notification; strings, numbers, and explicit null are valid request ids.
+func classifyID(raw json.RawMessage) (notification, valid bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return true, true
+	}
+	if string(trimmed) == "null" {
+		return false, true
+	}
+	switch trimmed[0] {
+	case '"', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+// decodeArguments strictly decodes a tool's JSON arguments object. Unknown
+// fields are rejected per the published additionalProperties:false schemas,
+// and trailing data after the object is an error.
+func decodeArguments(raw json.RawMessage, dst any) error {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return errors.New("missing arguments object")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing json.RawMessage
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected data after arguments")
+	}
+	return nil
 }
 
 func invalidParams(message string) *rpcError {
