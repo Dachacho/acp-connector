@@ -722,7 +722,7 @@ function loadingNote(text = 'Loading…') {
 
 /* ------------------------------------------------------ markdown renderer */
 
-const FENCE_RE = /^\s{0,3}(```+|~~~+)\s*([A-Za-z0-9+#._-]*)\s*$/;
+const FENCE_RE = /^\s{0,3}(```+|~~~+)\s*(.*)$/;
 const HEADING_RE = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
 const HR_RE = /^\s{0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/;
 const LIST_ITEM_RE = /^(\s*)(?:([-*+])|(\d{1,9})[.)])\s+(.*)$/;
@@ -731,6 +731,7 @@ const QUOTE_RE = /^\s{0,3}>\s?(.*)$/;
 const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
 const BARE_URL_RE = /^https?:\/\/[^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*/i;
 const ESCAPABLE = new Set(['\\', '`', '*', '_', '~', '[', ']', '(', ')', '#', '>', '-', '+', '.', '!', '|', '{', '}']);
+const MAX_MD_DEPTH = 24;
 
 function isTableStart(lines, index) {
   if (index + 1 >= lines.length) return false;
@@ -751,6 +752,16 @@ function splitTableRow(line) {
       current += '|';
       i++;
       continue;
+    }
+    if (trimmed[i] === '`') {
+      let run = 1;
+      while (trimmed[i + run] === '`') run++;
+      const close = trimmed.indexOf('`'.repeat(run), i + run);
+      if (close > i + run) {
+        current += trimmed.slice(i, close + run);
+        i = close + run - 1;
+        continue;
+      }
     }
     if (trimmed[i] === '|') {
       cells.push(current.trim());
@@ -936,6 +947,102 @@ async function copyText(text, button) {
   }, 1400);
 }
 
+/* Find the closing occurrence of `marker` starting at `from`, skipping
+   escaped characters and backtick code spans so a delimiter inside
+   `\`code\`` is never mistaken for the real closer. */
+function findInlineClose(text, marker, from) {
+  const ch = marker[0];
+  let i = from;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === '\\' && i + 1 < text.length && ESCAPABLE.has(text[i + 1])) {
+      i += 2;
+      continue;
+    }
+    if (c === '`') {
+      let run = 1;
+      while (text[i + run] === '`') run++;
+      const close = text.indexOf('`'.repeat(run), i + run);
+      if (close > i + run) {
+        i = close + run;
+        continue;
+      }
+      i += run;
+      continue;
+    }
+    if (text.startsWith(marker, i)) {
+      /* Intraword underscores (snake_case) are neither openers nor closers. */
+      if (ch === '_') {
+        const prev = i > 0 ? text[i - 1] : '';
+        const next = text[i + marker.length] || '';
+        if (/\w/.test(prev) && /\w/.test(next)) {
+          i += marker.length;
+          continue;
+        }
+      }
+      return i;
+    }
+    i++;
+  }
+  return -1;
+}
+
+/* Parse `[label](dest "title")` starting at `start`, balancing parentheses in
+   the destination so Wikipedia-style `Foo_(bar)` URLs survive intact. Returns
+   null when the text at `start` is not a well-formed link. */
+function parseLink(text, start) {
+  if (text[start] !== '[') return null;
+  let i = start + 1;
+  let label = '';
+  while (i < text.length && text[i] !== ']' && text[i] !== '\n') {
+    label += text[i];
+    i++;
+  }
+  if (text[i] !== ']' || !label) return null;
+  i++;
+  if (text[i] !== '(') return null;
+  i++;
+
+  while (i < text.length && /\s/.test(text[i])) i++;
+  let href = '';
+  if (text[i] === '<') {
+    const close = text.indexOf('>', i + 1);
+    if (close < 0) return null;
+    href = text.slice(i + 1, close);
+    i = close + 1;
+  } else {
+    let depth = 0;
+    while (i < text.length) {
+      const c = text[i];
+      if (c === ')') {
+        if (depth === 0) break;
+        depth--;
+      } else if (c === '(') {
+        depth++;
+      } else if (c === ' ' || c === '\t' || c === '\n') {
+        break;
+      }
+      href += c;
+      i++;
+    }
+  }
+
+  while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i++;
+  let title = '';
+  if (text[i] === '"' || text[i] === "'") {
+    const q = text[i];
+    const close = text.indexOf(q, i + 1);
+    if (close > i) {
+      title = text.slice(i + 1, close);
+      i = close + 1;
+    }
+  }
+  while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i++;
+  if (text[i] !== ')') return null;
+
+  return { label, href, title, length: i - start + 1 };
+}
+
 function renderInline(parent, text) {
   let index = 0;
   let buffer = '';
@@ -972,6 +1079,7 @@ function renderInline(parent, text) {
 
     if (ch === '*' || ch === '_' || ch === '~') {
       const doubled = text[index + 1] === ch;
+      const tripled = ch !== '~' && doubled && text[index + 2] === ch;
       if (ch === '~' && !doubled) {
         buffer += ch;
         index++;
@@ -982,7 +1090,7 @@ function renderInline(parent, text) {
         index++;
         continue;
       }
-      const markerLength = doubled ? 2 : 1;
+      const markerLength = tripled ? 3 : (doubled ? 2 : 1);
       const innerStart = index + markerLength;
       const afterOpen = text[innerStart] || '';
       if (!afterOpen || /\s/.test(afterOpen)) {
@@ -991,8 +1099,8 @@ function renderInline(parent, text) {
         continue;
       }
       const marker = ch.repeat(markerLength);
-      const close = text.indexOf(marker, innerStart);
-      if (close <= innerStart) {
+      const close = findInlineClose(text, marker, innerStart);
+      if (close < 0) {
         buffer += ch;
         index++;
         continue;
@@ -1004,22 +1112,29 @@ function renderInline(parent, text) {
         continue;
       }
       flush();
-      const node = doubled ? el(ch === '~' ? 'del' : 'strong') : el('em');
-      renderInline(node, inner);
-      parent.appendChild(node);
+      if (tripled) {
+        const em = el('em');
+        renderInline(em, inner);
+        const strong = el('strong');
+        strong.appendChild(em);
+        parent.appendChild(strong);
+      } else {
+        const node = doubled ? el(ch === '~' ? 'del' : 'strong') : el('em');
+        renderInline(node, inner);
+        parent.appendChild(node);
+      }
       index = close + markerLength;
       continue;
     }
 
     if (ch === '[') {
-      const match = /^\[([^\]\n]+)\]\(\s*(<[^>\n]*>|[^)\s]+)(?:\s+"([^"]*)")?\s*\)/.exec(text.slice(index));
-      if (match) {
-        const rawHref = match[2].replace(/^<|>$/g, '');
-        const link = anchorFor(rawHref, match[1], match[3] || '');
-        if (link) {
+      const link = parseLink(text, index);
+      if (link) {
+        const anchor = anchorFor(link.href, link.label, link.title);
+        if (anchor) {
           flush();
-          parent.appendChild(link);
-          index += match[0].length;
+          parent.appendChild(anchor);
+          index += link.length;
           continue;
         }
       }
@@ -1062,7 +1177,7 @@ function renderInline(parent, text) {
   flush();
 }
 
-function renderListBlock(lines, startIndex) {
+function renderListBlock(lines, startIndex, depth = 0) {
   const first = LIST_ITEM_RE.exec(lines[startIndex]);
   const baseIndent = first[1].replace(/\t/g, '  ').length;
   const ordered = Boolean(first[3]);
@@ -1077,8 +1192,15 @@ function renderListBlock(lines, startIndex) {
     const itemOrdered = Boolean(match[3]);
     if (indent < baseIndent) break;
     if (indent > baseIndent) {
+      if (depth >= MAX_MD_DEPTH) {
+        const li = el('li');
+        renderInline(li, match[4]);
+        list.appendChild(li);
+        index++;
+        continue;
+      }
       const parentLi = list.lastElementChild;
-      const nested = renderListBlock(lines, index);
+      const nested = renderListBlock(lines, index, depth + 1);
       if (parentLi) parentLi.appendChild(nested.node);
       else list.appendChild(nested.node);
       index = nested.nextIndex;
@@ -1144,7 +1266,18 @@ function renderTableBlock(lines, startIndex) {
   return { node: wrap, nextIndex: index };
 }
 
-function renderMarkdown(text) {
+/* Extract the language token from a fenced code block info string. Accepts an
+   arbitrary info string (`ts title="app.ts"`, `{.python}`) and returns the
+   first whitespace-delimited token with quotes/braces stripped. */
+function fenceLang(info) {
+  const token = String(info || '').trim().split(/\s+/)[0] || '';
+  let lang = token.replace(/^["']+|["']+$/g, '');
+  const cls = /^\{\.([\w+#._-]+)/.exec(lang);
+  if (cls) lang = cls[1];
+  return lang;
+}
+
+function renderMarkdown(text, depth = 0) {
   const fragment = document.createDocumentFragment();
   const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
   let index = 0;
@@ -1172,7 +1305,7 @@ function renderMarkdown(text) {
         body.push(lines[index]);
         index++;
       }
-      fragment.appendChild(codeBlock(body.join('\n'), fence[2]));
+      fragment.appendChild(codeBlock(body.join('\n'), fenceLang(fence[2])));
       continue;
     }
 
@@ -1215,7 +1348,13 @@ function renderMarkdown(text) {
         index++;
       }
       const box = el('blockquote');
-      box.appendChild(renderMarkdown(quoted.join('\n')));
+      if (depth >= MAX_MD_DEPTH) {
+        const p = el('p', 'md-p');
+        renderInline(p, quoted.join('\n'));
+        box.appendChild(p);
+      } else {
+        box.appendChild(renderMarkdown(quoted.join('\n'), depth + 1));
+      }
       fragment.appendChild(box);
       continue;
     }
@@ -3770,15 +3909,17 @@ function ensureTurn() {
   return beginTurn(state.selection);
 }
 
+const RENDER_THROTTLE_MS = 75;
+
 function scheduleTurnRender(turn) {
   if (turn.raf) return;
-  turn.raf = requestAnimationFrame(() => {
+  turn.raf = setTimeout(() => {
     turn.raf = 0;
     if (!turn.textEl) return;
     const stick = isNearBottom();
     renderMarkdownInto(turn.textEl, turn.textRaw);
     if (stick) scrollToBottom();
-  });
+  }, RENDER_THROTTLE_MS);
 }
 
 function appendTurnText(turn, text) {
@@ -3802,7 +3943,7 @@ function appendTurnText(turn, text) {
 function flushTextBoundary(turn) {
   if (!turn.textEl) return;
   if (turn.raf) {
-    cancelAnimationFrame(turn.raf);
+    clearTimeout(turn.raf);
     turn.raf = 0;
   }
   renderMarkdownInto(turn.textEl, turn.textRaw);
@@ -4255,7 +4396,7 @@ function finishTurn(turn) {
   turn.finished = true;
 
   if (turn.raf) {
-    cancelAnimationFrame(turn.raf);
+    clearTimeout(turn.raf);
     turn.raf = 0;
   }
   if (turn.textEl) {
