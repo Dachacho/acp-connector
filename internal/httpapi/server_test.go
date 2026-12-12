@@ -39,6 +39,8 @@ type fakeProvider struct {
 	modelsPanic bool
 	commands    []provider.CommandInfo
 	tier        *provider.TierInfo
+	quota       *provider.QuotaInfo
+	quotaErr    error
 	send        func(context.Context, provider.SendParams, func(provider.StreamEvent)) (string, string, []string, error)
 	answer      func(context.Context, string, string, provider.QuestionReply) error
 }
@@ -146,6 +148,37 @@ func (f *fakeProvider) setTier(tier *provider.TierInfo) {
 	} else {
 		copied := *tier
 		f.tier = &copied
+	}
+	f.mu.Unlock()
+}
+
+// Quota lets tests exercise the usage API's quota enrichment. A nil quota with
+// no error models a provider that has nothing to report (signed out).
+func (f *fakeProvider) Quota(context.Context) (*provider.QuotaInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.quotaErr != nil {
+		return nil, f.quotaErr
+	}
+	if f.quota == nil {
+		return nil, nil
+	}
+	copied := *f.quota
+	copied.Windows = append([]provider.QuotaWindow(nil), f.quota.Windows...)
+	copied.Budgets = append([]provider.QuotaBudget(nil), f.quota.Budgets...)
+	return &copied, nil
+}
+
+func (f *fakeProvider) setQuota(quota *provider.QuotaInfo, err error) {
+	f.mu.Lock()
+	f.quotaErr = err
+	if quota == nil {
+		f.quota = nil
+	} else {
+		copied := *quota
+		copied.Windows = append([]provider.QuotaWindow(nil), quota.Windows...)
+		copied.Budgets = append([]provider.QuotaBudget(nil), quota.Budgets...)
+		f.quota = &copied
 	}
 	f.mu.Unlock()
 }

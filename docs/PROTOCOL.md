@@ -89,6 +89,7 @@ A pre-existing server was already running for T3:
 | POST | `/api/session/{id}/form/{formID}/reply` | answer a form with `{"answer":{"<fieldKey>":<value>}}` (`204`) |
 | DELETE | `/api/session/{id}/form/{formID}` | cancel a form (`204`) |
 | POST | `/api/experimental/session/{id}/wait` | completion wait (returned empty in probe; prefer events) |
+| GET | `/api/experimental/usage/limits` | subscription usage windows + budgets (signed-in server) |
 | GET | `/api/event` | SSE event stream (server-wide) |
 
 **Form API:** the OpenAPI group is `form` (`/api/form`), but prompts are
@@ -380,6 +381,41 @@ Order defaults to newest first (`desc`). Assistant `content[]` parts are
 `text` | `reasoning` | tool. Note the prompt response nests user text under
 `payload.text`, while the persisted message stores it top-level as `text`.
 
+#### Subscription usage limits
+
+`GET /api/experimental/usage/limits` reports the OpenCode Go subscription
+windows. `location[directory]=<abs>` is optional and only scopes the response's
+`location` echo. Verified shape (v2.4.6):
+
+```http
+GET /api/experimental/usage/limits
+```
+
+```json
+{
+  "location": {"directory": "/abs/workdir"},
+  "data": {
+    "workspace": {"id": "wrk_...", "name": "Acme", "usageURL": "https://opencode.ai/usage"},
+    "go": {
+      "rolling": {"percent": 25, "limited": false, "resetsAt": 1797085000000},
+      "weekly":  {"percent": 12, "limited": false, "resetsAt": 1797600000000},
+      "monthly": {"percent": 8,  "limited": false, "resetsAt": 1799000000000}
+    },
+    "budgets": [
+      {"id": "bud_...", "limit": 50, "spent": 12.5, "resetsAt": 1799000000000}
+    ]
+  }
+}
+```
+
+- Percentages are **used** percent, not remaining; `limited: true` marks a
+  window that has stopped serving requests.
+- `data` is `null` when the server is not signed in to OpenCode Console.
+  Treat that (and `503` when upstream is unavailable) as "no quota", never as a
+  hard error: the local token/cost telemetry stays usable.
+- `resetsAt` is epoch **milliseconds**. `budgets[].limit` / `spent` are USD.
+- Cache the result briefly (60s is enough); do not poll per render.
+
 ### 1.7 OpenCode adapter gotchas
 
 - Prompt is fire-and-forget. Do not block on its HTTP response for completion.
@@ -404,6 +440,9 @@ Order defaults to newest first (`desc`). Assistant `content[]` parts are
 - `/api/session/{id}/model` returns an empty 200 body — treat empty as success.
 - All bodies are strict (`additionalProperties:false`); omit unknown fields.
 - Timestamps are epoch **milliseconds**.
+- `GET /api/experimental/usage/limits` is optional telemetry: `data: null`
+  (signed out) and `503` (upstream down) are normal. Degrade to local usage
+  aggregates instead of failing `/api/usage`.
 
 ---
 
@@ -597,6 +636,21 @@ Response:
 
 Immediately after the response, the server also emits notifications:
 `session/update` with `available_commands_update` and `usage_update`.
+
+**Subscription tier (verified v1.5.27):** `session/new` exposes the plan under
+`_meta.antigravity.tier`:
+
+```json
+"_meta":{"antigravity":{"tier":{"name":"Google AI Pro","id":"g1-pro-tier",
+         "upgradeUri":"https://antigravity.google/g1-upgrade"}}}
+```
+
+There is **no live percentage quota RPC** in this version (`initialize` only
+advertises `_meta.antigravity.tier: true`), so the adapter reports the tier and
+falls back to local token/cost budgets. Do not spawn an idle ACP child just to
+fetch quota. A future ACP version may add
+`_meta.antigravity.quota` with `rolling`/`weekly`/`monthly` or a `windows`
+array; parse it leniently when present and keep the tier fallback when absent.
 
 ### 2.5 `session/prompt`
 

@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1541,5 +1542,176 @@ func TestOpenCodeDispatchKeepsFormEventOnFullQueue(t *testing.T) {
 	}
 	if last != "form.created" {
 		t.Errorf("last event = %q, want form.created", last)
+	}
+}
+
+func TestOpenCodeQuotaParsesWindowsBudgetsAndCaches(t *testing.T) {
+	const (
+		rollingReset = int64(1797085000000)
+		budgetReset  = int64(1799000000000)
+	)
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Method != http.MethodGet || r.URL.Path != "/api/experimental/usage/limits" {
+			t.Errorf("unexpected quota request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		ocWriteJSON(w, map[string]any{
+			"location": map[string]any{"directory": "/abs/workdir"},
+			"data": map[string]any{
+				"workspace": map[string]any{
+					"id":       "wrk_1",
+					"name":     "Acme",
+					"usageURL": "https://console.test/usage",
+				},
+				"go": map[string]any{
+					"rolling": map[string]any{"percent": 25, "limited": false, "resetsAt": rollingReset},
+					"weekly":  map[string]any{"percent": 140, "limited": false, "resetsAt": rollingReset},
+					"monthly": map[string]any{"percent": -5, "limited": true, "resetsAt": rollingReset},
+				},
+				"budgets": []map[string]any{
+					{"id": "bud_1", "limit": 50, "spent": 12.5, "resetsAt": budgetReset},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	fixed := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	now := fixed
+	provider := NewOpenCode(OpenCodeConfig{
+		BaseURL: srv.URL,
+		Now:     func() time.Time { return now },
+	})
+
+	quota, err := provider.Quota(context.Background())
+	if err != nil {
+		t.Fatalf("Quota: %v", err)
+	}
+	if quota == nil {
+		t.Fatal("Quota returned nil for a live payload")
+	}
+	if quota.Provider != "opencode" || quota.Plan != "OpenCode Go" || quota.Source != "live" {
+		t.Errorf("identity = %q / %q / %q", quota.Provider, quota.Plan, quota.Source)
+	}
+	if quota.UsageURL != "https://console.test/usage" {
+		t.Errorf("usageURL = %q", quota.UsageURL)
+	}
+	if quota.FetchedAt != fixed.UnixMilli() {
+		t.Errorf("fetchedAt = %d, want %d", quota.FetchedAt, fixed.UnixMilli())
+	}
+	if len(quota.Windows) != 3 {
+		t.Fatalf("windows = %+v, want 3", quota.Windows)
+	}
+	wantWindows := []QuotaWindow{
+		{Label: "Rolling", UsedPercent: 25, RemainingPercent: 75, ResetsAt: rollingReset},
+		{Label: "Weekly", UsedPercent: 100, RemainingPercent: 0, ResetsAt: rollingReset},
+		{Label: "Monthly", UsedPercent: 0, RemainingPercent: 100, Limited: true, ResetsAt: rollingReset},
+	}
+	for i, want := range wantWindows {
+		got := quota.Windows[i]
+		if got.Label != want.Label || got.UsedPercent != want.UsedPercent ||
+			got.RemainingPercent != want.RemainingPercent || got.Limited != want.Limited ||
+			got.ResetsAt != want.ResetsAt {
+			t.Errorf("window[%d] = %+v, want %+v", i, got, want)
+		}
+	}
+	if len(quota.Budgets) != 1 {
+		t.Fatalf("budgets = %+v, want 1", quota.Budgets)
+	}
+	if b := quota.Budgets[0]; b.ID != "bud_1" || b.LimitUSD != 50 || b.SpentUSD != 12.5 || b.ResetsAt != budgetReset {
+		t.Errorf("budget = %+v", b)
+	}
+
+	// A second call inside the TTL is served from the cache.
+	if _, err := provider.Quota(context.Background()); err != nil {
+		t.Fatalf("cached Quota: %v", err)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("upstream requests = %d after cached call, want 1", got)
+	}
+
+	// The snapshot handed out must not share slices with the cache.
+	quota.Windows[0].Label = "mutated"
+	cached, _ := provider.Quota(context.Background())
+	if cached.Windows[0].Label != "Rolling" {
+		t.Errorf("cache leaked mutable slices: %q", cached.Windows[0].Label)
+	}
+
+	now = fixed.Add(61 * time.Second)
+	if _, err := provider.Quota(context.Background()); err != nil {
+		t.Fatalf("expired Quota: %v", err)
+	}
+	if got := requests.Load(); got != 2 {
+		t.Errorf("upstream requests = %d after TTL expiry, want 2", got)
+	}
+}
+
+func TestOpenCodeQuotaNullDataIsGraceful(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		ocWriteJSON(w, map[string]any{"data": nil})
+	}))
+	defer srv.Close()
+
+	provider := NewOpenCode(OpenCodeConfig{BaseURL: srv.URL})
+	quota, err := provider.Quota(context.Background())
+	if err != nil {
+		t.Fatalf("Quota: %v", err)
+	}
+	if quota != nil {
+		t.Fatalf("quota = %+v, want nil for data:null", quota)
+	}
+
+	// The empty answer is negatively cached: no hammering the endpoint.
+	if _, err := provider.Quota(context.Background()); err != nil {
+		t.Fatalf("cached Quota: %v", err)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Errorf("upstream requests = %d, want 1 (negative cache)", got)
+	}
+}
+
+func TestOpenCodeQuotaServiceUnavailableDegrades(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		http.Error(w, `{"message":"upstream unavailable"}`, http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	fixed := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	now := fixed
+	provider := NewOpenCode(OpenCodeConfig{
+		BaseURL:       srv.URL,
+		Now:           func() time.Time { return now },
+		QuotaErrorTTL: 30 * time.Second,
+	})
+
+	quota, err := provider.Quota(context.Background())
+	if err != nil {
+		t.Fatalf("Quota on 503 returned error: %v", err)
+	}
+	if quota != nil {
+		t.Fatalf("quota = %+v, want nil on 503", quota)
+	}
+
+	// Still inside the negative TTL.
+	if _, err := provider.Quota(context.Background()); err != nil {
+		t.Fatalf("cached Quota: %v", err)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("upstream requests = %d inside negative TTL, want 1", got)
+	}
+
+	now = fixed.Add(31 * time.Second)
+	if _, err := provider.Quota(context.Background()); err != nil {
+		t.Fatalf("Quota after negative TTL: %v", err)
+	}
+	if got := requests.Load(); got != 2 {
+		t.Errorf("upstream requests = %d after negative TTL, want 2", got)
 	}
 }

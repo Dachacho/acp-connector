@@ -777,6 +777,7 @@ function normalizeUsageSummary(raw) {
           upgradeUri: String(tierRaw.upgradeUri || tierRaw.upgrade_uri || ''),
         }
         : null,
+      quota: normalizeQuotaInfo(entry.quota),
       today: normalizeUsageBucket(entry.today),
       week: normalizeUsageBucket(entry.week),
       allTime: normalizeUsageBucket(entry.allTime ?? entry.all_time),
@@ -790,6 +791,135 @@ function normalizeUsageSummary(raw) {
       dailyCostUsd: Number(pick(limitsRaw, 'dailyCostUsd', 'daily_cost_usd')) || 0,
     },
   };
+}
+
+function normalizeQuotaWindow(raw) {
+  const obj = raw && typeof raw === 'object' ? raw : null;
+  if (!obj) return null;
+  const usedRaw = Number(pick(obj, 'usedPercent', 'used_percent'));
+  const remainingRaw = Number(pick(obj, 'remainingPercent', 'remaining_percent'));
+  let used = Number.isFinite(usedRaw) ? usedRaw : (Number.isFinite(remainingRaw) ? 100 - remainingRaw : 0);
+  used = Math.max(0, Math.min(100, used));
+  let remaining = Number.isFinite(remainingRaw) ? remainingRaw : 100 - used;
+  remaining = Math.max(0, Math.min(100, remaining));
+  return {
+    label: String(pick(obj, 'label', 'name') || 'Quota'),
+    usedPercent: used,
+    remainingPercent: remaining,
+    limited: Boolean(obj.limited),
+    resetsAt: Math.max(0, Number(pick(obj, 'resetsAt', 'resets_at')) || 0),
+  };
+}
+
+function normalizeQuotaBudget(raw) {
+  const obj = raw && typeof raw === 'object' ? raw : null;
+  if (!obj) return null;
+  return {
+    id: String(obj.id || ''),
+    limitUsd: Math.max(0, Number(pick(obj, 'limitUsd', 'limit_usd', 'limit')) || 0),
+    spentUsd: Math.max(0, Number(pick(obj, 'spentUsd', 'spent_usd', 'spent')) || 0),
+    resetsAt: Math.max(0, Number(pick(obj, 'resetsAt', 'resets_at')) || 0),
+  };
+}
+
+function normalizeQuotaInfo(raw) {
+  const obj = raw && typeof raw === 'object' ? raw : null;
+  if (!obj) return null;
+  const windows = Array.isArray(obj.windows) ? obj.windows.map(normalizeQuotaWindow).filter(Boolean) : [];
+  const budgets = Array.isArray(obj.budgets) ? obj.budgets.map(normalizeQuotaBudget).filter(Boolean) : [];
+  const plan = String(obj.plan || '').trim();
+  const usageUrl = String(pick(obj, 'usageUrl', 'usageURL', 'usage_url') || '').trim();
+  if (!plan && windows.length === 0 && budgets.length === 0 && !usageUrl) return null;
+  return {
+    provider: String(obj.provider || ''),
+    plan,
+    source: String(obj.source || ''),
+    usageUrl,
+    windows,
+    budgets,
+    fetchedAt: Number(pick(obj, 'fetchedAt', 'fetched_at')) || 0,
+  };
+}
+
+function quotaMeterState(window) {
+  if (!window) return '';
+  const remaining = Number(window.remainingPercent);
+  const left = Number.isFinite(remaining) ? remaining : 0;
+  if (window.limited || left <= 5) return 'danger';
+  if (left <= 20) return 'warn';
+  return '';
+}
+
+function quotaMeterEntries(summary) {
+  const out = [];
+  for (const name of PROVIDER_ORDER) {
+    const quota = summary?.providers?.[name]?.quota;
+    if (!quota) continue;
+    if (quota.windows?.length) {
+      for (const window of quota.windows) {
+        out.push({
+          provider: name,
+          plan: quota.plan || '',
+          kind: 'window',
+          label: window.label,
+          remaining: window.remainingPercent,
+          resetsAt: window.resetsAt,
+          state: quotaMeterState(window),
+        });
+      }
+    } else if (quota.plan) {
+      out.push({
+        provider: name,
+        plan: quota.plan,
+        kind: 'tier',
+        label: quota.plan,
+        remaining: 100,
+        resetsAt: 0,
+        state: '',
+      });
+    }
+  }
+  return out;
+}
+
+function shortQuotaLabel(label) {
+  const key = String(label || '').trim();
+  const lower = key.toLowerCase();
+  if (lower === 'rolling') return 'R';
+  if (lower === 'weekly') return 'W';
+  if (lower === 'monthly') return 'M';
+  if (lower.startsWith('window ')) return 'Q';
+  return (key || 'Q').slice(0, 2).toUpperCase();
+}
+
+function formatResetCountdown(resetsAt, nowMs = Date.now()) {
+  const target = Number(resetsAt) || 0;
+  if (target <= 0) return '';
+  const diff = target - Number(nowMs);
+  if (!Number.isFinite(diff) || diff <= 0) return 'resets now';
+  const minutes = Math.floor(diff / 60000);
+  if (minutes < 1) return 'resets in <1m';
+  const days = Math.floor(minutes / 1440);
+  const hours = Math.floor((minutes % 1440) / 60);
+  const mins = minutes % 60;
+  if (days > 0) return hours > 0 ? `resets in ${days}d ${hours}h` : `resets in ${days}d`;
+  if (hours > 0) return mins > 0 ? `resets in ${hours}h ${mins}m` : `resets in ${hours}h`;
+  return `resets in ${mins}m`;
+}
+
+function quotaMeterTitle(entry) {
+  const plan = entry.plan || providerLabel(entry.provider) || 'Subscription';
+  if (entry.kind === 'tier') return `${plan} · click for usage & limits`;
+  const parts = [`${plan} ${entry.label || 'quota'}`, `${Math.round(entry.remaining)}% remaining`];
+  const reset = formatResetCountdown(entry.resetsAt);
+  if (reset) parts.push(reset);
+  parts.push('click for usage & limits');
+  return parts.join(' · ');
+}
+
+function safeHttpUrl(value) {
+  const raw = String(value || '').trim();
+  return /^https?:\/\//i.test(raw) ? raw : '';
 }
 
 function sumUsageBuckets(buckets) {
@@ -6492,6 +6622,54 @@ function renderUsageBadge() {
   button.title = parts.join(' · ');
 }
 
+/* Compact subscription meters in the sidebar footer. Hidden unless a provider
+   reported live quota windows or an observed tier. Clicking opens the drawer. */
+function renderQuotaMeters() {
+  const button = dom.quotaMeters;
+  const list = dom.quotaMeterList;
+  if (!button || !list) return;
+
+  const entries = quotaMeterEntries(state.usageSummary);
+  if (!entries.length) {
+    button.hidden = true;
+    list.replaceChildren();
+    button.classList.remove('is-warn', 'is-danger');
+    button.title = 'Subscription quota — click for usage & limits';
+    return;
+  }
+
+  const nodes = [];
+  let severity = '';
+  for (const entry of entries.slice(0, 4)) {
+    const node = el('span', 'quota-meter');
+    if (entry.state) node.classList.add(`is-${entry.state}`);
+    if (entry.kind === 'tier') {
+      node.classList.add('is-tier');
+      node.appendChild(el('span', 'quota-meter-label', shortQuotaLabel(entry.plan)));
+    } else {
+      node.appendChild(el('span', 'quota-meter-label', shortQuotaLabel(entry.label)));
+      const track = el('span', 'quota-meter-track');
+      const fill = el('span', 'quota-meter-fill');
+      const width = Math.max(0, Math.min(100, Number(entry.remaining) || 0));
+      fill.style.width = `${width.toFixed(1)}%`;
+      track.appendChild(fill);
+      node.appendChild(track);
+      node.appendChild(el('span', 'quota-meter-pct', `${Math.round(width)}%`));
+    }
+    node.title = quotaMeterTitle(entry);
+    if (entry.state === 'danger') severity = 'danger';
+    else if (entry.state === 'warn' && severity !== 'danger') severity = 'warn';
+    nodes.push(node);
+  }
+  if (entries.length > 4) nodes.push(el('span', 'quota-meter-more', `+${entries.length - 4}`));
+
+  list.replaceChildren(...nodes);
+  button.hidden = false;
+  button.classList.toggle('is-warn', severity === 'warn');
+  button.classList.toggle('is-danger', severity === 'danger');
+  button.title = entries.map(quotaMeterTitle).join(' · ');
+}
+
 function usageGoal(label, used, limit, formatter) {
   const pct = limit > 0 ? Math.max(0, (used / limit) * 100) : 0;
   const row = el('div', 'usage-goal');
@@ -6619,7 +6797,77 @@ function buildUsageProviderCard(name, entry) {
   rows.appendChild(buildUsageWindowRow('7-Day', entry?.week));
   rows.appendChild(buildUsageWindowRow('All-Time', entry?.allTime));
   card.appendChild(rows);
+  if (entry?.quota) card.appendChild(buildUsageQuotaBlock(entry.quota));
   return card;
+}
+
+/* Subscription quota block inside a provider card: live windows when present,
+   an observed tier otherwise, plus optional console/upgrade link. */
+function buildUsageQuotaBlock(quota) {
+  const wrap = el('div', 'usage-quota');
+  const head = el('div', 'usage-quota-head');
+  head.appendChild(el('span', 'usage-quota-title', 'Subscription quota'));
+  if (quota.plan) head.appendChild(el('span', 'usage-quota-plan', quota.plan));
+  const source = quota.source === 'tier' ? 'tier' : quota.source === 'live' ? 'live' : '';
+  if (source) head.appendChild(el('span', 'usage-quota-source', source));
+  wrap.appendChild(head);
+
+  if (quota.windows?.length) {
+    const list = el('div', 'usage-quota-windows');
+    for (const window of quota.windows) {
+      const row = el('div', 'usage-quota-window');
+      const top = el('div', 'usage-goal-head');
+      top.appendChild(el('span', 'usage-goal-label', window.label));
+      const pct = Math.round(Number(window.remainingPercent) || 0);
+      top.appendChild(el('span', 'usage-goal-value', window.limited ? 'limit reached' : `${pct}% remaining`));
+      row.appendChild(top);
+
+      const bar = el('div', 'usage-bar');
+      bar.setAttribute('role', 'progressbar');
+      bar.setAttribute('aria-label', `${window.label} quota remaining`);
+      bar.setAttribute('aria-valuemin', '0');
+      bar.setAttribute('aria-valuemax', '100');
+      bar.setAttribute('aria-valuenow', String(pct));
+      const fill = el('span', 'usage-fill');
+      fill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+      const state = quotaMeterState(window);
+      if (state) fill.classList.add(`is-${state}`);
+      bar.appendChild(fill);
+      row.appendChild(bar);
+
+      const reset = formatResetCountdown(window.resetsAt);
+      if (reset) row.appendChild(el('span', 'usage-quota-reset', reset));
+      list.appendChild(row);
+    }
+    wrap.appendChild(list);
+  }
+
+  if (quota.budgets?.length) {
+    const list = el('div', 'usage-quota-budgets');
+    for (const budget of quota.budgets) {
+      const row = el('div', 'usage-quota-budget');
+      row.appendChild(el('span', 'usage-goal-label', budget.id ? `Budget ${budget.id}` : 'Budget'));
+      const value = el('span', 'usage-goal-value',
+        `${formatCost(budget.spentUsd)} / ${formatCost(budget.limitUsd)}`);
+      value.title = `$${budget.spentUsd.toFixed(2)} of $${budget.limitUsd.toFixed(2)}`;
+      row.appendChild(value);
+      const reset = formatResetCountdown(budget.resetsAt);
+      if (reset) row.appendChild(el('span', 'usage-quota-reset', reset));
+      list.appendChild(row);
+    }
+    wrap.appendChild(list);
+  }
+
+  const linkUrl = safeHttpUrl(quota.usageUrl);
+  if (linkUrl) {
+    const link = el('a', 'usage-quota-link',
+      quota.source === 'tier' ? 'Upgrade plan' : 'Open usage console');
+    link.href = linkUrl;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    wrap.appendChild(link);
+  }
+  return wrap;
 }
 
 function renderUsageDrawer() {
@@ -6654,6 +6902,7 @@ async function loadUsage() {
     state.usageSummary = normalizeUsageSummary(raw);
     renderUsageDrawer();
     renderUsageBadge();
+    renderQuotaMeters();
   } catch (err) {
     if (!open) return;
     const box = el('div', 'diff-empty');
@@ -6768,7 +7017,7 @@ function cacheDom() {
     'questionBody', 'submitQuestionBtn', 'cancelQuestionBtn', 'closeQuestionBtn',
     'slashPop', 'ctxMeter', 'ctxFill', 'ctxText',
     'usageBtn', 'usageBadgeText', 'usageDrawer', 'usageBody', 'usageSub',
-    'refreshUsageBtn', 'closeUsageBtn',
+    'refreshUsageBtn', 'closeUsageBtn', 'quotaMeters', 'quotaMeterList',
   ];
   dom = {};
   for (const id of ids) dom[id] = document.getElementById(id);
@@ -6972,6 +7221,7 @@ function wireEvents() {
   dom.composerDiffBtn?.addEventListener('click', openDiff);
   dom.ctxMeter?.addEventListener('click', openUsageDrawer);
   dom.usageBtn?.addEventListener('click', openUsageDrawer);
+  dom.quotaMeters?.addEventListener('click', openUsageDrawer);
   dom.refreshUsageBtn?.addEventListener('click', loadUsage);
   dom.closeUsageBtn?.addEventListener('click', () => closeUsageDrawer());
   dom.closeDiffBtn.addEventListener('click', () => closeDiff());

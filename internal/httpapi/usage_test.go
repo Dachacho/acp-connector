@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"testing"
@@ -11,10 +12,11 @@ import (
 
 type usagePayload struct {
 	Providers map[string]struct {
-		Tier    *provider.TierInfo `json:"tier"`
-		Today   store.UsageBucket  `json:"today"`
-		Week    store.UsageBucket  `json:"week"`
-		AllTime store.UsageBucket  `json:"allTime"`
+		Tier    *provider.TierInfo  `json:"tier"`
+		Quota   *provider.QuotaInfo `json:"quota"`
+		Today   store.UsageBucket   `json:"today"`
+		Week    store.UsageBucket   `json:"week"`
+		AllTime store.UsageBucket   `json:"allTime"`
 	} `json:"providers"`
 	Limits usageLimits `json:"limits"`
 }
@@ -159,6 +161,109 @@ func TestUsageAggregatesProvidersAndLimits(t *testing.T) {
 
 	if usage.Limits.DailyTokens != 500000 || usage.Limits.DailyCostUSD != 5 {
 		t.Errorf("limits = %+v, want 500000 tokens / $5", usage.Limits)
+	}
+}
+
+func TestUsageSurfacesProviderQuota(t *testing.T) {
+	env := newTestEnv(t, "")
+	if err := env.store.RecordUsage(store.UsageEvent{
+		Provider:     store.ProviderOpenCode,
+		Model:        "deepseek",
+		InputTokens:  10,
+		OutputTokens: 5,
+		TotalTokens:  15,
+	}); err != nil {
+		t.Fatalf("record usage: %v", err)
+	}
+
+	acpQuota := &provider.QuotaInfo{
+		Provider: store.ProviderACP,
+		Plan:     "Google AI Pro",
+		Source:   "tier",
+		UsageURL: "https://antigravity.test/upgrade",
+	}
+	env.acp.setQuota(acpQuota, nil)
+
+	openCodeQuota := &provider.QuotaInfo{
+		Provider: "opencode",
+		Plan:     "OpenCode Go",
+		Source:   "live",
+		UsageURL: "https://console.test/usage",
+		Windows: []provider.QuotaWindow{
+			{Label: "Rolling", UsedPercent: 25, RemainingPercent: 75, ResetsAt: 1797085000000},
+			{Label: "Weekly", UsedPercent: 12, RemainingPercent: 88},
+		},
+		Budgets: []provider.QuotaBudget{
+			{ID: "bud_1", LimitUSD: 50, SpentUSD: 12.5},
+		},
+	}
+	env.opencode.setQuota(openCodeQuota, nil)
+
+	usage := decodeResponse[usagePayload](t, env.do(t, http.MethodGet, "/api/usage", nil, ""))
+
+	acp, ok := usage.Providers[store.ProviderACP]
+	if !ok || acp.Quota == nil {
+		t.Fatalf("acp entry = %+v, want quota", acp)
+	}
+	if acp.Quota.Plan != "Google AI Pro" || acp.Quota.Source != "tier" ||
+		acp.Quota.UsageURL != "https://antigravity.test/upgrade" {
+		t.Errorf("acp quota = %+v", acp.Quota)
+	}
+
+	opencode, ok := usage.Providers[store.ProviderOpenCode]
+	if !ok || opencode.Quota == nil {
+		t.Fatalf("opencode entry = %+v, want quota", opencode)
+	}
+	if opencode.Quota.Plan != "OpenCode Go" || opencode.Quota.Source != "live" {
+		t.Errorf("opencode quota = %+v", opencode.Quota)
+	}
+	if len(opencode.Quota.Windows) != 2 || opencode.Quota.Windows[0].Label != "Rolling" ||
+		opencode.Quota.Windows[0].RemainingPercent != 75 {
+		t.Errorf("opencode windows = %+v", opencode.Quota.Windows)
+	}
+	if len(opencode.Quota.Budgets) != 1 || opencode.Quota.Budgets[0].LimitUSD != 50 {
+		t.Errorf("opencode budgets = %+v", opencode.Quota.Budgets)
+	}
+	if opencode.Today.Turns != 1 || opencode.Today.TotalTokens != 15 {
+		t.Errorf("opencode local stats = %+v, want the recorded 15-token turn", opencode.Today)
+	}
+
+	// A provider that simply has no quota yet keeps its local stats.
+	env.opencode.setQuota(nil, nil)
+	usage = decodeResponse[usagePayload](t, env.do(t, http.MethodGet, "/api/usage", nil, ""))
+	opencode = usage.Providers[store.ProviderOpenCode]
+	if opencode.Quota != nil {
+		t.Errorf("opencode quota = %+v after clearing, want nil", opencode.Quota)
+	}
+	if opencode.Today.TotalTokens != 15 {
+		t.Errorf("opencode local stats = %+v after clearing quota, want preserved", opencode.Today)
+	}
+}
+
+func TestUsageQuotaErrorsDegradeCleanly(t *testing.T) {
+	env := newTestEnv(t, "")
+	env.acp.setTier(&provider.TierInfo{Name: "Google AI Pro", ID: "pro"})
+	env.acp.setQuota(&provider.QuotaInfo{
+		Provider: store.ProviderACP,
+		Plan:     "Google AI Pro",
+		Source:   "tier",
+	}, nil)
+	env.opencode.setQuota(nil, errors.New("quota upstream exploded"))
+
+	resp := env.do(t, http.MethodGet, "/api/usage", nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("usage status = %d, want 200 despite quota error", resp.StatusCode)
+	}
+	usage := decodeResponse[usagePayload](t, resp)
+
+	if acp := usage.Providers[store.ProviderACP]; acp.Quota == nil || acp.Quota.Plan != "Google AI Pro" {
+		t.Errorf("acp quota = %+v, want attached despite opencode failure", acp.Quota)
+	}
+	if opencode := usage.Providers[store.ProviderOpenCode]; opencode.Quota != nil {
+		t.Errorf("opencode quota = %+v, want nil after quota error", opencode.Quota)
+	}
+	if opencode := usage.Providers[store.ProviderOpenCode]; opencode.Today.Turns != 0 {
+		t.Errorf("opencode local stats = %+v, want the zero-value bucket", opencode.Today)
 	}
 }
 

@@ -2,6 +2,7 @@ package provider
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -91,22 +92,23 @@ func (e *ACPError) Error() string {
 type ACPProvider struct {
 	cfg ACPConfig
 
-	mu          sync.Mutex
-	transport   *ACPTransport
-	writeMu     sync.Mutex
-	nextID      int64
-	pending     map[string]chan acpResponse
-	sessions    map[string]*acpSession
-	modelCache  []ModelInfo
-	tier        *TierInfo
-	commands    []CommandInfo
-	subs        map[string]map[uint64]chan acpEnvelope
-	nextSubID   uint64
-	activeTurns int
-	idleTimer   *time.Timer
-	initialized bool
-	closed      bool
-	procDone    chan struct{}
+	mu           sync.Mutex
+	transport    *ACPTransport
+	writeMu      sync.Mutex
+	nextID       int64
+	pending      map[string]chan acpResponse
+	sessions     map[string]*acpSession
+	modelCache   []ModelInfo
+	tier         *TierInfo
+	quotaWindows []QuotaWindow
+	commands     []CommandInfo
+	subs         map[string]map[uint64]chan acpEnvelope
+	nextSubID    uint64
+	activeTurns  int
+	idleTimer    *time.Timer
+	initialized  bool
+	closed       bool
+	procDone     chan struct{}
 	// transportGen identifies the current child process so a late read-loop
 	// exit cannot clear or reap a newer one.
 	transportGen uint64
@@ -1043,7 +1045,8 @@ func (o *ACPProvider) createSession(ctx context.Context, cwd, mcpURL string) (st
 		} `json:"models"`
 		Meta *struct {
 			Antigravity *struct {
-				Tier *TierInfo `json:"tier"`
+				Tier  *TierInfo       `json:"tier"`
+				Quota json.RawMessage `json:"quota"`
 			} `json:"antigravity"`
 		} `json:"_meta"`
 	}
@@ -1054,10 +1057,16 @@ func (o *ACPProvider) createSession(ctx context.Context, cwd, mcpURL string) (st
 	if result.SessionID == "" {
 		return "", "", nil, errors.New("acp: session/new returned no sessionId")
 	}
-	if result.Meta != nil && result.Meta.Antigravity != nil && result.Meta.Antigravity.Tier != nil {
-		tierCopy := *result.Meta.Antigravity.Tier
+	if result.Meta != nil && result.Meta.Antigravity != nil {
+		anti := result.Meta.Antigravity
 		o.mu.Lock()
-		o.tier = &tierCopy
+		if anti.Tier != nil {
+			tierCopy := *anti.Tier
+			o.tier = &tierCopy
+		}
+		if windows := parseACPQuotaWindows(anti.Quota); len(windows) > 0 {
+			o.quotaWindows = windows
+		}
 		o.mu.Unlock()
 	}
 	return result.SessionID, result.Models.CurrentModelID, result.Models.AvailableModels, nil
@@ -1072,6 +1081,107 @@ func (o *ACPProvider) Tier() *TierInfo {
 	}
 	cp := *o.tier
 	return &cp
+}
+
+// Quota implements QuotaProvider without spawning a child process. Antigravity
+// v1.5.27 reports a subscription tier (and no live quota RPC) on session/new,
+// so this returns Source "tier" until a session was observed. If a newer ACP
+// version includes quota windows, Source becomes "live".
+func (o *ACPProvider) Quota(ctx context.Context) (*QuotaInfo, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	o.mu.Lock()
+	tier := o.tier
+	windows := append([]QuotaWindow(nil), o.quotaWindows...)
+	o.mu.Unlock()
+
+	if tier == nil && len(windows) == 0 {
+		return nil, nil
+	}
+	info := &QuotaInfo{
+		Provider:  "acp",
+		Source:    "tier",
+		FetchedAt: time.Now().UnixMilli(),
+	}
+	if tier != nil {
+		info.Plan = tier.Name
+		info.UsageURL = tier.UpgradeURI
+	}
+	if len(windows) > 0 {
+		info.Source = "live"
+		info.Windows = windows
+	}
+	return info, nil
+}
+
+// acpQuotaWindow is the optional quota window shape a future ACP version may
+// include under _meta.antigravity.quota. Unknown fields are ignored.
+type acpQuotaWindow struct {
+	Label            string   `json:"label"`
+	Name             string   `json:"name"`
+	Percent          *float64 `json:"percent"`
+	UsedPercent      *float64 `json:"usedPercent"`
+	RemainingPercent *float64 `json:"remainingPercent"`
+	Limited          bool     `json:"limited"`
+	ResetsAt         int64    `json:"resetsAt"`
+}
+
+// parseACPQuotaWindows extracts quota windows from _meta.antigravity.quota.
+// It accepts named rolling/weekly/monthly objects or a generic windows array.
+func parseACPQuotaWindows(raw json.RawMessage) []QuotaWindow {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var payload struct {
+		Rolling *acpQuotaWindow  `json:"rolling"`
+		Weekly  *acpQuotaWindow  `json:"weekly"`
+		Monthly *acpQuotaWindow  `json:"monthly"`
+		Windows []acpQuotaWindow `json:"windows"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil
+	}
+
+	var windows []QuotaWindow
+	add := func(label string, window *acpQuotaWindow) {
+		if window == nil {
+			return
+		}
+		if converted, ok := window.toQuotaWindow(label); ok {
+			windows = append(windows, converted)
+		}
+	}
+	add("Rolling", payload.Rolling)
+	add("Weekly", payload.Weekly)
+	add("Monthly", payload.Monthly)
+	for i, window := range payload.Windows {
+		if converted, ok := window.toQuotaWindow("Window " + strconv.Itoa(i+1)); ok {
+			windows = append(windows, converted)
+		}
+	}
+	return windows
+}
+
+// toQuotaWindow converts one flexible ACP quota entry, deriving the missing
+// percentage from used/remaining when necessary.
+func (w acpQuotaWindow) toQuotaWindow(fallbackLabel string) (QuotaWindow, bool) {
+	label := strings.TrimSpace(firstNonEmpty(w.Label, w.Name, fallbackLabel))
+	var used float64
+	switch {
+	case w.UsedPercent != nil:
+		used = *w.UsedPercent
+	case w.Percent != nil:
+		used = *w.Percent
+	case w.RemainingPercent != nil:
+		used = 100 - *w.RemainingPercent
+	default:
+		return QuotaWindow{}, false
+	}
+	return quotaWindowFromPercent(label, used, w.Limited, w.ResetsAt), true
 }
 
 // Commands returns the latest slash commands advertised by Antigravity ACP.

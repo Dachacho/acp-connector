@@ -268,6 +268,9 @@ export function loadApp() {
     'normalizeMessage', 'normalizeActiveTool', 'normalizeActiveSubagent', 'normalizeActiveTurn',
     'mergeActiveTools', 'mergedSubagentsFor', 'runningSubagentsFor', 'createSubagentCard',
     'applySubagentCardState', 'renderSubagentToolList',
+    'normalizeUsageSummary', 'normalizeQuotaWindow', 'normalizeQuotaBudget', 'normalizeQuotaInfo',
+    'quotaMeterState', 'quotaMeterEntries', 'shortQuotaLabel', 'formatResetCountdown',
+    'quotaMeterTitle', 'safeHttpUrl', 'buildUsageQuotaBlock',
   ];
   const trailer = `\n;globalThis.__testApp = { ${exposure.join(', ')} };\n`;
 

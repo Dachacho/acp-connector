@@ -22,12 +22,14 @@ type usageLimits struct {
 	DailyCostUSD float64 `json:"dailyCostUsd"`
 }
 
-// usageProviderSummary is one provider's window aggregates plus optional tier.
+// usageProviderSummary is one provider's window aggregates plus optional tier
+// and subscription quota snapshot.
 type usageProviderSummary struct {
-	Tier    *provider.TierInfo `json:"tier,omitempty"`
-	Today   store.UsageBucket  `json:"today"`
-	Week    store.UsageBucket  `json:"week"`
-	AllTime store.UsageBucket  `json:"allTime"`
+	Tier    *provider.TierInfo  `json:"tier,omitempty"`
+	Quota   *provider.QuotaInfo `json:"quota,omitempty"`
+	Today   store.UsageBucket   `json:"today"`
+	Week    store.UsageBucket   `json:"week"`
+	AllTime store.UsageBucket   `json:"allTime"`
 }
 
 // usageRecord is one thread's latest live usage reading plus the time it was
@@ -126,8 +128,8 @@ func (s *Server) trackUsage(threadID, providerName, model string, u *provider.Us
 }
 
 // handleUsage serves GET /api/usage: per-provider window aggregates plus the
-// configured daily budget.
-func (s *Server) handleUsage(w http.ResponseWriter, _ *http.Request) {
+// configured daily budget and any subscription quota snapshot.
+func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	summary, err := s.store.UsageSummary()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -158,6 +160,24 @@ func (s *Server) handleUsage(w http.ResponseWriter, _ *http.Request) {
 				providers[store.ProviderACP] = entry
 			}
 		}
+	}
+
+	// Quota is a best-effort enrichment: a provider that cannot answer (signed
+	// out, upstream down, or no session observed yet) must not fail the whole
+	// usage response.
+	for name := range providers {
+		p := s.providers[name]
+		quotaProvider, ok := p.(provider.QuotaProvider)
+		if !ok || quotaProvider == nil {
+			continue
+		}
+		quota, err := quotaProvider.Quota(r.Context())
+		if err != nil || quota == nil {
+			continue
+		}
+		entry := providers[name]
+		entry.Quota = quota
+		providers[name] = entry
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{

@@ -140,6 +140,76 @@ type TierInfo struct {
 	UpgradeURI string `json:"upgradeUri,omitempty"`
 }
 
+// QuotaWindow is one subscription usage window (rolling, weekly, monthly, ...).
+type QuotaWindow struct {
+	Label            string  `json:"label"`
+	UsedPercent      float64 `json:"usedPercent"`
+	RemainingPercent float64 `json:"remainingPercent"`
+	Limited          bool    `json:"limited,omitempty"`
+	ResetsAt         int64   `json:"resetsAt,omitempty"`
+}
+
+// QuotaBudget is one dollar-denominated budget reported by a provider.
+type QuotaBudget struct {
+	ID       string  `json:"id,omitempty"`
+	LimitUSD float64 `json:"limitUsd"`
+	SpentUSD float64 `json:"spentUsd"`
+	ResetsAt int64   `json:"resetsAt,omitempty"`
+}
+
+// QuotaInfo is a provider's subscription quota snapshot. Source is "live" when
+// the numbers come from a provider endpoint and "tier" when only the observed
+// subscription tier is known.
+type QuotaInfo struct {
+	Provider  string        `json:"provider"`
+	Plan      string        `json:"plan,omitempty"`
+	Source    string        `json:"source,omitempty"`
+	UsageURL  string        `json:"usageUrl,omitempty"`
+	Windows   []QuotaWindow `json:"windows,omitempty"`
+	Budgets   []QuotaBudget `json:"budgets,omitempty"`
+	FetchedAt int64         `json:"fetchedAt,omitempty"`
+}
+
+// QuotaProvider is an optional Provider capability: it reports subscription
+// quota without spawning a turn. Providers that do not implement it are simply
+// skipped by the usage API.
+type QuotaProvider interface {
+	Quota(ctx context.Context) (*QuotaInfo, error)
+}
+
+// quotaWindowFromPercent normalizes a wire percentage into a QuotaWindow.
+func quotaWindowFromPercent(label string, percent float64, limited bool, resetsAt int64) QuotaWindow {
+	used := clampPercent(percent)
+	return QuotaWindow{
+		Label:            label,
+		UsedPercent:      used,
+		RemainingPercent: 100 - used,
+		Limited:          limited,
+		ResetsAt:         resetsAt,
+	}
+}
+
+func clampPercent(percent float64) float64 {
+	if percent < 0 {
+		return 0
+	}
+	if percent > 100 {
+		return 100
+	}
+	return percent
+}
+
+// cloneQuotaInfo returns a copy whose slices can be mutated by the caller.
+func cloneQuotaInfo(q *QuotaInfo) *QuotaInfo {
+	if q == nil {
+		return nil
+	}
+	cp := *q
+	cp.Windows = append([]QuotaWindow(nil), q.Windows...)
+	cp.Budgets = append([]QuotaBudget(nil), q.Budgets...)
+	return &cp
+}
+
 // QuestionItem is a single multiple-choice question presented to the user.
 type QuestionItem struct {
 	Question      string   `json:"question"`

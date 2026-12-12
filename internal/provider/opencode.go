@@ -32,6 +32,15 @@ type OpenCodeConfig struct {
 	// TurnIdleTimeout aborts a turn that receives no events for this long.
 	// Defaults to 4m; tests inject short values.
 	TurnIdleTimeout time.Duration
+	// QuotaTTL bounds how long a successful quota snapshot is reused. Negative
+	// or error results use QuotaErrorTTL. Both default to 60s/30s.
+	QuotaTTL      time.Duration
+	QuotaErrorTTL time.Duration
+	// QuotaTimeout bounds one quota request. Defaults to 4s.
+	QuotaTimeout time.Duration
+	// Now is the clock used by the quota cache; tests inject a fixed clock so
+	// cache expiry is deterministic without sleeping.
+	Now func() time.Time
 }
 
 // OpenCodeProvider talks to a running `opencode serve` instance over the v2
@@ -66,6 +75,17 @@ type OpenCodeProvider struct {
 	// later AnswerQuestion needs. It outlives a single Send because a turn may
 	// still be waiting on the user when the orchestrator receives the answer.
 	pendingForms map[string]openCodePendingForm
+
+	// Quota snapshot caching. quotaNegUntil holds a negative-cache deadline
+	// after a failed or empty fetch so repeated usage polls stay cheap.
+	quotaTTL      time.Duration
+	quotaErrorTTL time.Duration
+	quotaTimeout  time.Duration
+	now           func() time.Time
+	quotaMu       sync.Mutex
+	quotaCache    *QuotaInfo
+	quotaCachedAt time.Time
+	quotaNegUntil time.Time
 }
 
 type openCodeEvent struct {
@@ -163,15 +183,35 @@ func NewOpenCode(cfg OpenCodeConfig) *OpenCodeProvider {
 	if turnIdle <= 0 {
 		turnIdle = defaultTurnIdleTimeout
 	}
+	quotaTTL := cfg.QuotaTTL
+	if quotaTTL <= 0 {
+		quotaTTL = 60 * time.Second
+	}
+	quotaErrorTTL := cfg.QuotaErrorTTL
+	if quotaErrorTTL <= 0 {
+		quotaErrorTTL = 30 * time.Second
+	}
+	quotaTimeout := cfg.QuotaTimeout
+	if quotaTimeout <= 0 {
+		quotaTimeout = 4 * time.Second
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
 	return &OpenCodeProvider{
-		baseURL:      base,
-		password:     cfg.Password,
-		client:       client,
-		turnIdle:     turnIdle,
-		subs:         make(map[string]map[uint64]chan openCodeEvent),
-		closedCh:     make(chan struct{}),
-		connectWait:  make(chan struct{}),
-		pendingForms: make(map[string]openCodePendingForm),
+		baseURL:       base,
+		password:      cfg.Password,
+		client:        client,
+		turnIdle:      turnIdle,
+		subs:          make(map[string]map[uint64]chan openCodeEvent),
+		closedCh:      make(chan struct{}),
+		connectWait:   make(chan struct{}),
+		pendingForms:  make(map[string]openCodePendingForm),
+		quotaTTL:      quotaTTL,
+		quotaErrorTTL: quotaErrorTTL,
+		quotaTimeout:  quotaTimeout,
+		now:           now,
 	}
 }
 
@@ -733,6 +773,140 @@ func openCodeProviderLabel(providerID string) string {
 		return "OpenCode"
 	}
 	return providerID
+}
+
+// openCodeQuotaWindow mirrors one percentage window under data.go.
+type openCodeQuotaWindow struct {
+	Percent  float64 `json:"percent"`
+	Limited  bool    `json:"limited"`
+	ResetsAt int64   `json:"resetsAt"`
+}
+
+// openCodeUsageLimits mirrors GET /api/experimental/usage/limits.
+type openCodeUsageLimits struct {
+	Workspace struct {
+		ID       string `json:"id"`
+		Name     string `json:"name"`
+		UsageURL string `json:"usageURL"`
+	} `json:"workspace"`
+	Go *struct {
+		Rolling *openCodeQuotaWindow `json:"rolling"`
+		Weekly  *openCodeQuotaWindow `json:"weekly"`
+		Monthly *openCodeQuotaWindow `json:"monthly"`
+	} `json:"go"`
+	Budgets []struct {
+		ID       string  `json:"id"`
+		Limit    float64 `json:"limit"`
+		Spent    float64 `json:"spent"`
+		ResetsAt int64   `json:"resetsAt"`
+	} `json:"budgets"`
+}
+
+// Quota implements QuotaProvider. It reads the OpenCode Go subscription limits
+// from the local server, caching a successful snapshot for QuotaTTL and a
+// negative result for QuotaErrorTTL. A signed-out server (data: null) or an
+// unavailable endpoint degrades to nil without failing the usage API.
+func (o *OpenCodeProvider) Quota(ctx context.Context) (*QuotaInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	now := o.now()
+
+	o.quotaMu.Lock()
+	if o.quotaCache != nil && now.Sub(o.quotaCachedAt) < o.quotaTTL {
+		cached := cloneQuotaInfo(o.quotaCache)
+		o.quotaMu.Unlock()
+		return cached, nil
+	}
+	if !o.quotaNegUntil.IsZero() && now.Before(o.quotaNegUntil) {
+		// During an upstream outage keep serving the last good snapshot.
+		cached := cloneQuotaInfo(o.quotaCache)
+		o.quotaMu.Unlock()
+		return cached, nil
+	}
+	o.quotaMu.Unlock()
+
+	info, err := o.fetchQuota(ctx, now)
+	if err != nil {
+		if ctx.Err() != nil {
+			// A caller-cancelled request must not poison the cache.
+			return nil, nil
+		}
+		o.quotaMu.Lock()
+		o.quotaNegUntil = o.now().Add(o.quotaErrorTTL)
+		cached := cloneQuotaInfo(o.quotaCache)
+		o.quotaMu.Unlock()
+		return cached, nil
+	}
+	if info == nil {
+		// Signed out or no data: cache the absence so repeated polls are cheap.
+		o.quotaMu.Lock()
+		o.quotaNegUntil = o.now().Add(o.quotaErrorTTL)
+		o.quotaMu.Unlock()
+		return nil, nil
+	}
+
+	o.quotaMu.Lock()
+	o.quotaCache = info
+	o.quotaCachedAt = now
+	o.quotaNegUntil = time.Time{}
+	copied := cloneQuotaInfo(info)
+	o.quotaMu.Unlock()
+	return copied, nil
+}
+
+// fetchQuota performs one bounded request and maps the wire payload.
+func (o *OpenCodeProvider) fetchQuota(ctx context.Context, now time.Time) (*QuotaInfo, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, o.quotaTimeout)
+	defer cancel()
+
+	var envelope struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if err := o.request(reqCtx, http.MethodGet, "/api/experimental/usage/limits", nil, &envelope); err != nil {
+		return nil, err
+	}
+	raw := bytes.TrimSpace(envelope.Data)
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	var limits openCodeUsageLimits
+	if err := json.Unmarshal(raw, &limits); err != nil {
+		return nil, err
+	}
+
+	info := &QuotaInfo{
+		Provider:  "opencode",
+		Source:    "live",
+		UsageURL:  strings.TrimSpace(limits.Workspace.UsageURL),
+		Plan:      strings.TrimSpace(limits.Workspace.Name),
+		FetchedAt: now.UnixMilli(),
+	}
+	if limits.Go != nil {
+		info.Plan = "OpenCode Go"
+		add := func(label string, window *openCodeQuotaWindow) {
+			if window == nil {
+				return
+			}
+			info.Windows = append(info.Windows,
+				quotaWindowFromPercent(label, window.Percent, window.Limited, window.ResetsAt))
+		}
+		add("Rolling", limits.Go.Rolling)
+		add("Weekly", limits.Go.Weekly)
+		add("Monthly", limits.Go.Monthly)
+	}
+	for _, budget := range limits.Budgets {
+		info.Budgets = append(info.Budgets, QuotaBudget{
+			ID:       strings.TrimSpace(budget.ID),
+			LimitUSD: budget.Limit,
+			SpentUSD: budget.Spent,
+			ResetsAt: budget.ResetsAt,
+		})
+	}
+	if info.Plan == "" && len(info.Windows) == 0 && len(info.Budgets) == 0 && info.UsageURL == "" {
+		return nil, nil
+	}
+	return info, nil
 }
 
 // Send creates/selects a session, streams the turn's SSE events, and returns

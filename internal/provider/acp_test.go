@@ -470,6 +470,142 @@ func TestACPSendStreamsUpdatesAndAutoAllowsPermission(t *testing.T) {
 	}
 }
 
+// acpProviderWithSessionMeta starts a fake ACP child, initializes it, and
+// completes one session/new with the supplied _meta so quota parsing can be
+// tested without running a turn.
+func acpProviderWithSessionMeta(t *testing.T, meta map[string]any) *ACPProvider {
+	t.Helper()
+	conn := newFakeACPConn(t)
+	prov := NewACP(ACPConfig{
+		CommandFactory: func() (*ACPTransport, error) { return conn.transport(), nil },
+		IdleTimeout:    time.Hour,
+	})
+	t.Cleanup(func() { _ = prov.Close() })
+
+	started := make(chan error, 1)
+	go func() { started <- prov.ensureStarted(context.Background()) }()
+	conn.handleInitialize(t)
+	if err := <-started; err != nil {
+		t.Fatalf("ensureStarted: %v", err)
+	}
+
+	created := make(chan error, 1)
+	go func() {
+		_, _, _, err := prov.createSession(context.Background(), "/tmp/work", "")
+		created <- err
+	}()
+	msg := conn.next(t)
+	if msg.Method != "session/new" {
+		t.Fatalf("request method = %q, want session/new", msg.Method)
+	}
+	conn.reply(msg.ID, map[string]any{
+		"sessionId": "sess-quota",
+		"models": map[string]any{
+			"availableModels": []map[string]any{},
+			"currentModelId":  "",
+		},
+		"_meta": meta,
+	})
+	if err := <-created; err != nil {
+		t.Fatalf("createSession: %v", err)
+	}
+	return prov
+}
+
+func TestACPQuotaBeforeSessionIsNil(t *testing.T) {
+	prov := NewACP(ACPConfig{
+		CommandFactory: func() (*ACPTransport, error) {
+			t.Error("Quota must not spawn an ACP child")
+			return nil, errors.New("spawn called")
+		},
+	})
+	defer prov.Close()
+
+	quota, err := prov.Quota(context.Background())
+	if err != nil {
+		t.Fatalf("Quota: %v", err)
+	}
+	if quota != nil {
+		t.Fatalf("quota = %+v, want nil before a session was observed", quota)
+	}
+}
+
+func TestACPQuotaReportsObservedTier(t *testing.T) {
+	prov := acpProviderWithSessionMeta(t, map[string]any{
+		"antigravity": map[string]any{
+			"tier": map[string]any{
+				"name":       "Google AI Pro",
+				"id":         "g1-pro-tier",
+				"upgradeUri": "https://antigravity.test/g1-upgrade",
+			},
+		},
+	})
+
+	quota, err := prov.Quota(context.Background())
+	if err != nil {
+		t.Fatalf("Quota: %v", err)
+	}
+	if quota == nil {
+		t.Fatal("Quota returned nil after session/new reported a tier")
+	}
+	if quota.Provider != "acp" || quota.Source != "tier" {
+		t.Errorf("provider/source = %q/%q, want acp/tier", quota.Provider, quota.Source)
+	}
+	if quota.Plan != "Google AI Pro" {
+		t.Errorf("plan = %q", quota.Plan)
+	}
+	if quota.UsageURL != "https://antigravity.test/g1-upgrade" {
+		t.Errorf("usageURL = %q", quota.UsageURL)
+	}
+	if len(quota.Windows) != 0 {
+		t.Errorf("windows = %+v, want none for a tier-only observation", quota.Windows)
+	}
+	if quota.FetchedAt == 0 {
+		t.Error("fetchedAt = 0, want a timestamp")
+	}
+}
+
+func TestACPQuotaPrefersLiveWindows(t *testing.T) {
+	prov := acpProviderWithSessionMeta(t, map[string]any{
+		"antigravity": map[string]any{
+			"tier": map[string]any{
+				"name":       "Google AI Pro",
+				"id":         "g1-pro-tier",
+				"upgradeUri": "https://antigravity.test/g1-upgrade",
+			},
+			"quota": map[string]any{
+				"rolling": map[string]any{"percent": 40, "limited": false, "resetsAt": int64(1797085000000)},
+				"windows": []map[string]any{
+					{"label": "Extra", "remainingPercent": 70},
+				},
+			},
+		},
+	})
+
+	quota, err := prov.Quota(context.Background())
+	if err != nil {
+		t.Fatalf("Quota: %v", err)
+	}
+	if quota == nil {
+		t.Fatal("Quota returned nil for live windows")
+	}
+	if quota.Source != "live" {
+		t.Errorf("source = %q, want live", quota.Source)
+	}
+	if quota.Plan != "Google AI Pro" {
+		t.Errorf("plan = %q", quota.Plan)
+	}
+	if len(quota.Windows) != 2 {
+		t.Fatalf("windows = %+v, want 2", quota.Windows)
+	}
+	if w := quota.Windows[0]; w.Label != "Rolling" || w.UsedPercent != 40 || w.RemainingPercent != 60 || w.ResetsAt != 1797085000000 {
+		t.Errorf("rolling window = %+v", w)
+	}
+	if w := quota.Windows[1]; w.Label != "Extra" || w.UsedPercent != 30 || w.RemainingPercent != 70 {
+		t.Errorf("windows[1] = %+v", w)
+	}
+}
+
 func TestACPModelsAndCancel(t *testing.T) {
 	conn := newFakeACPConn(t)
 	prov := NewACP(ACPConfig{

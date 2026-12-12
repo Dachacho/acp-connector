@@ -1,0 +1,164 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { loadApp } from './harness.mjs';
+
+const NOW = Date.UTC(2026, 11, 12, 10, 0, 0);
+
+test('normalizeQuotaWindow derives and clamps percentages', () => {
+  const app = loadApp();
+
+  const fromUsed = app.normalizeQuotaWindow({
+    label: 'Rolling',
+    usedPercent: 25,
+    resetsAt: 1797085000000,
+  });
+  assert.equal(fromUsed.label, 'Rolling');
+  assert.equal(fromUsed.usedPercent, 25);
+  assert.equal(fromUsed.remainingPercent, 75);
+  assert.equal(fromUsed.resetsAt, 1797085000000);
+
+  const fromRemaining = app.normalizeQuotaWindow({ name: 'Weekly', remainingPercent: 88 });
+  assert.equal(fromRemaining.label, 'Weekly');
+  assert.equal(fromRemaining.usedPercent, 12);
+  assert.equal(fromRemaining.remainingPercent, 88);
+
+  const clamped = app.normalizeQuotaWindow({ usedPercent: 140, remainingPercent: -10 });
+  assert.equal(clamped.usedPercent, 100);
+  assert.equal(clamped.remainingPercent, 0);
+  assert.equal(clamped.limited, false);
+
+  assert.equal(app.normalizeQuotaWindow(null), null);
+});
+
+test('normalizeUsageSummary keeps provider quota and drops empty snapshots', () => {
+  const app = loadApp();
+  const summary = app.normalizeUsageSummary({
+    providers: {
+      opencode: {
+        quota: {
+          provider: 'opencode',
+          plan: 'OpenCode Go',
+          source: 'live',
+          usageUrl: 'https://console.test/usage',
+          windows: [{ label: 'Rolling', usedPercent: 25 }],
+          budgets: [{ id: 'bud_1', limitUsd: 50, spentUsd: 12.5 }],
+          fetchedAt: 123,
+        },
+        today: { totalTokens: 10 },
+      },
+      acp: {
+        quota: { source: 'tier' },
+      },
+    },
+    limits: { dailyTokens: 1000 },
+  });
+
+  const quota = summary.providers.opencode.quota;
+  assert.ok(quota);
+  assert.equal(quota.plan, 'OpenCode Go');
+  assert.equal(quota.source, 'live');
+  assert.equal(quota.usageUrl, 'https://console.test/usage');
+  assert.equal(quota.windows.length, 1);
+  assert.equal(quota.windows[0].remainingPercent, 75);
+  assert.equal(quota.budgets[0].limitUsd, 50);
+  assert.equal(quota.budgets[0].spentUsd, 12.5);
+  assert.equal(quota.fetchedAt, 123);
+
+  assert.equal(summary.providers.acp.quota, null);
+  assert.equal(summary.providers.opencode.today.totalTokens, 10);
+});
+
+test('quotaMeterState applies warning and danger thresholds', () => {
+  const app = loadApp();
+
+  assert.equal(app.quotaMeterState(null), '');
+  assert.equal(app.quotaMeterState({ remainingPercent: 21 }), '');
+  assert.equal(app.quotaMeterState({ remainingPercent: 20 }), 'warn');
+  assert.equal(app.quotaMeterState({ remainingPercent: 12 }), 'warn');
+  assert.equal(app.quotaMeterState({ remainingPercent: 5 }), 'danger');
+  assert.equal(app.quotaMeterState({ remainingPercent: 0 }), 'danger');
+  assert.equal(app.quotaMeterState({ remainingPercent: 80, limited: true }), 'danger');
+});
+
+test('formatResetCountdown renders relative reset windows', () => {
+  const app = loadApp();
+
+  assert.equal(app.formatResetCountdown(0, NOW), '');
+  assert.equal(app.formatResetCountdown(NOW + 30 * 1000, NOW), 'resets in <1m');
+  assert.equal(app.formatResetCountdown(NOW + 59 * 60 * 1000, NOW), 'resets in 59m');
+  assert.equal(app.formatResetCountdown(NOW + (2 * 60 + 14) * 60 * 1000, NOW), 'resets in 2h 14m');
+  assert.equal(app.formatResetCountdown(NOW + 2 * 60 * 60 * 1000, NOW), 'resets in 2h');
+  assert.equal(app.formatResetCountdown(NOW + (3 * 1440 + 4 * 60) * 60 * 1000, NOW), 'resets in 3d 4h');
+  assert.equal(app.formatResetCountdown(NOW - 1000, NOW), 'resets now');
+});
+
+test('quotaMeterEntries shows live windows and falls back to a tier pill', () => {
+  const app = loadApp();
+  const summary = app.normalizeUsageSummary({
+    providers: {
+      opencode: {
+        quota: {
+          provider: 'opencode',
+          plan: 'OpenCode Go',
+          source: 'live',
+          windows: [
+            { label: 'Rolling', remainingPercent: 75, resetsAt: Date.now() + 60 * 60 * 1000 },
+            { label: 'Weekly', remainingPercent: 5 },
+          ],
+        },
+      },
+      acp: {
+        quota: { provider: 'acp', plan: 'Google AI Pro', source: 'tier' },
+      },
+    },
+  });
+
+  const entries = app.quotaMeterEntries(summary);
+  assert.equal(entries.length, 3);
+  assert.equal(
+    JSON.stringify(entries.map((entry) => [entry.kind, entry.label, entry.state])),
+    JSON.stringify([
+      ['tier', 'Google AI Pro', ''],
+      ['window', 'Rolling', ''],
+      ['window', 'Weekly', 'danger'],
+    ]),
+  );
+  assert.equal(app.shortQuotaLabel('Rolling'), 'R');
+  assert.equal(app.shortQuotaLabel('Weekly'), 'W');
+  assert.equal(app.shortQuotaLabel('Monthly'), 'M');
+  assert.match(app.quotaMeterTitle(entries[1]), /75% remaining/);
+  assert.match(app.quotaMeterTitle(entries[1]), /resets in \d/);
+});
+
+test('buildUsageQuotaBlock renders windows, budgets, and a safe link', () => {
+  const app = loadApp();
+  const block = app.buildUsageQuotaBlock({
+    plan: 'OpenCode Go',
+    source: 'live',
+    usageUrl: 'https://console.test/usage',
+    windows: [{ label: 'Rolling', remainingPercent: 75, resetsAt: Date.now() + 60 * 60 * 1000 }],
+    budgets: [{ id: 'bud_1', limitUsd: 50, spentUsd: 12.5 }],
+  });
+  const text = block.textContent;
+  assert.match(text, /Subscription quota/);
+  assert.match(text, /OpenCode Go/);
+  assert.match(text, /Rolling/);
+  assert.match(text, /75% remaining/);
+  assert.match(text, /resets in/);
+  assert.match(text, /Budget bud_1/);
+  assert.match(text, /\$12\.50 \/ \$50\.00/);
+  assert.match(text, /Open usage console/);
+  const link = block.querySelectorAll('a')[0];
+  assert.equal(link.target, '_blank');
+  assert.equal(link.rel, 'noopener noreferrer');
+  assert.equal(link.href, 'https://console.test/usage');
+});
+
+test('safeHttpUrl only allows http(s) links', () => {
+  const app = loadApp();
+  assert.equal(app.safeHttpUrl('https://console.test/usage'), 'https://console.test/usage');
+  assert.equal(app.safeHttpUrl('http://127.0.0.1:4096'), 'http://127.0.0.1:4096');
+  assert.equal(app.safeHttpUrl('javascript:alert(1)'), '');
+  assert.equal(app.safeHttpUrl('data:text/html,boom'), '');
+  assert.equal(app.safeHttpUrl(''), '');
+});
