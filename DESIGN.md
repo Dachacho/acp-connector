@@ -73,9 +73,9 @@ Supporting rules:
 - Collapsible via header toggle and `⌘B` / `Ctrl+B`; collapsed state persists.
 - Groups: project/CWD headings with thread rows underneath.
 - Thread rows are **single line**: title + status dot + short relative time. No previews, no badges beyond the dot.
-- Resolved threads collapse into a "Resolved" section at the bottom; its header carries the count, and the Recents label shows a `✓ N resolved` tally whenever N > 0 so progress is visible without scrolling.
+- Resolved threads collapse into a "Resolved" toggle pinned at the bottom of the sidebar, below the scrolling thread list, so it never scrolls away; when popped up, the resolved rows appear in their own scroll area directly above the pinned toggle, capped at half the sidebar height so the active list stays visible above it. The toggle carries the only resolved count, as plain text — no pill/badge and no duplicate tally in the Recents label.
 - No per-row action clutter; rename/delete live in a row context menu.
-- **No footer.** Quota lives in the topbar; connection state lives behind the topbar overflow trigger. RSS and provider chips belong in the Usage drawer header.
+- **No quota/connection footer** (the pinned Resolved toggle above is the only thing below the list). Quota lives in the topbar; connection state lives behind the topbar overflow trigger. RSS and provider chips belong in the Usage drawer header.
 
 ### Topbar — `46px`, single row
 

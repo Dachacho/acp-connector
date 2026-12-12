@@ -279,8 +279,9 @@ export function renderThreads() {
   /* A background refresh (SSE, poll) must not clobber an in-progress inline
      rename; the rename's own finish path removes the input and re-renders. */
   closeThreadMenu();
-  if (dom.threadList?.querySelector('.thread-rename')) return;
+  if (dom.threadList?.querySelector('.thread-rename') || dom.resolvedList?.querySelector('.thread-rename')) return;
   dom.threadList.replaceChildren();
+  dom.resolvedList?.replaceChildren();
   let activeRow = null;
 
   const activeThreads = state.threads.filter((thread) => !thread.resolved);
@@ -303,45 +304,40 @@ export function renderThreads() {
     }
   }
 
-  if (resolvedThreads.length > 0) {
-    const expanded = state.showResolved;
-
-    const head = el('li', 'thread-resolved-head');
-    head.setAttribute('role', 'presentation');
-    const toggle = el('button', `resolved-toggle${expanded ? ' is-open' : ''}`);
-    toggle.type = 'button';
-    toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
-    toggle.appendChild(svgIcon('chevron', 'ic resolved-chev'));
-    toggle.appendChild(el('span', 'resolved-label', 'Resolved'));
-    toggle.appendChild(el('span', 'resolved-count-badge', String(resolvedThreads.length)));
-    head.appendChild(toggle);
-    dom.threadList.appendChild(head);
-
-    if (expanded) {
-      for (const thread of resolvedThreads) {
-        const row = threadRow(thread);
-        if (thread.id === state.currentThreadId) activeRow = row;
-        dom.threadList.appendChild(row);
-      }
+  /* Expanded resolved rows pop up in their own scroll area directly above
+     the pinned Resolved toggle, capped at half the sidebar height (see
+     .thread-resolved-list): the toggle stays at the bottom whether it is
+     collapsed or popped up, and the active list stays visible above. */
+  const expanded = state.showResolved;
+  if (expanded) {
+    const resolvedTarget = dom.resolvedList || dom.threadList;
+    for (const thread of resolvedThreads) {
+      const row = threadRow(thread);
+      if (thread.id === state.currentThreadId) activeRow = row;
+      resolvedTarget.appendChild(row);
     }
   }
 
   dom.threadEmpty.hidden = state.threads.length > 0;
-  /* The tally lives in the Recents label, above the scroll area, so the
-     resolved score is visible at a glance instead of only at the bottom
-     of the list where the collapsed Resolved section sits. */
-  if (dom.resolvedCount) {
+  /* The one resolved counter: plain text on the pinned toggle at the bottom
+     of the sidebar, outside the scroll area. No pill/badge, and no second
+     tally in the Recents label. */
+  if (dom.resolvedFoot || dom.resolvedPop) {
     const count = resolvedThreads.length;
-    dom.resolvedCount.hidden = count === 0;
-    if (count > 0) {
-      dom.resolvedCount.replaceChildren(
-        svgIcon('check', 'ic resolved-count-check'),
-        el('span', 'resolved-count-num', `${count} resolved`),
-      );
-      dom.resolvedCount.title = `${count} resolved ${count === 1 ? 'thread' : 'threads'}`;
-    } else {
-      dom.resolvedCount.replaceChildren();
-      dom.resolvedCount.title = '';
+    if (dom.resolvedPop) dom.resolvedPop.hidden = !(expanded && count > 0);
+    if (dom.resolvedFoot) {
+      dom.resolvedFoot.hidden = count === 0;
+      dom.resolvedFoot.replaceChildren();
+      if (count > 0) {
+        const toggle = el('button', `resolved-toggle${expanded ? ' is-open' : ''}`);
+        toggle.type = 'button';
+        toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+        toggle.title = `${count} resolved ${count === 1 ? 'thread' : 'threads'}`;
+        toggle.appendChild(svgIcon('chevron', 'ic resolved-chev'));
+        toggle.appendChild(el('span', 'resolved-label', 'Resolved'));
+        toggle.appendChild(el('span', 'resolved-toggle-count', String(count)));
+        dom.resolvedFoot.appendChild(toggle);
+      }
     }
   }
   if (activeRow) {
@@ -454,8 +450,7 @@ export async function toggleResolveThread(id) {
       renderThreadMeta();
     }
     renderThreads();
-    const resolvedCount = state.threads.filter((item) => item.resolved).length;
-    toast(next ? `Thread marked resolved · ${resolvedCount} resolved` : 'Thread reopened', 'info', 2200);
+    toast(next ? 'Thread marked resolved' : 'Thread reopened', 'info', 2200);
   } catch (err) {
     toast(err.message || 'Could not update thread.', 'error');
   }
@@ -528,7 +523,7 @@ export async function renameThread(id, rawTitle) {
 export function startSidebarRename(id) {
   const thread = state.threads.find((item) => item.id === id);
   if (!thread) return;
-  const row = [...dom.threadList.querySelectorAll('.thread-row')]
+  const row = [...(dom.threadList?.querySelectorAll('.thread-row') || []), ...(dom.resolvedList?.querySelectorAll('.thread-row') || [])]
     .find((item) => item.querySelector('.thread-open')?.dataset.id === id);
   const titleEl = row?.querySelector('.thread-title');
   if (!row || !titleEl || row.querySelector('.thread-rename')) return;

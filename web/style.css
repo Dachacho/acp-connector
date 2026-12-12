@@ -247,7 +247,6 @@ kbd {
 .list-label {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   padding: var(--sp-4) var(--sp-4) var(--sp-1);
   font-size: var(--fs-2xs);
   font-weight: 600;
@@ -256,24 +255,8 @@ kbd {
   color: var(--faint);
 }
 
-/* Resolved tally in the Recents label: visible without scrolling to the
-   collapsed Resolved section at the bottom of the list. */
-.resolved-count {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--sp-2);
-  font-variant-numeric: tabular-nums;
-}
-.resolved-count-check {
-  width: 11px;
-  height: 11px;
-  color: var(--sage);
-}
-.resolved-count-num {
-  color: var(--dim);
-}
-
-.thread-list {
+.thread-list,
+.thread-resolved-list {
   list-style: none;
   margin: 0;
   padding: 0 var(--sp-1) var(--sp-1);
@@ -436,10 +419,25 @@ kbd {
   color: rgba(255, 255, 255, 0.45);
 }
 
-.thread-resolved-head {
-  margin-top: var(--sp-4);
-  padding-top: var(--sp-3);
+/* Pinned below the scrolling thread list: always at the bottom of the
+   sidebar, collapsed or popped up (expanded rows sit just above it). */
+.thread-resolved-foot {
+  flex: none;
   border-top: 1px solid var(--line);
+  padding-top: var(--sp-2);
+}
+/* Popped-up Resolved rows: own scroll area directly above the pinned
+   toggle, capped at half the sidebar height so the active list stays
+   visible above it instead of the section running to the full top. */
+.thread-resolved-pop {
+  flex: none;
+  border-top: 1px solid var(--line);
+  padding-top: var(--sp-2);
+}
+.thread-resolved-list {
+  flex: none;
+  max-height: 50vh;
+  max-height: 50dvh;
 }
 .resolved-toggle {
   width: 100%;
@@ -471,17 +469,15 @@ kbd {
 .resolved-toggle.is-open .resolved-chev {
   transform: rotate(90deg);
 }
-.resolved-toggle .resolved-count-badge {
+/* The only resolved counter: plain tabular text, no pill or badge. */
+.resolved-toggle .resolved-toggle-count {
   margin-left: auto;
-  padding: var(--sp-1) var(--sp-3);
-  border-radius: var(--r-pill);
-  background: var(--accent-soft);
-  color: var(--dim);
+  color: var(--faint);
   font-variant-numeric: tabular-nums;
   line-height: var(--lh-none);
 }
-.resolved-toggle:hover .resolved-count-badge {
-  color: var(--text);
+.resolved-toggle:hover .resolved-toggle-count {
+  color: var(--dim);
 }
 .empty-note {
   padding: var(--sp-7) var(--sp-5);

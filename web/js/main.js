@@ -573,7 +573,7 @@ export function cacheDom() {
   const ids = [
     'app', 'sidebar', 'scrim', 'menuBtn', 'newThreadBtn',
     'sidebarToggleBtn', 'sidebarCollapseBtn', 'jumpBtn',
-    'threadList', 'threadEmpty', 'resolvedCount', 'rssBadge', 'rssText', 'providerChips',
+    'threadList', 'threadEmpty', 'resolvedFoot', 'resolvedPop', 'resolvedList', 'rssBadge', 'rssText', 'providerChips',
     'threadTitle', 'cancelBtn',
     'modelPicker', 'modelPillBtn', 'modelPillLabel', 'modelPillEffort',
     'modelPop', 'modelSearch', 'modelList', 'modelCount',
@@ -619,18 +619,21 @@ export function wireEvents() {
   dom.sidebarCollapseBtn?.addEventListener('click', () => toggleSidebar());
   dom.scrim.addEventListener('click', closeSidebar);
 
-  dom.threadList.addEventListener('click', (event) => {
+  /* The Resolved toggle is pinned below the scroll lists, not inside them,
+     so it keeps its own listener. Popped up, its rows live in their own
+     half-height scroll area above the toggle (see sidebar.js). */
+  dom.resolvedFoot?.addEventListener('click', (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target?.closest('.resolved-toggle')) return;
+    state.showResolved = !state.showResolved;
+    writeStored(RESOLVED_OPEN_KEY, state.showResolved ? '1' : '');
+    renderThreads();
+  });
+
+  const onThreadListClick = (event) => {
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
     if (target.closest('.thread-rename')) return;
-    const toggleResolved = target.closest('.resolved-toggle');
-    if (toggleResolved) {
-      event.stopPropagation();
-      state.showResolved = !state.showResolved;
-      writeStored(RESOLVED_OPEN_KEY, state.showResolved ? '1' : '');
-      renderThreads();
-      return;
-    }
     const resolveBtn = target.closest('.thread-resolve-btn');
     if (resolveBtn) {
       event.preventDefault();
@@ -647,18 +650,18 @@ export function wireEvents() {
     }
     const open = target.closest('.thread-open');
     if (open) selectThread(open.dataset.id);
-  });
+  };
 
-  dom.threadList.addEventListener('contextmenu', (event) => {
+  const onThreadListContextMenu = (event) => {
     const target = event.target instanceof Element ? event.target : null;
     const row = target?.closest('.thread-row');
     const id = row?.querySelector('.thread-open')?.dataset.id;
     if (!id) return;
     event.preventDefault();
     openThreadMenu(id, row);
-  });
+  };
 
-  dom.threadList.addEventListener('dblclick', (event) => {
+  const onThreadListDblClick = (event) => {
     const target = event.target instanceof Element ? event.target : null;
     const title = target?.closest('.thread-title');
     if (!title) return;
@@ -667,16 +670,25 @@ export function wireEvents() {
     if (!id) return;
     event.preventDefault();
     startSidebarRename(id);
-  });
+  };
 
-  dom.threadList.addEventListener('keydown', (event) => {
+  const onThreadListKeyDown = (event) => {
     if (event.key !== 'Enter' && event.key !== ' ') return;
     const target = event.target instanceof Element ? event.target : null;
     const open = target?.closest('.thread-open');
     if (!open || target.closest('.thread-rename')) return;
     event.preventDefault();
     selectThread(open.dataset.id);
-  });
+  };
+
+  /* Active and popped-up Resolved rows share one set of list interactions. */
+  for (const list of [dom.threadList, dom.resolvedList]) {
+    if (!list) continue;
+    list.addEventListener('click', onThreadListClick);
+    list.addEventListener('contextmenu', onThreadListContextMenu);
+    list.addEventListener('dblclick', onThreadListDblClick);
+    list.addEventListener('keydown', onThreadListKeyDown);
+  }
 
   dom.threadTitle.addEventListener('dblclick', () => {
     if (state.currentThreadId) startHeaderRename();

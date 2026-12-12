@@ -9,14 +9,18 @@ function reset() {
   app.state.threads = [];
   app.state.projects = [];
   app.state.projectsLoaded = false;
+  app.state.showResolved = false;
   app.state.pendingQuestions.clear();
   app.state.runningThreads.clear();
   app.state.currentThreadId = null;
   app.state.currentThread = null;
   app.dom.threadList = app.document.createElement('ul');
   app.dom.threadEmpty = app.document.createElement('p');
-  app.dom.resolvedCount = app.document.createElement('span');
-  app.dom.resolvedCount.hidden = true;
+  app.dom.resolvedFoot = app.document.createElement('div');
+  app.dom.resolvedFoot.hidden = true;
+  app.dom.resolvedPop = app.document.createElement('div');
+  app.dom.resolvedPop.hidden = true;
+  app.dom.resolvedList = app.document.createElement('ul');
 }
 
 function thread(overrides = {}) {
@@ -48,7 +52,7 @@ test('resolved threads offer reopen instead of resolve', () => {
   assert.match(resolve.title, /Reopen/);
 });
 
-test('resolved count shows beside Recents and on the Resolved toggle', () => {
+test('resolved count shows once, as plain text on the pinned Resolved toggle', () => {
   reset();
   app.state.threads = [
     thread({ id: 'a' }),
@@ -56,18 +60,50 @@ test('resolved count shows beside Recents and on the Resolved toggle', () => {
     thread({ id: 'c', resolved: true, resolvedAt: 3 }),
   ];
   app.renderThreads();
-  assert.equal(app.dom.resolvedCount.hidden, false);
-  assert.match(app.dom.resolvedCount.textContent, /\b2 resolved\b/);
-  const badge = app.dom.threadList.querySelector('.resolved-count-badge');
-  assert.ok(badge);
-  assert.equal(badge.textContent, '2');
+  /* Pinned below the scroll list, not inside it, so it stays at the bottom
+     of the sidebar no matter how long the active list is. */
+  assert.equal(app.dom.resolvedFoot.hidden, false);
+  assert.equal(app.dom.threadList.querySelector('.resolved-toggle'), null);
+  const toggle = app.dom.resolvedFoot.querySelector('.resolved-toggle');
+  assert.ok(toggle);
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.match(toggle.textContent, /Resolved/);
+  assert.equal(toggle.querySelector('.resolved-toggle-count')?.textContent, '2');
+  /* No pill/badge copy of the count anywhere. */
+  assert.equal(app.dom.resolvedFoot.querySelector('.resolved-count-badge'), null);
+  assert.equal(app.dom.threadList.querySelectorAll('.thread-row').length, 1);
+  assert.equal(app.dom.resolvedPop.hidden, true);
+  assert.equal(app.dom.resolvedList.querySelectorAll('.thread-row').length, 0);
 });
 
-test('no resolved tally when nothing is resolved', () => {
+test('popped-up resolved rows sit in their own list above the pinned toggle', () => {
+  reset();
+  app.state.threads = [
+    thread({ id: 'a' }),
+    thread({ id: 'b', resolved: true, resolvedAt: 2 }),
+    thread({ id: 'c', resolved: true, resolvedAt: 3 }),
+  ];
+  app.state.showResolved = true;
+  app.renderThreads();
+  const toggle = app.dom.resolvedFoot.querySelector('.resolved-toggle');
+  assert.ok(toggle);
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(toggle.querySelector('.resolved-toggle-count')?.textContent, '2');
+  assert.equal(app.dom.resolvedFoot.querySelector('.resolved-count-badge'), null);
+  /* Resolved rows live in their own half-height-capped list, not in the
+     active thread list: the active list keeps its single row on top. */
+  assert.equal(app.dom.resolvedPop.hidden, false);
+  assert.equal(app.dom.threadList.querySelectorAll('.thread-row').length, 1);
+  assert.equal(app.dom.resolvedList.querySelectorAll('.thread-row').length, 2);
+});
+
+test('no resolved toggle when nothing is resolved', () => {
   reset();
   app.state.threads = [thread()];
   app.renderThreads();
-  assert.equal(app.dom.resolvedCount.hidden, true);
+  assert.equal(app.dom.resolvedFoot.hidden, true);
+  assert.equal(app.dom.resolvedPop.hidden, true);
+  assert.equal(app.dom.resolvedFoot.querySelector('.resolved-toggle'), null);
   assert.equal(app.dom.threadList.querySelector('.resolved-toggle'), null);
 });
 
