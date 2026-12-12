@@ -17,6 +17,7 @@ go test ./...                            # run all unit tests
 go test -race ./...                      # run race detector on concurrency changes
 go vet ./...                             # static checks
 gofmt -l .                               # must output nothing
+node --test web/tests/*.test.mjs         # web UI smoke tests (zero deps)
 ```
 
 ## Layout
@@ -27,6 +28,7 @@ gofmt -l .                               # must output nothing
 - `internal/mcp/` — Minimal HTTP MCP server (`/mcp`) exposing `delegate_task` and `cancel_task` so ACP agents (Gemini) can fan out async OpenCode (DeepSeek) workers.
 - `internal/httpapi/` — REST API, SSE multiplexer, `git worktree` helper, embedded `web/` static handler.
 - `web/` — Vanilla HTML/CSS/JS embedded via `//go:embed`. Zero Node, zero Vite, zero bundlers.
+- `web/tests/` — Node smoke tests only; `harness.mjs` loads `app.js` in a VM with a DOM shim, no build step.
 
 ## Skills
 
