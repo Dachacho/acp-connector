@@ -55,6 +55,25 @@ func waitAskOutcome(t *testing.T, outcomes <-chan askOutcome) askOutcome {
 	}
 }
 
+// listedPendingQuestion returns the prompt attached to a thread row in
+// GET /api/threads, which is what a freshly reloaded sidebar sees.
+func listedPendingQuestion(t *testing.T, env *testEnv, threadID string) *provider.PendingQuestion {
+	t.Helper()
+	list := decodeResponse[struct {
+		Threads []struct {
+			ID              string                    `json:"id"`
+			PendingQuestion *provider.PendingQuestion `json:"pendingQuestion"`
+		} `json:"threads"`
+	}](t, env.do(t, http.MethodGet, "/api/threads", nil, ""))
+	for _, row := range list.Threads {
+		if row.ID == threadID {
+			return row.PendingQuestion
+		}
+	}
+	t.Fatalf("thread %s missing from /api/threads", threadID)
+	return nil
+}
+
 func TestAskQuestionRoundTrip(t *testing.T) {
 	env := newTestEnv(t, "")
 	thread := env.createThread(t, map[string]any{
@@ -97,6 +116,9 @@ func TestAskQuestionRoundTrip(t *testing.T) {
 	}](t, env.do(t, http.MethodGet, "/api/threads/"+thread.ID, nil, ""))
 	if detail.PendingQuestion == nil || detail.PendingQuestion.ID != question.ID {
 		t.Fatalf("thread detail pendingQuestion = %+v", detail.PendingQuestion)
+	}
+	if listed := listedPendingQuestion(t, env, thread.ID); listed == nil || listed.ID != question.ID {
+		t.Fatalf("thread list pendingQuestion = %+v, want %q", listed, question.ID)
 	}
 
 	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/questions/"+question.ID, map[string]any{
@@ -143,6 +165,9 @@ func TestAskQuestionRoundTrip(t *testing.T) {
 	}](t, env.do(t, http.MethodGet, "/api/threads/"+thread.ID, nil, ""))
 	if after.PendingQuestion != nil {
 		t.Errorf("pendingQuestion after answer = %+v", after.PendingQuestion)
+	}
+	if listed := listedPendingQuestion(t, env, thread.ID); listed != nil {
+		t.Errorf("thread list pendingQuestion after answer = %+v", listed)
 	}
 
 	// The question is gone, so answering it again is a 404.

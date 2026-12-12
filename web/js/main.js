@@ -6,6 +6,7 @@ import { appendTurnText, appendTurnThought, closeLightbox, closeSubagentStreams,
 import { applySidebarState, applyThreadTitle, closeNewThread, closeSidebar, closeThreadMenu, createThread, fillModalModels, fillProviderSelect, loadHealth, loadProjects, loadThreads, openNewThread, openThreadMenu, pickFolder, projectCard, quickCreate, renameThread, renderThreads, setConn, startSidebarRename, syncProjectSelection, toggleBranchField, toggleResolveThread, toggleSidebar } from './sidebar.js';
 import { addFilesToComposer, applyUserMessageEvent, autosize, cancelQuestion, cancelTurn, clearPendingAttachments, clearPendingUserEchoes, closeModelPicker, closeSlashPop, currentCommandCwd, handleModelSearchKey, handleQuestionEvent, handleQuestionKey, handleSlashKey, loadCommands, removeQuickReplies, renderContextMeter, renderModelList, renderModelPill, renderQuestionModal, renderQueueBar, renderQuickReplies, sendMessage, submitQuestion, syncCommandsForThread, toggleModelPicker, updateSlashPop } from './composer.js';
 import { activeCodeTab, closeCodeViewer, closeUsageDrawer, loadUsage, openCodeTarget, openUsageDrawer, resetCodeViewer, scheduleUsageRefresh, toggleCodeWrap } from './drawers.js';
+import { installAudioUnlock, refreshAttention, renderNotifyButton, toggleNotifications } from './notify.js';
 
 export async function loadModels() {
   let fallback = false;
@@ -77,7 +78,7 @@ export function renderThreadMeta() {
     dom.threadTitle.textContent = 'Select a thread';
     dom.threadTitle.classList.remove('is-renamable');
     dom.threadMeta?.replaceChildren();
-    document.title = 'acp-connector';
+    refreshAttention();
     return;
   }
 
@@ -86,7 +87,7 @@ export function renderThreadMeta() {
     dom.threadTitle.classList.add('is-renamable');
     dom.threadTitle.title = 'Double-click to rename';
   }
-  document.title = `${thread.title} · acp-connector`;
+  refreshAttention();
 
   /* The OpenCode-style topbar is a single title row; skip meta work entirely
      when the old subtext element is absent. */
@@ -315,7 +316,7 @@ export function clearThread() {
   resetCodeViewer();
   renderEmptyState();
   setConn(state.health ? 'live' : 'idle', state.health ? 'online' : 'connecting');
-  document.title = 'acp-connector';
+  refreshAttention();
   renderThreads();
   if (location.hash) {
     try { history.replaceState(null, '', location.pathname + location.search); } catch { /* ignore */ }
@@ -421,6 +422,8 @@ export async function loadThreadDetail(id) {
   state.detailLoaded = true;
   if (pendingQuestion) state.pendingQuestions.set(id, pendingQuestion);
   else state.pendingQuestions.delete(id);
+  refreshAttention();
+  renderThreads();
   if (queue?.length || queuePaused) state.queues.set(id, { items: queue || [], paused: Boolean(queuePaused) });
   else state.queues.delete(id);
   if (state.currentThreadId === id) renderQuestionModal();
@@ -591,7 +594,7 @@ export function cacheDom() {
     'messages', 'messagesInner', 'subagentBar', 'childBanner', 'composer', 'queueBar', 'promptInput', 'sendBtn',
     'composerShell', 'attachmentTray', 'attachBtn', 'attachInput',
     'lightbox', 'lightboxImg', 'lightboxClose',
-    'tokenBtn', 'newThreadDialog', 'newThreadForm', 'ntProjects',
+    'tokenBtn', 'notifyBtn', 'newThreadDialog', 'newThreadForm', 'ntProjects',
     'ntProjectsField', 'ntCwd', 'browseCwdBtn', 'ntProvider', 'ntModel', 'ntWorktree',
     'ntBranch', 'ntBranchField', 'ntError', 'createThreadBtn', 'closeNewThreadBtn',
     'cancelNewThreadBtn', 'drawerBackdrop',
@@ -623,6 +626,7 @@ export function wireEvents() {
   dom.newThreadBtn.addEventListener('click', openNewThread);
   dom.refreshThreadsBtn.addEventListener('click', loadThreads);
   dom.tokenBtn.addEventListener('click', changeToken);
+  dom.notifyBtn?.addEventListener('click', toggleNotifications);
 
   dom.menuBtn.addEventListener('click', toggleSidebar);
   dom.sidebarToggleBtn?.addEventListener('click', toggleSidebar);
@@ -979,6 +983,8 @@ export async function boot() {
   cacheDom();
   applySidebarState();
   wireEvents();
+  installAudioUnlock();
+  renderNotifyButton();
   autosize();
   setRunningUI();
   renderEmptyState();

@@ -220,6 +220,23 @@ func (s *Server) pendingQuestion(threadID string) *provider.PendingQuestion {
 	return &pq
 }
 
+// pendingQuestions snapshots every unanswered prompt keyed by thread so list
+// endpoints can flag threads that are blocked on the user, not just "running".
+func (s *Server) pendingQuestions() map[string]*provider.PendingQuestion {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.questions) == 0 {
+		return nil
+	}
+	out := make(map[string]*provider.PendingQuestion, len(s.questions))
+	for threadID, st := range s.questions {
+		pq := st.pq
+		pq.Questions = append([]provider.QuestionItem(nil), st.pq.Questions...)
+		out[threadID] = &pq
+	}
+	return out
+}
+
 // cancelPendingQuestion removes and unblocks a pending prompt. MCP-backed
 // questions are woken through their answer channel; provider-backed prompts are
 // cancelled upstream (bounded so a wedged provider cannot hang cancellation).

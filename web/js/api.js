@@ -162,6 +162,7 @@ export function normalizeThread(raw) {
     createdAt: toMs(pick(raw, 'created_at', 'createdAt')),
     updatedAt: toMs(pick(raw, 'updated_at', 'updatedAt', 'created_at', 'createdAt')),
     childCount: Number(childCount) || 0,
+    pendingQuestion: normalizePendingQuestion(pick(raw, 'pendingQuestion', 'pending_question')),
   };
 }
 

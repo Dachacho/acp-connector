@@ -332,6 +332,23 @@ kbd {
 .thread-state.is-running { color: var(--emerald); }
 .thread-state.is-subagent { color: var(--dim); }
 .thread-state.is-error { color: var(--danger); }
+.thread-state.is-attention { color: var(--warn); }
+
+/* A thread blocked on a question must read differently from one that is
+   merely streaming: amber marker plus a lit title, never the running label. */
+.thread-row.is-attention .thread-open {
+  border-color: rgba(217, 169, 89, 0.22);
+  color: var(--text);
+}
+.thread-row.is-attention .thread-title { color: var(--text); }
+.thread-row.is-attention .thread-state { animation: attention-pulse 1.8s var(--ease-out) infinite; }
+@keyframes attention-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .thread-row.is-attention .thread-state { animation: none; }
+}
 
 .thread-time {
   flex: none;

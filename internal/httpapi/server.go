@@ -654,13 +654,25 @@ type createThreadRequest struct {
 	ParentThreadIDSnk string `json:"parent_thread_id"`
 }
 
+// threadSummary is a thread row plus the live prompt (if any) blocking it, so
+// the sidebar can show "needs input" even after a reload.
+type threadSummary struct {
+	store.Thread
+	PendingQuestion *provider.PendingQuestion `json:"pendingQuestion,omitempty"`
+}
+
 func (s *Server) handleListThreads(w http.ResponseWriter, _ *http.Request) {
 	threads, err := s.store.ListThreads()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"threads": threads})
+	pending := s.pendingQuestions()
+	rows := make([]threadSummary, len(threads))
+	for i, thread := range threads {
+		rows[i] = threadSummary{Thread: thread, PendingQuestion: pending[thread.ID]}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"threads": rows})
 }
 
 func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {

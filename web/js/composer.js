@@ -5,6 +5,7 @@ import { appendUserMessage, attachmentSrc, beginTurn, finishTurn, renderUserAtta
 import { applyThreadTitle, openNewThread, renderThreads, titleFromResponse, toggleResolveThread } from './sidebar.js';
 import { openUsageDrawer } from './drawers.js';
 import { changeModel, endRunning, isThreadRunning, markThreadRunning, renderThreadMeta, selectThread, setRunningUI } from './main.js';
+import { notifyQuestion, refreshAttention } from './notify.js';
 
 export function renderModelPill() {
   if (!dom.modelPillBtn) return;
@@ -673,6 +674,8 @@ export async function answerQuestion(threadId, qid, payload) {
       body: payload,
     });
     state.pendingQuestions.delete(threadId);
+    refreshAttention();
+    renderThreads();
     renderQuestionModal();
     toast(payload.cancelled ? 'Question dismissed.' : 'Answer sent.', 'info', 2200);
   } catch (err) {
@@ -693,6 +696,9 @@ export function handleQuestionEvent(threadId, type, event) {
     const pending = normalizePendingQuestion(event.question);
     if (!pending) return;
     state.pendingQuestions.set(id, pending);
+    notifyQuestion(id, pending);
+    refreshAttention();
+    renderThreads();
     if (id === state.currentThreadId) {
       removeQuickReplies();
       renderQuestionModal();
@@ -703,6 +709,8 @@ export function handleQuestionEvent(threadId, type, event) {
   const pending = state.pendingQuestions.get(id);
   if (pending && event.toolId && pending.id && pending.id !== event.toolId) return;
   state.pendingQuestions.delete(id);
+  refreshAttention();
+  renderThreads();
   if (id === state.currentThreadId) {
     renderQuestionModal();
     renderQuickReplies();

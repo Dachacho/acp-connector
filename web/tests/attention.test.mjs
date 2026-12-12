@@ -1,0 +1,117 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { loadApp } from './harness.mjs';
+
+const app = loadApp();
+
+function reset() {
+  app.state.threads = [];
+  app.state.pendingQuestions.clear();
+  app.state.runningThreads.clear();
+  app.state.currentThreadId = null;
+  app.state.currentThread = null;
+  app.dom.threadList = app.document.createElement('ul');
+  app.dom.threadEmpty = app.document.createElement('p');
+}
+
+function thread(overrides = {}) {
+  return {
+    id: 't1',
+    title: 'Thread',
+    cwd: '/tmp',
+    status: 'running',
+    resolved: false,
+    updatedAt: 1,
+    ...overrides,
+  };
+}
+
+test('a pending question replaces the running badge with an input badge', () => {
+  reset();
+  app.state.pendingQuestions.set('t1', { id: 'q1', questions: [{ question: 'Continue?' }] });
+
+  const row = app.threadRow(thread());
+  assert.ok(row.classList.contains('is-attention'));
+  assert.ok(!row.classList.contains('is-running'));
+  const badge = row.querySelector('.thread-state');
+  assert.equal(badge.textContent, 'input');
+  assert.ok(badge.classList.contains('is-attention'));
+});
+
+test('a thread without a pending question keeps the running badge', () => {
+  reset();
+  const row = app.threadRow(thread());
+  assert.ok(row.classList.contains('is-running'));
+  assert.equal(row.querySelector('.thread-state').textContent, 'running');
+});
+
+test('normalizeThread carries the pending question from the list payload', () => {
+  const parsed = app.normalizeThread({
+    id: 't1',
+    title: 'Blocked',
+    status: 'running',
+    pendingQuestion: {
+      id: 'q1',
+      threadId: 't1',
+      questions: [{ question: 'Pick one', options: ['a', 'b'] }],
+    },
+  });
+  assert.equal(parsed.pendingQuestion.id, 'q1');
+  assert.deepEqual(parsed.pendingQuestion.questions[0].options, ['a', 'b']);
+});
+
+test('syncRunningFromList hydrates pending questions from the thread list', () => {
+  reset();
+  app.state.threads = [
+    app.normalizeThread({
+      id: 't1',
+      title: 'Blocked',
+      status: 'running',
+      pendingQuestion: { id: 'q1', threadId: 't1', questions: [{ question: 'Continue?' }] },
+    }),
+    app.normalizeThread({ id: 't2', title: 'Idle', status: 'idle' }),
+  ];
+  app.state.pendingQuestions.set('t2', { id: 'stale', questions: [{ question: 'Old?' }] });
+
+  app.syncRunningFromList();
+
+  assert.equal(app.state.pendingQuestions.get('t1')?.id, 'q1');
+  assert.equal(app.state.pendingQuestions.has('t2'), false);
+  assert.ok(app.state.runningThreads.has('t1'));
+});
+
+test('attentionTitle counts every thread waiting on the user', () => {
+  reset();
+  app.state.pendingQuestions.set('t1', { id: 'q1', questions: [] });
+  assert.equal(app.pendingAttentionCount(), 1);
+  assert.equal(app.attentionTitle('acp-connector'), '(1) acp-connector');
+
+  app.state.pendingQuestions.set('t2', { id: 'q2', questions: [] });
+  assert.equal(app.attentionTitle('acp-connector'), '(2) acp-connector');
+
+  app.state.pendingQuestions.clear();
+  assert.equal(app.attentionTitle('acp-connector'), 'acp-connector');
+});
+
+test('notifications default on and the toggle persists the mute', () => {
+  reset();
+  assert.equal(app.notificationsEnabled(), true);
+  app.toggleNotifications();
+  assert.equal(app.notificationsEnabled(), false);
+  app.toggleNotifications();
+  assert.equal(app.notificationsEnabled(), true);
+});
+
+test('question events update the pending map for background threads too', () => {
+  reset();
+  app.state.currentThreadId = 't2';
+
+  app.handleQuestionEvent('t1', 'question', {
+    question: { id: 'q9', threadId: 't1', questions: [{ question: 'Proceed?' }] },
+  });
+  assert.equal(app.state.pendingQuestions.get('t1')?.id, 'q9');
+
+  app.handleQuestionEvent('t1', 'question_resolved', { toolId: 'q9' });
+  assert.equal(app.state.pendingQuestions.has('t1'), false);
+});

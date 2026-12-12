@@ -1,7 +1,8 @@
 /* acp-connector web UI — sidebar module. Native ES module, zero build step. */
 import { LAST_CWD_KEY, PROVIDER_ORDER, SIDEBAR_KEY, basename, clampPercent, dom, el, firstSelection, formatCompact, formatCost, providerLabel, pruneThreadState, readStored, relativeTime, state, svgIcon, toast, truthyStatus, writeStored } from './state.js';
-import { api, closeThreadStream, combinedUsage, normalizeProjects, normalizeThread, normalizeThreads, pick, preferCasedPath, projectsFromThreads, quotaMeterEntries, quotaMeterTitle, shortQuotaLabel, sumUsageBuckets } from './api.js';
+import { api, closeThreadStream, combinedUsage, normalizeProjects, normalizeThread, normalizeThreads, openThreadStream, pick, preferCasedPath, projectsFromThreads, quotaMeterEntries, quotaMeterTitle, shortQuotaLabel, sumUsageBuckets } from './api.js';
 import { runningSubagentsFor } from './timeline.js';
+import { refreshAttention } from './notify.js';
 import { clearThread, isThreadRunning, loadModels, modelsWantedByHealth, renderEmptyState, renderThreadMeta, resetModelsRetry, selectThread, setRunningUI } from './main.js';
 
 export function fillProviderSelect(select, preferred) {
@@ -146,10 +147,14 @@ export function threadGroups(list = state.threads) {
 }
 
 export function threadRow(thread) {
-  const running = isThreadRunning(thread.id) || thread.status === 'running';
-  const subRunning = !running && runningSubagentsFor(thread.id).length > 0;
-  const isError = !running && !subRunning && thread.status === 'error';
-  const row = el('li', `thread-row${thread.id === state.currentThreadId ? ' is-active' : ''}${running || subRunning ? ' is-running' : ''}${isError ? ' is-error' : ''}${thread.resolved ? ' is-resolved' : ''}`);
+  /* A blocked question is part of the turn's status, not a separate flag:
+     showing "running" while the agent waits on the user hides the one state
+     that actually needs a human. */
+  const needsInput = state.pendingQuestions.has(thread.id);
+  const running = !needsInput && (isThreadRunning(thread.id) || thread.status === 'running');
+  const subRunning = !needsInput && !running && runningSubagentsFor(thread.id).length > 0;
+  const isError = !needsInput && !running && !subRunning && thread.status === 'error';
+  const row = el('li', `thread-row${thread.id === state.currentThreadId ? ' is-active' : ''}${needsInput ? ' is-attention' : ''}${running || subRunning ? ' is-running' : ''}${isError ? ' is-error' : ''}${thread.resolved ? ' is-resolved' : ''}`);
   const open = el('div', 'thread-open');
   open.dataset.id = thread.id;
   open.setAttribute('role', 'button');
@@ -157,7 +162,11 @@ export function threadRow(thread) {
   open.title = thread.cwd ? `Double-click to rename · ${thread.cwd}` : 'Double-click to rename';
 
   const top = el('div', 'thread-top');
-  if (running || subRunning) {
+  if (needsInput) {
+    const state = el('span', 'thread-state is-attention', 'input');
+    state.title = 'Waiting for your answer';
+    top.appendChild(state);
+  } else if (running || subRunning) {
     const state = el('span', `thread-state${running ? ' is-running' : ' is-subagent'}`, running ? 'running' : 'agents');
     state.title = running ? 'Streaming' : 'Subagent running';
     top.appendChild(state);
@@ -312,8 +321,20 @@ export function renderThreads() {
 export function syncRunningFromList() {
   const listed = new Set(state.threads.map((thread) => thread.id));
   for (const thread of state.threads) {
-    if (thread.status === 'running') state.runningThreads.add(thread.id);
-    else if (!state.liveTurns.has(thread.id)) state.runningThreads.delete(thread.id);
+    /* The list carries live prompts, so a reload (or another tab answering)
+       reconciles "needs input" without replaying old SSE events. */
+    if (thread.pendingQuestion) state.pendingQuestions.set(thread.id, thread.pendingQuestion);
+    else if (thread.status !== 'running') state.pendingQuestions.delete(thread.id);
+    if (thread.status === 'running') {
+      state.runningThreads.add(thread.id);
+      /* Reattach background streams after a reload: a question may arrive in
+         any running thread, not just the one on screen. */
+      if (thread.id !== state.currentThreadId && !state.streams.has(thread.id)) {
+        openThreadStream(thread.id);
+      }
+    } else if (!state.liveTurns.has(thread.id)) {
+      state.runningThreads.delete(thread.id);
+    }
   }
   for (const id of [...state.streams.keys()]) {
     if (id === state.currentThreadId || state.subagentStreams.has(id)) continue;
@@ -339,6 +360,7 @@ export function syncRunningFromList() {
     }
   }
   if (state.currentThreadId) setRunningUI();
+  refreshAttention();
 }
 
 export async function loadThreads() {
@@ -416,6 +438,7 @@ export async function deleteThread(id) {
     await api(`/api/threads/${encodeURIComponent(id)}`, { method: 'DELETE' });
     state.threads = state.threads.filter((item) => item.id !== id);
     pruneThreadState(id);
+    refreshAttention();
     renderThreads();
     if (state.currentThreadId === id) clearThread();
     toast('Thread deleted');
