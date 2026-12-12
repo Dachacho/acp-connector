@@ -100,6 +100,37 @@
                 <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.4 11.6l-8.9 8.9a5.5 5.5 0 0 1-7.8-7.8l9.6-9.6a3.7 3.7 0 0 1 5.2 5.2l-9.6 9.6a1.8 1.8 0 0 1-2.6-2.6l8.9-8.9"/></svg>
               </button>
               <input type="file" id="attachInput" class="sr-only" accept="image/png,image/jpeg,image/webp,image/gif" multiple tabindex="-1" aria-hidden="true">
+              <div class="draft-bar" id="draftBar" hidden>
+                <button class="draft-chip" id="draftCwdBtn" type="button" aria-haspopup="dialog" aria-expanded="false" title="Working directory">
+                  <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+                  <span class="draft-chip-label" id="draftCwdLabel">Choose folder</span>
+                  <span class="draft-chip-badge" id="draftWorktreeBadge" hidden>worktree</span>
+                  <svg class="chip-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+                </button>
+                <div class="draft-pop" id="draftFolderPop" role="dialog" aria-label="Working directory" hidden>
+                  <div class="draft-pop-head">
+                    <span class="draft-pop-title">Working directory</span>
+                    <kbd class="model-esc">esc</kbd>
+                  </div>
+                  <div class="draft-cwd-row">
+                    <input id="draftCwdInput" type="text" placeholder="/Users/you/project" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Working directory path">
+                    <button class="btn btn-ghost browse-btn" id="draftBrowseBtn" type="button">
+                      <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+                      <span>Browse…</span>
+                    </button>
+                  </div>
+                  <div class="draft-projects" id="draftProjects"></div>
+                  <label class="draft-check">
+                    <input id="draftWorktree" type="checkbox">
+                    <span>Isolate in a git worktree</span>
+                  </label>
+                  <label class="draft-branch-field" id="draftBranchField" hidden>
+                    <span class="field-label">Branch <span class="optional">optional</span></span>
+                    <input id="draftBranch" type="text" placeholder="feature/auth-fix" spellcheck="false" autocomplete="off" disabled>
+                  </label>
+                  <p class="draft-pop-hint">The thread is created when you send the first message.</p>
+                </div>
+              </div>
               <div class="model-picker" id="modelPicker">
                 <button class="model-pill" id="modelPillBtn" type="button" disabled aria-haspopup="dialog" aria-expanded="false" aria-controls="modelPop" title="Switch model — the provider can change mid-thread">
                   <span class="model-pill-label" id="modelPillLabel">No thread</span>
@@ -135,69 +166,6 @@
       </form>
     </main>
   </div>
-
-  <dialog class="modal" id="newThreadDialog" aria-labelledby="newThreadTitle">
-    <div class="modal-card">
-      <header class="modal-head">
-        <div class="modal-head-text">
-          <h2 id="newThreadTitle">New thread</h2>
-        </div>
-        <button class="icon-btn" id="closeNewThreadBtn" type="button" aria-label="Close">
-          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
-        </button>
-      </header>
-
-      <form id="newThreadForm" class="modal-body">
-        <div class="field" id="ntProjectsField">
-          <span class="field-label">Projects</span>
-          <div class="project-picker" id="ntProjects"></div>
-        </div>
-
-        <div class="field">
-          <span class="field-label">Working directory</span>
-          <div class="cwd-row">
-            <input id="ntCwd" name="cwd" type="text" placeholder="/Users/you/project" required spellcheck="false" autocapitalize="off" autocomplete="off">
-            <button class="btn btn-ghost browse-btn" id="browseCwdBtn" type="button" title="Choose a folder in Finder">
-              <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
-              <span>Browse…</span>
-            </button>
-          </div>
-        </div>
-
-        <div class="field-row">
-          <label class="field">
-            <span class="field-label">Provider</span>
-            <select id="ntProvider"></select>
-          </label>
-          <label class="field">
-            <span class="field-label">Model</span>
-            <select id="ntModel"></select>
-          </label>
-        </div>
-
-        <label class="check">
-          <input id="ntWorktree" type="checkbox">
-          <span class="check-text">
-            <span>Create a git worktree</span>
-          </span>
-        </label>
-
-        <label class="field" id="ntBranchField" hidden>
-          <span class="field-label">Branch <span class="optional">optional</span></span>
-          <input id="ntBranch" type="text" placeholder="feature/auth-fix" spellcheck="false" autocapitalize="off" autocomplete="off" disabled>
-        </label>
-
-        <p class="form-error" id="ntError" role="alert" hidden></p>
-
-        <footer class="modal-foot">
-          <div class="modal-actions">
-            <button class="btn btn-ghost" id="cancelNewThreadBtn" type="button">Cancel</button>
-            <button class="btn btn-primary" id="createThreadBtn" type="submit">Create thread</button>
-          </div>
-        </footer>
-      </form>
-    </div>
-  </dialog>
 
   <div class="drawer-backdrop" id="drawerBackdrop" hidden></div>
 

@@ -1,29 +1,30 @@
 /* acp-connector web UI — composer module. Native ES module, zero build step. */
-import { ATTACHMENT_TYPES, EFFORT_LABELS, LAST_CWD_KEY, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, PINNED_KEY, PROVIDER_SECTIONS, RECENT_KEY, RECENT_LIMIT, dom, el, firstSelection, formatCompact, formatCost, isNearBottom, modelLabel, modelPick, providerLabel, readStored, scrollToBottom, slashPick, state, toast, writeList, runtime } from './state.js';
+import { ATTACHMENT_TYPES, EFFORT_LABELS, LAST_CWD_KEY, LAST_MODEL_KEY, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, PINNED_KEY, PROVIDER_SECTIONS, RECENT_KEY, RECENT_LIMIT, basename, dom, el, firstSelection, formatCompact, formatCost, isNearBottom, modelLabel, modelPick, providerLabel, readStored, scrollToBottom, slashPick, state, toast, writeList, writeStored, runtime } from './state.js';
 import { api, groupDefaultModel, groupForSelection, modelEffortBadge, modelGroups, normalizeAttachments, normalizeCommand, normalizePendingQuestion, normalizeQueueState, normalizeQueuedItems, pick } from './api.js';
 import { appendUserMessage, attachmentSrc, beginTurn, finishTurn, renderUserAttachments } from './timeline.js';
-import { applyThreadTitle, openNewThread, renderThreads, titleFromResponse, toggleResolveThread } from './sidebar.js';
+import { applyThreadTitle, closeSidebar, loadThreads, pickFolder, renderThreads, titleFromResponse, threadIdFromResponse, toggleResolveThread } from './sidebar.js';
 import { openUsageDrawer } from './drawers.js';
-import { changeModel, endRunning, isThreadRunning, markThreadRunning, renderThreadMeta, selectThread, setRunningUI } from './main.js';
+import { changeModel, endRunning, isThreadRunning, markThreadRunning, renderEmptyState, renderThreadMeta, selectThread, setRunningUI } from './main.js';
 import { notifyQuestion, refreshAttention } from './notify.js';
 
 export function renderModelPill() {
   if (!dom.modelPillBtn) return;
-  const hasThread = Boolean(state.currentThreadId);
+  const canPick = Boolean(state.currentThreadId) || state.drafting;
   const provider = state.selection.provider || '';
   const model = state.selection.model || '';
-  dom.modelPillBtn.disabled = !hasThread;
+  dom.modelPillBtn.disabled = !canPick;
   dom.modelPillBtn.dataset.provider = provider;
 
-  if (!hasThread) {
+  if (!canPick) {
     dom.modelPillLabel.textContent = 'No thread';
     dom.modelPillEffort.hidden = true;
     dom.modelPillBtn.title = 'Select a thread to pick a model';
     return;
   }
   if (!model) {
-    dom.modelPillLabel.textContent = 'No models';
+    dom.modelPillLabel.textContent = 'Choose model';
     dom.modelPillEffort.hidden = true;
+    dom.modelPillBtn.title = 'Choose a model for this thread';
     return;
   }
   const group = groupForSelection({ provider, model }, modelGroups());
@@ -143,7 +144,7 @@ export function renderModelList() {
   modelPick.active = -1;
   if (dom.modelSearch) dom.modelSearch.removeAttribute('aria-activedescendant');
 
-  if (!state.currentThreadId) {
+  if (!state.currentThreadId && !state.drafting) {
     dom.modelList.appendChild(el('div', 'model-empty', 'Select a thread to choose a model.'));
     if (dom.modelCount) dom.modelCount.textContent = '';
     return;
@@ -229,7 +230,7 @@ export function activeModelRow() {
 }
 
 export function openModelPicker() {
-  if (!state.currentThreadId || !dom.modelPop) return;
+  if ((!state.currentThreadId && !state.drafting) || !dom.modelPop) return;
   modelPick.open = true;
   modelPick.query = '';
   if (dom.modelSearch) dom.modelSearch.value = '';
@@ -328,7 +329,7 @@ export function isSupportedCommand(cmd) {
 }
 
 export function currentCommandCwd() {
-  return state.currentThread?.cwd || readStored(LAST_CWD_KEY) || '';
+  return state.draft?.cwd || state.currentThread?.cwd || readStored(LAST_CWD_KEY) || '';
 }
 
 export function currentCommands() {
@@ -504,7 +505,7 @@ export function runNativeCommand(name) {
       if (activeThreadResolved()) toggleResolveThread(state.currentThreadId);
       break;
     case 'new':
-      openNewThread();
+      openDraftThread();
       break;
     case 'usage':
       openUsageDrawer();
@@ -1187,6 +1188,7 @@ export async function saveQueueEdit(threadId, item, value) {
 }
 
 export async function sendMessage() {
+  if (state.drafting) return sendDraftMessage();
   const threadId = state.currentThreadId;
   /* Guard per thread, not globally: another thread streaming must not block us. */
   if (!threadId) return;
@@ -1329,6 +1331,324 @@ export async function cancelTurn() {
 }
 
 /* -------------------------------------------------------------- new thread */
+
+/* A draft reuses the normal composer: the thread is only created on the first
+   send, so folder, model, and worktree choices stay one click away while
+   typing, and an abandoned draft leaves nothing behind on the server. */
+
+export function draftSelection() {
+  const stored = readStored(LAST_MODEL_KEY);
+  if (stored) {
+    try {
+      const parsed = JSON.parse(stored);
+      if (parsed && parsed.provider && parsed.model) {
+        return { provider: String(parsed.provider), model: String(parsed.model) };
+      }
+    } catch { /* ignore malformed prefs */ }
+  }
+  if (state.selection.provider && state.selection.model) return { ...state.selection };
+  return firstSelection();
+}
+
+function draftCwd() {
+  return String(state.draft?.cwd || '').replace(/\/+$/, '');
+}
+
+export function renderDraftState() {
+  if (!state.drafting || !dom.messagesInner) return;
+  const wrap = el('div', 'draft-state');
+  wrap.appendChild(el('p', 'draft-hint', draftCwd()
+    ? 'Type your first message. The thread is created when you send.'
+    : 'Pick a folder, then type your first message.'));
+  if (state.draft?.worktree) {
+    const branch = String(state.draft.branch || '').trim();
+    wrap.appendChild(el('span', 'draft-badge', branch ? `worktree · ${branch}` : 'worktree · new branch'));
+  }
+  dom.messagesInner.replaceChildren(wrap);
+}
+
+export function renderDraftBar() {
+  if (!dom.draftBar) return;
+  dom.draftBar.hidden = !state.drafting;
+  if (!state.drafting) {
+    closeDraftFolderPop();
+    return;
+  }
+  const cwd = draftCwd();
+  dom.draftCwdLabel.textContent = cwd ? basename(cwd) : 'Choose folder';
+  dom.draftCwdBtn.title = cwd ? `${cwd} — click to change` : 'Choose a working directory';
+  dom.draftCwdBtn.classList.toggle('is-empty', !cwd);
+  const worktree = Boolean(state.draft?.worktree);
+  if (dom.draftWorktreeBadge) {
+    const branch = String(state.draft?.branch || '').trim();
+    dom.draftWorktreeBadge.hidden = !worktree;
+    dom.draftWorktreeBadge.textContent = worktree && branch ? branch : 'worktree';
+  }
+}
+
+export function openDraftThread(prefill) {
+  if (state.drafting) {
+    dom.prompt?.focus();
+    return;
+  }
+  const startDir = typeof prefill === 'string' ? prefill.trim() : '';
+  const cwd = String(startDir || state.currentThread?.cwd || readStored(LAST_CWD_KEY) || state.projects[0]?.path || '')
+    .replace(/\/+$/, '');
+  /* Park the outgoing thread's unsent text so cancel restores it. */
+  if (state.currentThreadId) {
+    state.drafts.set(state.currentThreadId, dom.prompt.value);
+    state.draftReturnId = state.currentThreadId;
+  } else {
+    state.draftReturnId = null;
+  }
+  state.drafting = true;
+  state.draft = { cwd, worktree: false, branch: '' };
+  state.currentThreadId = null;
+  state.currentThread = null;
+  state.currentChildren = [];
+  state.loadingId = null;
+  state.detailLoaded = false;
+  state.turn = null;
+  state.messages = [];
+  state.selection = draftSelection();
+  clearPendingAttachments();
+  closeModelPicker();
+  closeSlashPop();
+  renderQuestionModal();
+  dom.prompt.value = '';
+  autosize();
+  dom.threadTitle.textContent = 'New thread';
+  dom.threadTitle.classList.remove('is-renamable');
+  dom.threadMeta?.replaceChildren();
+  renderDraftState();
+  renderDraftBar();
+  renderModelPill();
+  syncCommandsForThread(null);
+  setRunningUI();
+  renderThreads();
+  try { history.replaceState(null, '', location.pathname + location.search); } catch { /* ignore */ }
+  closeSidebar();
+  setTimeout(() => { try { dom.prompt?.focus(); } catch { /* ignore */ } }, 0);
+}
+
+export function setDraftCwd(path) {
+  if (!state.draft) return;
+  const cwd = String(path || '').trim().replace(/\/+$/, '');
+  state.draft.cwd = cwd;
+  if (dom.draftCwdInput) dom.draftCwdInput.value = cwd;
+  renderDraftBar();
+  renderDraftState();
+  renderDraftProjects();
+  if (cwd) loadCommands(cwd);
+}
+
+export function setDraftWorktree(on) {
+  if (!state.draft) return;
+  const enabled = Boolean(on);
+  state.draft.worktree = enabled;
+  if (!enabled) state.draft.branch = '';
+  if (dom.draftWorktree) dom.draftWorktree.checked = enabled;
+  if (dom.draftBranchField) dom.draftBranchField.hidden = !enabled;
+  if (dom.draftBranch) {
+    dom.draftBranch.disabled = !enabled;
+    if (!enabled) dom.draftBranch.value = '';
+  }
+  renderDraftBar();
+  renderDraftState();
+}
+
+export function setDraftBranch(value) {
+  if (!state.draft) return;
+  state.draft.branch = String(value || '').trim();
+  renderDraftBar();
+  renderDraftState();
+}
+
+export function draftFolderOpen() {
+  return Boolean(dom.draftFolderPop && !dom.draftFolderPop.hidden);
+}
+
+/* One flat "where you've been" list: last folder, folders from recent threads,
+   then known projects. Deduped case-insensitively, most recent first. */
+export function recentFolders() {
+  const seen = new Map();
+  const add = (path, extra = {}) => {
+    const clean = String(path || '').trim().replace(/\/+$/, '');
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    const prev = seen.get(key);
+    if (prev) {
+      if (extra.isGit) prev.isGit = true;
+      if (extra.name && !prev.name) prev.name = extra.name;
+      return;
+    }
+    seen.set(key, { path: clean, name: extra.name || basename(clean), isGit: Boolean(extra.isGit) });
+  };
+  add(readStored(LAST_CWD_KEY));
+  for (const thread of [...state.threads].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))) {
+    add(thread.cwd);
+  }
+  for (const project of state.projects) add(project.path, { name: project.name, isGit: project.isGit });
+  return [...seen.values()].slice(0, 6);
+}
+
+function folderRow(folder, selected) {
+  const row = el('button', `folder-row${selected ? ' is-selected' : ''}`);
+  row.type = 'button';
+  row.title = folder.path;
+  row.appendChild(el('span', 'folder-row-icon', (folder.name || '?').slice(0, 1).toUpperCase()));
+  const main = el('span', 'folder-row-main');
+  main.appendChild(el('span', 'folder-row-name', folder.name || folder.path));
+  main.appendChild(el('span', 'folder-row-path', folder.path));
+  row.appendChild(main);
+  if (folder.isGit) row.appendChild(el('span', 'folder-row-badge', 'git'));
+  return row;
+}
+
+export function renderDraftProjects() {
+  if (!dom.draftProjects) return;
+  dom.draftProjects.replaceChildren();
+  const folders = recentFolders();
+  dom.draftProjects.hidden = folders.length === 0;
+  const current = draftCwd().toLowerCase();
+  for (const folder of folders) {
+    const row = folderRow(folder, folder.path.toLowerCase() === current);
+    row.addEventListener('click', () => {
+      setDraftCwd(folder.path);
+      closeDraftFolderPop();
+      dom.prompt?.focus();
+    });
+    dom.draftProjects.appendChild(row);
+  }
+}
+
+export function openDraftFolderPop() {
+  if (!state.drafting || !dom.draftFolderPop) return;
+  if (dom.draftCwdInput) dom.draftCwdInput.value = draftCwd();
+  if (dom.draftWorktree) dom.draftWorktree.checked = Boolean(state.draft?.worktree);
+  if (dom.draftBranchField) dom.draftBranchField.hidden = !state.draft?.worktree;
+  if (dom.draftBranch) {
+    dom.draftBranch.disabled = !state.draft?.worktree;
+    dom.draftBranch.value = state.draft?.branch || '';
+  }
+  renderDraftProjects();
+  dom.draftFolderPop.hidden = false;
+  dom.draftCwdBtn.setAttribute('aria-expanded', 'true');
+  dom.draftCwdBtn.classList.add('is-open');
+  setTimeout(() => { try { dom.draftCwdInput?.focus(); dom.draftCwdInput?.select(); } catch { /* ignore */ } }, 0);
+}
+
+export function closeDraftFolderPop() {
+  if (!dom.draftFolderPop || dom.draftFolderPop.hidden) return;
+  dom.draftFolderPop.hidden = true;
+  dom.draftCwdBtn?.setAttribute('aria-expanded', 'false');
+  dom.draftCwdBtn?.classList.remove('is-open');
+}
+
+export function toggleDraftFolderPop() {
+  if (draftFolderOpen()) closeDraftFolderPop();
+  else openDraftFolderPop();
+}
+
+export async function browseDraftFolder() {
+  const path = await pickFolder(dom.draftCwdInput, dom.draftBrowseBtn);
+  if (path) {
+    setDraftCwd(path);
+    closeDraftFolderPop();
+    dom.prompt?.focus();
+  }
+}
+
+/* Drop the draft without touching the rest of the view (used when navigating
+   to a real thread or clearing everything). */
+export function discardDraft() {
+  if (!state.drafting) return;
+  state.drafting = false;
+  state.draft = null;
+  state.draftReturnId = null;
+  closeDraftFolderPop();
+  renderDraftBar();
+}
+
+export function closeDraft() {
+  if (!state.drafting) return;
+  const returnId = state.draftReturnId;
+  discardDraft();
+  dom.prompt.value = '';
+  autosize();
+  clearPendingAttachments();
+  renderModelPill();
+  if (returnId && state.threads.some((thread) => thread.id === returnId)) {
+    selectThread(returnId);
+    return;
+  }
+  state.selection = { provider: '', model: '' };
+  dom.threadTitle.textContent = 'Select a thread';
+  dom.threadTitle.classList.remove('is-renamable');
+  dom.threadMeta?.replaceChildren();
+  setRunningUI();
+  renderEmptyState();
+}
+
+async function sendDraftMessage() {
+  if (state.creating) return;
+  const cwd = draftCwd();
+  const content = dom.prompt.value.trim();
+  if (!content && !state.pendingAttachments.length) return;
+  if (!cwd) {
+    toast('Choose a working directory first.', 'error');
+    openDraftFolderPop();
+    return;
+  }
+  let selection = state.selection;
+  if (!selection.provider || !selection.model) {
+    selection = firstSelection();
+    state.selection = selection;
+    renderModelPill();
+  }
+  const worktree = Boolean(state.draft?.worktree);
+  const branch = String(state.draft?.branch || '').trim();
+  if (worktree && branch && !/^[\w./-]+$/.test(branch)) {
+    toast('Branch names may only contain letters, numbers, ., _, - and /.', 'error');
+    return;
+  }
+
+  /* An empty title lets the backend auto-name the thread from the first message. */
+  const payload = { title: '', cwd, provider: selection.provider, model: selection.model, createWorktree: worktree };
+  if (worktree && branch) payload.branch = branch;
+
+  state.creating = true;
+  setRunningUI();
+  try {
+    const raw = await api('/api/threads', { method: 'POST', body: payload });
+    const id = threadIdFromResponse(raw);
+    if (!id) throw new Error('Server did not return a thread id.');
+    writeStored(LAST_CWD_KEY, cwd);
+    writeStored(LAST_MODEL_KEY, JSON.stringify(selection));
+    /* selectThread clears composer attachments; park them across the handoff
+       so the first message keeps its images. */
+    const attachments = state.pendingAttachments;
+    state.pendingAttachments = [];
+    discardDraft();
+    await loadThreads();
+    await selectThread(id);
+    if (state.currentThreadId !== id) {
+      revokeAttachmentUrls(attachments);
+      return;
+    }
+    state.pendingAttachments = attachments;
+    renderAttachmentTray();
+    dom.prompt.value = content;
+    autosize();
+    await sendMessage();
+    if (worktree) toast(branch ? `Thread created on ${branch}` : 'Thread created on a new worktree', 'info', 2200);
+  } catch (err) {
+    toast(err.message || 'Could not create thread.', 'error');
+  } finally {
+    state.creating = false;
+    setRunningUI();
+  }
+}
 
 export function renderContextMeter() {
   const meter = dom.ctxMeter;

@@ -8,6 +8,8 @@ export const LAST_CWD_KEY = 'acp-connector.cwd';
 
 export const RECENT_KEY = 'acp-connector.recentModels';
 
+export const LAST_MODEL_KEY = 'acp-connector.lastModel';
+
 export const PINNED_KEY = 'acp-connector.pinnedModels';
 
 export const RESOLVED_OPEN_KEY = 'acp-connector.showResolved';
@@ -81,6 +83,11 @@ export const state = {
   projects: [],
   projectsLoaded: false,
   selection: { provider: '', model: '' },
+  /* Unsaved new thread composed in the main pane: nothing hits the server
+     until the first message is sent. */
+  drafting: false,
+  draft: null, // { cwd, worktree, branch }
+  draftReturnId: null,
   currentThreadId: null,
   currentThread: null,
   currentChildren: [],

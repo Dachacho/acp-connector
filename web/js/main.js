@@ -1,10 +1,10 @@
 /* acp-connector web UI — main module. Native ES module, zero build step. */
-import { FALLBACK_MODELS, HEALTH_MS, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, dom, el, firstSelection, loadingNote, modelLabel, modelPick, persistedSubCards, providerLabel, providerOk, scrollToBottom, slashPick, state, threadIdFromHash, toast, writeStored, runtime } from './state.js';
+import { FALLBACK_MODELS, HEALTH_MS, LAST_MODEL_KEY, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, dom, el, firstSelection, loadingNote, modelLabel, modelPick, persistedSubCards, providerLabel, providerOk, scrollToBottom, slashPick, state, threadIdFromHash, toast, writeStored, runtime } from './state.js';
 import { api, closeAllStreams, closeEvents, closeThreadStream, connectEvents, isStaleTurnEvent, liveTurnFromSnapshot, mergeLiveTurn, normalizeModels, normalizeThreadDetail, resolveModels } from './api.js';
 import { copyText, openExternalTarget } from './markdown.js';
 import { appendTurnText, appendTurnThought, closeLightbox, closeSubagentStreams, ensureTurn, finishTurn, handleSubagentUpdate, handleToolEnd, handleToolStart, registerChildren, renderMessages, renderSubagentBar, seedLiveTurn, updateJumpButton } from './timeline.js';
-import { applySidebarState, applyThreadTitle, closeNewThread, closeSidebar, closeThreadMenu, createThread, fillModalModels, fillProviderSelect, loadHealth, loadProjects, loadThreads, openNewThread, openThreadMenu, pickFolder, projectCard, quickCreate, renameThread, renderThreads, setConn, startSidebarRename, syncProjectSelection, toggleBranchField, toggleResolveThread, toggleSidebar } from './sidebar.js';
-import { addFilesToComposer, applyUserMessageEvent, autosize, cancelQuestion, cancelTurn, clearPendingAttachments, clearPendingUserEchoes, closeModelPicker, closeSlashPop, currentCommandCwd, handleModelSearchKey, handleQuestionEvent, handleQuestionKey, handleSlashKey, loadCommands, removeQuickReplies, renderContextMeter, renderModelList, renderModelPill, renderQuestionModal, renderQueueBar, renderQuickReplies, sendMessage, submitQuestion, syncCommandsForThread, toggleModelPicker, updateSlashPop } from './composer.js';
+import { applySidebarState, applyThreadTitle, closeSidebar, closeThreadMenu, loadHealth, loadProjects, loadThreads, openThreadMenu, projectCard, renameThread, renderThreads, setConn, startSidebarRename, toggleResolveThread, toggleSidebar } from './sidebar.js';
+import { addFilesToComposer, applyUserMessageEvent, autosize, browseDraftFolder, cancelQuestion, cancelTurn, clearPendingAttachments, clearPendingUserEchoes, closeDraft, closeDraftFolderPop, closeModelPicker, closeSlashPop, currentCommandCwd, discardDraft, draftFolderOpen, handleModelSearchKey, handleQuestionEvent, handleQuestionKey, handleSlashKey, loadCommands, openDraftThread, removeQuickReplies, renderContextMeter, renderModelList, renderModelPill, renderQuestionModal, renderQueueBar, renderQuickReplies, sendMessage, setDraftBranch, setDraftCwd, setDraftWorktree, submitQuestion, syncCommandsForThread, toggleDraftFolderPop, toggleModelPicker, updateSlashPop } from './composer.js';
 import { activeCodeTab, closeCodeViewer, closeUsageDrawer, loadUsage, openCodeTarget, openUsageDrawer, resetCodeViewer, scheduleUsageRefresh, toggleCodeWrap } from './drawers.js';
 import { installAudioUnlock, refreshAttention, renderNotifyButton, toggleNotifications } from './notify.js';
 
@@ -24,7 +24,6 @@ export async function loadModels() {
   }
   state.modelsFallback = fallback;
   renderModelPill();
-  if (dom.newThreadDialog.open) fillModalModels();
   if (fallback) scheduleModelsRetry();
   else resetModelsRetry();
 }
@@ -56,7 +55,7 @@ export function modelsWantedByHealth(health) {
 export function renderThreadMeta() {
   const thread = state.currentThread;
   if (!thread) {
-    dom.threadTitle.textContent = 'Select a thread';
+    dom.threadTitle.textContent = state.drafting ? 'New thread' : 'Select a thread';
     dom.threadTitle.classList.remove('is-renamable');
     dom.threadMeta?.replaceChildren();
     refreshAttention();
@@ -179,9 +178,9 @@ export function renderEmptyState() {
 
   const copy = el('p');
   if (state.projects.length) {
-    copy.appendChild(document.createTextNode('Pick a project below, or open a thread from the sidebar. '));
+    copy.appendChild(document.createTextNode('Pick a project below to start a thread in it, or open one from the sidebar. '));
     copy.appendChild(el('code', '', NEW_THREAD_HINT));
-    copy.appendChild(document.createTextNode(' creates a new one.'));
+    copy.appendChild(document.createTextNode(' starts a blank one.'));
   } else {
     copy.appendChild(document.createTextNode('Open a new thread and point it at any folder. '));
     copy.appendChild(el('code', '', NEW_THREAD_HINT));
@@ -192,7 +191,7 @@ export function renderEmptyState() {
   const projects = state.projects.slice(0, 4);
   if (projects.length) {
     const grid = el('div', 'quick-grid');
-    for (const project of projects) grid.appendChild(projectCard(project, quickCreate));
+    for (const project of projects) grid.appendChild(projectCard(project, (path) => openDraftThread(path)));
     wrap.appendChild(grid);
   }
 
@@ -200,7 +199,7 @@ export function renderEmptyState() {
   const button = el('button', 'btn btn-primary');
   button.type = 'button';
   button.textContent = 'New thread';
-  button.addEventListener('click', openNewThread);
+  button.addEventListener('click', () => openDraftThread());
   actions.appendChild(button);
   wrap.appendChild(actions);
 
@@ -235,18 +234,23 @@ export function scheduleThreadsRefresh() {
 export function setRunningUI() {
   const threadId = state.currentThreadId;
   const hasThread = Boolean(threadId);
-  dom.app?.classList.toggle('is-no-thread', !hasThread);
+  const canCompose = hasThread || state.drafting;
+  dom.app?.classList.toggle('is-no-thread', !canCompose);
   const running = isThreadRunning(threadId);
   const cancelling = hasThread && state.cancelling.has(threadId);
   dom.cancelBtn.hidden = !running;
   dom.cancelBtn.disabled = cancelling;
   /* The composer stays usable while a turn streams: Enter queues a follow-up. */
   const hasAttachments = state.pendingAttachments.length > 0;
-  dom.sendBtn.disabled = !hasThread || (!dom.prompt.value.trim() && !hasAttachments);
-  dom.prompt.disabled = !hasThread;
-  if (dom.attachBtn) dom.attachBtn.disabled = !hasThread;
+  dom.sendBtn.disabled = !canCompose || state.creating || (!dom.prompt.value.trim() && !hasAttachments);
+  dom.prompt.disabled = !canCompose;
+  if (dom.attachBtn) dom.attachBtn.disabled = !canCompose;
   if (dom.cancelBtnText) dom.cancelBtnText.textContent = cancelling ? 'Stopping…' : 'Stop';
-  if (hasThread) {
+  if (state.drafting) {
+    dom.prompt.placeholder = 'What do you want to work on?';
+    dom.sendBtn.title = 'Create thread and send';
+    dom.sendBtn.setAttribute('aria-label', 'Create thread and send');
+  } else if (hasThread) {
     dom.prompt.placeholder = running ? 'Queue a follow-up…' : 'Message…';
     dom.sendBtn.title = running ? 'Queue follow-up' : 'Send message';
     dom.sendBtn.setAttribute('aria-label', running ? 'Queue follow-up' : 'Send message');
@@ -258,6 +262,7 @@ export function setRunningUI() {
 }
 
 export function clearThread() {
+  if (state.drafting) discardDraft();
   closeEvents();
   closeSubagentStreams();
   if (state.currentThreadId) {
@@ -304,12 +309,14 @@ export function clearThread() {
 
 export async function selectThread(id) {
   if (!id) return;
+  /* Opening a real thread always abandons an unsaved draft. */
+  if (state.drafting) discardDraft();
   if (state.currentThreadId === id && (state.detailLoaded || state.loadingId === id)) {
     closeSidebar();
     return;
   }
 
-  /* Switching threads (or projects, via quickCreate/createThread) scopes the
+  /* Switching threads (or projects, via a draft send) scopes the
      code viewer: stale tabs and their large DOM must not leak across contexts. */
   if (id !== state.currentThreadId) resetCodeViewer();
 
@@ -573,10 +580,10 @@ export function cacheDom() {
     'messages', 'messagesInner', 'subagentBar', 'childBanner', 'composer', 'queueBar', 'promptInput', 'sendBtn',
     'composerShell', 'attachmentTray', 'attachBtn', 'attachInput',
     'lightbox', 'lightboxImg', 'lightboxClose',
-    'notifyBtn', 'newThreadDialog', 'newThreadForm', 'ntProjects',
-    'ntProjectsField', 'ntCwd', 'browseCwdBtn', 'ntProvider', 'ntModel', 'ntWorktree',
-    'ntBranch', 'ntBranchField', 'ntError', 'createThreadBtn', 'closeNewThreadBtn',
-    'cancelNewThreadBtn', 'drawerBackdrop',
+    'notifyBtn', 'drawerBackdrop',
+    'draftBar', 'draftCwdBtn', 'draftCwdLabel', 'draftWorktreeBadge',
+    'draftFolderPop', 'draftProjects', 'draftCwdInput', 'draftBrowseBtn',
+    'draftWorktree', 'draftBranchField', 'draftBranch',
     'codeDrawer', 'codeTabs', 'codeFileName', 'codeFilePath', 'codeBody',
     'copyCodeBtn', 'openExternalBtn', 'closeCodeBtn', 'toasts',
     'questionOverlay', 'questionModal', 'questionTitle',
@@ -602,7 +609,7 @@ export function isEditableTarget(target) {
 }
 
 export function wireEvents() {
-  dom.newThreadBtn.addEventListener('click', openNewThread);
+  dom.newThreadBtn.addEventListener('click', () => openDraftThread());
   dom.refreshThreadsBtn.addEventListener('click', loadThreads);
   dom.notifyBtn?.addEventListener('click', toggleNotifications);
 
@@ -815,15 +822,32 @@ export function wireEvents() {
     closeUsageDrawer();
   });
 
-  dom.closeNewThreadBtn.addEventListener('click', closeNewThread);
-  dom.cancelNewThreadBtn.addEventListener('click', closeNewThread);
-  dom.newThreadForm.addEventListener('submit', createThread);
-  dom.ntWorktree.addEventListener('change', toggleBranchField);
-  dom.ntProvider.addEventListener('change', fillModalModels);
-  dom.ntCwd.addEventListener('input', syncProjectSelection);
-  dom.browseCwdBtn?.addEventListener('click', pickFolder);
-  dom.newThreadDialog.addEventListener('click', (event) => {
-    if (event.target === dom.newThreadDialog) closeNewThread();
+  dom.draftCwdBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    toggleDraftFolderPop();
+  });
+  dom.draftFolderPop.addEventListener('click', (event) => event.stopPropagation());
+  dom.draftWorktree.addEventListener('change', () => setDraftWorktree(dom.draftWorktree.checked));
+  dom.draftBranch.addEventListener('input', () => setDraftBranch(dom.draftBranch.value));
+  dom.draftBrowseBtn?.addEventListener('click', browseDraftFolder);
+  dom.draftCwdInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      setDraftCwd(dom.draftCwdInput.value);
+      closeDraftFolderPop();
+      dom.prompt?.focus();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeDraftFolderPop();
+      dom.prompt?.focus();
+    }
+  });
+  document.addEventListener('click', (event) => {
+    if (!draftFolderOpen()) return;
+    const target = event.target instanceof Node ? event.target : null;
+    if (target && dom.draftBar?.contains(target)) return;
+    closeDraftFolderPop();
   });
 
   document.addEventListener('keydown', (event) => {
@@ -832,7 +856,7 @@ export function wireEvents() {
       && String(event.key).toLowerCase() === 'n') {
       if (isEditableTarget(event.target)) return;
       event.preventDefault();
-      openNewThread();
+      openDraftThread();
       return;
     }
     if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey
@@ -855,6 +879,11 @@ export function wireEvents() {
       cancelQuestion();
       return;
     }
+    if (draftFolderOpen()) {
+      closeDraftFolderPop();
+      dom.prompt?.focus();
+      return;
+    }
     if (slashPick.open) {
       closeSlashPop();
       dom.prompt?.focus();
@@ -863,6 +892,10 @@ export function wireEvents() {
     if (modelPick.open) {
       closeModelPicker();
       dom.prompt?.focus();
+      return;
+    }
+    if (state.drafting && !dom.prompt.value.trim()) {
+      closeDraft();
       return;
     }
     if (dom.codeDrawer?.classList.contains('is-open')) {
@@ -900,6 +933,7 @@ export function wireEvents() {
 export async function changeModel(selection) {
   if (!selection?.provider || !selection?.model) return;
   state.selection = { provider: selection.provider, model: selection.model };
+  writeStored(LAST_MODEL_KEY, JSON.stringify(state.selection));
   renderModelPill();
   renderThreadMeta();
 
@@ -957,14 +991,6 @@ export async function boot() {
 
   await Promise.allSettled([loadHealth(), loadModels()]);
   loadUsage();
-  {
-    const providers = [...new Set(state.models.map((model) => model.provider))];
-    if (providers.length) {
-      const preferred = state.selection.provider || providers[0];
-      fillProviderSelect(dom.ntProvider, preferred);
-      fillModalModels();
-    }
-  }
 
   await loadThreads();
   await loadProjects();

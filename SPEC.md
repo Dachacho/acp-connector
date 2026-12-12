@@ -211,7 +211,7 @@ Security invariants:
 Vanilla HTML + CSS + native ES modules (`web/index.html`, `web/style.css`, `web/js/*.js`), split into focused modules (`state`, `api`, `markdown`, `timeline`, `sidebar`, `composer`, `drawers`, `main`). Zero build step, zero frameworks.
 - Dark, minimal, fast, mobile-responsive (collapsing sidebar for Android over Tailscale).
 - Features:
-  - Thread sidebar + "New Thread" modal (`cwd`, optional `git worktree` branch)
+  - Thread sidebar + draft-first creation: "New" (or ⌘N) opens an unsaved thread in the composer with inline folder, model, and worktree chips; the thread is only created on the first send, so abandoned drafts leave nothing behind.
   - Unified model dropdown (`Gemini 4 Neon` / `DeepSeek V4.1 Flash` / `DeepSeek V4 Pro`) that switches provider mid-thread seamlessly
   - Streaming markdown renderer (lightweight inline parser for code blocks, inline code, bold, lists, links—zero heavy CDN deps)
   - Collapsible tool-call pills + live subagent status cards

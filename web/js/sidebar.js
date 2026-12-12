@@ -1,40 +1,9 @@
 /* acp-connector web UI — sidebar module. Native ES module, zero build step. */
-import { LAST_CWD_KEY, PROVIDER_ORDER, SIDEBAR_KEY, basename, clampPercent, dom, el, firstSelection, providerLabel, pruneThreadState, readStored, relativeTime, state, svgIcon, toast, truthyStatus, writeStored } from './state.js';
+import { PROVIDER_ORDER, SIDEBAR_KEY, basename, clampPercent, dom, el, providerLabel, pruneThreadState, readStored, relativeTime, state, svgIcon, toast, truthyStatus, writeStored } from './state.js';
 import { api, closeThreadStream, normalizeProjects, normalizeThread, normalizeThreads, openThreadStream, pick, preferCasedPath, projectsFromThreads, quotaMeterEntries, quotaMeterTitle, shortQuotaLabel } from './api.js';
 import { runningSubagentsFor } from './timeline.js';
 import { refreshAttention } from './notify.js';
-import { clearThread, isThreadRunning, loadModels, modelsWantedByHealth, renderEmptyState, renderThreadMeta, resetModelsRetry, selectThread, setRunningUI } from './main.js';
-
-export function fillProviderSelect(select, preferred) {
-  select.replaceChildren();
-  const providers = [...new Set(state.models.map((model) => model.provider))];
-  if (!providers.length) providers.push('acp');
-  for (const provider of providers) {
-    const option = el('option', '', providerLabel(provider));
-    option.value = provider;
-    select.appendChild(option);
-  }
-  select.value = providers.includes(preferred) ? preferred : providers[0];
-}
-
-export function fillModalModels() {
-  const provider = dom.ntProvider.value || state.selection.provider || firstSelection().provider;
-  const models = state.models.filter((model) => model.provider === provider);
-  dom.ntModel.replaceChildren();
-  if (!models.length) {
-    const option = el('option', '', 'No models');
-    option.value = '';
-    dom.ntModel.appendChild(option);
-    return;
-  }
-  for (const model of models) {
-    const option = el('option', '', model.label);
-    option.value = model.id;
-    dom.ntModel.appendChild(option);
-  }
-  const preferredId = state.selection.model;
-  if (preferredId && models.some((model) => model.id === preferredId)) dom.ntModel.value = preferredId;
-}
+import { clearThread, isThreadRunning, loadModels, modelsWantedByHealth, renderEmptyState, renderThreadMeta, resetModelsRetry, setRunningUI } from './main.js';
 
 /* ---------------------------------------------------------------- health */
 
@@ -405,8 +374,7 @@ export async function loadProjects() {
 }
 
 export function renderProjectSurfaces() {
-  if (dom.newThreadDialog?.open) renderProjectPicker();
-  if (!state.currentThreadId) renderEmptyState();
+  if (!state.currentThreadId && !state.drafting) renderEmptyState();
 }
 
 /* ------------------------------------------------------ slash command palette */
@@ -557,55 +525,17 @@ export function projectCard(project, onPick) {
   return card;
 }
 
-export function showFormError(message) {
-  dom.ntError.textContent = message;
-  dom.ntError.hidden = !message;
-}
-
-export function toggleBranchField() {
-  const enabled = dom.ntWorktree.checked;
-  dom.ntBranchField.hidden = !enabled;
-  dom.ntBranch.disabled = !enabled;
-  if (!enabled) dom.ntBranch.value = '';
-}
-
-export function syncProjectSelection() {
-  if (!dom.ntProjects) return;
-  const current = (dom.ntCwd.value || '').trim().replace(/\/+$/, '').toLowerCase();
-  for (const card of dom.ntProjects.children) {
-    card.classList.toggle('is-selected', (card.dataset.path || '').toLowerCase() === current);
-  }
-}
-
-export function renderProjectPicker() {
-  if (!dom.ntProjects) return;
-  dom.ntProjects.replaceChildren();
-  const projects = state.projects.slice(0, 8);
-  if (dom.ntProjectsField) dom.ntProjectsField.hidden = projects.length === 0;
-
-  const current = (dom.ntCwd.value || '').trim().replace(/\/+$/, '').toLowerCase();
-  for (const project of projects) {
-    const card = projectCard(project, (path) => {
-      dom.ntCwd.value = path;
-      syncProjectSelection();
-      dom.ntCwd.focus();
-    });
-    card.dataset.path = project.path;
-    if (project.path.toLowerCase() === current) card.classList.add('is-selected');
-    dom.ntProjects.appendChild(card);
-  }
-}
-
-export async function pickFolder() {
-  if (!dom.browseCwdBtn) return;
-  const label = dom.browseCwdBtn.querySelector('span');
-  dom.browseCwdBtn.disabled = true;
+/* Native folder picker: fills `input` (when given) and returns the chosen path. */
+export async function pickFolder(input, button) {
+  const label = button?.querySelector('span');
+  if (button) button.disabled = true;
   if (label) label.textContent = 'Opening…';
   try {
     const data = await api('/api/pick-folder', { method: 'POST' });
     if (data && typeof data === 'object' && !data.cancelled && data.path) {
-      dom.ntCwd.value = String(data.path);
-      syncProjectSelection();
+      const path = String(data.path);
+      if (input) input.value = path;
+      return path;
     }
   } catch (err) {
     if (err?.status === 404 || err?.status === 501) {
@@ -614,105 +544,10 @@ export async function pickFolder() {
       toast(err.message || 'Could not open the folder picker.', 'error');
     }
   } finally {
-    dom.browseCwdBtn.disabled = false;
+    if (button) button.disabled = false;
     if (label) label.textContent = 'Browse…';
   }
-}
-
-export function openNewThread(prefill) {
-  showFormError('');
-  const startDir = typeof prefill === 'string' ? prefill.trim() : '';
-  const defaultDir = startDir
-    || state.currentThread?.cwd
-    || readStored(LAST_CWD_KEY)
-    || state.projects[0]?.path
-    || '';
-  dom.ntCwd.value = defaultDir;
-  dom.ntWorktree.checked = false;
-  dom.ntBranch.value = '';
-  toggleBranchField();
-
-  const preferred = state.selection.provider || firstSelection().provider;
-  fillProviderSelect(dom.ntProvider, preferred);
-  fillModalModels();
-  renderProjectPicker();
-  syncProjectSelection();
-
-  if (!dom.newThreadDialog.open) dom.newThreadDialog.showModal();
-  setTimeout(() => {
-    try { dom.ntCwd.focus(); dom.ntCwd.select(); } catch { /* ignore */ }
-  }, 40);
-}
-
-export function closeNewThread() {
-  if (dom.newThreadDialog.open) dom.newThreadDialog.close();
-}
-
-export async function quickCreate(cwd) {
-  const path = String(cwd || '').trim().replace(/\/+$/, '');
-  if (!path || state.creating) return;
-  let selection = state.selection;
-  if (!selection.provider || !selection.model) selection = firstSelection();
-
-  state.creating = true;
-  try {
-    const raw = await api('/api/threads', {
-      method: 'POST',
-      body: { title: '', cwd: path, provider: selection.provider, model: selection.model },
-    });
-    const id = threadIdFromResponse(raw);
-    if (!id) throw new Error('Server did not return a thread id.');
-    writeStored(LAST_CWD_KEY, path);
-    await loadThreads();
-    await selectThread(id);
-  } catch (err) {
-    toast(err.message || 'Could not create thread.', 'error');
-  } finally {
-    state.creating = false;
-  }
-}
-
-export async function createThread(event) {
-  event.preventDefault();
-  showFormError('');
-
-  const cwd = dom.ntCwd.value.trim();
-  const provider = dom.ntProvider.value;
-  const model = dom.ntModel.value;
-  const worktree = dom.ntWorktree.checked;
-  const branch = dom.ntBranch.value.trim();
-
-  if (!cwd) return showFormError('Working directory is required.');
-  if (!provider || !model) return showFormError('Choose a provider and model.');
-  if (worktree && branch && !/^[\w./-]+$/.test(branch)) {
-    return showFormError('Branch names may only contain letters, numbers, ., _, - and /.');
-  }
-
-  // An empty title lets the backend auto-name the thread from the first message.
-  const payload = { title: '', cwd, provider, model, createWorktree: worktree };
-  if (worktree && branch) payload.branch = branch;
-
-  const button = dom.createThreadBtn;
-  const original = button.textContent;
-  button.disabled = true;
-  button.textContent = 'Creating…';
-
-  try {
-    const raw = await api('/api/threads', { method: 'POST', body: payload });
-    const id = threadIdFromResponse(raw);
-    if (!id) throw new Error('Server did not return a thread id.');
-
-    writeStored(LAST_CWD_KEY, cwd);
-    closeNewThread();
-    await loadThreads();
-    await selectThread(id);
-    toast(worktree ? `Thread created on ${branch || 'a new worktree'}` : 'Thread created');
-  } catch (err) {
-    showFormError(err.message || 'Could not create thread.');
-  } finally {
-    button.disabled = false;
-    button.textContent = original;
-  }
+  return '';
 }
 
 /* ------------------------------------------------------------------- diff */
