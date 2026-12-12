@@ -646,12 +646,16 @@ export function quotaMeterEntries(summary) {
 
 export function shortQuotaLabel(label) {
   const key = String(label || '').trim();
-  const lower = key.toLowerCase();
+  // Probe labels are "Group · Window"; the window part is what distinguishes
+  // sibling meters, so shorten the tail rather than the shared group prefix.
+  const tail = key.includes('·') ? key.slice(key.lastIndexOf('·') + 1).trim() : key;
+  const lower = tail.toLowerCase();
   if (lower === 'rolling') return 'R';
+  if (lower === '5-hour' || lower === '5h') return '5H';
   if (lower === 'weekly') return 'W';
   if (lower === 'monthly') return 'M';
   if (lower.startsWith('window ')) return 'Q';
-  return (key || 'Q').slice(0, 2).toUpperCase();
+  return (tail || 'Q').slice(0, 2).toUpperCase();
 }
 
 export function formatResetCountdown(resetsAt, nowMs = Date.now()) {

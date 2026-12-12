@@ -126,6 +126,9 @@ test('quotaMeterEntries shows live windows and falls back to a tier pill', () =>
   assert.equal(app.shortQuotaLabel('Rolling'), 'R');
   assert.equal(app.shortQuotaLabel('Weekly'), 'W');
   assert.equal(app.shortQuotaLabel('Monthly'), 'M');
+  assert.equal(app.shortQuotaLabel('Antigravity · 5-hour'), '5H');
+  assert.equal(app.shortQuotaLabel('Antigravity · Weekly'), 'W');
+  assert.equal(app.shortQuotaLabel('OpenCode Go'), 'OP');
   assert.match(app.quotaMeterTitle(entries[1]), /75% remaining/);
   assert.match(app.quotaMeterTitle(entries[1]), /resets in \d/);
 });

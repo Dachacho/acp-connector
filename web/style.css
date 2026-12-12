@@ -542,26 +542,38 @@ kbd {
   border: 1px solid var(--line);
   border-radius: 8px;
   background: rgba(237, 233, 225, 0.02);
+  overflow: hidden;
   transition: background 120ms var(--ease-out), border-color 120ms var(--ease-out);
 }
 .quota-meters:hover { background: var(--hover); border-color: var(--line-strong); }
 .quota-meters.is-warn { border-color: rgba(214, 163, 82, 0.3); }
 .quota-meters.is-danger { border-color: rgba(201, 122, 102, 0.32); }
-.quota-meter-list { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; }
+.quota-meter-list { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; overflow: hidden; }
 .quota-meter {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  flex: 1;
+  gap: 4px;
+  flex: 1 1 0;
   min-width: 0;
+  overflow: hidden;
   font-family: var(--mono);
   font-size: 8.5px;
   color: var(--dim);
 }
-.quota-meter-label { flex: none; color: var(--faint); }
+/* Window meters size their children against their own width, so a tight row
+   can drop the percentage instead of letting it collide with the next meter. */
+.quota-meter:not(.is-tier) { container-type: inline-size; }
+.quota-meter-label {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--faint);
+}
 .quota-meter-track {
-  flex: 1;
-  min-width: 14px;
+  flex: 1 1 auto;
+  min-width: 10px;
   height: 4px;
   border-radius: 999px;
   background: rgba(237, 233, 225, 0.08);
@@ -577,9 +589,12 @@ kbd {
 }
 .quota-meter.is-warn .quota-meter-fill { background: var(--warn); }
 .quota-meter.is-danger .quota-meter-fill { background: var(--danger); }
-.quota-meter-pct { flex: none; color: var(--faint); font-variant-numeric: tabular-nums; }
+.quota-meter-pct { flex: 0 0 auto; color: var(--faint); font-variant-numeric: tabular-nums; }
+@container (max-width: 46px) {
+  .quota-meter-pct { display: none; }
+}
 .quota-meter.is-tier {
-  flex: none;
+  flex: 0 1 auto;
   padding: 1px 7px;
   border: 1px solid rgba(147, 165, 131, 0.26);
   border-radius: 999px;
