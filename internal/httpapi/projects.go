@@ -72,13 +72,17 @@ func (s *Server) handleListProjects(w http.ResponseWriter, _ *http.Request) {
 		return true
 	}
 
-	threads, err := s.store.ListThreads()
+	threads, err := s.listThreads()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	for _, thread := range threads {
-		add(thread.CWD, true)
+		path := thread.CWD
+		if thread.WorktreeRepo != nil && strings.TrimSpace(*thread.WorktreeRepo) != "" {
+			path = *thread.WorktreeRepo
+		}
+		add(path, true)
 	}
 
 	discovered := make([]string, 0, maxProjectEntries)

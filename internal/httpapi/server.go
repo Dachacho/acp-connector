@@ -663,8 +663,38 @@ type threadSummary struct {
 	PendingQuestion *provider.PendingQuestion `json:"pendingQuestion,omitempty"`
 }
 
-func (s *Server) handleListThreads(w http.ResponseWriter, _ *http.Request) {
+// listThreads returns top-level threads and lazily records the source repo of
+// worktree threads created before worktree_repo existed. Backfill is
+// best-effort: a failure leaves the column empty and the UI groups by cwd.
+func (s *Server) listThreads() ([]store.Thread, error) {
 	threads, err := s.store.ListThreads()
+	if err != nil {
+		return nil, err
+	}
+	for i := range threads {
+		s.backfillWorktreeRepo(&threads[i])
+	}
+	return threads, nil
+}
+
+// backfillWorktreeRepo resolves and stores a worktree's source repository once.
+// SetThreadWorktreeRepo leaves updated_at untouched, so the sidebar order holds.
+func (s *Server) backfillWorktreeRepo(thread *store.Thread) {
+	if thread.WorktreeBranch == nil || thread.WorktreeRepo != nil {
+		return
+	}
+	repo, err := worktreeSourceRepo(thread.CWD)
+	if err != nil || repo == "" {
+		return
+	}
+	if err := s.store.SetThreadWorktreeRepo(thread.ID, repo); err != nil {
+		return
+	}
+	thread.WorktreeRepo = &repo
+}
+
+func (s *Server) handleListThreads(w http.ResponseWriter, _ *http.Request) {
+	threads, err := s.listThreads()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -722,6 +752,7 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 	}
 
 	worktreeBranch := ""
+	worktreeRepo := ""
 	if req.CreateWorktree {
 		branch := strings.TrimSpace(req.Branch)
 		if branch == "" {
@@ -735,6 +766,10 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		worktreeRepo = cwd
+		if repo, err := worktreeSourceRepo(cwd); err == nil && repo != "" {
+			worktreeRepo = repo
+		}
 		cwd = dest
 		worktreeBranch = branch
 	}
@@ -743,6 +778,7 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 		Title:          firstNonEmpty(req.Title, placeholderTitle),
 		CWD:            cwd,
 		WorktreeBranch: worktreeBranch,
+		WorktreeRepo:   worktreeRepo,
 		ParentThreadID: parent,
 		ActiveProvider: providerName,
 		ActiveModel:    model,

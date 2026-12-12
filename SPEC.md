@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS threads (
   title               TEXT NOT NULL,
   cwd                 TEXT NOT NULL,
   worktree_branch     TEXT,                      -- nullable
+  worktree_repo       TEXT,                      -- nullable; source repo of a worktree thread
   parent_thread_id    TEXT,                      -- non-null for delegated subagent threads
   active_provider     TEXT NOT NULL,             -- 'opencode' | 'acp'
   active_model        TEXT NOT NULL,
@@ -176,7 +177,7 @@ Exposes 4 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1
 - `GET /api/health` — `{ ok, rssMB, providers }`.
 - `GET /api/models` — unified model list across `opencode` + `acp`.
 - `GET /api/threads` — list top-level threads (with child task counts and any live `pendingQuestion` blocking a thread).
-- `POST /api/threads` — `{ title?, cwd, provider, model, createWorktree?, branch? }` → creates thread (and optional `git worktree add`).
+- `POST /api/threads` — `{ title?, cwd, provider, model, createWorktree?, branch? }` → creates thread (and optional `git worktree add`; a worktree thread records the source repo in `worktreeRepo`).
 - `GET /api/threads/{id}` — thread details + messages + child subagent summaries; includes the live `activeTurn` snapshot while a turn runs and, when non-empty or paused, the in-memory `queue` + `queuePaused`.
 - `PATCH /api/threads/{id}` — update `title`, `active_provider`, `active_model`, `resolved`; rejects blank/invalid values, client-forced `status: "running"`, and provider switches while a turn runs (`409`).
 - `DELETE /api/threads/{id}` — deletes the thread tree recursively, cancels its turns, pending questions, delegated tasks, queued prompts, and git worktrees it created.
@@ -211,7 +212,7 @@ Security invariants:
 Vanilla HTML + CSS + native ES modules (`web/index.html`, `web/style.css`, `web/js/*.js`), split into focused modules (`state`, `api`, `markdown`, `timeline`, `sidebar`, `composer`, `drawers`, `main`). Zero build step, zero frameworks.
 - Dark, minimal, fast, mobile-responsive (collapsing sidebar for Android over Tailscale).
 - Features:
-  - Thread sidebar + draft-first creation: "New" (or ⌘N) opens an unsaved thread in the composer with inline folder, model, and worktree chips; the thread is only created on the first send, so abandoned drafts leave nothing behind.
+  - Thread sidebar + draft-first creation: "New" (or ⌘N) opens an unsaved thread in the composer with inline folder, model, and worktree chips; the thread is only created on the first send, so abandoned drafts leave nothing behind. Threads group by project, and worktree threads stay under the repo they branched from with a branch badge instead of becoming a project of their own.
   - Unified model dropdown (`Gemini 4 Neon` / `DeepSeek V4.1 Flash` / `DeepSeek V4 Pro`) that switches provider mid-thread seamlessly
   - Streaming markdown renderer (lightweight inline parser for code blocks, inline code, bold, lists, links—zero heavy CDN deps)
   - Collapsible tool-call pills + live subagent status cards

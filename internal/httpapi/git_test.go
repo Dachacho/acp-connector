@@ -86,6 +86,40 @@ func TestGitWorktreeAddCreatesAndReusesBranches(t *testing.T) {
 	})
 }
 
+func TestWorktreeSourceRepo(t *testing.T) {
+	repo := newTestGitRepo(t)
+	dest := filepath.Join(t.TempDir(), "wt-source")
+	if err := gitWorktreeAdd(context.Background(), repo, "feature/source", dest); err != nil {
+		t.Fatalf("gitWorktreeAdd: %v", err)
+	}
+
+	for _, tt := range []struct {
+		name string
+		dir  string
+	}{
+		{name: "linked worktree", dir: dest},
+		{name: "main checkout", dir: repo},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := worktreeSourceRepo(tt.dir)
+			if err != nil {
+				t.Fatalf("worktreeSourceRepo(%q): %v", tt.dir, err)
+			}
+			want, err := filepath.EvalSymlinks(repo)
+			if err != nil {
+				t.Fatalf("EvalSymlinks(%q): %v", repo, err)
+			}
+			resolved, err := filepath.EvalSymlinks(got)
+			if err != nil {
+				t.Fatalf("EvalSymlinks(%q): %v", got, err)
+			}
+			if resolved != want {
+				t.Errorf("worktreeSourceRepo(%q) = %q, want %q", tt.dir, got, repo)
+			}
+		})
+	}
+}
+
 func TestGitChangesCleanRepo(t *testing.T) {
 	repo := newTestGitRepo(t)
 	status, diff, truncated, err := gitChanges(context.Background(), repo)

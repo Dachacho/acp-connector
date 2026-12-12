@@ -56,6 +56,7 @@ type Thread struct {
 	Title             string  `json:"title"`
 	CWD               string  `json:"cwd"`
 	WorktreeBranch    *string `json:"worktreeBranch,omitempty"`
+	WorktreeRepo      *string `json:"worktreeRepo,omitempty"`
 	ParentThreadID    *string `json:"parentThreadId,omitempty"`
 	ActiveProvider    string  `json:"activeProvider"`
 	ActiveModel       string  `json:"activeModel"`
@@ -106,6 +107,7 @@ type CreateThreadParams struct {
 	Title          string `json:"title,omitempty"`
 	CWD            string `json:"cwd"`
 	WorktreeBranch string `json:"worktreeBranch,omitempty"`
+	WorktreeRepo   string `json:"worktreeRepo,omitempty"`
 	ParentThreadID string `json:"parentThreadId,omitempty"`
 	ActiveProvider string `json:"activeProvider,omitempty"`
 	ActiveModel    string `json:"activeModel,omitempty"`
@@ -366,6 +368,12 @@ var migrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_message_attachments_thread ON message_attachments(thread_id, message_id)`,
 		},
 	},
+	{
+		version: 5,
+		statements: []string{
+			`ALTER TABLE threads ADD COLUMN worktree_repo TEXT`,
+		},
+	},
 }
 
 func migrate(db *sql.DB) error {
@@ -430,7 +438,7 @@ func migrate(db *sql.DB) error {
 
 // --- threads ------------------------------------------------------------
 
-const threadSelect = `SELECT t.id, t.title, t.cwd, t.worktree_branch, t.parent_thread_id,
+const threadSelect = `SELECT t.id, t.title, t.cwd, t.worktree_branch, t.worktree_repo, t.parent_thread_id,
 	t.active_provider, t.active_model, t.opencode_session_id, t.acp_session_id,
 	t.opencode_synced_seq, t.acp_synced_seq, t.status, t.resolved_at, t.created_at, t.updated_at,
 	(SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id)
@@ -442,15 +450,16 @@ type rowScanner interface {
 
 func scanThread(sc rowScanner) (Thread, error) {
 	var (
-		th         Thread
-		branch     sql.NullString
-		parent     sql.NullString
-		ocSess     sql.NullString
-		acpSess    sql.NullString
-		resolvedAt sql.NullInt64
+		th           Thread
+		branch       sql.NullString
+		worktreeRepo sql.NullString
+		parent       sql.NullString
+		ocSess       sql.NullString
+		acpSess      sql.NullString
+		resolvedAt   sql.NullInt64
 	)
 	if err := sc.Scan(
-		&th.ID, &th.Title, &th.CWD, &branch, &parent,
+		&th.ID, &th.Title, &th.CWD, &branch, &worktreeRepo, &parent,
 		&th.ActiveProvider, &th.ActiveModel, &ocSess, &acpSess,
 		&th.OpenCodeSyncedSeq, &th.ACPSyncedSeq, &th.Status, &resolvedAt,
 		&th.CreatedAt, &th.UpdatedAt, &th.ChildCount,
@@ -458,6 +467,7 @@ func scanThread(sc rowScanner) (Thread, error) {
 		return Thread{}, err
 	}
 	th.WorktreeBranch = stringPtr(branch)
+	th.WorktreeRepo = stringPtr(worktreeRepo)
 	th.ParentThreadID = stringPtr(parent)
 	th.OpenCodeSessionID = stringPtr(ocSess)
 	th.ACPSessionID = stringPtr(acpSess)
@@ -506,11 +516,11 @@ func (s *Store) CreateThread(p CreateThreadParams) (*Thread, error) {
 	now := nowMillis()
 
 	if _, err := s.db.Exec(`INSERT INTO threads (
-		id, title, cwd, worktree_branch, parent_thread_id, active_provider, active_model,
+		id, title, cwd, worktree_branch, worktree_repo, parent_thread_id, active_provider, active_model,
 		opencode_session_id, acp_session_id, opencode_synced_seq, acp_synced_seq,
 		status, created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, 0, ?, ?, ?)`,
-		id, title, cwd, nullText(p.WorktreeBranch), nullText(p.ParentThreadID),
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, 0, ?, ?, ?)`,
+		id, title, cwd, nullText(p.WorktreeBranch), nullText(p.WorktreeRepo), nullText(p.ParentThreadID),
 		provider, model, status, now, now,
 	); err != nil {
 		return nil, fmt.Errorf("store: create thread: %w", err)
@@ -646,6 +656,28 @@ func (s *Store) UpdateThread(id string, p UpdateThreadParams) (*Thread, error) {
 		return nil, sql.ErrNoRows
 	}
 	return s.GetThread(id)
+}
+
+// SetThreadWorktreeRepo records the repository a worktree thread came from.
+// It deliberately leaves updated_at alone: the sidebar orders threads by it,
+// so a lazy backfill must not reshuffle the list.
+func (s *Store) SetThreadWorktreeRepo(id, repo string) error {
+	repo = strings.TrimSpace(repo)
+	if repo == "" {
+		return errors.New("store: worktree repo is required")
+	}
+	res, err := s.db.Exec(`UPDATE threads SET worktree_repo = ? WHERE id = ?`, repo, id)
+	if err != nil {
+		return fmt.Errorf("store: set worktree repo for %q: %w", id, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: set worktree repo for %q: %w", id, err)
+	}
+	if affected == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 // DeleteThread deletes a thread; its messages cascade.

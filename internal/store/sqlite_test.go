@@ -267,6 +267,7 @@ func TestGetAndUpdateThread(t *testing.T) {
 		Title:          "Demo",
 		CWD:            "/work",
 		WorktreeBranch: "feature/demo",
+		WorktreeRepo:   "/src/repo",
 		ActiveProvider: ProviderOpenCode,
 		ActiveModel:    DefaultOpenCodeModel,
 	})
@@ -280,6 +281,9 @@ func TestGetAndUpdateThread(t *testing.T) {
 	}
 	if got.WorktreeBranch == nil || *got.WorktreeBranch != "feature/demo" {
 		t.Errorf("WorktreeBranch = %v, want %q", got.WorktreeBranch, "feature/demo")
+	}
+	if got.WorktreeRepo == nil || *got.WorktreeRepo != "/src/repo" {
+		t.Errorf("WorktreeRepo = %v, want %q", got.WorktreeRepo, "/src/repo")
 	}
 
 	if _, err := s.GetThread("thr_missing"); !errors.Is(err, sql.ErrNoRows) {
@@ -311,6 +315,26 @@ func TestGetAndUpdateThread(t *testing.T) {
 	}
 	if cleared.WorktreeBranch != nil {
 		t.Errorf("WorktreeBranch = %v, want nil", cleared.WorktreeBranch)
+	}
+
+	if err := s.SetThreadWorktreeRepo(th.ID, "/src/main"); err != nil {
+		t.Fatalf("SetThreadWorktreeRepo() error = %v", err)
+	}
+	backfilled, err := s.GetThread(th.ID)
+	if err != nil {
+		t.Fatalf("GetThread(after backfill) error = %v", err)
+	}
+	if backfilled.WorktreeRepo == nil || *backfilled.WorktreeRepo != "/src/main" {
+		t.Errorf("WorktreeRepo = %v, want %q", backfilled.WorktreeRepo, "/src/main")
+	}
+	if backfilled.UpdatedAt != cleared.UpdatedAt {
+		t.Errorf("backfill changed UpdatedAt = %d, want %d", backfilled.UpdatedAt, cleared.UpdatedAt)
+	}
+	if err := s.SetThreadWorktreeRepo(th.ID, "  "); err == nil {
+		t.Error("SetThreadWorktreeRepo(empty) = nil, want error")
+	}
+	if err := s.SetThreadWorktreeRepo("thr_missing", "/src/main"); !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("SetThreadWorktreeRepo(missing) error = %v, want sql.ErrNoRows", err)
 	}
 
 	noop, err := s.UpdateThread(th.ID, UpdateThreadParams{})

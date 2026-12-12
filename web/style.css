@@ -367,6 +367,23 @@ kbd {
   color: var(--faint);
   opacity: 0.8;
 }
+
+/* Worktree threads share a project group with their repo, so the branch badge
+   is what tells them apart. It truncates before the title does. */
+.thread-worktree {
+  flex: none;
+  max-width: 8rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: var(--fs-3xs);
+  line-height: 1.5;
+  color: var(--dim);
+}
 .thread-row.is-active .thread-open {
   background: var(--surface-2);
   color: var(--text);

@@ -1588,6 +1588,9 @@ func TestCreateThreadWorktree(t *testing.T) {
 	if thread.WorktreeBranch == nil || *thread.WorktreeBranch != "feature/demo" {
 		t.Fatalf("worktree branch = %v, want feature/demo", thread.WorktreeBranch)
 	}
+	if thread.WorktreeRepo == nil || *thread.WorktreeRepo != repo {
+		t.Fatalf("worktree repo = %v, want %q", thread.WorktreeRepo, repo)
+	}
 	if thread.CWD == repo {
 		t.Fatalf("worktree cwd = %q, want a new worktree", thread.CWD)
 	}
@@ -1619,6 +1622,91 @@ func TestCreateThreadWorktree(t *testing.T) {
 	deleteResp.Body.Close()
 	if info, err := os.Stat(thread.CWD); !os.IsNotExist(err) {
 		t.Fatalf("worktree dir still exists after delete: info=%v err=%v", info, err)
+	}
+}
+
+// samePath compares two paths after resolving symlinks (t.TempDir on macOS
+// lives under the /var → /private/var symlink, which git canonicalizes).
+func samePath(t *testing.T, a, b string) bool {
+	t.Helper()
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	if errA != nil || errB != nil {
+		return filepath.Clean(a) == filepath.Clean(b)
+	}
+	return ra == rb
+}
+
+func TestListProjectsGroupsWorktreeUnderRepo(t *testing.T) {
+	repo := newTestGitRepo(t)
+	env := newTestEnvWith(t, "", func(cfg *Config) {
+		cfg.ProjectRoots = []string{t.TempDir()}
+	})
+	thread := env.createThread(t, map[string]any{
+		"cwd":            repo,
+		"provider":       store.ProviderOpenCode,
+		"model":          store.DefaultOpenCodeModel,
+		"createWorktree": true,
+		"branch":         "feature/grouped",
+	})
+
+	out := decodeResponse[struct {
+		Projects []projectEntry `json:"projects"`
+	}](t, env.do(t, http.MethodGet, "/api/projects", nil, ""))
+
+	if len(out.Projects) != 1 {
+		t.Fatalf("projects = %+v, want only the source repo", out.Projects)
+	}
+	if !samePath(t, out.Projects[0].Path, repo) {
+		t.Errorf("project path = %q, want %q", out.Projects[0].Path, repo)
+	}
+	if !out.Projects[0].Recent || !out.Projects[0].IsGit {
+		t.Errorf("project = %+v, want recent git repo", out.Projects[0])
+	}
+	if samePath(t, thread.CWD, out.Projects[0].Path) {
+		t.Errorf("projects still list the worktree cwd %q", thread.CWD)
+	}
+}
+
+func TestListThreadsBackfillsWorktreeRepo(t *testing.T) {
+	repo := newTestGitRepo(t)
+	dest := filepath.Join(t.TempDir(), "legacy-worktree")
+	if err := gitWorktreeAdd(context.Background(), repo, "feature/legacy", dest); err != nil {
+		t.Fatalf("gitWorktreeAdd: %v", err)
+	}
+
+	env := newTestEnv(t, "")
+	thread, err := env.store.CreateThread(store.CreateThreadParams{
+		Title:          "Legacy worktree",
+		CWD:            dest,
+		WorktreeBranch: "feature/legacy",
+		ActiveProvider: store.ProviderOpenCode,
+		ActiveModel:    store.DefaultOpenCodeModel,
+	})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+	if thread.WorktreeRepo != nil {
+		t.Fatalf("WorktreeRepo = %v before backfill, want nil", thread.WorktreeRepo)
+	}
+
+	resp := env.do(t, http.MethodGet, "/api/threads", nil, "")
+	if resp.StatusCode != http.StatusOK {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("list threads status = %d: %s", resp.StatusCode, payload)
+	}
+	resp.Body.Close()
+
+	backfilled, err := env.store.GetThread(thread.ID)
+	if err != nil {
+		t.Fatalf("GetThread: %v", err)
+	}
+	if backfilled.WorktreeRepo == nil || !samePath(t, *backfilled.WorktreeRepo, repo) {
+		t.Fatalf("WorktreeRepo = %v, want %q", backfilled.WorktreeRepo, repo)
+	}
+	if backfilled.UpdatedAt != thread.UpdatedAt {
+		t.Errorf("backfill changed UpdatedAt = %d, want %d", backfilled.UpdatedAt, thread.UpdatedAt)
 	}
 }
 

@@ -1392,7 +1392,7 @@ export function openDraftThread(prefill) {
     return;
   }
   const startDir = typeof prefill === 'string' ? prefill.trim() : '';
-  const cwd = String(startDir || state.currentThread?.cwd || readStored(LAST_CWD_KEY) || state.projects[0]?.path || '')
+  const cwd = String(startDir || state.currentThread?.worktreeRepo || state.currentThread?.cwd || readStored(LAST_CWD_KEY) || state.projects[0]?.path || '')
     .replace(/\/+$/, '');
   /* Park the outgoing thread's unsent text so cancel restores it. */
   if (state.currentThreadId) {
@@ -1486,7 +1486,7 @@ export function recentFolders() {
   };
   add(readStored(LAST_CWD_KEY));
   for (const thread of [...state.threads].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))) {
-    add(thread.cwd);
+    add(thread.worktreeRepo || thread.cwd);
   }
   for (const project of state.projects) add(project.path, { name: project.name, isGit: project.isGit });
   return [...seen.values()].slice(0, 6);

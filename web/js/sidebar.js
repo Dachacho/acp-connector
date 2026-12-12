@@ -97,7 +97,9 @@ export async function loadHealth() {
 export function threadGroups(list = state.threads) {
   const groups = new Map();
   for (const thread of list) {
-    const path = String(thread.cwd || '').replace(/\/+$/, '');
+    /* Worktree threads belong to the repo they branched from, not to the
+       throwaway worktree directory, so group by the recorded source repo. */
+    const path = String(thread.worktreeRepo || thread.cwd || '').replace(/\/+$/, '');
     const key = path.toLowerCase();
     let group = groups.get(key);
     if (!group) {
@@ -149,6 +151,11 @@ export function threadRow(thread) {
     top.appendChild(doneMark);
   }
   top.appendChild(el('span', 'thread-title', thread.title));
+  if (thread.worktreeBranch) {
+    const badge = el('span', 'thread-worktree', thread.worktreeBranch);
+    badge.title = `Git worktree · ${thread.worktreeBranch}${thread.worktreeRepo ? ` · ${thread.worktreeRepo}` : ''}`;
+    top.appendChild(badge);
+  }
   const stamp = thread.resolved ? (thread.resolvedAt || thread.updatedAt) : thread.updatedAt;
   if (stamp) top.appendChild(el('span', 'thread-time', relativeTime(stamp)));
   open.appendChild(top);
@@ -258,7 +265,7 @@ export function renderThreads() {
     const head = el('li', 'thread-group-head');
     head.setAttribute('role', 'presentation');
     const folder = el('span', 'folder', name);
-    folder.title = threads[0]?.cwd || name;
+    folder.title = threads[0]?.worktreeRepo || threads[0]?.cwd || name;
     head.appendChild(folder);
     dom.threadList.appendChild(head);
 

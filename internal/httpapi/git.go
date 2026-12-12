@@ -71,6 +71,37 @@ func gitWorktreeAdd(ctx context.Context, repo, branch, dest string) error {
 	return nil
 }
 
+// worktreeSourceRepo returns the main checkout of the repository cwd belongs
+// to. `rev-parse --git-common-dir` points at the shared .git directory from any
+// linked worktree, so its parent is the original repository.
+func worktreeSourceRepo(cwd string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultGitTimeout)
+	defer cancel()
+	out, err := runGit(ctx, cwd, "rev-parse", "--git-common-dir")
+	if err != nil {
+		return "", err
+	}
+	common := strings.TrimSpace(out)
+	if common == "" {
+		return "", errors.New("worktree: empty git common dir")
+	}
+	if !filepath.IsAbs(common) {
+		common = filepath.Join(cwd, common)
+	}
+	common = filepath.Clean(common)
+	repo := filepath.Dir(common)
+	if repo == common {
+		return "", fmt.Errorf("worktree: cannot resolve repository for %q", cwd)
+	}
+	// Git canonicalizes symlinks (on macOS /var → /private/var). Keep the
+	// caller's spelling when cwd already names the same directory, so grouping
+	// keys still match the paths threads were created with.
+	if resolved, err := filepath.EvalSymlinks(cwd); err == nil && resolved == repo {
+		repo = cwd
+	}
+	return repo, nil
+}
+
 // validateWorktreeBranch rejects branch names that could be interpreted as git
 // options or that are not valid refs. check-ref-format is the authority on the
 // latter (it rejects "..", spaces, trailing dots, and so on).

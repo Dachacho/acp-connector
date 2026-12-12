@@ -153,6 +153,7 @@ export function normalizeThread(raw) {
     title: String(pick(raw, 'title', 'name') || 'Untitled thread'),
     cwd: String(pick(raw, 'cwd', 'directory', 'workdir') || ''),
     worktreeBranch: pick(raw, 'worktree_branch', 'worktreeBranch', 'branch') || '',
+    worktreeRepo: String(pick(raw, 'worktree_repo', 'worktreeRepo') || ''),
     parentId: parent ? String(parent) : null,
     provider: String(pick(raw, 'active_provider', 'activeProvider', 'provider') || ''),
     model: String(pick(raw, 'active_model', 'activeModel', 'model') || ''),
@@ -477,7 +478,7 @@ export function projectsFromThreads() {
   const byKey = new Map();
   const out = [];
   for (const thread of state.threads) {
-    const path = String(thread.cwd || '').replace(/\/+$/, '');
+    const path = String(thread.worktreeRepo || thread.cwd || '').replace(/\/+$/, '');
     if (!path) continue;
     const key = path.toLowerCase();
     const prev = byKey.get(key);
@@ -487,10 +488,11 @@ export function projectsFromThreads() {
         prev.path = best;
         prev.name = basename(best) || best;
       }
+      prev.isGit = prev.isGit || Boolean(thread.worktreeRepo);
       continue;
     }
     if (out.length >= 8) continue;
-    const project = { path, name: basename(path) || path, recent: true, isGit: false };
+    const project = { path, name: basename(path) || path, recent: true, isGit: Boolean(thread.worktreeRepo) };
     byKey.set(key, project);
     out.push(project);
   }

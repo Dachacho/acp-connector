@@ -7,6 +7,8 @@ const app = loadApp();
 
 function reset() {
   app.state.threads = [];
+  app.state.projects = [];
+  app.state.projectsLoaded = false;
   app.state.pendingQuestions.clear();
   app.state.runningThreads.clear();
   app.state.currentThreadId = null;
@@ -49,4 +51,47 @@ test('child threads hide the resolve action but keep the row menu', () => {
   const row = app.threadRow(thread({ parentId: 't0' }));
   assert.equal(row.querySelector('.thread-resolve-btn'), null);
   assert.ok(row.querySelector('.thread-menu-btn'));
+});
+
+test('worktree threads group under their source repo', () => {
+  reset();
+  app.state.projects = [{ path: '/work/repo', name: 'repo', recent: true, isGit: true }];
+  const groups = app.threadGroups([
+    thread({ id: 'main', cwd: '/work/repo' }),
+    thread({ id: 'wt', cwd: '/cache/worktrees/repo-feature-ab12', worktreeRepo: '/work/repo', worktreeBranch: 'feature/x' }),
+  ]);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0][0], 'repo');
+  assert.equal(groups[0][1].map((item) => item.id).join(','), 'main,wt');
+});
+
+test('worktree rows show their branch', () => {
+  reset();
+  const row = app.threadRow(thread({ worktreeBranch: 'feature/x', worktreeRepo: '/work/repo' }));
+  const badge = row.querySelector('.thread-worktree');
+  assert.ok(badge);
+  assert.equal(badge.textContent, 'feature/x');
+  assert.match(badge.title, /feature\/x/);
+});
+
+test('project group tooltip names the source repo for worktree threads', () => {
+  reset();
+  app.state.threads = [
+    thread({ id: 'wt', cwd: '/cache/worktrees/repo-feature-ab12', worktreeRepo: '/work/repo', updatedAt: 5 }),
+  ];
+  app.renderThreads();
+  const head = app.dom.threadList.querySelector('.thread-group-head');
+  assert.equal(head.querySelector('.folder').title, '/work/repo');
+});
+
+test('project fallback marks a worktree repo as git', () => {
+  reset();
+  app.state.threads = [
+    thread({ id: 'main', cwd: '/work/repo' }),
+    thread({ id: 'wt', cwd: '/cache/worktrees/repo-feature-ab12', worktreeRepo: '/work/repo' }),
+  ];
+  const projects = app.projectsFromThreads();
+  assert.equal(projects.length, 1);
+  assert.equal(projects[0].path, '/work/repo');
+  assert.equal(projects[0].isGit, true);
 });

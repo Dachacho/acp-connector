@@ -98,6 +98,27 @@ test('folder picker lists recent folders once, most recent first', () => {
   assert.equal(folders[2].isGit, true);
 });
 
+test('folder picker lists a worktree thread under its source repo', () => {
+  reset();
+  app.state.threads = [
+    { id: 'wt', cwd: '/cache/worktrees/repo-feature-ab12', worktreeRepo: '/Users/me/repo', updatedAt: 30 },
+  ];
+  const folders = app.recentFolders();
+  assert.equal(folders.length, 1);
+  assert.equal(folders[0].path, '/Users/me/repo');
+});
+
+test('a new draft from a worktree thread starts in the source repo', () => {
+  reset();
+  app.state.currentThread = {
+    id: 'wt',
+    cwd: '/cache/worktrees/repo-feature-ab12',
+    worktreeRepo: '/Users/me/repo',
+  };
+  app.openDraftThread();
+  assert.equal(app.state.draft.cwd, '/Users/me/repo');
+});
+
 test('clicking a recent folder retargets the draft', () => {
   reset();
   app.openDraftThread('/tmp/one');
