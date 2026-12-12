@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Dachacho/acp-connector/internal/provider"
+	"github.com/Dachacho/acp-connector/internal/store"
 )
 
 // maxQueuedPrompts bounds the in-memory per-thread FIFO so a client (or a
@@ -170,7 +171,7 @@ func (s *Server) dispatchQueued(threadID string, item provider.QueuedPrompt) {
 			model = defaultModel(providerName)
 		}
 	}
-	if _, _, err := s.launchTurn(context.Background(), thread, providerName, model, item.Content); err != nil {
+	if _, _, err := s.launchTurn(context.Background(), thread, providerName, model, item.Content, queueAttachments(item)); err != nil {
 		s.requeueFront(threadID, item, errors.Is(err, errTurnRunning))
 		s.publishQueue(threadID)
 	}
@@ -298,11 +299,13 @@ func (s *Server) handleDeleteQueueItem(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	q := s.queues[id]
 	found := false
+	var removed provider.QueuedPrompt
 	if q != nil {
 		for i := range q.items {
 			if q.items[i].ID != qid {
 				continue
 			}
+			removed = q.items[i]
 			q.items = append(q.items[:i], q.items[i+1:]...)
 			found = true
 			break
@@ -322,6 +325,7 @@ func (s *Server) handleDeleteQueueItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "queued prompt not found")
 		return
 	}
+	s.removeAttachmentFiles(queueAttachments(removed))
 	s.publishQueueState(id, state)
 	writeJSON(w, http.StatusOK, state)
 }
@@ -334,8 +338,16 @@ func (s *Server) handleClearQueue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
+	q := s.queues[id]
+	var removed []provider.QueuedPrompt
+	if q != nil {
+		removed = append(removed, q.items...)
+	}
 	delete(s.queues, id)
 	s.mu.Unlock()
+	for _, item := range removed {
+		s.removeAttachmentFiles(queueAttachments(item))
+	}
 	state := &provider.QueueState{Items: []provider.QueuedPrompt{}}
 	s.publishQueueState(id, state)
 	writeJSON(w, http.StatusOK, state)
@@ -440,13 +452,32 @@ func (s *Server) handleSendNow(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "dispatched": true})
 }
 
+// queueAttachments converts a queued item's metadata back into store rows so a
+// later dispatch can persist the same attachment files on the message.
+func queueAttachments(item provider.QueuedPrompt) []store.Attachment {
+	if len(item.Attachments) == 0 {
+		return nil
+	}
+	atts := make([]store.Attachment, 0, len(item.Attachments))
+	for _, meta := range item.Attachments {
+		atts = append(atts, store.Attachment{
+			ID:       meta.ID,
+			Name:     meta.Name,
+			MimeType: meta.MimeType,
+			RelPath:  meta.RelPath,
+		})
+	}
+	return atts
+}
+
 // queuedPrompt returns a fresh queue item with a stable id.
-func queuedPrompt(content, providerName, model string) provider.QueuedPrompt {
+func queuedPrompt(content, providerName, model string, attachments []provider.AttachmentMeta) provider.QueuedPrompt {
 	return provider.QueuedPrompt{
-		ID:        "q_" + shortID(),
-		Content:   content,
-		Provider:  providerName,
-		Model:     model,
-		CreatedAt: time.Now().UnixMilli(),
+		ID:          "q_" + shortID(),
+		Content:     content,
+		Provider:    providerName,
+		Model:       model,
+		CreatedAt:   time.Now().UnixMilli(),
+		Attachments: attachments,
 	}
 }

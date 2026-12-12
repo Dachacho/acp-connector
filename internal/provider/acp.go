@@ -313,11 +313,24 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 	updates, unsubscribe := o.subscribe(sessionID)
 	defer unsubscribe()
 
+	// Prompt content blocks: a text block plus one image block per attachment.
+	// ACP `promptCapabilities.image: true` is verified in docs/PROTOCOL.md §2.3.
+	promptBlocks := make([]map[string]any, 0, 1+len(p.Attachments))
+	promptBlocks = append(promptBlocks, map[string]any{"type": "text", "text": p.Prompt})
+	for _, att := range p.Attachments {
+		data, err := attachmentBase64(att)
+		if err != nil {
+			return sessionID, "", nil, err
+		}
+		promptBlocks = append(promptBlocks, map[string]any{
+			"type":     "image",
+			"data":     data,
+			"mimeType": att.MimeType,
+		})
+	}
 	params := map[string]any{
 		"sessionId": sessionID,
-		"prompt": []map[string]string{
-			{"type": "text", "text": p.Prompt},
-		},
+		"prompt":    promptBlocks,
 	}
 	o.mu.Lock()
 	procDone := o.procDone

@@ -96,11 +96,16 @@
 
       <form class="composer" id="composer" autocomplete="off">
         <div class="queue-bar" id="queueBar" role="region" aria-label="Queued prompts" hidden></div>
-        <div class="composer-shell">
+        <div class="composer-shell" id="composerShell">
           <div class="slash-pop" id="slashPop" role="listbox" aria-label="Slash commands and skills" hidden></div>
+          <div class="attachment-tray" id="attachmentTray" aria-label="Attached images" hidden></div>
           <textarea id="promptInput" rows="1" placeholder="Select or create a thread to start…" disabled aria-label="Message"></textarea>
           <div class="composer-tools">
             <div class="composer-left">
+              <button class="chip-btn chip-icon" id="attachBtn" type="button" disabled title="Attach images" aria-label="Attach images">
+                <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.4 11.6l-8.9 8.9a5.5 5.5 0 0 1-7.8-7.8l9.6-9.6a3.7 3.7 0 0 1 5.2 5.2l-9.6 9.6a1.8 1.8 0 0 1-2.6-2.6l8.9-8.9"/></svg>
+              </button>
+              <input type="file" id="attachInput" class="sr-only" accept="image/png,image/jpeg,image/webp,image/gif" multiple tabindex="-1" aria-hidden="true">
               <div class="model-picker" id="modelPicker">
                 <button class="model-pill" id="modelPillBtn" type="button" disabled aria-haspopup="dialog" aria-expanded="false" aria-controls="modelPop" title="Switch model — the provider can change mid-thread">
                   <span class="model-dot" id="modelPillDot" aria-hidden="true"></span>
@@ -284,6 +289,13 @@
   </div>
 
   <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
+
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Image preview" hidden>
+    <button class="lightbox-close" id="lightboxClose" type="button" aria-label="Close image preview">
+      <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+    <img class="lightbox-img" id="lightboxImg" alt="">
+  </div>
 
   <script type="module" src="/app.js"></script>
 </body>

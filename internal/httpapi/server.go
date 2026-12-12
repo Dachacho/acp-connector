@@ -66,7 +66,10 @@ type Config struct {
 	// OpenTarget overrides the local file/folder opener used by POST /api/open.
 	// Tests inject a stub so no GUI application is launched.
 	OpenTarget TargetOpener
-	Logger     *log.Logger
+	// AttachmentsDir is where uploaded image bytes are stored. Defaults to a
+	// directory under the OS temp dir when empty.
+	AttachmentsDir string
+	Logger         *log.Logger
 }
 
 // Server implements http.Handler and mcp.Delegator.
@@ -76,8 +79,10 @@ type Server struct {
 	token     string
 	mcpBase   string
 	worktrees string
-	logger    *log.Logger
-	mux       *http.ServeMux
+	// attachmentsDir roots the per-thread image bytes on disk.
+	attachmentsDir string
+	logger         *log.Logger
+	mux            *http.ServeMux
 
 	projectRoots []string
 	pickFolder   FolderPicker
@@ -122,24 +127,34 @@ func New(cfg Config) *Server {
 		worktreeRoot = filepath.Join(cacheDir, defaultWorktreeDirName, "worktrees")
 	}
 
+	attachmentsDir := strings.TrimSpace(cfg.AttachmentsDir)
+	if attachmentsDir == "" {
+		attachmentsDir = filepath.Join(os.TempDir(), "acp-connector-attachments")
+	}
+	if err := os.MkdirAll(attachmentsDir, 0o700); err != nil {
+		logger.Printf("attachments: cannot create %s: %v (uploads disabled)", attachmentsDir, err)
+		attachmentsDir = ""
+	}
+
 	s := &Server{
-		store:       cfg.Store,
-		providers:   cfg.Providers,
-		token:       strings.TrimSpace(cfg.Token),
-		mcpBase:     strings.TrimRight(strings.TrimSpace(cfg.MCPBaseURL), "/"),
-		mcpKey:      newMCPKey(),
-		worktrees:   worktreeRoot,
-		logger:      logger,
-		mux:         http.NewServeMux(),
-		hubs:        make(map[string]*hub),
-		turns:       make(map[string]*turnState),
-		queues:      make(map[string]*promptQueue),
-		tasks:       make(map[string]*delegateTask),
-		questions:   make(map[string]*pendingQuestionState),
-		threadUsage: make(map[string]*usageRecord),
-		deleted:     make(map[string]struct{}),
-		stop:        make(chan struct{}),
-		closeDone:   make(chan struct{}),
+		store:          cfg.Store,
+		providers:      cfg.Providers,
+		token:          strings.TrimSpace(cfg.Token),
+		mcpBase:        strings.TrimRight(strings.TrimSpace(cfg.MCPBaseURL), "/"),
+		mcpKey:         newMCPKey(),
+		worktrees:      worktreeRoot,
+		attachmentsDir: attachmentsDir,
+		logger:         logger,
+		mux:            http.NewServeMux(),
+		hubs:           make(map[string]*hub),
+		turns:          make(map[string]*turnState),
+		queues:         make(map[string]*promptQueue),
+		tasks:          make(map[string]*delegateTask),
+		questions:      make(map[string]*pendingQuestionState),
+		threadUsage:    make(map[string]*usageRecord),
+		deleted:        make(map[string]struct{}),
+		stop:           make(chan struct{}),
+		closeDone:      make(chan struct{}),
 	}
 	s.projectRoots = projectRoots(cfg.ProjectRoots)
 	switch {
@@ -203,6 +218,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PATCH /api/threads/{id}", s.handlePatchThread)
 	s.mux.HandleFunc("DELETE /api/threads/{id}", s.handleDeleteThread)
 	s.mux.HandleFunc("POST /api/threads/{id}/messages", s.handleSendMessage)
+	s.mux.HandleFunc("GET /api/threads/{id}/attachments/{aid}", s.handleGetAttachment)
 	s.mux.HandleFunc("POST /api/threads/{id}/cancel", s.handleCancelTurn)
 	s.mux.HandleFunc("GET /api/threads/{id}/queue", s.handleGetQueue)
 	s.mux.HandleFunc("PATCH /api/threads/{id}/queue/{qid}", s.handlePatchQueueItem)
@@ -731,6 +747,7 @@ func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.decorateMessages(messages)
 	children, err := s.store.ListChildThreads(id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -919,6 +936,7 @@ func (s *Server) handleDeleteThread(w http.ResponseWriter, r *http.Request) {
 		h.close()
 	}
 	for _, thread := range threads {
+		s.removeThreadAttachments(thread.ID)
 		s.removeThreadWorktree(thread)
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -1052,6 +1070,12 @@ func shortID() string {
 // Rejecting other media types blocks preflight-free cross-site form posts; the
 // strict trailing check keeps a valid object from smuggling a second payload.
 func decodeJSON(w http.ResponseWriter, r *http.Request, out any) error {
+	return decodeJSONLimit(w, r, out, maxRequestBody)
+}
+
+// decodeJSONLimit is decodeJSON with an explicit body cap. Only the message
+// upload route needs the larger limit; every other route stays at 2 MiB.
+func decodeJSONLimit(w http.ResponseWriter, r *http.Request, out any, limit int64) error {
 	contentType := strings.TrimSpace(r.Header.Get("Content-Type"))
 	if contentType == "" {
 		return errors.New("content-type must be application/json")
@@ -1061,7 +1085,7 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, out any) error {
 		return errors.New("content-type must be application/json")
 	}
 
-	body := http.MaxBytesReader(w, r.Body, maxRequestBody)
+	body := http.MaxBytesReader(w, r.Body, limit)
 	defer body.Close()
 
 	decoder := json.NewDecoder(body)

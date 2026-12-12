@@ -433,25 +433,26 @@ func (s *Server) activeTurn(threadID string) *ActiveTurnSnapshot {
 }
 
 type sendMessageRequest struct {
-	Content             string `json:"content"`
-	Provider            string `json:"provider"`
-	ActiveProvider      string `json:"active_provider"`
-	ActiveProviderCamel string `json:"activeProvider"`
-	Model               string `json:"model"`
-	ActiveModel         string `json:"active_model"`
-	ActiveModelCamel    string `json:"activeModel"`
+	Content             string            `json:"content"`
+	Provider            string            `json:"provider"`
+	ActiveProvider      string            `json:"active_provider"`
+	ActiveProviderCamel string            `json:"activeProvider"`
+	Model               string            `json:"model"`
+	ActiveModel         string            `json:"active_model"`
+	ActiveModelCamel    string            `json:"activeModel"`
+	Attachments         []attachmentInput `json:"attachments"`
 }
 
 func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 
 	var req sendMessageRequest
-	if err := decodeJSON(w, r, &req); err != nil {
+	if err := decodeJSONLimit(w, r, &req, maxSendMessageBody); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	content := strings.TrimSpace(req.Content)
-	if content == "" {
+	if content == "" && len(req.Attachments) == 0 {
 		writeError(w, http.StatusBadRequest, "content is required")
 		return
 	}
@@ -481,11 +482,28 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Image bytes are written to disk before the turn is launched so a queued
+	// prompt can be dispatched later without holding base64 in memory.
+	attachments, err := s.persistAttachments(id, req.Attachments)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// Keep the files unless the send is queued or the message is persisted. The
+	// deferred cleanup only fires on rejection/shutdown paths...
+	keepAttachments := false
+	defer func() {
+		if !keepAttachments {
+			s.removeAttachmentFiles(attachments)
+		}
+	}()
+
 	// A running turn turns this POST into an enqueue. If the slot frees in the
 	// race window, retry the start instead of stranding the prompt in a queue.
 	for attempt := 0; attempt < 3; attempt++ {
-		userMsg, newTitle, err := s.launchTurn(r.Context(), thread, providerName, model, content)
+		userMsg, newTitle, err := s.launchTurn(r.Context(), thread, providerName, model, content, attachments)
 		if err == nil {
+			keepAttachments = true
 			response := map[string]any{
 				"message": userMsg,
 				"status":  "running",
@@ -502,13 +520,16 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		if !errors.Is(err, errTurnRunning) || s.isClosed() {
 			status := http.StatusConflict
 			if errors.Is(err, errServerClosed) {
+				// The message (and its attachment rows) may already be
+				// persisted; never delete bytes it references.
+				keepAttachments = true
 				status = http.StatusServiceUnavailable
 			}
 			writeError(w, status, err.Error())
 			return
 		}
 
-		item := queuedPrompt(content, providerName, model)
+		item := queuedPrompt(content, providerName, model, attachmentMetas(attachments))
 		queued, full := s.enqueueIfBusy(id, item)
 		if full {
 			writeError(w, http.StatusBadRequest, "queue is full (max 20 prompts)")
@@ -524,6 +545,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 			thread = latest
 			continue
 		}
+		keepAttachments = true
 		state := s.queueState(id)
 		s.publishQueueState(id, state)
 		writeJSON(w, http.StatusAccepted, map[string]any{
@@ -541,7 +563,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 // reopen, provider/model persistence, handoff, user-message append, slash
 // expansion, and the runTurn goroutine. Immediate sends, queued dispatches, and
 // send-now all flow through here so they behave identically.
-func (s *Server) launchTurn(reqCtx context.Context, thread *store.Thread, providerName, model, content string) (store.Message, string, error) {
+func (s *Server) launchTurn(reqCtx context.Context, thread *store.Thread, providerName, model, content string, attachments []store.Attachment) (store.Message, string, error) {
 	threadID := thread.ID
 	ctx, turn, err := s.beginTurn(threadID, providerName, model)
 	if err != nil {
@@ -557,10 +579,15 @@ func (s *Server) launchTurn(reqCtx context.Context, thread *store.Thread, provid
 	}
 
 	// The first user message names a placeholder thread (and the sidebar hears
-	// about it over SSE). Later messages never overwrite a real title.
+	// about it over SSE). Later messages never overwrite a real title. An
+	// image-only message still needs a useful label.
 	newTitle := ""
 	if isPlaceholderTitle(thread.Title) {
-		if derived := deriveTitle(content); derived != "" {
+		derived := deriveTitle(content)
+		if derived == "" && len(attachments) > 0 {
+			derived = attachmentTitleFallback
+		}
+		if derived != "" {
 			updated, updateErr := s.store.UpdateThread(threadID, store.UpdateThreadParams{Title: &derived})
 			if updateErr != nil {
 				s.logger.Printf("auto title: %v", updateErr)
@@ -608,35 +635,46 @@ func (s *Server) launchTurn(reqCtx context.Context, thread *store.Thread, provid
 	}
 
 	userMsg, err := s.store.AppendMessage(store.AppendMessageParams{
-		ThreadID: threadID,
-		Role:     store.RoleUser,
-		Provider: providerName,
-		Model:    model,
-		Content:  content,
+		ThreadID:    threadID,
+		Role:        store.RoleUser,
+		Provider:    providerName,
+		Model:       model,
+		Content:     content,
+		Attachments: attachments,
 	})
 	if err != nil {
 		s.endTurn(threadID, turn)
 		return store.Message{}, "", err
 	}
+	for i := range userMsg.Attachments {
+		userMsg.Attachments[i].URL = attachmentURL(userMsg.ThreadID, userMsg.Attachments[i].ID)
+	}
 
 	// Tell every open tab about the prompt that just entered the transcript.
 	// The initiating tab dedupes its optimistic bubble by text/message id.
 	s.hubFor(threadID).publish(provider.StreamEvent{
-		Type:     provider.EventUserMessage,
-		ThreadID: threadID,
-		Text:     content,
-		ToolID:   userMsg.ID,
+		Type:        provider.EventUserMessage,
+		ThreadID:    threadID,
+		Text:        content,
+		ToolID:      userMsg.ID,
+		Attachments: attachmentMetas(userMsg.Attachments),
 	})
 
 	// The transcript keeps exactly what the user typed; slash commands and
-	// skills are expanded only for the provider prompt.
-	prompt := expandSlashPrompt(thread.CWD, content)
+	// skills are expanded only for the provider prompt. An image-only message
+	// still needs prompt text for the model.
+	promptText := content
+	if strings.TrimSpace(promptText) == "" && len(attachments) > 0 {
+		promptText = attachmentPromptFallback
+	}
+	prompt := expandSlashPrompt(thread.CWD, promptText)
 	if handoff != "" {
 		prompt = handoff + prompt
 	}
 
+	images := s.imageAttachments(attachments)
 	if !s.spawn(func() {
-		s.runTurn(ctx, turn, thread, providerName, model, prompt, userMsg.Seq)
+		s.runTurn(ctx, turn, thread, providerName, model, prompt, userMsg.Seq, images)
 	}) {
 		s.endTurn(threadID, turn)
 		return store.Message{}, "", errServerClosed
@@ -740,6 +778,7 @@ func (s *Server) runTurn(
 	thread *store.Thread,
 	providerName, model, prompt string,
 	userSeq int,
+	attachments []provider.ImageAttachment,
 ) {
 	// clean drives auto-dispatch: only a completed turn (err == nil) may start
 	// the next queued prompt. Cancel and error park the queue instead.
@@ -773,11 +812,12 @@ func (s *Server) runTurn(
 	}
 
 	params := provider.SendParams{
-		ThreadID:  thread.ID,
-		SessionID: sessionIDFor(thread, providerName),
-		CWD:       thread.CWD,
-		Model:     model,
-		Prompt:    prompt,
+		ThreadID:    thread.ID,
+		SessionID:   sessionIDFor(thread, providerName),
+		CWD:         thread.CWD,
+		Model:       model,
+		Prompt:      prompt,
+		Attachments: attachments,
 	}
 	if providerName == store.ProviderACP {
 		params.MCPURL = s.mcpURL(thread.ID)

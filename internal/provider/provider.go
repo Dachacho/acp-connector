@@ -1,6 +1,51 @@
 package provider
 
-import "context"
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"os"
+)
+
+// ImageAttachment points at one image on disk. Adapters read the bytes only
+// while building the outbound request, so base64 never sits in process memory
+// between the HTTP handler and the provider call.
+type ImageAttachment struct {
+	ID       string
+	Name     string
+	MimeType string
+	Path     string
+}
+
+// AttachmentMeta is the lightweight attachment shape echoed to the UI on
+// queued prompts, live user messages, and thread snapshots.
+type AttachmentMeta struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	MimeType string `json:"mimeType"`
+	URL      string `json:"url,omitempty"`
+	// RelPath is server-internal so a queued prompt can be dispatched later
+	// without re-uploading or holding image bytes in RAM.
+	RelPath string `json:"-"`
+}
+
+// attachmentDataURL encodes one on-disk image as an OpenCode data URI.
+func attachmentDataURL(att ImageAttachment) (string, error) {
+	data, err := os.ReadFile(att.Path)
+	if err != nil {
+		return "", fmt.Errorf("attachment %q: %w", att.Name, err)
+	}
+	return "data:" + att.MimeType + ";base64," + base64.StdEncoding.EncodeToString(data), nil
+}
+
+// attachmentBase64 encodes one on-disk image as raw base64 (ACP's wire shape).
+func attachmentBase64(att ImageAttachment) (string, error) {
+	data, err := os.ReadFile(att.Path)
+	if err != nil {
+		return "", fmt.Errorf("attachment %q: %w", att.Name, err)
+	}
+	return base64.StdEncoding.EncodeToString(data), nil
+}
 
 type EventType string
 
@@ -34,11 +79,12 @@ const (
 
 // QueuedPrompt is one follow-up prompt waiting behind an active turn.
 type QueuedPrompt struct {
-	ID        string `json:"id"`
-	Content   string `json:"content"`
-	Provider  string `json:"provider,omitempty"`
-	Model     string `json:"model,omitempty"`
-	CreatedAt int64  `json:"createdAt"`
+	ID          string           `json:"id"`
+	Content     string           `json:"content"`
+	Provider    string           `json:"provider,omitempty"`
+	Model       string           `json:"model,omitempty"`
+	CreatedAt   int64            `json:"createdAt"`
+	Attachments []AttachmentMeta `json:"attachments,omitempty"`
 }
 
 // QueueState is the full queue snapshot published on queue_updated. The
@@ -148,6 +194,8 @@ type StreamEvent struct {
 	// Queue carries the full queue snapshot on queue_updated events. It is a
 	// pointer so an empty cleared queue still serializes `items: []`.
 	Queue *QueueState `json:"queue,omitempty"`
+	// Attachments carries user-message thumbnails on user_message events.
+	Attachments []AttachmentMeta `json:"attachments,omitempty"`
 }
 
 type ModelInfo struct {
@@ -163,6 +211,9 @@ type SendParams struct {
 	Model     string
 	Prompt    string
 	MCPURL    string // optional HTTP MCP endpoint for ACP delegation
+	// Attachments are images read from disk only while building the outbound
+	// request.
+	Attachments []ImageAttachment
 }
 
 type Provider interface {

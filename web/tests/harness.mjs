@@ -264,7 +264,8 @@ export function loadApp() {
     'mergeLiveTurn', 'upsertLiveTool', 'upsertLiveSub', 'applyLiveEvent',
     'alignTextDelta', 'isFinalToolStatus', 'isStaleTurnEvent', 'liveHasContent',
     'pruneThreadState', 'state', 'normalizeQueueState', 'normalizeQueuedItems',
-    'normalizeThreadDetail', 'renderQueueBar',
+    'normalizeThreadDetail', 'renderQueueBar', 'normalizeAttachment', 'normalizeAttachments',
+    'normalizeMessage',
   ];
   const trailer = `\n;globalThis.__testApp = { ${exposure.join(', ')} };\n`;
 

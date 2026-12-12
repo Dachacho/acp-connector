@@ -216,9 +216,10 @@ func newTestEnvWith(t *testing.T, token string, configure func(*Config)) *testEn
 			store.ProviderOpenCode: opencode,
 			store.ProviderACP:      acp,
 		},
-		Token:        token,
-		MCPBaseURL:   "http://" + listener.Addr().String(),
-		WorktreeRoot: t.TempDir(),
+		Token:          token,
+		MCPBaseURL:     "http://" + listener.Addr().String(),
+		WorktreeRoot:   t.TempDir(),
+		AttachmentsDir: t.TempDir(),
 	}
 	if configure != nil {
 		configure(&cfg)

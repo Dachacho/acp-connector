@@ -108,7 +108,10 @@ func run() error {
 		},
 		Token:      cfg.Token,
 		MCPBaseURL: mcpBaseURL(cfg.Addr),
-		Logger:     logger,
+		// Image bytes live next to the SQLite database so a single data
+		// directory backup captures the whole conversation state.
+		AttachmentsDir: filepath.Join(filepath.Dir(cfg.DB), "attachments"),
+		Logger:         logger,
 	})
 	defer api.Close()
 

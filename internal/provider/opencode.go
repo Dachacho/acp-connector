@@ -797,7 +797,21 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 	defer o.cleanupActiveForms(p.ThreadID, activeForms, emit)
 	o.waitForConnect(ctx, openCodeConnectWait)
 
-	prompt := map[string]string{"text": p.Prompt}
+	prompt := map[string]any{"text": p.Prompt}
+	if len(p.Attachments) > 0 {
+		// OpenCode v2 PromptInput.FileAttachment: each file is a data URI plus a
+		// display name. `files` must be omitted entirely when empty
+		// (additionalProperties: false rejects an unknown key).
+		files := make([]map[string]string, 0, len(p.Attachments))
+		for _, att := range p.Attachments {
+			uri, err := attachmentDataURL(att)
+			if err != nil {
+				return sessionID, "", nil, err
+			}
+			files = append(files, map[string]string{"uri": uri, "name": att.Name})
+		}
+		prompt["files"] = files
+	}
 	promptedAt := time.Now().UnixMilli()
 	if err := o.request(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/prompt", prompt, nil); err != nil {
 		if ctx.Err() != nil {

@@ -169,6 +169,19 @@ Immediate response — this only means *queued*, not finished:
 Body fields: `text` (required), `id` (idempotency key, `^msg_`), `files`,
 `agents`, `skills`, `metadata`, `delivery`, `resume` (`false` = enqueue only).
 
+Image attachments use `PromptInput.FileAttachment`: `uri` is a base64 data URI
+and `name` is the display filename. Omit `files` entirely when there are no
+attachments (`additionalProperties: false` rejects an unknown key):
+
+```json
+{
+  "text": "What is in this screenshot?",
+  "files": [
+    {"uri": "data:image/png;base64,<base64>", "name": "screenshot.png"}
+  ]
+}
+```
+
 Abort:
 
 ```http
@@ -609,8 +622,21 @@ The response arrives only when the turn ends:
 `stopReason` values observed: `end_turn`, `cancelled`. ACP also defines
 `max_tokens` and `refusal`.
 
-Prompt content blocks: `{"type":"text","text":...}` (also image/audio/
-resource supported per `promptCapabilities`).
+Prompt content blocks: `{"type":"text","text":...}` plus one image block per
+attachment. Images carry raw base64 in `data` (not a data URI) and the MIME type
+in `mimeType`; `promptCapabilities.image: true` was observed in §2.3:
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{
+  "sessionId":"83477a4e-...",
+  "prompt":[
+    {"type":"text","text":"What is in this screenshot?"},
+    {"type":"image","data":"<raw-base64>","mimeType":"image/png"}
+  ]
+}}
+```
+
+Audio and embedded resources are also supported per `promptCapabilities`.
 
 ### 2.6 `session/update` notifications
 

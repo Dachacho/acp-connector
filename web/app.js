@@ -29,6 +29,13 @@ const FALLBACK_MODELS = [
   { provider: 'opencode', id: 'opencode-go/deepseek-v4-pro', label: 'DeepSeek V4 Pro' },
 ];
 
+/* Image attachments: keep the client in lockstep with the server bounds in
+   internal/httpapi/attachments.go so oversized uploads fail before the wire. */
+const ATTACHMENT_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+const MAX_ATTACHMENTS = 4;
+const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+let localAttachmentSeq = 0;
+
 /* Effort variants collapse into one row: "gemini-4-neon-high" and
    "Gemini 4 Neon (High)" both mean effort=High on model gemini-4-neon. */
 const EFFORTS = [
@@ -81,6 +88,8 @@ const state = {
   queues: new Map(), // threadId -> { items, paused }
   /* Optimistically rendered user bubbles awaiting their user_message echo. */
   pendingUserEchoes: [], // { threadId, text, node }
+  /* Images staged in the composer for the current thread. */
+  pendingAttachments: [], // { id, name, mimeType, size, file, url }
   turn: null,
   drafts: new Map(),
   esOpen: false,
@@ -269,6 +278,26 @@ function contentText(value) {
   try { return JSON.stringify(value); } catch { return String(value); }
 }
 
+function normalizeAttachment(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const url = String(pick(raw, 'url', 'src') || '');
+  const id = String(pick(raw, 'id', 'attachmentId', 'attachment_id') || url || `att-${turnSeq++}`);
+  const name = String(pick(raw, 'name', 'filename', 'fileName') || 'image');
+  const mimeType = String(pick(raw, 'mimeType', 'mime_type', 'type') || '');
+  return {
+    id,
+    name,
+    mimeType,
+    url,
+    sizeBytes: Number(pick(raw, 'sizeBytes', 'size_bytes', 'size') || 0),
+  };
+}
+
+function normalizeAttachments(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw.map(normalizeAttachment).filter(Boolean);
+}
+
 function normalizeMessage(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const id = pick(raw, 'id', 'messageId', 'message_id') || `m-${turnSeq++}`;
@@ -280,6 +309,7 @@ function normalizeMessage(raw) {
     provider: String(pick(raw, 'provider', 'activeProvider') || ''),
     model: String(pick(raw, 'model', 'activeModel') || ''),
     content: contentText(pick(raw, 'content', 'text', 'payload')),
+    attachments: normalizeAttachments(pick(raw, 'attachments')),
     createdAt: toMs(pick(raw, 'createdAt', 'created_at')),
   };
 }
@@ -443,12 +473,14 @@ function normalizeQueuedPrompt(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const id = String(pick(raw, 'id', 'queueId', 'queue_id') || '');
   const content = contentText(pick(raw, 'content', 'text', 'prompt') || '').trim();
-  if (!id || !content) return null;
+  const attachments = normalizeAttachments(pick(raw, 'attachments'));
+  if (!id || (!content && !attachments.length)) return null;
   return {
     id,
     content,
     provider: String(pick(raw, 'provider') || ''),
     model: String(pick(raw, 'model') || ''),
+    attachments,
     createdAt: toMs(pick(raw, 'createdAt', 'created_at')),
   };
 }
@@ -2938,6 +2970,38 @@ function renderEmptyConversation() {
   return wrap;
 }
 
+/* Blob previews are already local; server URLs need the bearer token as a query
+   parameter because <img> cannot send an Authorization header. */
+function attachmentSrc(url) {
+  const value = String(url || '');
+  if (!value || !state.token || value.startsWith('blob:') || value.startsWith('data:')) return value;
+  const sep = value.includes('?') ? '&' : '?';
+  return `${value}${sep}token=${encodeURIComponent(state.token)}`;
+}
+
+/* Renders user-message thumbnails. Images are plain <img> nodes (no
+   innerHTML) and click opens the shared lightbox. */
+function renderUserAttachments(container, attachments) {
+  const list = Array.isArray(attachments) ? attachments.filter((att) => att && att.url) : [];
+  if (!list.length) return null;
+  const wrap = el('div', 'msg-attachments');
+  for (const att of list) {
+    const button = el('button', 'msg-attachment');
+    button.type = 'button';
+    button.title = att.name || 'Attached image';
+    button.setAttribute('aria-label', `Preview ${att.name || 'attached image'}`);
+    const img = el('img');
+    img.src = attachmentSrc(att.url);
+    img.alt = att.name || 'Attached image';
+    img.loading = 'lazy';
+    button.appendChild(img);
+    button.addEventListener('click', () => openLightbox(attachmentSrc(att.url), att.name));
+    wrap.appendChild(button);
+  }
+  container.appendChild(wrap);
+  return wrap;
+}
+
 function renderMessage(message, fallbackProvider = '') {
   if (message.role === 'system') {
     const sub = parseSubagentPayload(message.content);
@@ -2955,7 +3019,8 @@ function renderMessage(message, fallbackProvider = '') {
   if (message.role === 'user') {
     const article = el('article', 'msg msg-user');
     if (message.id) article.dataset.messageId = message.id;
-    renderMarkdownInto(article, message.content);
+    if (message.content) renderMarkdownInto(article, message.content);
+    renderUserAttachments(article, message.attachments);
     return article;
   }
 
@@ -3847,8 +3912,10 @@ function setRunningUI() {
   dom.cancelBtn.hidden = !running;
   dom.cancelBtn.disabled = cancelling;
   /* The composer stays usable while a turn streams: Enter queues a follow-up. */
-  dom.sendBtn.disabled = !hasThread || !dom.prompt.value.trim();
+  const hasAttachments = state.pendingAttachments.length > 0;
+  dom.sendBtn.disabled = !hasThread || (!dom.prompt.value.trim() && !hasAttachments);
   dom.prompt.disabled = !hasThread;
+  if (dom.attachBtn) dom.attachBtn.disabled = !hasThread;
   if (dom.composerDiffBtn) dom.composerDiffBtn.disabled = !hasThread;
   if (dom.cancelBtnText) dom.cancelBtnText.textContent = cancelling ? 'Stopping…' : 'Stop';
   if (hasThread) {
@@ -3877,6 +3944,7 @@ function clearThread() {
   state.turn = null;
   state.messages = [];
   state.selection = { provider: '', model: '' };
+  clearPendingAttachments();
   persistedSubCards = new Map();
   renderQuestionModal();
 
@@ -3929,6 +3997,7 @@ async function selectThread(id) {
   closeSubagentStreams();
   /* Drafts are per thread so switching never carries text across conversations. */
   if (state.currentThreadId) state.drafts.set(state.currentThreadId, dom.prompt.value);
+  if (id !== state.currentThreadId) clearPendingAttachments();
   state.currentThreadId = id;
   state.loadingId = id;
   state.currentThread = listThread || null;
@@ -5168,15 +5237,180 @@ function autosize() {
   input.style.height = `${next}px`;
 }
 
-function appendUserMessage(content, optimistic = false) {
+function appendUserMessage(content, optimistic = false, attachments = []) {
   const article = el('article', 'msg msg-user');
-  renderMarkdownInto(article, content);
+  if (content) renderMarkdownInto(article, content);
+  renderUserAttachments(article, attachments);
   dom.messagesInner.appendChild(article);
   if (optimistic && state.currentThreadId) {
     state.pendingUserEchoes.push({ threadId: state.currentThreadId, text: content, node: article });
   }
   scrollToBottom();
   return article;
+}
+
+/* ------------------------------------------------------- image attachments */
+
+function openLightbox(url, name = '') {
+  if (!url || !dom.lightbox || !dom.lightboxImg) return;
+  dom.lightboxImg.src = url;
+  dom.lightboxImg.alt = name || 'Attached image';
+  dom.lightbox.hidden = false;
+}
+
+function closeLightbox() {
+  if (!dom.lightbox) return;
+  dom.lightbox.hidden = true;
+  if (dom.lightboxImg) dom.lightboxImg.removeAttribute('src');
+}
+
+function revokeAttachmentUrls(attachments) {
+  for (const att of attachments || []) {
+    if (att && att.url && att.url.startsWith('blob:')) {
+      try { URL.revokeObjectURL(att.url); } catch { /* ignore */ }
+    }
+  }
+}
+
+function clearPendingAttachments({ revoke = true } = {}) {
+  const list = state.pendingAttachments;
+  state.pendingAttachments = [];
+  if (revoke) revokeAttachmentUrls(list);
+  renderAttachmentTray();
+}
+
+function fileToAttachment(file) {
+  localAttachmentSeq += 1;
+  return {
+    id: `att-local-${localAttachmentSeq}`,
+    name: String(file.name || 'image'),
+    mimeType: String(file.type || ''),
+    size: Number(file.size || 0),
+    file,
+    url: URL.createObjectURL(file),
+  };
+}
+
+function addFilesToComposer(files) {
+  const list = [...(files || [])];
+  if (!list.length) return false;
+  let accepted = 0;
+  for (const file of list) {
+    if (!file || typeof file !== 'object') continue;
+    const name = String(file.name || 'image');
+    if (!ATTACHMENT_TYPES.includes(String(file.type || ''))) {
+      toast(`${name}: only PNG, JPEG, WebP, and GIF images are supported.`, 'error');
+      continue;
+    }
+    if (Number(file.size || 0) > MAX_ATTACHMENT_BYTES) {
+      toast(`${name} is larger than 5 MB.`, 'error');
+      continue;
+    }
+    if (state.pendingAttachments.length >= MAX_ATTACHMENTS) {
+      toast(`You can attach up to ${MAX_ATTACHMENTS} images.`, 'error');
+      break;
+    }
+    state.pendingAttachments.push(fileToAttachment(file));
+    accepted += 1;
+  }
+  if (accepted) {
+    renderAttachmentTray();
+    setRunningUI();
+  }
+  return accepted > 0;
+}
+
+function removePendingAttachment(id) {
+  const kept = [];
+  for (const att of state.pendingAttachments) {
+    if (att.id === id) revokeAttachmentUrls([att]);
+    else kept.push(att);
+  }
+  state.pendingAttachments = kept;
+  renderAttachmentTray();
+  setRunningUI();
+}
+
+function renderAttachmentTray() {
+  const tray = dom.attachmentTray;
+  if (!tray) return;
+  tray.replaceChildren();
+  const list = state.pendingAttachments;
+  if (!list.length) {
+    tray.hidden = true;
+    return;
+  }
+  for (const att of list) {
+    const chip = el('div', 'attachment-chip');
+    const img = el('img');
+    img.src = att.url;
+    img.alt = att.name || 'Attached image';
+    img.loading = 'lazy';
+    const name = el('span', 'attachment-name', att.name || 'image');
+    name.title = att.name || 'image';
+    const remove = el('button', 'attachment-remove', '×');
+    remove.type = 'button';
+    remove.setAttribute('aria-label', `Remove ${att.name || 'image'}`);
+    remove.addEventListener('click', (event) => {
+      event.preventDefault();
+      removePendingAttachment(att.id);
+    });
+    chip.append(img, name, remove);
+    tray.appendChild(chip);
+  }
+  tray.hidden = false;
+}
+
+function fileToDataURL(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(reader.error || new Error('Could not read image.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function attachmentUploads(attachments) {
+  const uploads = [];
+  for (const att of attachments) {
+    if (!att.file) continue;
+    uploads.push({
+      name: att.name,
+      mimeType: att.mimeType,
+      data: await fileToDataURL(att.file),
+    });
+  }
+  return uploads;
+}
+
+/* Swap the optimistic blob previews for the server's persisted URLs once the
+   POST response names the message, then release the object URLs. The SSE echo
+   may arrive before or after the HTTP response, so resolve the target node from
+   either the DOM id or the still-pending optimistic bubble. */
+function adoptServerAttachments(threadId, messageId, attachments) {
+  if (!messageId || !Array.isArray(attachments) || !attachments.length) return false;
+  const swap = (node) => {
+    if (!node) return false;
+    if (node.dataset) node.dataset.messageId = messageId;
+    const images = node.querySelectorAll?.('.msg-attachment img') || [];
+    attachments.forEach((att, index) => {
+      const img = images[index];
+      if (img && att.url) img.src = attachmentSrc(att.url);
+    });
+    return true;
+  };
+  for (const child of dom.messagesInner.children) {
+    if (child.classList?.contains('msg-user') && child.dataset?.messageId === messageId) {
+      return swap(child);
+    }
+  }
+  for (let i = state.pendingUserEchoes.length - 1; i >= 0; i--) {
+    const entry = state.pendingUserEchoes[i];
+    if (!entry.node || (threadId && entry.threadId !== threadId)) continue;
+    state.pendingUserEchoes.splice(i, 1);
+    return swap(entry.node);
+  }
+  return false;
 }
 
 function clearPendingUserEchoes(threadId) {
@@ -5219,7 +5453,8 @@ function updateQueueFromResponse(threadId, raw) {
 
 function applyUserMessageEvent(threadId, event) {
   const text = String(event.text || '');
-  if (!text) return;
+  const attachments = normalizeAttachments(event.attachments);
+  if (!text && !attachments.length) return;
   const messageId = String(event.toolId || '');
   if (messageId) {
     for (const child of dom.messagesInner.children) {
@@ -5231,10 +5466,14 @@ function applyUserMessageEvent(threadId, event) {
     if (entry.threadId !== threadId || entry.text.trim() !== text.trim()) continue;
     state.pendingUserEchoes.splice(i, 1);
     if (messageId && entry.node?.dataset) entry.node.dataset.messageId = messageId;
+    if (attachments.length && entry.node) {
+      const existing = entry.node.querySelector?.('.msg-attachments');
+      if (!existing) renderUserAttachments(entry.node, attachments);
+    }
     return;
   }
   if (threadId !== state.currentThreadId) return;
-  const node = appendUserMessage(text);
+  const node = appendUserMessage(text, false, attachments);
   if (messageId && node?.dataset) node.dataset.messageId = messageId;
 }
 
@@ -5279,8 +5518,14 @@ function queueRow(threadId, item) {
     return row;
   }
 
-  const text = el('span', 'queue-text', item.content);
-  text.title = item.content;
+  const text = el('span', 'queue-text', item.content || 'Image attachment');
+  text.title = item.content || 'Image attachment';
+  const attachments = Array.isArray(item.attachments) ? item.attachments : [];
+  if (attachments.length) {
+    const thumbs = el('div', 'queue-thumbs');
+    renderUserAttachments(thumbs, attachments);
+    row.appendChild(thumbs);
+  }
   const actions = el('div', 'queue-actions');
   actions.append(
     queueButton('Send now', 'send', () => queueRequest(threadId, 'send-now', item.id)),
@@ -5386,7 +5631,20 @@ async function sendMessage() {
   }
 
   const content = dom.prompt.value.trim();
-  if (!content) return;
+  const pendingAttachments = state.pendingAttachments.slice();
+  if (!content && !pendingAttachments.length) return;
+
+  /* Read image bytes before mutating the composer so a decoder failure leaves
+     the draft intact. */
+  let uploads = [];
+  if (pendingAttachments.length) {
+    try {
+      uploads = await attachmentUploads(pendingAttachments);
+    } catch (err) {
+      toast(err.message || 'Could not read image.', 'error');
+      return;
+    }
+  }
 
   removeQuickReplies();
 
@@ -5402,14 +5660,19 @@ async function sendMessage() {
   /* A running turn turns this send into a queued follow-up: do not start a
      second local turn or append a bubble the server has not persisted yet. */
   const wasRunning = isThreadRunning(threadId);
+  const optimisticAttachments = pendingAttachments.map(({ id, name, mimeType, url }) => ({ id, name, mimeType, url }));
 
   dom.prompt.value = '';
   autosize();
   state.drafts.delete(threadId);
+  /* Keep the blob URLs alive for the optimistic bubble; they are revoked once
+     the server returns the persisted URL (or the send fails and is restored). */
+  state.pendingAttachments = [];
+  renderAttachmentTray();
   let turn = null;
   if (!wasRunning) {
     removeEmptyNote();
-    appendUserMessage(content, true);
+    appendUserMessage(content, true, optimisticAttachments);
     /* A new turn starts from a clean cache; the server snapshot takes over once
        the first delta/reload happens. */
     state.liveTurns.delete(threadId);
@@ -5432,17 +5695,25 @@ async function sendMessage() {
   setRunningUI();
 
   try {
+    const body = { content, provider: selection.provider, model: selection.model };
+    if (uploads.length) body.attachments = uploads;
     const raw = await api(`/api/threads/${encodeURIComponent(threadId)}/messages`, {
       method: 'POST',
-      body: { content, provider: selection.provider, model: selection.model },
+      body,
     });
     if (raw && typeof raw === 'object' && raw.queued) {
       /* The turn ended in the race window and the server queued it instead. */
       if (!wasRunning) dropPendingUserEcho(threadId, content);
+      revokeAttachmentUrls(pendingAttachments);
       updateQueueFromResponse(threadId, raw);
       toast('Added to queue', 'info', 1800);
       return;
     }
+    const persisted = normalizeAttachments(raw?.message?.attachments);
+    if (persisted.length && raw?.message?.id) {
+      adoptServerAttachments(threadId, String(raw.message.id), persisted);
+    }
+    revokeAttachmentUrls(pendingAttachments);
     const updatedTitle = titleFromResponse(raw);
     if (updatedTitle) applyThreadTitle(threadId, updatedTitle);
   } catch (err) {
@@ -5456,6 +5727,8 @@ async function sendMessage() {
       dom.prompt.value = content;
       state.drafts.set(threadId, content);
       autosize();
+      state.pendingAttachments = pendingAttachments;
+      renderAttachmentTray();
       setRunningUI();
     }
     toast(err.message || 'Send failed.', 'error');
@@ -6363,6 +6636,8 @@ function cacheDom() {
     'modelPicker', 'modelPillBtn', 'modelPillDot', 'modelPillLabel', 'modelPillEffort',
     'modelPop', 'modelSearch', 'modelList', 'modelCount',
     'messages', 'messagesInner', 'subagentBar', 'childBanner', 'composer', 'queueBar', 'promptInput', 'sendBtn',
+    'composerShell', 'attachmentTray', 'attachBtn', 'attachInput',
+    'lightbox', 'lightboxImg', 'lightboxClose',
     'composerDiffBtn', 'tokenBtn', 'newThreadDialog', 'newThreadForm', 'ntProjects',
     'ntProjectsField', 'ntCwd', 'browseCwdBtn', 'ntProvider', 'ntModel', 'ntWorktree',
     'ntBranch', 'ntBranchField', 'ntError', 'createThreadBtn', 'closeNewThreadBtn',
@@ -6498,6 +6773,52 @@ function wireEvents() {
     sendMessage();
   });
 
+  dom.attachBtn?.addEventListener('click', () => dom.attachInput?.click());
+  dom.attachInput?.addEventListener('change', () => {
+    if (dom.attachInput.files) addFilesToComposer(dom.attachInput.files);
+    dom.attachInput.value = '';
+  });
+
+  /* macOS screenshots land on the clipboard as image files, not text. */
+  dom.prompt.addEventListener('paste', (event) => {
+    const items = event.clipboardData?.items;
+    if (!items) return;
+    const files = [];
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (!item || item.kind !== 'file' || !String(item.type || '').startsWith('image/')) continue;
+      const file = item.getAsFile();
+      if (file) files.push(file);
+    }
+    if (!files.length) return;
+    event.preventDefault();
+    addFilesToComposer(files);
+  });
+
+  if (dom.composerShell) {
+    const hasFiles = (event) => Array.from(event.dataTransfer?.types || []).includes('Files');
+    dom.composerShell.addEventListener('dragover', (event) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      dom.composerShell.classList.add('is-dragover');
+    });
+    dom.composerShell.addEventListener('dragleave', (event) => {
+      if (event.target !== dom.composerShell) return;
+      dom.composerShell.classList.remove('is-dragover');
+    });
+    dom.composerShell.addEventListener('drop', (event) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      dom.composerShell.classList.remove('is-dragover');
+      addFilesToComposer(event.dataTransfer?.files);
+    });
+  }
+
+  dom.lightboxClose?.addEventListener('click', closeLightbox);
+  dom.lightbox?.addEventListener('click', (event) => {
+    if (event.target === dom.lightbox) closeLightbox();
+  });
+
   dom.prompt.addEventListener('input', () => {
     autosize();
     if (state.currentThreadId) state.drafts.set(state.currentThreadId, dom.prompt.value);
@@ -6573,6 +6894,10 @@ function wireEvents() {
       return;
     }
     if (event.key !== 'Escape') return;
+    if (dom.lightbox && !dom.lightbox.hidden) {
+      closeLightbox();
+      return;
+    }
     if (dom.questionOverlay && !dom.questionOverlay.hidden) {
       cancelQuestion();
       return;

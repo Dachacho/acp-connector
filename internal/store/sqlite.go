@@ -71,16 +71,33 @@ type Thread struct {
 	ChildCount        int     `json:"childCount"`
 }
 
-// Message is one ordered entry in a thread transcript.
-type Message struct {
+// Attachment is one image pasted into a user message. The bytes live on disk
+// (RelPath is relative to the server's attachments directory) so neither the
+// database nor the process keeps base64 image data in memory.
+type Attachment struct {
 	ID        string `json:"id"`
 	ThreadID  string `json:"threadId"`
-	Seq       int    `json:"seq"`
-	Role      string `json:"role"`
-	Provider  string `json:"provider,omitempty"`
-	Model     string `json:"model,omitempty"`
-	Content   string `json:"content"`
+	MessageID string `json:"messageId"`
+	Name      string `json:"name"`
+	MimeType  string `json:"mimeType"`
+	SizeBytes int64  `json:"sizeBytes"`
+	// RelPath is server-internal; clients fetch the bytes through URL.
+	RelPath   string `json:"-"`
+	URL       string `json:"url,omitempty"`
 	CreatedAt int64  `json:"createdAt"`
+}
+
+// Message is one ordered entry in a thread transcript.
+type Message struct {
+	ID          string       `json:"id"`
+	ThreadID    string       `json:"threadId"`
+	Seq         int          `json:"seq"`
+	Role        string       `json:"role"`
+	Provider    string       `json:"provider,omitempty"`
+	Model       string       `json:"model,omitempty"`
+	Content     string       `json:"content"`
+	Attachments []Attachment `json:"attachments,omitempty"`
+	CreatedAt   int64        `json:"createdAt"`
 }
 
 // CreateThreadParams describes a new thread. Empty optional fields fall back to
@@ -107,11 +124,12 @@ type UpdateThreadParams struct {
 
 // AppendMessageParams appends a message. Seq is assigned by the store.
 type AppendMessageParams struct {
-	ThreadID string `json:"threadId"`
-	Role     string `json:"role"`
-	Provider string `json:"provider,omitempty"`
-	Model    string `json:"model,omitempty"`
-	Content  string `json:"content"`
+	ThreadID    string       `json:"threadId"`
+	Role        string       `json:"role"`
+	Provider    string       `json:"provider,omitempty"`
+	Model       string       `json:"model,omitempty"`
+	Content     string       `json:"content"`
+	Attachments []Attachment `json:"attachments,omitempty"`
 }
 
 // UsageEvent is one provider turn's token/cost telemetry.
@@ -330,6 +348,22 @@ var migrations = []migration{
 				value      TEXT NOT NULL,
 				updated_at INTEGER NOT NULL
 			)`,
+		},
+	},
+	{
+		version: 4,
+		statements: []string{
+			`CREATE TABLE IF NOT EXISTS message_attachments (
+				id         TEXT PRIMARY KEY,
+				thread_id  TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+				message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+				name       TEXT NOT NULL,
+				mime_type  TEXT NOT NULL,
+				size_bytes INTEGER NOT NULL,
+				rel_path   TEXT NOT NULL,
+				created_at INTEGER NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_message_attachments_thread ON message_attachments(thread_id, message_id)`,
 		},
 	},
 }
@@ -788,6 +822,24 @@ func (s *Store) AppendMessage(p AppendMessageParams) (*Message, error) {
 		CreatedAt: nowMillis(),
 	}
 
+	// Attachments belong to the message and are inserted in the same
+	// transaction so a failed write can never leave an orphan row or a message
+	// whose thumbnails are missing.
+	for i := range p.Attachments {
+		att := p.Attachments[i]
+		if strings.TrimSpace(att.ID) == "" {
+			att.ID = newID("att")
+		}
+		att.ThreadID = msg.ThreadID
+		att.MessageID = msg.ID
+		att.Name = strings.TrimSpace(att.Name)
+		att.MimeType = strings.TrimSpace(att.MimeType)
+		if att.CreatedAt <= 0 {
+			att.CreatedAt = msg.CreatedAt
+		}
+		msg.Attachments = append(msg.Attachments, att)
+	}
+
 	if _, err := tx.Exec(`INSERT INTO messages
 		(id, thread_id, seq, role, provider, model, content, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -795,6 +847,16 @@ func (s *Store) AppendMessage(p AppendMessageParams) (*Message, error) {
 		msg.Content, msg.CreatedAt,
 	); err != nil {
 		return nil, fmt.Errorf("store: append message: %w", err)
+	}
+	for _, att := range msg.Attachments {
+		if _, err := tx.Exec(`INSERT INTO message_attachments
+			(id, thread_id, message_id, name, mime_type, size_bytes, rel_path, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			att.ID, att.ThreadID, att.MessageID, att.Name, att.MimeType,
+			att.SizeBytes, att.RelPath, att.CreatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("store: append attachment: %w", err)
+		}
 	}
 	if _, err := tx.Exec(`UPDATE threads SET updated_at = ? WHERE id = ?`,
 		msg.CreatedAt, msg.ThreadID); err != nil {
@@ -847,7 +909,80 @@ func (s *Store) listMessages(query string, args ...any) ([]Message, error) {
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: iterate messages: %w", err)
 	}
+	if err := s.hydrateAttachments(messages); err != nil {
+		return nil, err
+	}
 	return messages, nil
+}
+
+// hydrateAttachments loads message attachments with one query per thread and
+// attaches each row to its message, avoiding an N+1 lookup per message. Rows for
+// messages outside the slice (a filtered handoff window) are ignored.
+func (s *Store) hydrateAttachments(messages []Message) error {
+	if len(messages) == 0 {
+		return nil
+	}
+	index := make(map[string]int, len(messages))
+	threadIDs := make(map[string]struct{}, 1)
+	for i := range messages {
+		index[messages[i].ID] = i
+		threadIDs[messages[i].ThreadID] = struct{}{}
+	}
+	for threadID := range threadIDs {
+		rows, err := s.db.Query(`SELECT id, thread_id, message_id, name, mime_type,
+			size_bytes, rel_path, created_at
+			FROM message_attachments WHERE thread_id = ?
+			ORDER BY created_at ASC, id ASC`, threadID)
+		if err != nil {
+			return fmt.Errorf("store: list attachments: %w", err)
+		}
+		for rows.Next() {
+			att, err := scanAttachment(rows)
+			if err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("store: scan attachment: %w", err)
+			}
+			if i, ok := index[att.MessageID]; ok {
+				messages[i].Attachments = append(messages[i].Attachments, att)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("store: iterate attachments: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("store: close attachments: %w", err)
+		}
+	}
+	return nil
+}
+
+const attachmentSelect = `SELECT id, thread_id, message_id, name, mime_type,
+	size_bytes, rel_path, created_at FROM message_attachments`
+
+func scanAttachment(sc rowScanner) (Attachment, error) {
+	var att Attachment
+	if err := sc.Scan(&att.ID, &att.ThreadID, &att.MessageID, &att.Name,
+		&att.MimeType, &att.SizeBytes, &att.RelPath, &att.CreatedAt); err != nil {
+		return Attachment{}, err
+	}
+	return att, nil
+}
+
+// GetAttachment returns one stored attachment scoped to its thread.
+func (s *Store) GetAttachment(threadID, attachmentID string) (Attachment, error) {
+	if strings.TrimSpace(threadID) == "" || strings.TrimSpace(attachmentID) == "" {
+		return Attachment{}, sql.ErrNoRows
+	}
+	att, err := scanAttachment(s.db.QueryRow(
+		attachmentSelect+` WHERE thread_id = ? AND id = ?`, threadID, attachmentID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Attachment{}, sql.ErrNoRows
+		}
+		return Attachment{}, fmt.Errorf("store: get attachment %q: %w", attachmentID, err)
+	}
+	return att, nil
 }
 
 func scanMessage(sc rowScanner) (Message, error) {
