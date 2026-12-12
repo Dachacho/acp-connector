@@ -5,7 +5,7 @@ import { copyText, openExternalTarget } from './markdown.js';
 import { appendTurnText, appendTurnThought, closeLightbox, closeSubagentStreams, ensureTurn, finishTurn, handleSubagentUpdate, handleToolEnd, handleToolStart, registerChildren, renderMessages, renderSubagentBar, seedLiveTurn, updateJumpButton } from './timeline.js';
 import { applySidebarState, applyThreadTitle, closeNewThread, closeSidebar, closeThreadMenu, createThread, fillModalModels, fillProviderSelect, loadHealth, loadProjects, loadThreads, openNewThread, openThreadMenu, pickFolder, projectCard, quickCreate, renameThread, renderThreads, setConn, startSidebarRename, syncProjectSelection, toggleBranchField, toggleResolveThread, toggleSidebar } from './sidebar.js';
 import { addFilesToComposer, applyUserMessageEvent, autosize, cancelQuestion, cancelTurn, clearPendingAttachments, clearPendingUserEchoes, closeModelPicker, closeSlashPop, currentCommandCwd, handleModelSearchKey, handleQuestionEvent, handleQuestionKey, handleSlashKey, loadCommands, removeQuickReplies, renderContextMeter, renderModelList, renderModelPill, renderQuestionModal, renderQueueBar, renderQuickReplies, sendMessage, submitQuestion, syncCommandsForThread, toggleModelPicker, updateSlashPop } from './composer.js';
-import { activeCodeTab, closeCodeViewer, closeDiff, closeUsageDrawer, loadDiff, loadUsage, openCodeTarget, openDiff, openUsageDrawer, resetCodeViewer, scheduleUsageRefresh } from './drawers.js';
+import { activeCodeTab, closeCodeViewer, closeUsageDrawer, loadUsage, openCodeTarget, openUsageDrawer, resetCodeViewer, scheduleUsageRefresh } from './drawers.js';
 
 export async function loadModels() {
   let fallback = false;
@@ -71,7 +71,7 @@ export function renderThreadMeta() {
   if (!thread) {
     dom.threadTitle.textContent = 'Select a thread';
     dom.threadTitle.classList.remove('is-renamable');
-    dom.threadMeta.replaceChildren();
+    dom.threadMeta?.replaceChildren();
     document.title = 'acp-connector';
     return;
   }
@@ -82,6 +82,10 @@ export function renderThreadMeta() {
     dom.threadTitle.title = 'Double-click to rename';
   }
   document.title = `${thread.title} · acp-connector`;
+
+  /* The OpenCode-style topbar is a single title row; skip meta work entirely
+     when the old subtext element is absent. */
+  if (!dom.threadMeta) return;
 
   const provider = state.selection.provider || thread.provider;
   const model = state.selection.model || thread.model;
@@ -253,7 +257,6 @@ export function setRunningUI() {
   dom.sendBtn.disabled = !hasThread || (!dom.prompt.value.trim() && !hasAttachments);
   dom.prompt.disabled = !hasThread;
   if (dom.attachBtn) dom.attachBtn.disabled = !hasThread;
-  if (dom.composerDiffBtn) dom.composerDiffBtn.disabled = !hasThread;
   if (dom.cancelBtnText) dom.cancelBtnText.textContent = cancelling ? 'Stopping…' : 'Stop';
   if (hasThread) {
     dom.prompt.placeholder = running ? 'Queue a follow-up…' : 'Message…';
@@ -287,9 +290,8 @@ export function clearThread() {
 
   dom.threadTitle.textContent = 'Select a thread';
   dom.threadTitle.classList.remove('is-renamable');
-  dom.threadMeta.replaceChildren();
+  dom.threadMeta?.replaceChildren();
   renderChildBanner();
-  dom.diffBtn.disabled = true;
   closeModelPicker();
   closeSlashPop();
   renderModelPill();
@@ -302,9 +304,7 @@ export function clearThread() {
   renderContextMeter();
   dom.subagentBar.hidden = true;
   dom.subagentBar.replaceChildren();
-  dom.diffCwd.textContent = '';
   resetCodeViewer();
-  closeDiff();
   renderEmptyState();
   setConn(state.health ? 'live' : 'idle', state.health ? 'online' : 'connecting');
   document.title = 'acp-connector';
@@ -355,12 +355,10 @@ export async function selectThread(id) {
 
   try { history.replaceState(null, '', `#t=${encodeURIComponent(id)}`); } catch { /* ignore */ }
   closeSidebar();
-  closeDiff();
 
   dom.threadTitle.textContent = listThread?.title || 'Loading…';
-  dom.threadMeta.replaceChildren();
+  dom.threadMeta?.replaceChildren();
   renderModelPill();
-  dom.diffBtn.disabled = false;
   dom.prompt.disabled = false;
   dom.prompt.placeholder = 'Message…';
   dom.subagentBar.hidden = true;
@@ -578,24 +576,23 @@ export function cacheDom() {
   const ids = [
     'app', 'sidebar', 'scrim', 'menuBtn', 'newThreadBtn', 'refreshThreadsBtn',
     'sidebarToggleBtn', 'sidebarCollapseBtn', 'topUsageBtn', 'jumpBtn',
-    'threadList', 'threadCount', 'threadEmpty', 'rssBadge', 'rssText', 'providerChips',
-    'connState', 'threadTitle', 'threadMeta', 'resolveBtn', 'resolveBtnIcon', 'resolveBtnLabel', 'diffBtn', 'cancelBtn',
-    'modelPicker', 'modelPillBtn', 'modelPillDot', 'modelPillLabel', 'modelPillEffort',
+    'threadList', 'threadEmpty', 'rssBadge', 'rssText', 'providerChips',
+    'connState', 'threadTitle', 'resolveBtn', 'resolveBtnIcon', 'resolveBtnLabel', 'cancelBtn',
+    'modelPicker', 'modelPillBtn', 'modelPillLabel', 'modelPillEffort',
     'modelPop', 'modelSearch', 'modelList', 'modelCount',
     'messages', 'messagesInner', 'subagentBar', 'childBanner', 'composer', 'queueBar', 'promptInput', 'sendBtn',
     'composerShell', 'attachmentTray', 'attachBtn', 'attachInput',
     'lightbox', 'lightboxImg', 'lightboxClose',
-    'composerDiffBtn', 'tokenBtn', 'newThreadDialog', 'newThreadForm', 'ntProjects',
+    'tokenBtn', 'newThreadDialog', 'newThreadForm', 'ntProjects',
     'ntProjectsField', 'ntCwd', 'browseCwdBtn', 'ntProvider', 'ntModel', 'ntWorktree',
     'ntBranch', 'ntBranchField', 'ntError', 'createThreadBtn', 'closeNewThreadBtn',
-    'cancelNewThreadBtn', 'diffDrawer', 'diffBody', 'diffCwd', 'drawerBackdrop',
-    'refreshDiffBtn', 'closeDiffBtn',
+    'cancelNewThreadBtn', 'drawerBackdrop',
     'codeDrawer', 'codeTabs', 'codeFileName', 'codeFilePath', 'codeBody',
     'copyCodeBtn', 'openExternalBtn', 'closeCodeBtn', 'toasts',
-    'questionOverlay', 'questionModal', 'questionTitle', 'questionSub',
+    'questionOverlay', 'questionModal', 'questionTitle',
     'questionBody', 'submitQuestionBtn', 'cancelQuestionBtn', 'closeQuestionBtn',
     'slashPop', 'ctxMeter', 'ctxFill', 'ctxText',
-    'usageBtn', 'usageBadgeText', 'usageDrawer', 'usageBody', 'usageSub',
+    'usageBtn', 'usageBadgeText', 'usageDrawer', 'usageBody',
     'refreshUsageBtn', 'closeUsageBtn', 'quotaMeters', 'quotaMeterList',
   ];
   for (const key of Object.keys(dom)) delete dom[key];
@@ -805,16 +802,12 @@ export function wireEvents() {
   });
   dom.messages?.addEventListener('scroll', updateJumpButton, { passive: true });
 
-  dom.diffBtn.addEventListener('click', openDiff);
-  dom.composerDiffBtn?.addEventListener('click', openDiff);
   dom.ctxMeter?.addEventListener('click', openUsageDrawer);
   dom.usageBtn?.addEventListener('click', openUsageDrawer);
   dom.topUsageBtn?.addEventListener('click', openUsageDrawer);
   dom.quotaMeters?.addEventListener('click', openUsageDrawer);
   dom.refreshUsageBtn?.addEventListener('click', loadUsage);
   dom.closeUsageBtn?.addEventListener('click', () => closeUsageDrawer());
-  dom.closeDiffBtn.addEventListener('click', () => closeDiff());
-  dom.refreshDiffBtn.addEventListener('click', loadDiff);
   dom.closeCodeBtn.addEventListener('click', () => closeCodeViewer());
   dom.copyCodeBtn.addEventListener('click', () => {
     const tab = activeCodeTab();
@@ -827,7 +820,6 @@ export function wireEvents() {
     openExternalTarget(target);
   });
   dom.drawerBackdrop.addEventListener('click', () => {
-    closeDiff();
     closeCodeViewer();
     closeUsageDrawer();
   });
@@ -884,10 +876,6 @@ export function wireEvents() {
     }
     if (dom.codeDrawer?.classList.contains('is-open')) {
       closeCodeViewer();
-      return;
-    }
-    if (dom.diffDrawer.classList.contains('is-open')) {
-      closeDiff();
       return;
     }
     if (dom.usageDrawer?.classList.contains('is-open')) {
@@ -982,8 +970,6 @@ export async function boot() {
   cacheDom();
   applySidebarState();
   wireEvents();
-  const newKbd = dom.newThreadBtn?.querySelector('.new-kbd');
-  if (newKbd) newKbd.textContent = NEW_THREAD_HINT;
   autosize();
   renderEmptyState();
 

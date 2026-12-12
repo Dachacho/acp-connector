@@ -150,17 +150,17 @@ export function threadRow(thread) {
   top.appendChild(el('span', 'thread-title', thread.title));
   const stamp = thread.resolved ? (thread.resolvedAt || thread.updatedAt) : thread.updatedAt;
   if (running) {
-    const dot = el('span', 'status-dot is-running');
-    dot.title = 'Streaming';
-    top.appendChild(dot);
+    const stateLabel = el('span', 'thread-state is-running', 'running');
+    stateLabel.title = 'Streaming';
+    top.appendChild(stateLabel);
   } else if (thread.status === 'error') {
-    const dot = el('span', 'status-dot is-error');
-    dot.title = 'Last turn failed';
-    top.appendChild(dot);
+    const stateLabel = el('span', 'thread-state is-error', 'err');
+    stateLabel.title = 'Last turn failed';
+    top.appendChild(stateLabel);
   } else if (runningSubagentsFor(thread.id).length) {
-    const dot = el('span', 'status-dot is-running');
-    dot.title = 'Subagent running';
-    top.appendChild(dot);
+    const stateLabel = el('span', 'thread-state is-running', 'running');
+    stateLabel.title = 'Subagent running';
+    top.appendChild(stateLabel);
   } else if (thread.resolved) {
     const doneMark = svgIcon('check', 'ic resolved-mark');
     doneMark.setAttribute('title', 'Resolved');
@@ -261,7 +261,6 @@ export function renderThreads() {
     const folder = el('span', 'folder', name);
     folder.title = threads[0]?.cwd || name;
     head.appendChild(folder);
-    head.appendChild(el('span', 'g-count', String(threads.length)));
     dom.threadList.appendChild(head);
 
     for (const thread of threads) {
@@ -281,7 +280,6 @@ export function renderThreads() {
     toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
     toggle.appendChild(svgIcon('chevron', 'ic resolved-chev'));
     toggle.appendChild(el('span', 'resolved-label', 'Resolved'));
-    toggle.appendChild(el('span', 'g-count', String(resolvedThreads.length)));
     head.appendChild(toggle);
     dom.threadList.appendChild(head);
 
@@ -295,9 +293,11 @@ export function renderThreads() {
   }
 
   dom.threadEmpty.hidden = state.threads.length > 0;
-  dom.threadCount.textContent = activeThreads.length
-    ? String(activeThreads.length)
-    : (state.threads.length ? '0' : '');
+  if (dom.threadCount) {
+    dom.threadCount.textContent = activeThreads.length
+      ? String(activeThreads.length)
+      : (state.threads.length ? '0' : '');
+  }
   if (activeRow) {
     try { activeRow.scrollIntoView({ block: 'nearest' }); } catch { /* ignore */ }
   }

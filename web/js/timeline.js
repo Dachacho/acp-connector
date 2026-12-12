@@ -165,14 +165,13 @@ export function renderPersistedToolGroup(items) {
     ? describeTool(parsed[0].name, parsed[0].detail)
     : `Used ${parsed.length} tools`;
   head.append(
-    el('span', 'status-dot'),
     el('span', 'tool-group-label', labelText),
     el('span', 'tool-group-chev', '▸'),
   );
   const body = el('div', 'tool-group-body');
   for (const item of parsed) {
     const row = el('div', 'tool-row-static');
-    row.append(el('span', 'status-dot'), el('span', 'tool-name', formatToolLabel(item.name)));
+    row.append(el('span', 'tool-name', formatToolLabel(item.name)));
     const short = shortenToolDetail(item.detail);
     if (short) {
       const det = el('span', 'tool-detail', short);
@@ -255,9 +254,6 @@ export function seedLiveTurn(live, stickThread = true) {
     });
   }
 
-  if (!turn.root.querySelector('.stream-dot')) {
-    turn.meta.appendChild(el('span', 'stream-dot'));
-  }
   syncTurnWaitingBanner(turn);
   if (stickThread) scrollToBottom();
   return turn;
@@ -370,7 +366,6 @@ export function renderSubagentBar(children) {
   dom.subagentBar.hidden = false;
 
   const pill = el('span', 'bar-wait-pill');
-  pill.appendChild(el('span', 'status-dot is-running'));
   const label = parentRunning
     ? `Waiting on ${running.length} subagent${running.length === 1 ? '' : 's'}…`
     : `${running.length} subagent${running.length === 1 ? '' : 's'} running`;
@@ -383,7 +378,6 @@ export function renderSubagentBar(children) {
       card.type = 'button';
       card.addEventListener('click', () => selectThread(child.id));
     }
-    card.appendChild(el('span', 'status-dot is-running'));
     card.appendChild(el('span', 't', child.title || child.id));
     card.title = `${child.title || child.id} (running)`;
     dom.subagentBar.appendChild(card);
@@ -497,7 +491,6 @@ export function createAssistantTurn(selection) {
     meta.appendChild(el('span', 'sep', '·'));
     meta.appendChild(el('span', 'model', modelLabel(provider, selection.model)));
   }
-  meta.appendChild(el('span', 'stream-dot'));
   meta.appendChild(el('span', 'time', formatClock(Date.now())));
   root.appendChild(meta);
 
@@ -505,7 +498,7 @@ export function createAssistantTurn(selection) {
   waitBanner.hidden = true;
   const waitLabel = el('span', 'wait-label');
   const waitNames = el('span', 'wait-names');
-  waitBanner.append(el('span', 'status-dot is-running'), waitLabel, waitNames);
+  waitBanner.append(waitLabel, waitNames);
   root.appendChild(waitBanner);
 
   const thought = el('details', 'thought');
@@ -621,7 +614,7 @@ export function toolsContainer(turn) {
     const group = el('details', 'tool-group is-running');
     const head = el('summary', 'tool-group-head');
     const label = el('span', 'tool-group-label', 'Working…');
-    head.append(el('span', 'status-dot'), label, el('span', 'tool-group-chev', '▸'));
+    head.append(label, el('span', 'tool-group-chev', '▸'));
     const body = el('div', 'tool-group-body');
     group.append(head, body);
     turn.flow.appendChild(group);
@@ -664,7 +657,7 @@ export function createToolPill(name, detail = '') {
   const detailEl = el('span', 'tool-detail', shortenToolDetail(detail));
   if (detail) detailEl.title = detail;
   const status = el('span', 'tool-status', 'running');
-  head.append(el('span', 'status-dot'), nameEl, detailEl, status);
+  head.append(nameEl, detailEl, status);
   const output = el('pre', 'tool-output');
   details.append(head, output);
   return { details, nameEl, detailEl, status, output };
@@ -759,7 +752,6 @@ export function createSubagentCard(seed = {}) {
 
   const head = el('summary', 'subagent-head');
   head.appendChild(el('span', 'chev'));
-  head.appendChild(el('span', 'status-dot'));
   head.appendChild(el('span', 'subagent-name', seed.title || 'subagent'));
   if (taskId) head.appendChild(el('span', 'subagent-id', taskId.length > 22 ? `${taskId.slice(0, 22)}…` : taskId));
   const inlineOpen = el('span', 'subagent-open-inline', 'Open →');
@@ -912,8 +904,6 @@ export function renderSubagentToolList(card) {
   const list = el('div', 'subagent-tools-list');
   for (const tool of tools) {
     const row = el('div', 'subagent-tool');
-    const cls = subStatusFromEvent(tool.status);
-    row.appendChild(el('span', `status-dot is-${cls}`));
     row.appendChild(el('span', 'subagent-tool-name', tool.name || 'tool'));
     if (tool.summary) row.appendChild(el('span', 'subagent-tool-summary', tool.summary));
     list.appendChild(row);
@@ -1219,8 +1209,6 @@ export function finishTurn(turn) {
     });
   }
 
-  const live = turn.root.querySelector('.stream-dot');
-  if (live) live.remove();
   if (turn.waitBanner) turn.waitBanner.hidden = true;
   turn.root.classList.remove('is-streaming');
 

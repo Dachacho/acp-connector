@@ -1,145 +1,9 @@
 /* acp-connector web UI — drawers module. Native ES module, zero build step. */
-import { PROVIDER_ORDER, basename, bucketTotal, clampPercent, dom, el, formatCompact, formatCost, loadingNote, providerLabel, safeHttpUrl, state, toast, runtime } from './state.js';
-import { api, combinedUsage, contentText, formatResetCountdown, normalizeUsageBucket, normalizeUsageSummary, pick, quotaMeterState, sumUsageBuckets } from './api.js';
+import { PROVIDER_ORDER, basename, bucketTotal, clampPercent, dom, el, formatCompact, formatCost, loadingNote, safeHttpUrl, state, toast, runtime } from './state.js';
+import { api, combinedUsage, formatResetCountdown, normalizeUsageBucket, normalizeUsageSummary, pick, quotaMeterState, sumUsageBuckets } from './api.js';
 import { highlightCode } from './markdown.js';
 import { closeSidebar, renderQuotaMeters, renderUsageBadge } from './sidebar.js';
 import { closeModelPicker, closeSlashPop } from './composer.js';
-
-export function diffStrings(raw) {
-  if (typeof raw === 'string') return { status: '', diff: raw };
-  if (Array.isArray(raw)) return { status: '', diff: raw.map(contentText).join('\n') };
-  if (!raw || typeof raw !== 'object') return { status: '', diff: '' };
-
-  const stringish = (value) => {
-    if (value === undefined || value === null) return '';
-    if (typeof value === 'string') return value;
-    if (Array.isArray(value)) return value.map(contentText).join('\n');
-    return contentText(value);
-  };
-
-  return {
-    status: stringish(pick(raw, 'status', 'statusText', 'status_short', 'porcelain', 'shortStatus')),
-    diff: stringish(pick(raw, 'diff', 'patch', 'output', 'text', 'unified')),
-  };
-}
-
-export function diffLineKind(line) {
-  if (line.startsWith('diff --git') || line.startsWith('index ') || line.startsWith('new file')
-    || line.startsWith('deleted file') || line.startsWith('similarity ') || line.startsWith('rename ')
-    || line.startsWith('old mode') || line.startsWith('new mode') || line.startsWith('\\')) {
-    return 'meta';
-  }
-  if (line.startsWith('+++') || line.startsWith('---')) return 'meta';
-  if (line.startsWith('@@')) return 'hunk';
-  if (line.startsWith('+')) return 'add';
-  if (line.startsWith('-')) return 'del';
-  return 'ctx';
-}
-
-export function renderDiff(raw) {
-  const { status, diff } = diffStrings(raw);
-  const fragment = document.createDocumentFragment();
-  const trimmed = diff.replace(/\r\n?/g, '\n').replace(/\n+$/, '');
-  const diffLines = trimmed ? trimmed.split('\n') : [];
-  const statusText = status.trim();
-
-  if (!statusText && !trimmed) {
-    const empty = el('div', 'diff-empty');
-    empty.appendChild(el('span', 'big', 'clean'));
-    empty.appendChild(document.createTextNode('No changes in this working directory.'));
-    fragment.appendChild(empty);
-    dom.diffBody.replaceChildren(fragment);
-    return;
-  }
-
-  if (trimmed) {
-    let added = 0;
-    let removed = 0;
-    for (const line of diffLines) {
-      if (line.startsWith('+') && !line.startsWith('+++')) added++;
-      else if (line.startsWith('-') && !line.startsWith('---')) removed++;
-    }
-    const stats = el('div', 'diff-stats');
-    stats.appendChild(el('span', '', `${diffLines.length} lines`));
-    stats.appendChild(el('span', 'add', `+${added}`));
-    stats.appendChild(el('span', 'del', `-${removed}`));
-    fragment.appendChild(stats);
-  }
-
-  if (statusText) {
-    fragment.appendChild(el('div', 'diff-section-label', 'git status --short'));
-    fragment.appendChild(el('pre', 'diff-status', statusText));
-  }
-
-  if (trimmed) {
-    fragment.appendChild(el('div', 'diff-section-label', 'git diff'));
-    const lines = el('div', 'diff-lines');
-    const limit = 5000;
-    for (let i = 0; i < diffLines.length; i++) {
-      if (i >= limit) {
-        lines.appendChild(el('span', 'diff-line is-meta', `… diff truncated at ${limit} lines`));
-        break;
-      }
-      const line = diffLines[i];
-      const kind = diffLineKind(line);
-      const row = el('span', `diff-line is-${kind}`);
-      row.textContent = line || ' ';
-      lines.appendChild(row);
-    }
-    fragment.appendChild(lines);
-  }
-
-  dom.diffBody.replaceChildren(fragment);
-  dom.diffBody.scrollTop = 0;
-}
-
-export async function loadDiff() {
-  const threadId = state.currentThreadId;
-  if (!threadId) return;
-
-  dom.diffCwd.textContent = state.currentThread?.cwd || '';
-  dom.diffBody.replaceChildren(loadingNote('Reading git diff…'));
-
-  try {
-    const raw = await api(`/api/threads/${encodeURIComponent(threadId)}/diff`);
-    if (state.currentThreadId !== threadId) return;
-    renderDiff(raw);
-  } catch (err) {
-    if (state.currentThreadId !== threadId) return;
-    const box = el('div', 'diff-empty');
-    box.appendChild(el('span', 'big', '!'));
-    box.appendChild(document.createTextNode(err.message || 'Could not read the git diff.'));
-    dom.diffBody.replaceChildren(box);
-  }
-}
-
-export function openDiff() {
-  if (!state.currentThreadId) return;
-  closeCodeViewer(true);
-  closeUsageDrawer(true);
-  clearTimeout(runtime.drawerTimer);
-  dom.diffDrawer.hidden = false;
-  dom.drawerBackdrop.hidden = false;
-  dom.diffDrawer.setAttribute('aria-hidden', 'false');
-  requestAnimationFrame(() => {
-    dom.drawerBackdrop.classList.add('is-open');
-    dom.diffDrawer.classList.add('is-open');
-  });
-  loadDiff();
-}
-
-export function closeDiff(keepBackdrop = false) {
-  if (!dom.diffDrawer || dom.diffDrawer.hidden) return;
-  dom.diffDrawer.classList.remove('is-open');
-  if (!keepBackdrop) dom.drawerBackdrop.classList.remove('is-open');
-  dom.diffDrawer.setAttribute('aria-hidden', 'true');
-  clearTimeout(runtime.drawerTimer);
-  runtime.drawerTimer = setTimeout(() => {
-    dom.diffDrawer.hidden = true;
-    dom.diffBody.replaceChildren(); /* release large diff DOM once hidden */
-    if (!keepBackdrop && dom.codeDrawer?.hidden && dom.usageDrawer?.hidden) dom.drawerBackdrop.hidden = true;
-  }, 260);
-}
 
 /* ----------------------------------------------------------- code viewer */
 
@@ -153,7 +17,6 @@ export const codeViewer = {
 };
 
 export function showCodeDrawer() {
-  closeDiff(true);
   closeUsageDrawer(true);
   clearTimeout(codeViewer.timer);
   dom.codeDrawer.hidden = false;
@@ -174,7 +37,7 @@ export function closeCodeViewer(keepBackdrop = false) {
   codeViewer.timer = setTimeout(() => {
     dom.codeDrawer.hidden = true;
     dom.codeBody.replaceChildren(); /* release large highlighted DOM once hidden */
-    if (!keepBackdrop && dom.diffDrawer?.hidden && dom.usageDrawer?.hidden) dom.drawerBackdrop.hidden = true;
+    if (!keepBackdrop && dom.usageDrawer?.hidden) dom.drawerBackdrop.hidden = true;
   }, 260);
 }
 
@@ -397,43 +260,172 @@ export async function openCodeTarget(target) {
 
 /* ------------------------------------------------------ usage & context meter */
 
-export function usageGoal(label, used, limit, formatter) {
-  const pct = limit > 0 ? Math.max(0, (used / limit) * 100) : 0;
-  const row = el('div', 'usage-goal');
-  const head = el('div', 'usage-goal-head');
-  head.appendChild(el('span', 'usage-goal-label', label));
-  head.appendChild(el('span', 'usage-goal-value', `${formatter(used)} / ${formatter(limit)}`));
-  const bar = el('div', 'usage-bar');
-  bar.setAttribute('role', 'progressbar');
-  bar.setAttribute('aria-label', `${label} daily goal`);
-  bar.setAttribute('aria-valuemin', '0');
-  bar.setAttribute('aria-valuemax', String(limit));
-  bar.setAttribute('aria-valuenow', String(Math.min(used, limit)));
-  const fill = el('span', 'usage-fill');
-  const capped = Math.min(100, pct);
-  fill.style.width = `${capped.toFixed(1)}%`;
-  if (pct >= 90) fill.classList.add('is-danger');
-  else if (pct >= 70) fill.classList.add('is-warn');
-  bar.appendChild(fill);
-  row.append(head, bar);
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function svgNode(tag, attrs = {}, text) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (value !== undefined && value !== null) node.setAttribute(key, String(value));
+  }
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+/* Uppercase metric label + large headline number for a hairline metric card. */
+export function buildUsageMetricHead(label, value, unit) {
+  const head = el('header', 'usage-metric-head');
+  head.appendChild(el('span', 'usage-metric-label', label));
+  const figure = el('span', 'usage-metric-value');
+  figure.appendChild(el('span', 'usage-metric-number', value));
+  if (unit) figure.appendChild(el('span', 'usage-metric-unit', unit));
+  head.appendChild(figure);
+  return head;
+}
+
+/* Zero-dependency monochrome SVG chart: dashed gridlines, right-aligned
+   value ticks, bottom window labels, clean bars, and an optional LIMIT line. */
+export function buildUsageChart({ points = [], limit = 0, formatValue = formatCompact, ariaLabel = 'Usage chart' } = {}) {
+  const width = 320;
+  const height = 132;
+  const padding = { top: 12, right: 46, bottom: 22, left: 10 };
+  const plotW = width - padding.left - padding.right;
+  const plotH = height - padding.top - padding.bottom;
+  const plotRight = padding.left + plotW;
+  const plotBottom = padding.top + plotH;
+  const values = points.map((point) => Math.max(0, Number(point.value) || 0));
+  const dataMax = Math.max(0, ...values);
+  const scaleMax = Math.max(dataMax, limit > 0 ? limit : 0, 1) * 1.08;
+
+  const px = (index) => padding.left + (points.length <= 1 ? plotW / 2 : (index / (points.length - 1)) * plotW);
+  const py = (value) => plotBottom - (Math.max(0, Math.min(value, scaleMax)) / scaleMax) * plotH;
+
+  const svg = svgNode('svg', {
+    class: 'usage-chart-svg',
+    viewBox: `0 0 ${width} ${height}`,
+    role: 'img',
+    'aria-label': ariaLabel,
+  });
+  svg.style.display = 'block';
+  svg.style.width = '100%';
+  svg.style.height = 'auto';
+
+  for (const tick of [scaleMax, scaleMax / 2, 0]) {
+    const y = py(tick);
+    svg.appendChild(svgNode('line', {
+      x1: padding.left,
+      x2: plotRight,
+      y1: y,
+      y2: y,
+      stroke: 'rgba(255,255,255,0.08)',
+      'stroke-dasharray': '2 3',
+      'stroke-width': 1,
+    }));
+    svg.appendChild(svgNode('text', {
+      x: width - 2,
+      y: y + 3,
+      'text-anchor': 'end',
+      fill: 'rgba(255,255,255,0.42)',
+      'font-size': 8.5,
+      'font-family': 'ui-monospace, SFMono-Regular, Menlo, monospace',
+    }, formatValue(tick)));
+  }
+
+  if (limit > 0 && limit <= scaleMax) {
+    const y = py(limit);
+    svg.appendChild(svgNode('line', {
+      x1: padding.left,
+      x2: plotRight,
+      y1: y,
+      y2: y,
+      stroke: 'rgba(255,255,255,0.32)',
+      'stroke-dasharray': '2 3',
+      'stroke-width': 1,
+    }));
+    svg.appendChild(svgNode('text', {
+      x: padding.left + 2,
+      y: Math.max(padding.top + 7, y - 4),
+      fill: 'rgba(255,255,255,0.5)',
+      'font-size': 8,
+      'letter-spacing': 0.08,
+      'font-family': 'ui-monospace, SFMono-Regular, Menlo, monospace',
+    }, 'LIMIT'));
+  }
+
+  const slot = plotW / Math.max(1, points.length);
+  const barW = Math.min(34, slot * 0.46);
+  points.forEach((point, index) => {
+    const value = Math.max(0, Number(point.value) || 0);
+    const x = px(index);
+    const top = py(value);
+    const barHeight = Math.max(value > 0 ? 2 : 0, plotBottom - top);
+    svg.appendChild(svgNode('rect', {
+      x: x - barW / 2,
+      y: plotBottom - barHeight,
+      width: barW,
+      height: barHeight,
+      rx: 2,
+      fill: 'rgba(237,237,237,0.82)',
+    }));
+    svg.appendChild(svgNode('text', {
+      x,
+      y: height - 6,
+      'text-anchor': 'middle',
+      fill: 'rgba(255,255,255,0.42)',
+      'font-size': 8.5,
+      'font-family': 'ui-monospace, SFMono-Regular, Menlo, monospace',
+    }, point.label));
+  });
+
+  return svg;
+}
+
+/* Hairline key/value row: label left, tabular value right, no dot chrome. */
+export function buildUsageMetricRow(label, bucket) {
+  const data = bucket || normalizeUsageBucket({});
+  const total = bucketTotal(data);
+  const row = el('div', 'usage-metric-row');
+  row.appendChild(el('span', 'usage-metric-key', label));
+  const value = el('span', 'usage-metric-val', `${formatCompact(total)} tok`);
+  const parts = [`${data.turns} turn${data.turns === 1 ? '' : 's'}`,
+    `in ${formatCompact(data.inputTokens)}`,
+    `out ${formatCompact(data.outputTokens)}`];
+  if (data.costUsd > 0) parts.push(formatCost(data.costUsd));
+  value.title = parts.join(' · ');
+  row.appendChild(value);
   return row;
 }
 
 export function buildUsageLimitsSection(summary) {
   const today = combinedUsage('today') || sumUsageBuckets([]);
+  const week = combinedUsage('week') || sumUsageBuckets([]);
+  const allTime = combinedUsage('allTime') || sumUsageBuckets([]);
   const limits = summary.limits;
   const section = el('section', 'usage-section');
   const head = el('div', 'usage-section-head');
   head.appendChild(el('h3', '', 'Daily goal / limit'));
-  head.appendChild(el('span', 'usage-section-sub', 'Resets at local midnight'));
   section.appendChild(head);
 
-  if (limits.dailyTokens > 0 || limits.dailyCostUsd > 0) {
-    const goals = el('div', 'usage-goals');
-    if (limits.dailyTokens > 0) goals.appendChild(usageGoal('Tokens', today.totalTokens, limits.dailyTokens, formatCompact));
-    if (limits.dailyCostUsd > 0) goals.appendChild(usageGoal('Cost', today.costUsd, limits.dailyCostUsd, formatCost));
-    section.appendChild(goals);
-  }
+  const card = el('section', 'usage-card usage-metric-card');
+  const hasTokenLimit = limits.dailyTokens > 0;
+  const headline = hasTokenLimit
+    ? `${Math.max(0, Math.round(100 - (today.totalTokens / limits.dailyTokens) * 100))}%`
+    : formatCompact(today.totalTokens);
+  card.appendChild(buildUsageMetricHead('DAILY USAGE', headline, hasTokenLimit ? 'remaining' : 'tokens'));
+  card.appendChild(buildUsageChart({
+    points: [
+      { label: 'Today', value: today.totalTokens },
+      { label: '7-Day', value: week.totalTokens },
+      { label: 'All-Time', value: allTime.totalTokens },
+    ],
+    limit: limits.dailyTokens,
+    ariaLabel: 'Daily token usage against the daily limit',
+  }));
+  const rows = el('div', 'usage-metric-rows');
+  rows.appendChild(buildUsageMetricRow('Today', today));
+  rows.appendChild(buildUsageMetricRow('7-Day', week));
+  rows.appendChild(buildUsageMetricRow('All-Time', allTime));
+  card.appendChild(rows);
+  section.appendChild(card);
 
   const form = el('div', 'usage-limits-form');
   const tokenField = el('label', 'usage-field');
@@ -488,30 +480,13 @@ export function buildUsageLimitsSection(summary) {
 }
 
 export function buildUsageWindowRow(label, bucket) {
-  const data = bucket || normalizeUsageBucket({});
-  const total = bucketTotal(data);
-  const row = el('div', 'usage-row');
-  row.appendChild(el('span', 'usage-row-window', label));
-  row.appendChild(el('span', 'usage-row-total', `${formatCompact(total)} tok`));
-
-  const parts = [`${data.turns} turn${data.turns === 1 ? '' : 's'}`,
-    `in ${formatCompact(data.inputTokens)}`,
-    `out ${formatCompact(data.outputTokens)}`];
-  const cached = data.cachedReadTokens + data.cachedWriteTokens;
-  if (cached > 0) parts.push(`cached ${formatCompact(cached)}`);
-  if (data.thoughtTokens > 0) parts.push(`thought ${formatCompact(data.thoughtTokens)}`);
-  row.appendChild(el('span', 'usage-row-detail', parts.join(' · ')));
-  row.appendChild(el('span', 'usage-row-cost', formatCost(data.costUsd)));
-  return row;
+  return buildUsageMetricRow(label, bucket);
 }
 
 export function buildUsageProviderCard(name, entry) {
-  const card = el('section', 'usage-card');
-  const head = el('header', 'usage-card-head');
-  const title = el('div', 'usage-card-title');
-  title.appendChild(el('h3', '', name === 'acp' ? 'Antigravity (ACP)' : 'OpenCode (DeepSeek)'));
-  title.appendChild(el('span', 'usage-card-sub', `${providerLabel(name)} provider`));
-  head.appendChild(title);
+  const card = el('section', 'usage-card usage-metric-card');
+  const allTime = bucketTotal(entry?.allTime);
+  const head = buildUsageMetricHead(name === 'acp' ? 'ANTIGRAVITY' : 'OPENCODE', formatCompact(allTime), 'tokens');
   if (entry?.tier?.name) {
     const tier = el('span', 'tier-pill', entry.tier.name);
     tier.title = entry.tier.id || entry.tier.name;
@@ -519,10 +494,21 @@ export function buildUsageProviderCard(name, entry) {
   }
   card.appendChild(head);
 
-  const rows = el('div', 'usage-rows');
-  rows.appendChild(buildUsageWindowRow('Today', entry?.today));
-  rows.appendChild(buildUsageWindowRow('7-Day', entry?.week));
-  rows.appendChild(buildUsageWindowRow('All-Time', entry?.allTime));
+  const points = [
+    { label: 'Today', value: bucketTotal(entry?.today) },
+    { label: '7-Day', value: bucketTotal(entry?.week) },
+    { label: 'All-Time', value: allTime },
+  ];
+  card.appendChild(buildUsageChart({
+    points,
+    limit: Number(state.usageSummary?.limits?.dailyTokens) || 0,
+    ariaLabel: `${name === 'acp' ? 'Antigravity' : 'OpenCode'} token usage`,
+  }));
+
+  const rows = el('div', 'usage-metric-rows');
+  rows.appendChild(buildUsageMetricRow('Today', entry?.today));
+  rows.appendChild(buildUsageMetricRow('7-Day', entry?.week));
+  rows.appendChild(buildUsageMetricRow('All-Time', entry?.allTime));
   card.appendChild(rows);
   if (entry?.quota) card.appendChild(buildUsageQuotaBlock(entry.quota));
   return card;
@@ -611,7 +597,6 @@ export function renderUsageDrawer() {
 
   const providerHead = el('div', 'usage-section-head');
   providerHead.appendChild(el('h3', '', 'Providers'));
-  providerHead.appendChild(el('span', 'usage-section-sub', 'Local telemetry'));
   fragment.appendChild(providerHead);
 
   for (const name of PROVIDER_ORDER) {
@@ -653,7 +638,6 @@ export function openUsageDrawer() {
   closeSidebar();
   closeModelPicker();
   closeSlashPop();
-  closeDiff(true);
   closeCodeViewer(true);
   clearTimeout(runtime.usageTimer);
   dom.usageDrawer.hidden = false;
@@ -674,6 +658,6 @@ export function closeUsageDrawer(keepBackdrop = false) {
   clearTimeout(runtime.usageTimer);
   runtime.usageTimer = setTimeout(() => {
     dom.usageDrawer.hidden = true;
-    if (!keepBackdrop && dom.diffDrawer?.hidden && dom.codeDrawer?.hidden) dom.drawerBackdrop.hidden = true;
+    if (!keepBackdrop && dom.codeDrawer?.hidden) dom.drawerBackdrop.hidden = true;
   }, 260);
 }

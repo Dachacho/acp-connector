@@ -3,7 +3,7 @@ import { ATTACHMENT_TYPES, EFFORT_LABELS, LAST_CWD_KEY, MAX_ATTACHMENTS, MAX_ATT
 import { api, groupDefaultModel, groupForSelection, modelEffortBadge, modelGroups, normalizeAttachments, normalizeCommand, normalizePendingQuestion, normalizeQueueState, normalizeQueuedItems, pick } from './api.js';
 import { appendUserMessage, attachmentSrc, beginTurn, finishTurn, renderUserAttachments } from './timeline.js';
 import { applyThreadTitle, openNewThread, renderThreads, titleFromResponse, toggleResolveThread } from './sidebar.js';
-import { openDiff, openUsageDrawer } from './drawers.js';
+import { openUsageDrawer } from './drawers.js';
 import { changeModel, endRunning, isThreadRunning, markThreadRunning, renderThreadMeta, selectThread, setRunningUI } from './main.js';
 
 export function renderModelPill() {
@@ -13,7 +13,6 @@ export function renderModelPill() {
   const model = state.selection.model || '';
   dom.modelPillBtn.disabled = !hasThread;
   dom.modelPillBtn.dataset.provider = provider;
-  dom.modelPillDot.className = `model-dot prov-${provider || 'unknown'}`;
 
   if (!hasThread) {
     dom.modelPillLabel.textContent = 'No thread';
@@ -61,9 +60,6 @@ export function modelRow(group, index) {
   row.setAttribute('role', 'option');
   row.setAttribute('tabindex', '-1');
   row.setAttribute('aria-selected', selectedGroup ? 'true' : 'false');
-
-  const dot = el('span', `model-dot prov-${group.provider || 'unknown'}`);
-  row.appendChild(dot);
 
   const main = el('span', 'model-row-main');
   main.appendChild(el('span', 'model-row-name', group.name));
@@ -487,7 +483,7 @@ export function activeThreadResolved() {
 }
 
 export function runNativeCommand(name) {
-  if (!state.currentThreadId && ['resolve', 'reopen', 'diff'].includes(name)) {
+  if (!state.currentThreadId && ['resolve', 'reopen'].includes(name)) {
     toast('Select a thread first.', 'error', 2200);
     return;
   }
@@ -497,9 +493,6 @@ export function runNativeCommand(name) {
       break;
     case 'reopen':
       if (activeThreadResolved()) toggleResolveThread(state.currentThreadId);
-      break;
-    case 'diff':
-      openDiff();
       break;
     case 'new':
       openNewThread();
@@ -552,11 +545,6 @@ export function renderQuestionModal() {
   }
 
   dom.questionBody.replaceChildren();
-  if (dom.questionSub) {
-    dom.questionSub.textContent = pending.questions.length > 1
-      ? `${pending.questions.length} questions — choose an option to continue`
-      : 'Choose an option to continue';
-  }
 
   for (const item of pending.questions) {
     const block = el('div', 'question-block');
