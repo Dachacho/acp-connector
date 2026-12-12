@@ -185,13 +185,28 @@ export function threadRow(thread) {
   open.appendChild(top);
   row.appendChild(open);
 
-  const menuBtn = el('button', 'thread-menu-btn', '⋯');
+  /* Row actions sit beside the thread and surface on hover/focus: resolve
+     (or reopen) first, then the ⋯ menu for rename/delete. */
+  const actions = el('div', 'thread-actions');
+  if (!thread.parentId) {
+    const resolved = Boolean(thread.resolved);
+    const resolveBtn = el('button', `thread-action-btn thread-resolve-btn${resolved ? ' is-resolved' : ''}`);
+    resolveBtn.type = 'button';
+    resolveBtn.dataset.resolveId = thread.id;
+    resolveBtn.title = resolved ? `Reopen ${thread.title}` : `Mark ${thread.title} resolved`;
+    resolveBtn.setAttribute('aria-label', resolveBtn.title);
+    resolveBtn.appendChild(svgIcon(resolved ? 'reopen' : 'check', 'ic'));
+    actions.appendChild(resolveBtn);
+  }
+
+  const menuBtn = el('button', 'thread-action-btn thread-menu-btn', '⋯');
   menuBtn.type = 'button';
   menuBtn.dataset.menuId = thread.id;
   menuBtn.title = `Actions for ${thread.title}`;
   menuBtn.setAttribute('aria-label', `Actions for ${thread.title}`);
   menuBtn.setAttribute('aria-haspopup', 'menu');
-  row.appendChild(menuBtn);
+  actions.appendChild(menuBtn);
+  row.appendChild(actions);
   return row;
 }
 
@@ -210,7 +225,8 @@ export function closeThreadMenu() {
 }
 
 /* One small row menu keeps single-line thread rows free of action clutter.
-   Rename/delete/resolve stay keyboard reachable from the ⋯ button. */
+   Rename/delete stay keyboard reachable from the ⋯ button; resolve has its
+   own row action next to the thread. */
 export function openThreadMenu(id, anchor) {
   const thread = state.threads.find((item) => item.id === id);
   if (!thread) return;
@@ -235,14 +251,13 @@ export function openThreadMenu(id, anchor) {
   };
 
   addItem('Rename', '', () => startSidebarRename(id));
-  addItem(thread.resolved ? 'Reopen' : 'Resolve', '', () => toggleResolveThread(id));
   addItem('Delete', 'is-danger', () => deleteThread(id));
   document.body.appendChild(menu);
 
   try {
     const rect = anchor?.getBoundingClientRect?.();
     const width = 168;
-    const height = 118;
+    const height = 82;
     const left = Math.max(8, Math.min((rect?.right || 220) - width, (window.innerWidth || 1000) - width - 8));
     const top = Math.max(8, Math.min((rect?.top || 40) + 4, (window.innerHeight || 800) - height - 8));
     menu.style.left = `${left}px`;

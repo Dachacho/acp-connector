@@ -1,5 +1,5 @@
 /* acp-connector web UI — main module. Native ES module, zero build step. */
-import { FALLBACK_MODELS, HEALTH_MS, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, dom, el, firstSelection, loadingNote, modelLabel, modelPick, persistedSubCards, providerLabel, providerOk, scrollToBottom, slashPick, state, svgIcon, threadIdFromHash, toast, writeStored, runtime } from './state.js';
+import { FALLBACK_MODELS, HEALTH_MS, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, dom, el, firstSelection, loadingNote, modelLabel, modelPick, persistedSubCards, providerLabel, providerOk, scrollToBottom, slashPick, state, threadIdFromHash, toast, writeStored, runtime } from './state.js';
 import { api, closeAllStreams, closeEvents, closeThreadStream, connectEvents, isStaleTurnEvent, liveTurnFromSnapshot, mergeLiveTurn, normalizeModels, normalizeThreadDetail, resolveModels } from './api.js';
 import { copyText, openExternalTarget } from './markdown.js';
 import { appendTurnText, appendTurnThought, closeLightbox, closeSubagentStreams, ensureTurn, finishTurn, handleSubagentUpdate, handleToolEnd, handleToolStart, registerChildren, renderMessages, renderSubagentBar, seedLiveTurn, updateJumpButton } from './timeline.js';
@@ -53,27 +53,8 @@ export function modelsWantedByHealth(health) {
 
 /* --------------------------------------------------------------- threads */
 
-export function syncResolveButton(thread) {
-  if (!dom.resolveBtn) return;
-  const hasThread = Boolean(thread || state.currentThreadId);
-  const canToggle = Boolean(thread && !thread.parentId);
-  dom.resolveBtn.hidden = !hasThread;
-  dom.resolveBtn.disabled = !canToggle;
-  const isResolved = Boolean(canToggle && thread.resolved);
-  dom.resolveBtn.classList.toggle('is-resolved', isResolved);
-  dom.resolveBtn.title = isResolved ? 'Reopen thread' : 'Mark thread resolved';
-  if (dom.resolveBtnLabel) dom.resolveBtnLabel.textContent = isResolved ? 'Reopen' : 'Resolve';
-  if (dom.resolveBtnIcon) {
-    const nextIcon = svgIcon(isResolved ? 'reopen' : 'check', 'ic');
-    nextIcon.id = 'resolveBtnIcon';
-    dom.resolveBtnIcon.replaceWith(nextIcon);
-    dom.resolveBtnIcon = nextIcon;
-  }
-}
-
 export function renderThreadMeta() {
   const thread = state.currentThread;
-  syncResolveButton(thread);
   if (!thread) {
     dom.threadTitle.textContent = 'Select a thread';
     dom.threadTitle.classList.remove('is-renamable');
@@ -255,7 +236,6 @@ export function setRunningUI() {
   const threadId = state.currentThreadId;
   const hasThread = Boolean(threadId);
   dom.app?.classList.toggle('is-no-thread', !hasThread);
-  if (dom.resolveBtn) dom.resolveBtn.hidden = !hasThread;
   const running = isThreadRunning(threadId);
   const cancelling = hasThread && state.cancelling.has(threadId);
   dom.cancelBtn.hidden = !running;
@@ -299,7 +279,6 @@ export function clearThread() {
   dom.threadTitle.textContent = 'Select a thread';
   dom.threadTitle.classList.remove('is-renamable');
   dom.threadMeta?.replaceChildren();
-  syncResolveButton(null);
   renderChildBanner();
   closeModelPicker();
   closeSlashPop();
@@ -588,7 +567,7 @@ export function cacheDom() {
     'app', 'sidebar', 'scrim', 'menuBtn', 'newThreadBtn', 'refreshThreadsBtn',
     'sidebarToggleBtn', 'sidebarCollapseBtn', 'topUsageBtn', 'jumpBtn',
     'threadList', 'threadEmpty', 'rssBadge', 'rssText', 'providerChips',
-    'connState', 'threadTitle', 'resolveBtn', 'resolveBtnIcon', 'resolveBtnLabel', 'cancelBtn',
+    'connState', 'threadTitle', 'cancelBtn',
     'modelPicker', 'modelPillBtn', 'modelPillLabel', 'modelPillEffort',
     'modelPop', 'modelSearch', 'modelList', 'modelCount',
     'messages', 'messagesInner', 'subagentBar', 'childBanner', 'composer', 'queueBar', 'promptInput', 'sendBtn',
@@ -644,6 +623,13 @@ export function wireEvents() {
       renderThreads();
       return;
     }
+    const resolveBtn = target.closest('.thread-resolve-btn');
+    if (resolveBtn) {
+      event.preventDefault();
+      event.stopPropagation();
+      toggleResolveThread(resolveBtn.dataset.resolveId);
+      return;
+    }
     const menuBtn = target.closest('.thread-menu-btn');
     if (menuBtn) {
       event.preventDefault();
@@ -663,12 +649,6 @@ export function wireEvents() {
     event.preventDefault();
     openThreadMenu(id, row);
   });
-
-  if (dom.resolveBtn) {
-    dom.resolveBtn.addEventListener('click', () => {
-      if (state.currentThreadId) toggleResolveThread(state.currentThreadId);
-    });
-  }
 
   dom.threadList.addEventListener('dblclick', (event) => {
     const target = event.target instanceof Element ? event.target : null;

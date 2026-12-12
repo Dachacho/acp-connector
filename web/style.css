@@ -645,9 +645,6 @@ kbd {
   outline: none;
 }
 
-.resolve-btn.is-resolved { color: var(--dim); border-color: var(--line-strong); }
-.resolve-btn.is-resolved:hover:not(:disabled) { background: var(--hover); color: var(--text); }
-
 .topbar-controls { display: flex; align-items: center; gap: var(--sp-2); flex: none; }
 .topbar-controls .btn { height: 26px; padding: 0 var(--sp-4); font-size: var(--fs-xs); }
 .topbar-controls .icon-btn { width: 28px; height: 28px; }
@@ -1685,17 +1682,33 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   padding: var(--sp-1) var(--sp-4);
 }
 
-/* ------------------------------------------------------ thread row menu */
+/* ------------------------------------------------------ thread row actions */
 
-.thread-menu-btn {
+/* Resolve/reopen and ⋯ ride beside the thread row and fade in on hover.
+   They overlay the timestamp, which fades out at the same moment. */
+.thread-actions {
   position: absolute;
   right: 4px;
   top: 50%;
   transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms var(--ease-out);
+}
+.thread-row:hover .thread-actions,
+.thread-row:focus-within .thread-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.thread-action-btn {
   display: grid;
   place-items: center;
-  width: 28px;
-  height: 28px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: 0;
   border-radius: var(--r-xs);
@@ -1703,17 +1716,12 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   color: var(--dim);
   font-size: var(--fs-md);
   line-height: var(--lh-none);
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 120ms var(--ease-out), background 120ms var(--ease-out), color 120ms var(--ease-out);
+  transition: background 120ms var(--ease-out), color 120ms var(--ease-out);
 }
-.thread-row:hover .thread-menu-btn,
-.thread-row:focus-within .thread-menu-btn,
-.thread-menu-btn:focus-visible {
-  opacity: 1;
-  pointer-events: auto;
-}
-.thread-menu-btn:hover { background: var(--hover); color: var(--text); }
+.thread-action-btn .ic { width: 13px; height: 13px; }
+.thread-action-btn:hover { background: var(--hover); color: var(--text); }
+.thread-resolve-btn.is-resolved { color: var(--faint); }
+.thread-resolve-btn.is-resolved:hover { color: var(--text); }
 
 .thread-menu {
   position: fixed;
@@ -3499,15 +3507,15 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
     padding-top: calc(12px + env(safe-area-inset-top));
   }
   .sidebar.is-open { transform: none; }
-  .thread-open { padding-right: 38px; }
+  .thread-open { padding-right: 76px; }
   .icon-btn,
   .icon-btn.tiny,
   .topbar-controls .icon-btn,
-  .thread-menu-btn {
+  .thread-action-btn {
     width: 36px;
     height: 36px;
   }
-  .thread-menu-btn { opacity: 0.6; pointer-events: auto; }
+  .thread-actions { opacity: 0.6; pointer-events: auto; }
   .app.is-sidebar-collapsed .sidebar {
     opacity: 1;
     pointer-events: auto;
@@ -3533,9 +3541,6 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
   }
   .thread-heading { gap: var(--sp-3); }
   .thread-heading h1 { max-width: 70%; font-size: var(--fs-base); }
-
-  .resolve-btn { width: 30px; padding: 0; }
-  .resolve-btn .btn-label { display: none; }
 
   .messages-inner { padding: var(--sp-8) var(--sp-7) var(--sp-8); gap: var(--sp-7); }
   .jump-bottom { bottom: 96px; }
@@ -3616,8 +3621,8 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
 }
 
 @media (hover: none) {
-  .thread-open { padding-right: 28px; }
-  .thread-menu-btn { opacity: 0.6; pointer-events: auto; }
+  .thread-open { padding-right: 60px; }
+  .thread-actions { opacity: 0.6; pointer-events: auto; }
 }
 
 @media (prefers-reduced-motion: reduce) {
