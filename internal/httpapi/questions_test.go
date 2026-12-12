@@ -197,6 +197,41 @@ func TestCancelPendingQuestionUnblocksAsk(t *testing.T) {
 	}
 }
 
+func TestDeleteThreadUnblocksPendingQuestion(t *testing.T) {
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"title": "Delete while asking",
+		"cwd":   t.TempDir(),
+	})
+
+	scanner, closeSSE := env.openSSE(t, thread.ID)
+	defer closeSSE()
+
+	outcomes := startAskQuestion(t, env, thread.ID)
+	readUntil(t, scanner, func(event provider.StreamEvent) bool {
+		return event.Type == provider.EventQuestion
+	})
+
+	resp := env.do(t, http.MethodDelete, "/api/threads/"+thread.ID, nil, "")
+	if resp.StatusCode != http.StatusNoContent {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("delete status = %d: %s", resp.StatusCode, payload)
+	}
+	resp.Body.Close()
+
+	outcome := waitAskOutcome(t, outcomes)
+	if outcome.err != nil {
+		t.Fatalf("AskQuestion error after delete = %v", outcome.err)
+	}
+	if !outcome.result.Cancelled {
+		t.Errorf("AskQuestion result = %+v, want cancelled", outcome.result)
+	}
+	if pending := env.server.pendingQuestion(thread.ID); pending != nil {
+		t.Errorf("pendingQuestion after delete = %+v, want nil", pending)
+	}
+}
+
 func TestAnswerQuestionNotFound(t *testing.T) {
 	env := newTestEnv(t, "")
 	thread := env.createThread(t, map[string]any{

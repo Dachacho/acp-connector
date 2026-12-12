@@ -606,6 +606,46 @@ func TestMidThreadProviderSwitchAndHandoff(t *testing.T) {
 	}
 }
 
+func TestSendMessageCamelCaseProviderSelection(t *testing.T) {
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"title":    "Camel",
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+
+	scanner, closeSSE := env.openSSE(t, thread.ID)
+	defer closeSSE()
+
+	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{
+		"content":        "use the camel case selection",
+		"activeProvider": store.ProviderACP,
+		"activeModel":    store.DefaultACPModel,
+	}, "")
+	if resp.StatusCode != http.StatusAccepted {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("send status = %d: %s", resp.StatusCode, payload)
+	}
+	resp.Body.Close()
+
+	events := readUntil(t, scanner, isDone)
+	if events[len(events)-1].Type != provider.EventDone {
+		t.Fatalf("turn ended with %+v", events[len(events)-1])
+	}
+	stored, err := env.store.GetThread(thread.ID)
+	if err != nil {
+		t.Fatalf("get thread: %v", err)
+	}
+	if stored.ActiveProvider != store.ProviderACP || stored.ActiveModel != store.DefaultACPModel {
+		t.Fatalf("stored selection = %s/%s, want acp/%s", stored.ActiveProvider, stored.ActiveModel, store.DefaultACPModel)
+	}
+	if got := env.acp.lastCall(t).Model; got != store.DefaultACPModel {
+		t.Errorf("acp model = %q, want %q", got, store.DefaultACPModel)
+	}
+}
+
 func TestCancelTurn(t *testing.T) {
 	env := newTestEnv(t, "")
 	started := make(chan struct{})

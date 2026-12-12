@@ -2,7 +2,11 @@ package httpapi
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -206,5 +210,57 @@ func TestDelegateTaskGlobalLimit(t *testing.T) {
 	waitDelegateDone(t, env, next.TaskID)
 	if got := childCount(t, env, parents[2].ID); got != 1 {
 		t.Errorf("third parent children after accepted delegate = %d, want 1", got)
+	}
+}
+
+func TestDeleteParentCancelsDelegatedTask(t *testing.T) {
+	env := newTestEnv(t, "")
+	parent := env.createThread(t, map[string]any{
+		"title":    "Delete parent",
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+
+	started := make(chan struct{}, 1)
+	contextDone := make(chan struct{}, 1)
+	env.opencode.setSend(func(ctx context.Context, p provider.SendParams, _ func(provider.StreamEvent)) (string, string, []string, error) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		select {
+		case contextDone <- struct{}{}:
+		default:
+		}
+		return p.ThreadID, "", nil, ctx.Err()
+	})
+
+	status := delegateDirect(t, env, parent.ID, "work until the parent is deleted")
+	waitDelegateStarted(t, started)
+
+	resp := env.do(t, http.MethodDelete, "/api/threads/"+parent.ID, nil, "")
+	if resp.StatusCode != http.StatusNoContent {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("delete status = %d: %s", resp.StatusCode, payload)
+	}
+	resp.Body.Close()
+
+	select {
+	case <-contextDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("delegated provider context was not cancelled by delete")
+	}
+
+	env.server.mu.Lock()
+	_, stillRegistered := env.server.tasks[status.TaskID]
+	env.server.mu.Unlock()
+	if stillRegistered {
+		t.Error("deleted thread's task is still registered")
+	}
+	if _, err := env.store.GetThread(status.ChildThreadID); !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("child thread after parent delete error = %v, want sql.ErrNoRows", err)
 	}
 }

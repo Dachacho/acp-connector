@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -395,11 +396,13 @@ func (s *Server) activeTurn(threadID string) *ActiveTurnSnapshot {
 }
 
 type sendMessageRequest struct {
-	Content        string `json:"content"`
-	Provider       string `json:"provider"`
-	ActiveProvider string `json:"active_provider"`
-	Model          string `json:"model"`
-	ActiveModel    string `json:"active_model"`
+	Content             string `json:"content"`
+	Provider            string `json:"provider"`
+	ActiveProvider      string `json:"active_provider"`
+	ActiveProviderCamel string `json:"activeProvider"`
+	Model               string `json:"model"`
+	ActiveModel         string `json:"active_model"`
+	ActiveModelCamel    string `json:"activeModel"`
 }
 
 func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
@@ -421,12 +424,12 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	providerName := firstNonEmpty(req.Provider, req.ActiveProvider, thread.ActiveProvider)
+	providerName := firstNonEmpty(req.Provider, req.ActiveProvider, req.ActiveProviderCamel, thread.ActiveProvider)
 	if !knownProvider(providerName) {
 		writeError(w, http.StatusBadRequest, "unknown provider: "+providerName)
 		return
 	}
-	model := firstNonEmpty(req.Model, req.ActiveModel)
+	model := firstNonEmpty(req.Model, req.ActiveModel, req.ActiveModelCamel)
 	if model == "" {
 		if providerName == thread.ActiveProvider {
 			model = thread.ActiveModel
@@ -1231,7 +1234,9 @@ func (s *Server) updateSubagentCard(task *delegateTask, status, summary string) 
 	if err != nil {
 		return
 	}
-	if err := s.store.UpdateMessageContent(task.cardMessageID, string(data)); err != nil {
+	if err := s.store.UpdateMessageContent(task.cardMessageID, string(data)); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		// ErrNoRows is expected when the parent thread was deleted while the
+		// child was finishing; the cascade removed its card message.
 		s.logger.Printf("update subagent card: %v", err)
 	}
 }

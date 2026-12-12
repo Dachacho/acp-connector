@@ -200,11 +200,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	// The legacy local file opener has always accepted an untyped JSON body.
-	// Keep that contract while strict JSON applies to every other handler.
-	if r.Method == http.MethodPost && r.URL.Path == "/api/open" && r.Header.Get("Content-Type") == "" {
-		r.Header.Set("Content-Type", "application/json")
-	}
 	if s.token != "" && strings.HasPrefix(r.URL.Path, "/api/") && !s.authorized(r) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="acp-connector"`)
 		writeError(w, http.StatusUnauthorized, "unauthorized")
@@ -529,7 +524,6 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	repoCWD := cwd
 	worktreeBranch := ""
 	if req.CreateWorktree {
 		branch := strings.TrimSpace(req.Branch)
@@ -558,7 +552,7 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if worktreeBranch != "" {
-			removeWorktree(repoCWD, cwd)
+			removeWorktree(cwd)
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -772,14 +766,7 @@ func (s *Server) removeThreadWorktree(thread store.Thread) {
 	if cwd == root || !strings.HasPrefix(cwd, root+string(os.PathSeparator)) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), defaultGitTimeout)
-	defer cancel()
-	// git refuses nothing here because the worktree is not the main checkout;
-	// running from inside it resolves the shared repository metadata. On any
-	// failure (already removed, not a repo) fall back to the filesystem.
-	if _, err := runGit(ctx, cwd, "worktree", "remove", "--force", cwd); err != nil {
-		_ = os.RemoveAll(cwd)
-	}
+	removeWorktree(cwd)
 }
 
 // --- shared helpers -----------------------------------------------------
@@ -815,13 +802,14 @@ func (s *Server) mcpURL(threadID string) string {
 	return s.mcpBase + "/mcp?thread_id=" + url.QueryEscape(threadID) + "&key=" + url.QueryEscape(s.mcpKey)
 }
 
-// removeWorktree removes a worktree created moments ago by handleCreateThread.
-// It runs from the original repository checkout and falls back to a plain
-// filesystem delete when git cannot clean its own metadata.
-func removeWorktree(repo, dest string) {
+// removeWorktree removes a worktree created by handleCreateThread. Running git
+// from inside the worktree resolves the shared repository metadata; on any
+// failure (already removed, not a repo) fall back to the filesystem so the
+// directory is still gone.
+func removeWorktree(dest string) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultGitTimeout)
 	defer cancel()
-	if _, err := runGit(ctx, repo, "worktree", "remove", "--force", dest); err != nil {
+	if _, err := runGit(ctx, dest, "worktree", "remove", "--force", dest); err != nil {
 		_ = os.RemoveAll(dest)
 	}
 }
