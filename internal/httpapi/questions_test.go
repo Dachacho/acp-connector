@@ -457,6 +457,66 @@ func TestConcurrentQuestionAnswersResolveOnce(t *testing.T) {
 	}
 }
 
+func TestAskQuestionRejectsUnknownThread(t *testing.T) {
+	env := newTestEnv(t, "")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	result, err := env.server.AskQuestion(ctx, mcp.AskQuestionRequest{
+		ParentThreadID: "thr_missing",
+		Questions:      []mcp.QuestionItem{{Question: "Anyone?", Options: []string{"yes"}}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "thread not found") {
+		t.Fatalf("AskQuestion(unknown) error = %v, want thread not found", err)
+	}
+	if !result.Cancelled {
+		t.Error("AskQuestion(unknown) result cancelled = false, want true")
+	}
+	if pending := env.server.pendingQuestion("thr_missing"); pending != nil {
+		t.Errorf("pendingQuestion on unknown thread = %+v, want nil", pending)
+	}
+}
+
+func TestSupersededQuestionResolvesBeforeReplacement(t *testing.T) {
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"title": "Supersede",
+		"cwd":   t.TempDir(),
+	})
+
+	sub := env.server.hubFor(thread.ID).subscribeFrom(0)
+	defer sub.cancel()
+
+	first := startAskQuestion(t, env, thread.ID)
+	firstEvent := <-sub.events
+	if firstEvent.Type != provider.EventQuestion || firstEvent.Question == nil {
+		t.Fatalf("first event = %+v, want a question", firstEvent)
+	}
+	firstID := firstEvent.Question.ID
+
+	second := startAskQuestion(t, env, thread.ID)
+
+	resolved := <-sub.events
+	replacement := <-sub.events
+	if resolved.Type != provider.EventQuestionResolved || resolved.ToolID != firstID {
+		t.Fatalf("event after supersede = %+v, want question_resolved(%s)", resolved, firstID)
+	}
+	if replacement.Type != provider.EventQuestion || replacement.Question == nil || replacement.Question.ID == firstID {
+		t.Fatalf("replacement event = %+v, want a new question", replacement)
+	}
+
+	outcome := waitAskOutcome(t, first)
+	if outcome.err != nil || !outcome.result.Cancelled {
+		t.Errorf("superseded outcome = %+v, err = %v, want cancelled", outcome.result, outcome.err)
+	}
+
+	// Unblock the replacement so no goroutine outlives the test.
+	env.server.cancelPendingQuestion(thread.ID)
+	if outcome := waitAskOutcome(t, second); outcome.err != nil || !outcome.result.Cancelled {
+		t.Errorf("replacement outcome = %+v, err = %v, want cancelled", outcome.result, outcome.err)
+	}
+}
+
 func TestAskQuestionRejectsDeletedThread(t *testing.T) {
 	env := newTestEnv(t, "")
 	thread := env.createThread(t, map[string]any{

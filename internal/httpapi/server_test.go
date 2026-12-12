@@ -32,13 +32,14 @@ type fakeProvider struct {
 	name   string
 	models []provider.ModelInfo
 
-	mu        sync.Mutex
-	calls     []provider.SendParams
-	cancel    []string
-	modelsErr error
-	commands  []provider.CommandInfo
-	tier      *provider.TierInfo
-	send      func(context.Context, provider.SendParams, func(provider.StreamEvent)) (string, string, []string, error)
+	mu          sync.Mutex
+	calls       []provider.SendParams
+	cancel      []string
+	modelsErr   error
+	modelsPanic bool
+	commands    []provider.CommandInfo
+	tier        *provider.TierInfo
+	send        func(context.Context, provider.SendParams, func(provider.StreamEvent)) (string, string, []string, error)
 }
 
 func newFakeProvider(name string, models []provider.ModelInfo) *fakeProvider {
@@ -50,10 +51,19 @@ func (f *fakeProvider) Name() string { return f.name }
 func (f *fakeProvider) Models(context.Context, string) ([]provider.ModelInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.modelsPanic {
+		panic("models boom")
+	}
 	if f.modelsErr != nil {
 		return nil, f.modelsErr
 	}
 	return append([]provider.ModelInfo(nil), f.models...), nil
+}
+
+func (f *fakeProvider) setModelsPanic(panics bool) {
+	f.mu.Lock()
+	f.modelsPanic = panics
+	f.mu.Unlock()
 }
 
 func (f *fakeProvider) setModels(models []provider.ModelInfo, err error) {
@@ -695,21 +705,16 @@ func TestCancelTurn(t *testing.T) {
 		t.Fatalf("terminal event = %+v, want cancelled", last)
 	}
 
-	// handleCancelTurn publishes an immediate cancelled event; the turn
-	// goroutine publishes a second one after it marks the thread idle.
+	// The cancel handler waits for the turn to release; the turn goroutine is
+	// the only publisher of its terminal event, and it must happen exactly once.
 	dones := 0
 	for _, event := range events {
 		if event.Type == provider.EventDone {
 			dones++
 		}
 	}
-	if dones < 2 {
-		readUntil(t, scanner, func(event provider.StreamEvent) bool {
-			if event.Type == provider.EventDone {
-				dones++
-			}
-			return dones >= 2
-		})
+	if dones != 1 {
+		t.Fatalf("terminal done events = %d, want exactly 1", dones)
 	}
 
 	if len(env.opencode.cancelled()) == 0 {
@@ -2243,33 +2248,41 @@ func TestHubClosesSlowSubscriber(t *testing.T) {
 		t.Fatalf("drained %d queued events, want %d", drained, sseSubscriberQueue)
 	}
 
-	// A terminal event always gets through, even to a full queue.
-	t.Run("terminal events are never dropped", func(t *testing.T) {
+	// A terminal event never evicts a queued frame: the full subscriber is
+	// closed and resumes from the replay ring, where the terminal event lives.
+	t.Run("terminal events stay replayable", func(t *testing.T) {
 		h := newHub()
+		defer h.close()
 		sub := h.subscribeFrom(0)
 		for i := 0; i < sseSubscriberQueue; i++ {
 			h.publish(provider.StreamEvent{Type: provider.EventTextDelta, ThreadID: "thr_1", Text: "x"})
 		}
-		h.publish(provider.StreamEvent{Type: provider.EventDone, ThreadID: "thr_1", Status: "done"})
+		published := h.publish(provider.StreamEvent{Type: provider.EventDone, ThreadID: "thr_1", Status: "done"})
 
 		h.mu.Lock()
 		stillSubscribed := len(h.subs)
 		h.mu.Unlock()
-		if stillSubscribed != 1 {
-			t.Fatalf("subscribers = %d after a terminal event, want 1", stillSubscribed)
+		if stillSubscribed != 0 {
+			t.Fatalf("subscribers = %d after a terminal event on a full queue, want 0", stillSubscribed)
 		}
 
-		// Close the hub so the buffered queue can be drained to completion.
-		h.close()
+		// The live queue keeps the frames that fit and ends without the dropped
+		// terminal event; the reconnect gets it from the ring instead.
 		received := 0
 		var last provider.StreamEvent
 		for event := range sub.events {
 			received++
 			last = event
 		}
-		if received != sseSubscriberQueue || last.Type != provider.EventDone {
-			t.Fatalf("received %d events ending in %q, want %d ending in done",
+		if received != sseSubscriberQueue || last.Type == provider.EventDone {
+			t.Fatalf("received %d events ending in %q, want %d non-terminal frames",
 				received, last.Type, sseSubscriberQueue)
+		}
+
+		replay := h.subscribeFrom(published.Seq - 1)
+		defer replay.cancel()
+		if len(replay.replay) != 1 || replay.replay[0].seq != published.Seq {
+			t.Fatalf("replay after the dropped frame = %+v, want seq %d", replay.replay, published.Seq)
 		}
 	})
 }
@@ -2523,6 +2536,29 @@ func TestModelsReportsFallbackWhenOpenCodeIsBooting(t *testing.T) {
 	}
 	if !sawACP {
 		t.Errorf("models = %+v, want the ACP models too", out.Models)
+	}
+}
+
+func TestModelsRecoversProviderPanic(t *testing.T) {
+	env := newTestEnv(t, "")
+	env.opencode.setModelsPanic(true)
+
+	out := decodeResponse[struct {
+		Models   []provider.ModelInfo `json:"models"`
+		Fallback bool                 `json:"fallback"`
+	}](t, env.do(t, http.MethodGet, "/api/models", nil, ""))
+
+	if !out.Fallback {
+		t.Fatal("fallback = false after an OpenCode panic, want true")
+	}
+	opencodeModels := 0
+	for _, model := range out.Models {
+		if model.Provider == store.ProviderOpenCode {
+			opencodeModels++
+		}
+	}
+	if opencodeModels != 2 {
+		t.Fatalf("opencode fallback models = %d (%+v), want 2", opencodeModels, out.Models)
 	}
 }
 

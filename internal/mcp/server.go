@@ -89,7 +89,7 @@ type AskQuestionResult struct {
 // Delegator runs delegated child tasks. The HTTP API layer implements it.
 type Delegator interface {
 	DelegateTask(ctx context.Context, req DelegateRequest) (DelegateStatus, error)
-	CancelTask(ctx context.Context, taskID string) error
+	CancelTask(ctx context.Context, taskID string) (DelegateStatus, error)
 	TaskResult(ctx context.Context, taskID string) (DelegateStatus, error)
 }
 
@@ -287,10 +287,11 @@ func (s *Server) callCancelTask(ctx context.Context, raw json.RawMessage) (any, 
 		return nil, &rpcError{Code: codeInternalError, Message: "delegation is not configured"}
 	}
 
-	if err := s.delegator.CancelTask(ctx, taskID); err != nil {
+	status, err := s.delegator.CancelTask(ctx, taskID)
+	if err != nil {
 		return errorToolResult(err), nil
 	}
-	return statusToolResult(DelegateStatus{TaskID: taskID, Status: "cancelled"})
+	return statusToolResult(status)
 }
 
 func (s *Server) callTaskResult(ctx context.Context, raw json.RawMessage) (any, *rpcError) {

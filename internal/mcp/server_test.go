@@ -29,11 +29,11 @@ func (f *fakeDelegator) DelegateTask(_ context.Context, req DelegateRequest) (De
 	return f.delegateStatus, f.delegateErr
 }
 
-func (f *fakeDelegator) CancelTask(_ context.Context, taskID string) error {
+func (f *fakeDelegator) CancelTask(_ context.Context, taskID string) (DelegateStatus, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.cancelled = append(f.cancelled, taskID)
-	return f.cancelErr
+	return DelegateStatus{TaskID: taskID, Status: "cancelled"}, f.cancelErr
 }
 
 func (f *fakeDelegator) TaskResult(_ context.Context, taskID string) (DelegateStatus, error) {

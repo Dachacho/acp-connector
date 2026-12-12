@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/Dachacho/acp-connector/internal/mcp"
 	"github.com/Dachacho/acp-connector/internal/provider"
@@ -27,6 +29,14 @@ const (
 	summaryLimit       = 2000
 	cancelReleaseWait  = 5 * time.Second
 	cancelProviderWait = 3 * time.Second
+	subagentThrottle   = 200 * time.Millisecond
+
+	// Idle runtime state is pruned so a long-lived daemon cannot accumulate
+	// replay rings, finished tasks, or usage readings without bound.
+	hubIdleTTL       = 5 * time.Minute
+	taskRetainTTL    = 10 * time.Minute
+	usageIdleTTL     = 30 * time.Minute
+	maxRetainedTasks = 256
 
 	// A delegated fan-out is bounded so one agent cannot fork an unbounded
 	// number of provider turns on a low-RAM machine.
@@ -46,17 +56,31 @@ type ringEntry struct {
 // also keeps a bounded replay ring so a reconnecting client can resume from its
 // Last-Event-ID instead of losing the events sent while it was away.
 type hub struct {
-	mu        sync.Mutex
-	next      uint64
-	seq       int64
-	subs      map[uint64]chan provider.StreamEvent
-	ring      []ringEntry
-	ringBytes int
-	closed    bool
+	mu           sync.Mutex
+	next         uint64
+	seq          int64
+	subs         map[uint64]chan provider.StreamEvent
+	ring         []ringEntry
+	ringBytes    int
+	lastActivity time.Time
+	closed       bool
 }
 
 func newHub() *hub {
-	return &hub{subs: make(map[uint64]chan provider.StreamEvent)}
+	return &hub{subs: make(map[uint64]chan provider.StreamEvent), lastActivity: time.Now()}
+}
+
+// evictIdle atomically marks the hub closed when it has no subscribers and has
+// been quiet for longer than ttl, so a concurrent subscriber can never attach
+// to a hub that is about to be discarded.
+func (h *hub) evictIdle(now time.Time, ttl time.Duration) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.subs) != 0 || now.Sub(h.lastActivity) <= ttl {
+		return false
+	}
+	h.closed = true
+	return true
 }
 
 // sseSubscription is one SSE client's channel plus the replay it missed.
@@ -75,14 +99,19 @@ func (h *hub) subscribeFrom(after int64) *sseSubscription {
 	defer h.mu.Unlock()
 
 	sub := &sseSubscription{seq: h.seq, cancel: func() {}}
+	h.lastActivity = time.Now()
 	if after > 0 {
 		switch {
+		case after > h.seq:
+			// A cursor from before a restart (or a bogus future value) can
+			// never be replayed.
+			sub.evicted = true
 		case len(h.ring) == 0:
-			// No retained frames at all: only resumable if the client has
-			// already seen the newest seq.
+			// Nothing retained: only resumable when the client already saw
+			// the newest seq.
 			sub.evicted = after < h.seq
-		case after+1 < h.ring[0].seq:
-			// The first frame the client still needs was evicted.
+		case after < h.ring[0].seq-1:
+			// The frame immediately after the cursor was already evicted.
 			sub.evicted = true
 		default:
 			for _, entry := range h.ring {
@@ -117,15 +146,15 @@ func (h *hub) subscribeFrom(after int64) *sseSubscription {
 // publish stamps the event with the thread's next sequence number, records it
 // in the replay ring, and fans it out. A subscriber whose queue is full is
 // removed and closed instead of silently losing events: the client reconnects
-// with Last-Event-ID and replays the gap from the ring. Terminal events
-// (done/error) are never dropped - they evict the oldest queued frame instead -
-// and are recorded in the ring, so they survive that reconnect too.
+// with Last-Event-ID and replays the gap from the ring, including terminal
+// events.
 func (h *hub) publish(event provider.StreamEvent) provider.StreamEvent {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
 		return event
 	}
+	h.lastActivity = time.Now()
 	h.seq++
 	event.Seq = h.seq
 	if data, err := json.Marshal(event); err == nil {
@@ -136,25 +165,11 @@ func (h *hub) publish(event provider.StreamEvent) provider.StreamEvent {
 			h.ring = h.ring[1:]
 		}
 	}
-	terminal := event.Type == provider.EventDone || event.Type == provider.EventError
 	for id, ch := range h.subs {
 		select {
 		case ch <- event:
 			continue
 		default:
-		}
-		if terminal {
-			// The end of a turn must reach the client even when its queue is
-			// full: evict the oldest queued frame to make room.
-			select {
-			case <-ch:
-			default:
-			}
-			select {
-			case ch <- event:
-				continue
-			default:
-			}
 		}
 		delete(h.subs, id)
 		close(ch)
@@ -217,9 +232,13 @@ type turnState struct {
 	cancel      context.CancelFunc
 	release     chan struct{}
 	releaseOnce sync.Once
+	finishOnce  sync.Once
 
 	mu   sync.Mutex
 	snap ActiveTurnSnapshot
+	// textUnits is the UTF-16 length of snap.Text, maintained incrementally so
+	// a long turn does not rescan the whole transcript for every delta.
+	textUnits int
 }
 
 // snapshot returns a copy of the in-flight state, or nil when nothing started.
@@ -270,12 +289,16 @@ func (t *turnState) waitReleased(timeout time.Duration) bool {
 }
 
 // setSeq records the newest published sequence number shown in the snapshot.
+// Concurrent publishers (a turn and its delegated subagent updates) may call
+// this out of order, so it never moves the snapshot backwards.
 func (t *turnState) setSeq(seq int64) {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
-	t.snap.Seq = seq
+	if seq > t.snap.Seq {
+		t.snap.Seq = seq
+	}
 	t.mu.Unlock()
 }
 
@@ -291,7 +314,8 @@ func (t *turnState) observe(event *provider.StreamEvent) {
 	event.TurnID = t.turnID
 	switch event.Type {
 	case provider.EventTextDelta:
-		event.Offset = utf16Length(t.snap.Text)
+		event.Offset = t.textUnits
+		t.textUnits += utf16Length(event.Text)
 		t.snap.Text += event.Text
 	case provider.EventThought:
 		t.snap.Thought += event.Text
@@ -338,22 +362,35 @@ func updateActiveTool(tools *[]ActiveTool, next ActiveTool) {
 	}
 	for i := range *tools {
 		current := &(*tools)[i]
-		if (next.ID != "" && current.ID == next.ID) ||
-			(next.ID == "" && next.Name != "" && current.Name == next.Name) {
-			if next.ID != "" {
-				current.ID = next.ID
+		if next.ID != "" {
+			if current.ID != next.ID {
+				continue
 			}
-			if next.Name != "" {
-				current.Name = next.Name
+		} else {
+			// Without an id, only a still-running call with the same name can
+			// be the one this event belongs to. Never overwrite a finished
+			// call just because it shares a name.
+			if current.Name != next.Name || current.Status != "running" {
+				continue
 			}
-			if next.Status != "" {
-				current.Status = next.Status
-			}
-			if next.Summary != "" {
-				current.Summary = truncateText(next.Summary, summaryLimit)
-			}
-			return
 		}
+		if next.ID != "" {
+			current.ID = next.ID
+		}
+		if next.Name != "" {
+			current.Name = next.Name
+		}
+		if next.Status != "" {
+			current.Status = next.Status
+		}
+		if next.Summary != "" {
+			current.Summary = truncateText(next.Summary, summaryLimit)
+		}
+		return
+	}
+	if next.ID == "" && next.Status != "running" {
+		// A completion without an id cannot be attributed to any visible call.
+		return
 	}
 	if next.Summary != "" {
 		next.Summary = truncateText(next.Summary, summaryLimit)
@@ -407,11 +444,6 @@ type sendMessageRequest struct {
 
 func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	thread, err := s.store.GetThread(id)
-	if err != nil {
-		writeStoreError(w, err, "thread not found")
-		return
-	}
 
 	var req sendMessageRequest
 	if err := decodeJSON(w, r, &req); err != nil {
@@ -421,6 +453,12 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	content := strings.TrimSpace(req.Content)
 	if content == "" {
 		writeError(w, http.StatusBadRequest, "content is required")
+		return
+	}
+
+	thread, err := s.store.GetThread(id)
+	if err != nil {
+		writeStoreError(w, err, "thread not found")
 		return
 	}
 
@@ -444,9 +482,17 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, turn, ok := s.beginTurn(id, providerName, model)
-	if !ok {
-		writeError(w, http.StatusConflict, "a turn is already running in this thread")
+	ctx, turn, err := s.beginTurn(id, providerName, model)
+	if err != nil {
+		status := http.StatusConflict
+		if errors.Is(err, errServerClosed) {
+			status = http.StatusServiceUnavailable
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	if r.Context().Err() != nil {
+		s.endTurn(id, turn)
 		return
 	}
 
@@ -523,7 +569,13 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		prompt = handoff + prompt
 	}
 
-	go s.runTurn(ctx, turn, thread, providerName, model, prompt, userMsg.Seq)
+	if !s.spawn(func() {
+		s.runTurn(ctx, turn, thread, providerName, model, prompt, userMsg.Seq)
+	}) {
+		s.endTurn(id, turn)
+		writeError(w, http.StatusServiceUnavailable, errServerClosed.Error())
+		return
+	}
 
 	response := map[string]any{
 		"message": userMsg,
@@ -537,12 +589,16 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 
 // beginTurn reserves a turn slot for exactly one thread. The shared mutex only
 // guards the map: it is never held across provider I/O, so turns in different
-// threads run and stream fully in parallel.
-func (s *Server) beginTurn(threadID, providerName, model string) (context.Context, *turnState, bool) {
+// threads run and stream fully in parallel. A server that is shutting down
+// rejects new turns.
+func (s *Server) beginTurn(threadID, providerName, model string) (context.Context, *turnState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return nil, nil, errServerClosed
+	}
 	if _, running := s.turns[threadID]; running {
-		return nil, nil, false
+		return nil, nil, errTurnRunning
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	turnID := "turn_" + shortID()
@@ -560,7 +616,7 @@ func (s *Server) beginTurn(threadID, providerName, model string) (context.Contex
 		},
 	}
 	s.turns[threadID] = turn
-	return ctx, turn, true
+	return ctx, turn, nil
 }
 
 func (s *Server) endTurn(threadID string, turn *turnState) {
@@ -571,6 +627,18 @@ func (s *Server) endTurn(threadID string, turn *turnState) {
 	}
 	s.mu.Unlock()
 	turn.releaseTurn()
+}
+
+// finishTurn publishes a turn's terminal event at most once. Callers publish it
+// before endTurn releases the slot, so a cancelled turn can never leak a late
+// `done` into the next turn of the same thread.
+func (s *Server) finishTurn(h *hub, turn *turnState, threadID string, event provider.StreamEvent) {
+	if turn == nil {
+		return
+	}
+	turn.finishOnce.Do(func() {
+		s.publishTurnEvent(h, turn, event, threadID)
+	})
 }
 
 // publishTurnEvent stamps a turn's event with its turn id and text offset,
@@ -594,6 +662,17 @@ func (s *Server) runTurn(
 	userSeq int,
 ) {
 	defer s.endTurn(thread.ID, turn)
+	defer func() {
+		if r := recover(); r != nil {
+			s.logger.Printf("turn %s panic: %v\n%s", thread.ID, r, debug.Stack())
+			_ = s.store.SetThreadStatus(thread.ID, store.StatusError)
+			s.finishTurn(s.hubFor(thread.ID), turn, thread.ID, provider.StreamEvent{
+				Type:     provider.EventError,
+				ThreadID: thread.ID,
+				Error:    fmt.Sprintf("internal error: %v", r),
+			})
+		}
+	}()
 
 	h := s.hubFor(thread.ID)
 	_ = s.store.SetThreadStatus(thread.ID, store.StatusRunning)
@@ -624,15 +703,11 @@ func (s *Server) runTurn(
 	if err != nil {
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 			_ = s.store.SetThreadStatus(thread.ID, store.StatusIdle)
-			// Release the turn before announcing completion so a follow-up
-			// message is accepted the moment the client sees "done".
-			s.endTurn(thread.ID, turn)
-			s.publishTurnEvent(h, turn, provider.StreamEvent{Type: provider.EventDone, ThreadID: thread.ID, Status: "cancelled"}, thread.ID)
+			s.finishTurn(h, turn, thread.ID, provider.StreamEvent{Type: provider.EventDone, ThreadID: thread.ID, Status: "cancelled"})
 			return
 		}
 		_ = s.store.SetThreadStatus(thread.ID, store.StatusError)
-		s.endTurn(thread.ID, turn)
-		s.publishTurnEvent(h, turn, provider.StreamEvent{Type: provider.EventError, ThreadID: thread.ID, Error: err.Error()}, thread.ID)
+		s.finishTurn(h, turn, thread.ID, provider.StreamEvent{Type: provider.EventError, ThreadID: thread.ID, Error: err.Error()})
 		return
 	}
 
@@ -673,8 +748,7 @@ func (s *Server) runTurn(
 		_ = s.store.SetSyncedSeq(thread.ID, providerName, lastSeq)
 	}
 	_ = s.store.SetThreadStatus(thread.ID, store.StatusIdle)
-	s.endTurn(thread.ID, turn)
-	s.publishTurnEvent(h, turn, provider.StreamEvent{Type: provider.EventDone, ThreadID: thread.ID, Status: "done"}, thread.ID)
+	s.finishTurn(h, turn, thread.ID, provider.StreamEvent{Type: provider.EventDone, ThreadID: thread.ID, Status: "done"})
 }
 
 func (s *Server) handleCancelTurn(w http.ResponseWriter, r *http.Request) {
@@ -704,13 +778,15 @@ func (s *Server) handleCancelTurn(w http.ResponseWriter, r *http.Request) {
 	if turn != nil {
 		// Wait (bounded) for the provider goroutine to give the turn slot back
 		// and persist the terminal status, so an immediate resend is accepted
-		// instead of racing into a 409.
-		turn.waitReleased(cancelReleaseWait)
-		s.publishTurnEvent(s.hubFor(id), turn, provider.StreamEvent{
-			Type:     provider.EventDone,
-			ThreadID: id,
-			Status:   "cancelled",
-		}, id)
+		// instead of racing into a 409. runTurn normally publishes the terminal
+		// event itself; finishTurn makes this a one-time safety net.
+		if turn.waitReleased(cancelReleaseWait) {
+			s.finishTurn(s.hubFor(id), turn, id, provider.StreamEvent{
+				Type:     provider.EventDone,
+				ThreadID: id,
+				Status:   "cancelled",
+			})
+		}
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true})
 }
@@ -718,6 +794,10 @@ func (s *Server) handleCancelTurn(w http.ResponseWriter, r *http.Request) {
 // --- SSE ----------------------------------------------------------------
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	if s.isClosed() {
+		writeError(w, http.StatusServiceUnavailable, errServerClosed.Error())
+		return
+	}
 	id := r.PathValue("id")
 	if _, err := s.store.GetThread(id); err != nil {
 		writeStoreError(w, err, "thread not found")
@@ -845,9 +925,10 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 // --- delegation (mcp.Delegator) ----------------------------------------
 
 type delegateTask struct {
-	id       string
-	parentID string
-	title    string
+	id        string
+	parentID  string
+	title     string
+	createdAt time.Time
 	// cancel is installed once at reservation and never replaced, so Close and
 	// CancelTask can call it safely even while the reservation is still being
 	// filled in (the wrapper is a no-op until the turn context is armed).
@@ -866,17 +947,19 @@ type delegateTask struct {
 	status        string
 	summary       string
 	errText       string
+	finishedAt    time.Time
 }
 
 // newDelegateTask reserves a task slot in the running state. The caller must
 // publish it under s.mu before doing any slow work.
 func newDelegateTask(parentID, title string) *delegateTask {
 	task := &delegateTask{
-		id:       "task_" + shortID(),
-		parentID: parentID,
-		title:    title,
-		done:     make(chan struct{}),
-		status:   "running",
+		id:        "task_" + shortID(),
+		parentID:  parentID,
+		title:     title,
+		createdAt: time.Now(),
+		done:      make(chan struct{}),
+		status:    "running",
 	}
 	task.cancel = task.cancelTurn
 	return task
@@ -946,16 +1029,30 @@ type subagentCard struct {
 	Summary       string `json:"summary"`
 }
 
-func (t *delegateTask) update(status, summary, errText string) {
+// finish applies a terminal status. The first terminal transition wins, so a
+// completion racing a cancellation cannot overwrite the winner.
+func (t *delegateTask) finish(status, summary, errText string) bool {
 	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.status != "running" {
+		return false
+	}
 	t.status = status
+	t.finishedAt = time.Now()
 	if summary != "" {
 		t.summary = summary
 	}
 	if errText != "" {
 		t.errText = errText
 	}
-	t.mu.Unlock()
+	return true
+}
+
+// terminalBefore reports whether the task finished before cutoff.
+func (t *delegateTask) terminalBefore(cutoff time.Time) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.status != "running" && !t.finishedAt.IsZero() && t.finishedAt.Before(cutoff)
 }
 
 func (t *delegateTask) snapshot() mcp.DelegateStatus {
@@ -982,6 +1079,9 @@ func (s *Server) reserveDelegation(parentID, title string) (*delegateTask, error
 	// cascade has run, so any child thread created now would be orphaned.
 	if _, gone := s.deleted[parentID]; gone {
 		return nil, errThreadDeleted
+	}
+	if s.closed {
+		return nil, errServerClosed
 	}
 
 	global, perParent := 0, 0
@@ -1067,10 +1167,13 @@ func (s *Server) DelegateTask(ctx context.Context, req mcp.DelegateRequest) (mcp
 		return mcp.DelegateStatus{}, err
 	}
 
-	taskCtx, turn, ok := s.beginTurn(child.ID, store.ProviderOpenCode, model)
-	if !ok {
+	taskCtx, turn, err := s.beginTurn(child.ID, store.ProviderOpenCode, model)
+	if err != nil {
 		s.releaseDelegation(task)
 		_ = s.store.SetThreadStatus(child.ID, store.StatusIdle)
+		if errors.Is(err, errServerClosed) {
+			return mcp.DelegateStatus{}, err
+		}
 		return mcp.DelegateStatus{}, errors.New("a turn is already running in the child thread")
 	}
 
@@ -1097,7 +1200,14 @@ func (s *Server) DelegateTask(ctx context.Context, req mcp.DelegateRequest) (mcp
 	}
 
 	s.persistSubagentCard(task)
-	go s.runDelegated(taskCtx, turn, task, child, taskText, model)
+	if !s.spawn(func() {
+		s.runDelegated(taskCtx, turn, task, child, taskText, model)
+	}) {
+		s.endTurn(child.ID, turn)
+		_, _ = s.store.DeleteThreadTree(child.ID)
+		s.releaseDelegation(task)
+		return mcp.DelegateStatus{}, errServerClosed
+	}
 
 	if req.Wait {
 		select {
@@ -1112,6 +1222,23 @@ func (s *Server) DelegateTask(ctx context.Context, req mcp.DelegateRequest) (mcp
 
 func (s *Server) runDelegated(ctx context.Context, turn *turnState, task *delegateTask, child *store.Thread, taskText, model string) {
 	defer close(task.done)
+	defer s.endTurn(child.ID, turn)
+	defer func() {
+		if r := recover(); r != nil {
+			s.logger.Printf("delegated task %s panic: %v\n%s", task.id, r, debug.Stack())
+			message := fmt.Sprintf("internal error: %v", r)
+			if task.finish("error", "", message) {
+				s.updateSubagentCard(task, "error", message)
+				s.publishSubagent(task, "error", message)
+			}
+			_ = s.store.SetThreadStatus(child.ID, store.StatusError)
+			s.finishTurn(s.hubFor(child.ID), turn, child.ID, provider.StreamEvent{
+				Type:     provider.EventError,
+				ThreadID: child.ID,
+				Error:    message,
+			})
+		}
+	}()
 
 	h := s.hubFor(child.ID)
 
@@ -1125,18 +1252,16 @@ func (s *Server) runDelegated(ctx context.Context, turn *turnState, task *delega
 			threadStatus = store.StatusIdle
 			message = "cancelled"
 		}
-		task.update(status, "", message)
+		if task.finish(status, "", message) {
+			s.updateSubagentCard(task, status, message)
+			s.publishSubagent(task, status, message)
+		}
 		_ = s.store.SetThreadStatus(child.ID, threadStatus)
-		s.updateSubagentCard(task, status, message)
-		s.publishSubagent(task, status, message)
-		// Release the turn before announcing completion so a follow-up run is
-		// accepted the moment the viewer sees the terminal event.
-		s.endTurn(child.ID, turn)
 		if cancelled {
-			s.publishTurnEvent(h, turn, provider.StreamEvent{Type: provider.EventDone, ThreadID: child.ID, Status: "cancelled"}, child.ID)
+			s.finishTurn(h, turn, child.ID, provider.StreamEvent{Type: provider.EventDone, ThreadID: child.ID, Status: "cancelled"})
 			return
 		}
-		s.publishTurnEvent(h, turn, provider.StreamEvent{Type: provider.EventError, ThreadID: child.ID, Error: err.Error()}, child.ID)
+		s.finishTurn(h, turn, child.ID, provider.StreamEvent{Type: provider.EventError, ThreadID: child.ID, Error: err.Error()})
 	}
 
 	p := s.providers[store.ProviderOpenCode]
@@ -1160,8 +1285,11 @@ func (s *Server) runDelegated(ctx context.Context, turn *turnState, task *delega
 	// Announce the child immediately so the parent card appears before the
 	// provider emits its first delta.
 	s.publishSubagent(task, "running", taskText)
+	lastProgress := time.Now()
 
-	progress := &strings.Builder{}
+	// Keep only the newest output for the parent card: the head is never shown
+	// and a growing builder would make every update O(transcript).
+	progress := ""
 	emit := func(event provider.StreamEvent) {
 		if event.Type == provider.EventUsage && event.Usage != nil {
 			s.trackUsage(child.ID, store.ProviderOpenCode, model, event.Usage)
@@ -1173,16 +1301,22 @@ func (s *Server) runDelegated(ctx context.Context, turn *turnState, task *delega
 		text := event.Text
 		switch event.Type {
 		case provider.EventTextDelta:
-			progress.WriteString(event.Text)
-			text = progress.String()
+			progress = truncateTail(progress+event.Text, subagentLimit)
+			text = progress
 		case provider.EventToolStart, provider.EventToolEnd:
-			text = event.Summary
+			// Tool transitions are rare and meaningful: always forward them.
+			s.publishSubagent(task, "running", event.Summary)
+			return
 		case provider.EventError:
 			text = event.Error
 		}
 		if text == "" {
-			text = progress.String()
+			text = progress
 		}
+		if time.Since(lastProgress) < subagentThrottle {
+			return
+		}
+		lastProgress = time.Now()
 		s.publishSubagent(task, "running", text)
 	}
 
@@ -1232,12 +1366,15 @@ func (s *Server) runDelegated(ctx context.Context, turn *turnState, task *delega
 		_ = s.store.SetSyncedSeq(child.ID, store.ProviderOpenCode, lastSeq)
 	}
 	_ = s.store.SetThreadStatus(child.ID, store.StatusIdle)
-	s.endTurn(child.ID, turn)
-	s.publishTurnEvent(h, turn, provider.StreamEvent{Type: provider.EventDone, ThreadID: child.ID, Status: "done"}, child.ID)
-
-	task.update("done", truncateText(finalText, summaryLimit), "")
-	s.updateSubagentCard(task, "done", finalText)
-	s.publishSubagent(task, "done", finalText)
+	terminalStatus := "done"
+	if task.finish("done", truncateText(finalText, summaryLimit), "") {
+		s.updateSubagentCard(task, "done", finalText)
+		s.publishSubagent(task, "done", finalText)
+	} else if task.snapshot().Status == "cancelled" {
+		// A cancellation won the race while the provider was finishing.
+		terminalStatus = "cancelled"
+	}
+	s.finishTurn(h, turn, child.ID, provider.StreamEvent{Type: provider.EventDone, ThreadID: child.ID, Status: terminalStatus})
 }
 
 // persistSubagentCard appends the parent-thread card message that mirrors a
@@ -1300,7 +1437,12 @@ func (s *Server) publishSubagent(task *delegateTask, status, text string) {
 	if task.parentID == "" {
 		return
 	}
-	summary := truncateText(strings.TrimSpace(text), subagentLimit)
+	if status == "running" && !task.active() {
+		// The task already reached a terminal state (for example a cancellation
+		// won) and must not flip back to running in the UI.
+		return
+	}
+	summary := truncateTail(strings.TrimSpace(text), subagentLimit)
 	event := provider.StreamEvent{
 		Type:          provider.EventSubagent,
 		ThreadID:      task.parentID,
@@ -1322,37 +1464,39 @@ func (s *Server) publishSubagent(task *delegateTask, status, text string) {
 	s.hubFor(task.parentID).publish(event)
 }
 
-// CancelTask implements mcp.Delegator.
-func (s *Server) CancelTask(_ context.Context, taskID string) error {
+// CancelTask implements mcp.Delegator. The first terminal transition wins: a
+// cancellation that loses the race returns the status that already won.
+func (s *Server) CancelTask(_ context.Context, taskID string) (mcp.DelegateStatus, error) {
 	s.mu.Lock()
 	task := s.tasks[strings.TrimSpace(taskID)]
 	s.mu.Unlock()
 	if task == nil {
-		return fmt.Errorf("unknown task: %s", taskID)
+		return mcp.DelegateStatus{}, fmt.Errorf("unknown task: %s", taskID)
 	}
-	if !task.active() {
-		return nil
+	if !task.finish("cancelled", "", "") {
+		return task.snapshot(), nil
 	}
 
 	// cancelTurn records a pending cancellation when the turn is not armed yet,
 	// so a cancellation during the reservation window is never dropped.
 	task.cancel()
+	s.updateSubagentCard(task, "cancelled", "cancelled")
+	s.publishSubagent(task, "cancelled", "cancelled")
 
 	childID := task.childID()
 	if childID == "" {
 		// Still reserving the child thread: runDelegated reports the terminal
-		// "cancelled" status as soon as the turn starts.
-		return nil
+		// status as soon as the turn starts.
+		return task.snapshot(), nil
 	}
 	if p := s.providers[store.ProviderOpenCode]; p != nil {
 		if child, err := s.store.GetThread(childID); err == nil {
-			_ = p.Cancel(context.Background(), sessionIDFor(child, store.ProviderOpenCode))
+			ctx, cancel := context.WithTimeout(context.Background(), cancelProviderWait)
+			_ = p.Cancel(ctx, sessionIDFor(child, store.ProviderOpenCode))
+			cancel()
 		}
 	}
-	task.update("cancelled", "", "")
-	s.updateSubagentCard(task, "cancelled", "cancelled")
-	s.publishSubagent(task, "cancelled", "cancelled")
-	return nil
+	return task.snapshot(), nil
 }
 
 // TaskResult implements mcp.Delegator.
@@ -1368,18 +1512,20 @@ func (s *Server) TaskResult(_ context.Context, taskID string) (mcp.DelegateStatu
 
 // --- text helpers -------------------------------------------------------
 
+// truncateText keeps at most limit runes from the front. It scans only until
+// the cut point instead of converting the whole string to runes.
 func truncateText(text string, limit int) string {
 	if limit <= 0 {
 		return ""
 	}
-	runes := []rune(text)
-	if len(runes) <= limit {
+	if len(text) <= limit {
+		// A string can never hold fewer bytes than runes.
 		return text
 	}
 	if limit <= 3 {
-		return string(runes[:limit])
+		return text[:byteIndexAfterRunes(text, limit)]
 	}
-	return string(runes[:limit-3]) + "..."
+	return text[:byteIndexAfterRunes(text, limit-3)] + "..."
 }
 
 // truncateTail keeps the newest runes. A subagent card shows where the child
@@ -1388,11 +1534,34 @@ func truncateTail(text string, limit int) string {
 	if limit <= 0 {
 		return ""
 	}
-	runes := []rune(text)
-	if len(runes) <= limit {
+	if len(text) <= limit {
 		return text
 	}
-	return string(runes[len(runes)-limit:])
+	count := 0
+	for i := len(text); i > 0; {
+		_, size := utf8.DecodeLastRuneInString(text[:i])
+		i -= size
+		count++
+		if count == limit {
+			return text[i:]
+		}
+	}
+	return text
+}
+
+// byteIndexAfterRunes returns the byte offset just past the first n runes.
+func byteIndexAfterRunes(text string, n int) int {
+	if n <= 0 {
+		return 0
+	}
+	count := 0
+	for i := range text {
+		if count == n {
+			return i
+		}
+		count++
+	}
+	return len(text)
 }
 
 func firstLine(text string) string {

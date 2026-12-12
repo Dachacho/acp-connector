@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Dachacho/acp-connector/internal/provider"
 	"github.com/Dachacho/acp-connector/internal/store"
@@ -29,15 +30,22 @@ type usageProviderSummary struct {
 	AllTime store.UsageBucket  `json:"allTime"`
 }
 
+// usageRecord is one thread's latest live usage reading plus the time it was
+// last updated, so the janitor can drop stale entries.
+type usageRecord struct {
+	info    *provider.UsageInfo
+	updated time.Time
+}
+
 // threadUsageFor returns a copy of the latest usage reading for a thread.
 func (s *Server) threadUsageFor(threadID string) *provider.UsageInfo {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	usage := s.threadUsage[threadID]
-	if usage == nil {
+	record := s.threadUsage[threadID]
+	if record == nil || record.info == nil {
 		return nil
 	}
-	copied := *usage
+	copied := *record.info
 	return &copied
 }
 
@@ -51,11 +59,13 @@ func (s *Server) trackUsage(threadID, providerName, model string, u *provider.Us
 	}
 
 	s.mu.Lock()
-	merged := s.threadUsage[threadID]
-	if merged == nil {
-		merged = &provider.UsageInfo{}
-		s.threadUsage[threadID] = merged
+	record := s.threadUsage[threadID]
+	if record == nil {
+		record = &usageRecord{info: &provider.UsageInfo{}}
+		s.threadUsage[threadID] = record
 	}
+	merged := record.info
+	record.updated = time.Now()
 	if u.ContextUsed != 0 {
 		merged.ContextUsed = u.ContextUsed
 	}
