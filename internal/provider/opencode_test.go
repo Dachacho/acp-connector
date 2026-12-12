@@ -246,6 +246,7 @@ func TestOpenCodeSendCancelsOnContextDone(t *testing.T) {
 	var promptOnce, interruptOnce sync.Once
 	prompted := make(chan struct{})
 	interrupted := make(chan struct{})
+	events := make(chan string, 8)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !ocRequireAuth(t, w, r, password) {
@@ -257,14 +258,32 @@ func TestOpenCodeSendCancelsOnContextDone(t *testing.T) {
 			promptOnce.Do(func() { close(prompted) })
 		case r.Method == http.MethodPost && r.URL.Path == "/api/session/ses_ctx/interrupt":
 			ocWriteJSON(w, map[string]any{"interrupted": true})
-			interruptOnce.Do(func() { close(interrupted) })
+			interruptOnce.Do(func() {
+				close(interrupted)
+				// The real server publishes the terminal event after the
+				// interrupt is accepted; Send drains it before returning.
+				events <- ocSSE("session.execution.interrupted", "ses_ctx", nil)
+			})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/event":
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
-			if flusher, ok := w.(http.Flusher); ok {
-				flusher.Flush()
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				t.Error("response writer is not a flusher")
+				return
 			}
-			<-r.Context().Done()
+			flusher.Flush()
+			for {
+				select {
+				case ev := <-events:
+					if _, err := fmt.Fprintf(w, "data: %s\n\n", ev); err != nil {
+						return
+					}
+					flusher.Flush()
+				case <-r.Context().Done():
+					return
+				}
+			}
 		default:
 			http.NotFound(w, r)
 		}
@@ -306,6 +325,43 @@ func TestOpenCodeSendCancelsOnContextDone(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("interrupt was not called on context cancellation")
 	}
+}
+
+func TestOpenCodeDrainUntilTerminal(t *testing.T) {
+	t.Run("stops on terminal event", func(t *testing.T) {
+		p := &OpenCodeProvider{closedCh: make(chan struct{})}
+		events := make(chan openCodeEvent, 3)
+		events <- openCodeEvent{Type: "session.text.delta"}
+		events <- openCodeEvent{Type: "session.execution.interrupted"}
+		events <- openCodeEvent{Type: "session.text.delta"}
+
+		p.drainUntilTerminal(events, time.Minute)
+
+		if got := len(events); got != 1 {
+			t.Fatalf("events left after drain = %d, want 1", got)
+		}
+	})
+
+	t.Run("ignores non-terminal events until the bound", func(t *testing.T) {
+		p := &OpenCodeProvider{closedCh: make(chan struct{})}
+		events := make(chan openCodeEvent, 2)
+		events <- openCodeEvent{Type: "session.text.delta"}
+		events <- openCodeEvent{Type: "session.tool.called"}
+
+		p.drainUntilTerminal(events, 20*time.Millisecond)
+
+		if got := len(events); got != 0 {
+			t.Fatalf("events left after drain = %d, want 0", got)
+		}
+	})
+
+	t.Run("returns when the provider closes", func(t *testing.T) {
+		closed := make(chan struct{})
+		p := &OpenCodeProvider{closedCh: closed}
+		close(closed)
+
+		p.drainUntilTerminal(make(chan openCodeEvent), time.Minute)
+	})
 }
 
 func TestOpenCodeModelsDiscoversEveryApiModel(t *testing.T) {

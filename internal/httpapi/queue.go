@@ -395,8 +395,7 @@ func (s *Server) handleResumeQueue(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSendNow(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	qid := r.PathValue("qid")
-	thread, err := s.store.GetThread(id)
-	if err != nil {
+	if _, err := s.store.GetThread(id); err != nil {
 		writeStoreError(w, err, "thread not found")
 		return
 	}
@@ -424,14 +423,11 @@ func (s *Server) handleSendNow(w http.ResponseWriter, r *http.Request) {
 	if turn != nil {
 		// Cancelling ends the active turn with a failure; dispatchAfterTurn
 		// consumes the armed send-now item next, even though the queue is
-		// paused on cancel.
+		// paused on cancel. The provider interrupts itself in Send's cancel
+		// path and drains the run's tail before releasing the slot, so no
+		// second interrupt is needed here.
 		s.cancelPendingQuestion(id)
 		turn.cancel()
-		if p := s.providers[thread.ActiveProvider]; p != nil {
-			cancelCtx, cancel := context.WithTimeout(context.Background(), cancelProviderWait)
-			_ = p.Cancel(cancelCtx, sessionIDFor(thread, thread.ActiveProvider))
-			cancel()
-		}
 		writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "dispatched": false})
 		return
 	}

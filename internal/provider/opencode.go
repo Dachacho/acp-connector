@@ -37,6 +37,11 @@ const defaultTurnIdleTimeout = 4 * time.Minute
 // wedged turn and aborted after four silent minutes.
 const openCodeTurnSilentCap = 30 * time.Minute
 
+// openCodeCancelDrain bounds how long a cancelled run may take to report its
+// terminal event before the turn is released anyway. It is short: the
+// interrupt was already sent, and a wedged server must not hold the thread.
+const openCodeCancelDrain = 3 * time.Second
+
 // OpenCodeConfig configures the OpenCode v2 HTTP/SSE adapter.
 type OpenCodeConfig struct {
 	BaseURL    string
@@ -1048,6 +1053,10 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 		select {
 		case <-ctx.Done():
 			o.cancelBounded(sessionID)
+			// Wait for the run's terminal event before releasing the session:
+			// the next turn subscribes to the same session and would otherwise
+			// inherit this run's tail (terminal frame included).
+			o.drainUntilTerminal(events, openCodeCancelDrain)
 			return sessionID, joinParts(), summaries, ctx.Err()
 		case <-o.closedCh:
 			return sessionID, joinParts(), summaries, errProviderClosed
@@ -1585,6 +1594,28 @@ func (o *OpenCodeProvider) cancelBounded(sessionID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	_ = o.Cancel(ctx, sessionID)
+}
+
+// drainUntilTerminal consumes this session's events until the run reports a
+// terminal execution event. A cancelled Send must not return before then: the
+// next turn subscribes to the same session and would otherwise mistake this
+// run's terminal frame for its own. Bounded so a silent server cannot wedge the
+// turn.
+func (o *OpenCodeProvider) drainUntilTerminal(events <-chan openCodeEvent, timeout time.Duration) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case ev := <-events:
+			if isOpenCodeTerminal(ev.Type) {
+				return
+			}
+		case <-timer.C:
+			return
+		case <-o.closedCh:
+			return
+		}
+	}
 }
 
 // isOpenCodeTerminal reports whether an event type ends a turn.
