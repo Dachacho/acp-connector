@@ -548,6 +548,78 @@ func (s *Store) DeleteThread(id string) error {
 	return nil
 }
 
+// ListThreadCWDs returns every distinct working directory in use by a thread,
+// including delegated child threads. The file API uses it as the set of roots
+// a relative or absolute target may resolve inside.
+func (s *Store) ListThreadCWDs() ([]string, error) {
+	rows, err := s.db.Query(`SELECT DISTINCT cwd FROM threads WHERE cwd <> ''`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list thread cwds: %w", err)
+	}
+	defer rows.Close()
+
+	cwds := make([]string, 0)
+	for rows.Next() {
+		var cwd string
+		if err := rows.Scan(&cwd); err != nil {
+			return nil, fmt.Errorf("store: scan thread cwd: %w", err)
+		}
+		cwds = append(cwds, cwd)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate thread cwds: %w", err)
+	}
+	return cwds, nil
+}
+
+// DeleteThreadTree deletes id and every descendant thread in one transaction,
+// returning the deleted rows. Messages cascade with each thread.
+func (s *Store) DeleteThreadTree(id string) ([]Thread, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("store: delete thread tree: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	const treeCTE = `WITH RECURSIVE tree(id) AS (
+		SELECT id FROM threads WHERE id = ?
+		UNION ALL
+		SELECT t.id FROM threads t JOIN tree ON t.parent_thread_id = tree.id
+	)`
+
+	rows, err := tx.Query(treeCTE+` `+threadSelect+` JOIN tree ON t.id = tree.id`, id)
+	if err != nil {
+		return nil, fmt.Errorf("store: load thread tree: %w", err)
+	}
+	threads := make([]Thread, 0, 4)
+	for rows.Next() {
+		th, err := scanThread(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("store: scan thread tree: %w", err)
+		}
+		threads = append(threads, th)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, fmt.Errorf("store: iterate thread tree: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("store: close thread tree: %w", err)
+	}
+	if len(threads) == 0 {
+		return nil, sql.ErrNoRows
+	}
+
+	if _, err := tx.Exec(treeCTE+` DELETE FROM threads WHERE id IN (SELECT id FROM tree)`, id); err != nil {
+		return nil, fmt.Errorf("store: delete thread tree: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("store: delete thread tree: %w", err)
+	}
+	return threads, nil
+}
+
 // SetThreadStatus updates only the run status.
 func (s *Store) SetThreadStatus(threadID, status string) error {
 	if !validStatus(status) {

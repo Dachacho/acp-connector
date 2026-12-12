@@ -490,6 +490,68 @@ func TestDeleteThreadCascadesMessages(t *testing.T) {
 	}
 }
 
+func TestDeleteThreadTreeRemovesDescendants(t *testing.T) {
+	s := newTestStore(t)
+	root := mustCreateThread(t, s, CreateThreadParams{CWD: "/work"})
+	child := mustCreateThread(t, s, CreateThreadParams{CWD: "/work/child", ParentThreadID: root.ID})
+	grandchild := mustCreateThread(t, s, CreateThreadParams{CWD: "/work/grand", ParentThreadID: child.ID})
+	sibling := mustCreateThread(t, s, CreateThreadParams{CWD: "/other"})
+
+	for _, id := range []string{root.ID, child.ID, grandchild.ID, sibling.ID} {
+		mustAppendMessage(t, s, AppendMessageParams{ThreadID: id, Role: RoleUser, Content: "hello"})
+	}
+
+	deleted, err := s.DeleteThreadTree(root.ID)
+	if err != nil {
+		t.Fatalf("DeleteThreadTree() error = %v", err)
+	}
+	got := make(map[string]bool, len(deleted))
+	for _, th := range deleted {
+		got[th.ID] = true
+	}
+	for _, id := range []string{root.ID, child.ID, grandchild.ID} {
+		if !got[id] {
+			t.Errorf("deleted ids = %v, missing %q", got, id)
+		}
+		if _, err := s.GetThread(id); !errors.Is(err, sql.ErrNoRows) {
+			t.Errorf("GetThread(%q) error = %v, want sql.ErrNoRows", id, err)
+		}
+		msgs, err := s.ListMessages(id)
+		if err != nil {
+			t.Fatalf("ListMessages(%q) error = %v", id, err)
+		}
+		if len(msgs) != 0 {
+			t.Errorf("messages for %q = %d, want 0", id, len(msgs))
+		}
+	}
+	if _, err := s.GetThread(sibling.ID); err != nil {
+		t.Errorf("sibling thread was deleted: %v", err)
+	}
+
+	if _, err := s.DeleteThreadTree("thr_missing"); !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("DeleteThreadTree(missing) error = %v, want sql.ErrNoRows", err)
+	}
+}
+
+func TestListThreadCWDs(t *testing.T) {
+	s := newTestStore(t)
+	mustCreateThread(t, s, CreateThreadParams{CWD: "/work"})
+	mustCreateThread(t, s, CreateThreadParams{CWD: "/work/child"})
+	mustCreateThread(t, s, CreateThreadParams{CWD: "/work"})
+
+	cwds, err := s.ListThreadCWDs()
+	if err != nil {
+		t.Fatalf("ListThreadCWDs() error = %v", err)
+	}
+	if len(cwds) != 2 {
+		t.Fatalf("ListThreadCWDs() = %v, want 2 distinct cwds", cwds)
+	}
+	seen := map[string]bool{cwds[0]: true, cwds[1]: true}
+	if !seen["/work"] || !seen["/work/child"] {
+		t.Errorf("ListThreadCWDs() = %v, want /work and /work/child", cwds)
+	}
+}
+
 func TestProviderSessionsAndSyncedSeq(t *testing.T) {
 	s := newTestStore(t)
 	th := mustCreateThread(t, s, CreateThreadParams{CWD: "/work"})
