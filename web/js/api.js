@@ -425,41 +425,87 @@ export function normalizeThreadDetail(raw, fallbackId) {
   };
 }
 
+/* On case-insensitive filesystems (macOS APFS), threads may record the same
+   folder with different casing (e.g. /users/... vs /Users/...). Prefer the
+   variant with real uppercase path components. */
+export function preferCasedPath(existing, candidate) {
+  if (!existing) return candidate;
+  if (!candidate) return existing;
+  const upperCount = (value) => (String(value).match(/[A-Z]/g) || []).length;
+  return upperCount(candidate) > upperCount(existing) ? candidate : existing;
+}
+
 export function normalizeProjects(raw) {
   const arr = Array.isArray(raw)
     ? raw
     : (raw && (Array.isArray(raw.projects) ? raw.projects : (Array.isArray(raw.data) ? raw.data : []))) || [];
-  const seen = new Set();
+  const byKey = new Map();
   const out = [];
   for (const item of arr) {
     if (!item || typeof item !== 'object') continue;
     const path = String(pick(item, 'path', 'dir', 'cwd') || '').trim().replace(/\/+$/, '');
-    if (!path || seen.has(path)) continue;
-    seen.add(path);
-    out.push({
+    if (!path) continue;
+    const key = path.toLowerCase();
+    const recent = Boolean(pick(item, 'recent', 'isRecent', 'is_recent'));
+    const isGit = Boolean(pick(item, 'isGit', 'is_git', 'git'));
+    const prev = byKey.get(key);
+    if (prev) {
+      const best = preferCasedPath(prev.path, path);
+      if (best !== prev.path) {
+        prev.path = best;
+        prev.name = String(pick(item, 'name', 'label') || basename(best) || best);
+      }
+      prev.recent = prev.recent || recent;
+      prev.isGit = prev.isGit || isGit;
+      continue;
+    }
+    const project = {
       path,
       name: String(pick(item, 'name', 'label') || basename(path) || path),
-      recent: Boolean(pick(item, 'recent', 'isRecent', 'is_recent')),
-      isGit: Boolean(pick(item, 'isGit', 'is_git', 'git')),
-    });
+      recent,
+      isGit,
+    };
+    byKey.set(key, project);
+    out.push(project);
   }
   return out;
 }
 
 /* Fallback when /api/projects is unavailable: derive folders from threads. */
 export function projectsFromThreads() {
-  const seen = new Set();
+  const byKey = new Map();
   const out = [];
   for (const thread of state.threads) {
     const path = String(thread.cwd || '').replace(/\/+$/, '');
-    if (!path || seen.has(path)) continue;
-    seen.add(path);
-    out.push({ path, name: basename(path) || path, recent: true, isGit: false });
-    if (out.length >= 8) break;
+    if (!path) continue;
+    const key = path.toLowerCase();
+    const prev = byKey.get(key);
+    if (prev) {
+      const best = preferCasedPath(prev.path, path);
+      if (best !== prev.path) {
+        prev.path = best;
+        prev.name = basename(best) || best;
+      }
+      continue;
+    }
+    if (out.length >= 8) continue;
+    const project = { path, name: basename(path) || path, recent: true, isGit: false };
+    byKey.set(key, project);
+    out.push(project);
   }
   const stored = readStored(LAST_CWD_KEY).replace(/\/+$/, '');
-  if (stored && !seen.has(stored)) {
-    out.unshift({ path: stored, name: basename(stored) || stored, recent: true, isGit: false });
+  if (stored) {
+    const key = stored.toLowerCase();
+    const prev = byKey.get(key);
+    if (prev) {
+      const best = preferCasedPath(prev.path, stored);
+      if (best !== prev.path) {
+        prev.path = best;
+        prev.name = basename(best) || best;
+      }
+    } else {
+      out.unshift({ path: stored, name: basename(stored) || stored, recent: true, isGit: false });
+    }
   }
   return out;
 }
@@ -545,13 +591,8 @@ export function normalizeUsageSummary(raw) {
       allTime: normalizeUsageBucket(entry.allTime ?? entry.all_time),
     };
   }
-  const limitsRaw = obj.limits && typeof obj.limits === 'object' ? obj.limits : {};
   return {
     providers,
-    limits: {
-      dailyTokens: toCount(pick(limitsRaw, 'dailyTokens', 'daily_tokens')),
-      dailyCostUsd: Number(pick(limitsRaw, 'dailyCostUsd', 'daily_cost_usd')) || 0,
-    },
   };
 }
 
@@ -675,11 +716,11 @@ export function formatResetCountdown(resetsAt, nowMs = Date.now()) {
 
 export function quotaMeterTitle(entry) {
   const plan = entry.plan || providerLabel(entry.provider) || 'Subscription';
-  if (entry.kind === 'tier') return `${plan} · click for usage & limits`;
+  if (entry.kind === 'tier') return `${plan} · click for usage`;
   const parts = [`${plan} ${entry.label || 'quota'}`, `${Math.round(entry.remaining)}% remaining`];
   const reset = formatResetCountdown(entry.resetsAt);
   if (reset) parts.push(reset);
-  parts.push('click for usage & limits');
+  parts.push('click for usage');
   return parts.join(' · ');
 }
 

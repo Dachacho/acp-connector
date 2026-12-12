@@ -5,7 +5,7 @@ import { copyText, openExternalTarget } from './markdown.js';
 import { appendTurnText, appendTurnThought, closeLightbox, closeSubagentStreams, ensureTurn, finishTurn, handleSubagentUpdate, handleToolEnd, handleToolStart, registerChildren, renderMessages, renderSubagentBar, seedLiveTurn, updateJumpButton } from './timeline.js';
 import { applySidebarState, applyThreadTitle, closeNewThread, closeSidebar, closeThreadMenu, createThread, fillModalModels, fillProviderSelect, loadHealth, loadProjects, loadThreads, openNewThread, openThreadMenu, pickFolder, projectCard, quickCreate, renameThread, renderThreads, setConn, startSidebarRename, syncProjectSelection, toggleBranchField, toggleResolveThread, toggleSidebar } from './sidebar.js';
 import { addFilesToComposer, applyUserMessageEvent, autosize, cancelQuestion, cancelTurn, clearPendingAttachments, clearPendingUserEchoes, closeModelPicker, closeSlashPop, currentCommandCwd, handleModelSearchKey, handleQuestionEvent, handleQuestionKey, handleSlashKey, loadCommands, removeQuickReplies, renderContextMeter, renderModelList, renderModelPill, renderQuestionModal, renderQueueBar, renderQuickReplies, sendMessage, submitQuestion, syncCommandsForThread, toggleModelPicker, updateSlashPop } from './composer.js';
-import { activeCodeTab, closeCodeViewer, closeUsageDrawer, loadUsage, openCodeTarget, openUsageDrawer, resetCodeViewer, scheduleUsageRefresh } from './drawers.js';
+import { activeCodeTab, closeCodeViewer, closeUsageDrawer, loadUsage, openCodeTarget, openUsageDrawer, resetCodeViewer, scheduleUsageRefresh, toggleCodeWrap } from './drawers.js';
 
 export async function loadModels() {
   let fallback = false;
@@ -51,7 +51,9 @@ export function modelsWantedByHealth(health) {
 
 export function syncResolveButton(thread) {
   if (!dom.resolveBtn) return;
+  const hasThread = Boolean(thread || state.currentThreadId);
   const canToggle = Boolean(thread && !thread.parentId);
+  dom.resolveBtn.hidden = !hasThread;
   dom.resolveBtn.disabled = !canToggle;
   const isResolved = Boolean(canToggle && thread.resolved);
   dom.resolveBtn.classList.toggle('is-resolved', isResolved);
@@ -248,6 +250,8 @@ export function scheduleThreadsRefresh() {
 export function setRunningUI() {
   const threadId = state.currentThreadId;
   const hasThread = Boolean(threadId);
+  dom.app?.classList.toggle('is-no-thread', !hasThread);
+  if (dom.resolveBtn) dom.resolveBtn.hidden = !hasThread;
   const running = isThreadRunning(threadId);
   const cancelling = hasThread && state.cancelling.has(threadId);
   dom.cancelBtn.hidden = !running;
@@ -291,6 +295,7 @@ export function clearThread() {
   dom.threadTitle.textContent = 'Select a thread';
   dom.threadTitle.classList.remove('is-renamable');
   dom.threadMeta?.replaceChildren();
+  syncResolveButton(null);
   renderChildBanner();
   closeModelPicker();
   closeSlashPop();
@@ -809,6 +814,7 @@ export function wireEvents() {
   dom.refreshUsageBtn?.addEventListener('click', loadUsage);
   dom.closeUsageBtn?.addEventListener('click', () => closeUsageDrawer());
   dom.closeCodeBtn.addEventListener('click', () => closeCodeViewer());
+  document.getElementById('wrapCodeBtn')?.addEventListener('click', () => toggleCodeWrap());
   dom.copyCodeBtn.addEventListener('click', () => {
     const tab = activeCodeTab();
     if (tab?.content) copyText(tab.content, dom.copyCodeBtn);
@@ -897,7 +903,7 @@ export function wireEvents() {
     if (window.innerWidth > 768) closeSidebar();
   });
 
-  /* Coming back to the tab (or the network) can leave stale running dots:
+  /* Coming back to the tab (or the network) can leave stale running state:
      pull the thread list so the sidebar matches the daemon again. */
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) return;
@@ -971,6 +977,7 @@ export async function boot() {
   applySidebarState();
   wireEvents();
   autosize();
+  setRunningUI();
   renderEmptyState();
 
   await Promise.allSettled([loadHealth(), loadModels()]);

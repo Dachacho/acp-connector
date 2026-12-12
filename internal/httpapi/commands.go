@@ -30,7 +30,6 @@ func nativeUICommands() []provider.CommandInfo {
 	return []provider.CommandInfo{
 		{Name: "resolve", Description: "Mark current thread resolved", Kind: "native", Source: "ui"},
 		{Name: "reopen", Description: "Reopen current thread", Kind: "native", Source: "ui"},
-		{Name: "diff", Description: "Toggle git diff drawer", Kind: "native", Source: "ui"},
 		{Name: "new", Description: "Create a new thread", Kind: "native", Source: "ui"},
 		{Name: "usage", Description: "Open usage and limits panel", Kind: "native", Source: "ui"},
 	}

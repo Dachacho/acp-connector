@@ -299,9 +299,12 @@ export function loadApp() {
     'applySubagentCardState', 'renderSubagentToolList',
     'normalizeUsageSummary', 'normalizeQuotaWindow', 'normalizeQuotaBudget', 'normalizeQuotaInfo',
     'quotaMeterState', 'quotaMeterEntries', 'shortQuotaLabel', 'formatResetCountdown',
-    'quotaMeterTitle', 'safeHttpUrl', 'buildUsageQuotaBlock',
+    'quotaMeterTitle', 'safeHttpUrl', 'buildUsageQuotaBlock', 'buildUsageOverviewSection',
+    'buildUsageQuotasSection', 'selectPrimaryQuotaMeters',
+    'normalizeProjects', 'projectsFromThreads', 'threadGroups', 'renderSubagentBar', 'dom',
     'activitySummary', 'foldActivity', 'updateJumpButton', 'el',
     'createAssistantTurn', 'appendTurnThought', 'handleToolStart',
+    'NATIVE_COMMANDS', 'isSupportedCommand', 'filterCommands',
   ];
   const trailer = `\n;globalThis.__testApp = { ${exposure.join(', ')} };\n`;
 

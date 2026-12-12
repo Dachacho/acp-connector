@@ -354,8 +354,12 @@ export function renderSubagentBar(children) {
   const list = mergedSubagentsFor(state.currentThreadId);
   registerChildren(list.filter((item) => item.id));
 
+  /* When an active turn is already rendering its inline waiting banner in the
+     timeline, suppress the floating bar above the composer to avoid duplicate
+     "Waiting on N subagents…" indicators. */
+  const activeTurnShowing = Boolean(state.turn && !state.turn.finished && state.turn.waitBanner);
   const running = list.filter((item) => subStatusClass(item.status) === 'running');
-  if (!running.length) {
+  if (!running.length || activeTurnShowing) {
     dom.subagentBar.classList.remove('is-waiting');
     dom.subagentBar.hidden = true;
     return;
@@ -402,19 +406,6 @@ export async function resolveChildThreadId(title) {
   if (key && map.has(key)) return map.get(key);
   /* Delegation titles can drift from the card label; newest child is the best guess. */
   return children.length ? children[children.length - 1].id : '';
-}
-
-export function openThreadRow(childId, title) {
-  const button = el('button', 'subagent-open');
-  button.type = 'button';
-  button.appendChild(el('span', '', `Open chat${title ? ` — ${title}` : ''}`));
-  button.appendChild(el('span', 'arrow', '→'));
-  button.addEventListener('click', (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    selectThread(childId);
-  });
-  return button;
 }
 
 export async function ensureSubagentDetail(card) {
@@ -474,7 +465,6 @@ export async function ensureSubagentDetail(card) {
       for (const message of messages) wrap.appendChild(renderMessage(message, thread?.provider || 'opencode'));
       parts.push(wrap);
     }
-    parts.push(openThreadRow(childId, thread?.title || card.title));
     card.detail.replaceChildren(...parts);
   } catch (err) {
     card.loading = false;
@@ -764,17 +754,11 @@ export function createSubagentCard(seed = {}) {
   head.appendChild(badge);
 
   const body = el('div', 'subagent-body');
-  const actions = el('div', 'subagent-actions');
-  actions.hidden = native;
-  const openBtn = el('button', 'subagent-open-btn', 'Open chat →');
-  openBtn.type = 'button';
-  openBtn.hidden = native;
-  actions.appendChild(openBtn);
-  const summary = el('div', 'subagent-summary');
+  const summary = el('div', 'subagent-summary md');
   const toolsWrap = el('div', 'subagent-tools');
   const liveWrap = el('div', 'subagent-live');
   const detail = el('div', 'subagent-detail');
-  body.append(actions, summary, toolsWrap, liveWrap, detail);
+  body.append(summary, toolsWrap, liveWrap, detail);
   root.append(head, body);
 
   const card = {
@@ -782,12 +766,10 @@ export function createSubagentCard(seed = {}) {
     root,
     badge,
     body,
-    actions,
     summary,
     toolsWrap,
     detail,
     liveWrap,
-    openBtn,
     inlineOpen,
     childId: String(seed.childThreadId || ''),
     lastText: '',
@@ -804,7 +786,6 @@ export function createSubagentCard(seed = {}) {
     clickEvent.stopPropagation();
     openSubagentChat(card);
   };
-  openBtn.addEventListener('click', open);
   inlineOpen.addEventListener('click', open);
   inlineOpen.addEventListener('keydown', (keyEvent) => {
     if (keyEvent.key === 'Enter' || keyEvent.key === ' ') open(keyEvent);
@@ -837,9 +818,7 @@ export function setCardNative(card, native) {
   if (!card) return;
   if (native) card.native = true;
   card.root.classList.toggle('is-native', Boolean(card.native));
-  if (card.openBtn) card.openBtn.hidden = Boolean(card.native);
   if (card.inlineOpen) card.inlineOpen.hidden = Boolean(card.native);
-  if (card.actions) card.actions.hidden = Boolean(card.native);
 }
 
 export function applySubagentCardState(card, event = {}) {
@@ -873,7 +852,7 @@ export function applySubagentCardState(card, event = {}) {
 
   const text = String(event.summary || event.text || event.error || '');
   if (text && text !== card.lastText) {
-    card.summary.textContent = text;
+    renderMarkdownInto(card.summary, text);
     card.lastText = text;
   }
   if (card.root.open) {

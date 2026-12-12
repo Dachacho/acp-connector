@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark">
-  <meta name="theme-color" content="#0d0d0d">
+  <meta name="theme-color" content="#111113">
   <meta name="description" content="acp-connector — Gemini and DeepSeek in one tiny daemon">
   <title>acp-connector</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230d0d0d'/%3E%3Ccircle cx='16' cy='16' r='6' fill='%23ededed'/%3E%3C/svg%3E">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23111113'/%3E%3Ccircle cx='16' cy='16' r='6' fill='%23ededef'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -42,19 +42,19 @@
       </div>
 
       <footer class="sidebar-foot">
-        <div class="foot-row foot-usage">
-          <button class="quota-meters" id="quotaMeters" type="button" hidden aria-label="Subscription quota" title="Subscription quota — click for usage &amp; limits">
-            <span class="quota-meter-list" id="quotaMeterList"></span>
-          </button>
-          <button class="usage-badge" id="usageBtn" type="button" title="Usage &amp; daily limits">
-            <span class="usage-text" id="usageBadgeText">Usage</span>
-          </button>
-        </div>
+        <button class="quota-meters" id="quotaMeters" type="button" hidden aria-label="Subscription quota" title="Subscription quota — click for usage">
+          <span class="quota-meter-list" id="quotaMeterList"></span>
+        </button>
         <div class="foot-row foot-status">
           <span class="conn is-idle" id="connState" title="Server and event stream status"><span class="conn-text">connecting</span></span>
-          <button class="icon-btn tiny" id="tokenBtn" type="button" title="Set bearer token" aria-label="Set bearer token">
-            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="15.5" cy="8.5" r="3.5"/><path d="M13 11l-8 8v2h3v-2h2v-2h2l2-2"/></svg>
-          </button>
+          <div class="foot-status-right">
+            <button class="usage-badge" id="usageBtn" type="button" title="Usage">
+              <span class="usage-text" id="usageBadgeText">Usage</span>
+            </button>
+            <button class="icon-btn tiny" id="tokenBtn" type="button" title="Set bearer token" aria-label="Set bearer token">
+              <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="15.5" cy="8.5" r="3.5"/><path d="M13 11l-8 8v2h3v-2h2v-2h2l2-2"/></svg>
+            </button>
+          </div>
         </div>
       </footer>
     </aside>
@@ -66,21 +66,21 @@
         <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Open threads" aria-controls="sidebar" aria-expanded="false">
           <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
         </button>
+        <button class="icon-btn topbar-collapse" id="sidebarCollapseBtn" type="button" title="Expand sidebar (⌘B)" aria-label="Expand sidebar">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/><path d="M4 5v14"/></svg>
+        </button>
 
         <div class="thread-heading">
           <h1 id="threadTitle" title="acp-connector" spellcheck="false">Select a thread</h1>
         </div>
 
         <div class="topbar-controls">
-          <button class="btn btn-ghost resolve-btn" id="resolveBtn" type="button" disabled title="Mark thread resolved">
+          <button class="btn btn-ghost resolve-btn" id="resolveBtn" type="button" disabled hidden title="Mark thread resolved">
             <svg class="ic" id="resolveBtnIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg>
             <span class="btn-label" id="resolveBtnLabel">Resolve</span>
           </button>
-          <button class="icon-btn topbar-usage" id="topUsageBtn" type="button" title="Usage &amp; limits" aria-label="Usage and limits">
+          <button class="icon-btn topbar-usage" id="topUsageBtn" type="button" title="Usage" aria-label="Usage">
             <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19V9M10 19V5M16 19v-7M22 19H2"/></svg>
-          </button>
-          <button class="icon-btn topbar-collapse" id="sidebarCollapseBtn" type="button" title="Collapse sidebar (⌘B)" aria-label="Collapse sidebar">
-            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/><path d="M20 5v14"/></svg>
           </button>
         </div>
       </header>
@@ -123,7 +123,7 @@
                   <div class="model-pop-foot" id="modelCount"></div>
                 </div>
               </div>
-              <button class="ctx-meter" id="ctxMeter" type="button" hidden title="Context window usage — click for usage &amp; limits">
+              <button class="ctx-meter" id="ctxMeter" type="button" hidden title="Context window usage — click for usage">
                 <span class="ctx-bar"><span class="ctx-fill" id="ctxFill"></span></span>
                 <span class="ctx-text" id="ctxText"></span>
               </button>
@@ -216,6 +216,7 @@
         <span class="drawer-sub" id="codeFilePath"></span>
       </div>
       <div class="drawer-actions">
+        <button class="btn btn-ghost code-action-btn" id="wrapCodeBtn" type="button" aria-pressed="false" title="Toggle line wrapping">Wrap</button>
         <button class="btn btn-ghost code-action-btn" id="copyCodeBtn" type="button" title="Copy file contents">Copy</button>
         <button class="btn btn-ghost code-action-btn" id="openExternalBtn" type="button" title="Open in external editor">Open in Editor</button>
         <button class="icon-btn" id="closeCodeBtn" type="button" title="Close" aria-label="Close code viewer">
@@ -226,10 +227,10 @@
     <div class="code-body" id="codeBody"></div>
   </aside>
 
-  <aside class="drawer drawer-usage" id="usageDrawer" aria-label="Usage and limits" aria-hidden="true" hidden>
+  <aside class="drawer drawer-usage" id="usageDrawer" aria-label="Usage" aria-hidden="true" hidden>
     <header class="drawer-head">
       <div class="drawer-title">
-        <h2>Usage &amp; Limits</h2>
+        <h2>Usage</h2>
       </div>
       <div class="usage-head-status">
         <span class="rss-badge" id="rssBadge" title="Server resident memory">
@@ -241,7 +242,7 @@
         <button class="icon-btn" id="refreshUsageBtn" type="button" title="Refresh usage" aria-label="Refresh usage">
           <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
         </button>
-        <button class="icon-btn" id="closeUsageBtn" type="button" title="Close" aria-label="Close usage and limits">
+        <button class="icon-btn" id="closeUsageBtn" type="button" title="Close" aria-label="Close usage">
           <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
         </button>
       </div>

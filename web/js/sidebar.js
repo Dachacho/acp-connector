@@ -1,6 +1,6 @@
 /* acp-connector web UI — sidebar module. Native ES module, zero build step. */
 import { LAST_CWD_KEY, PROVIDER_ORDER, SIDEBAR_KEY, basename, clampPercent, dom, el, firstSelection, formatCompact, formatCost, providerLabel, pruneThreadState, readStored, relativeTime, state, svgIcon, toast, truthyStatus, writeStored } from './state.js';
-import { api, closeThreadStream, combinedUsage, normalizeProjects, normalizeThread, normalizeThreads, pick, projectsFromThreads, quotaMeterEntries, quotaMeterTitle, shortQuotaLabel, sumUsageBuckets } from './api.js';
+import { api, closeThreadStream, combinedUsage, normalizeProjects, normalizeThread, normalizeThreads, pick, preferCasedPath, projectsFromThreads, quotaMeterEntries, quotaMeterTitle, shortQuotaLabel, sumUsageBuckets } from './api.js';
 import { runningSubagentsFor } from './timeline.js';
 import { clearThread, isThreadRunning, loadModels, modelsWantedByHealth, renderEmptyState, renderThreadMeta, resetModelsRetry, selectThread, setRunningUI } from './main.js';
 
@@ -128,18 +128,28 @@ export function threadGroups(list = state.threads) {
   const groups = new Map();
   for (const thread of list) {
     const path = String(thread.cwd || '').replace(/\/+$/, '');
-    if (!groups.has(path)) groups.set(path, []);
-    groups.get(path).push(thread);
+    const key = path.toLowerCase();
+    let group = groups.get(key);
+    if (!group) {
+      group = { path, threads: [] };
+      groups.set(key, group);
+    } else if (path) {
+      group.path = preferCasedPath(group.path, path);
+    }
+    group.threads.push(thread);
   }
-  return [...groups.entries()].map(([path, threads]) => {
-    const known = state.projects.find((project) => project.path === path);
+  return [...groups.values()].map(({ path, threads }) => {
+    const key = path.toLowerCase();
+    const known = state.projects.find((project) => project.path.toLowerCase() === key);
     return [path ? (known?.name || basename(path) || path) : 'No project', threads];
   });
 }
 
 export function threadRow(thread) {
   const running = isThreadRunning(thread.id) || thread.status === 'running';
-  const row = el('li', `thread-row${thread.id === state.currentThreadId ? ' is-active' : ''}${running ? ' is-running' : ''}${thread.resolved ? ' is-resolved' : ''}`);
+  const subRunning = !running && runningSubagentsFor(thread.id).length > 0;
+  const isError = !running && !subRunning && thread.status === 'error';
+  const row = el('li', `thread-row${thread.id === state.currentThreadId ? ' is-active' : ''}${running || subRunning ? ' is-running' : ''}${isError ? ' is-error' : ''}${thread.resolved ? ' is-resolved' : ''}`);
   const open = el('div', 'thread-open');
   open.dataset.id = thread.id;
   open.setAttribute('role', 'button');
@@ -147,25 +157,21 @@ export function threadRow(thread) {
   open.title = thread.cwd ? `Double-click to rename · ${thread.cwd}` : 'Double-click to rename';
 
   const top = el('div', 'thread-top');
-  top.appendChild(el('span', 'thread-title', thread.title));
-  const stamp = thread.resolved ? (thread.resolvedAt || thread.updatedAt) : thread.updatedAt;
-  if (running) {
-    const stateLabel = el('span', 'thread-state is-running', 'running');
-    stateLabel.title = 'Streaming';
-    top.appendChild(stateLabel);
-  } else if (thread.status === 'error') {
-    const stateLabel = el('span', 'thread-state is-error', 'err');
-    stateLabel.title = 'Last turn failed';
-    top.appendChild(stateLabel);
-  } else if (runningSubagentsFor(thread.id).length) {
-    const stateLabel = el('span', 'thread-state is-running', 'running');
-    stateLabel.title = 'Subagent running';
-    top.appendChild(stateLabel);
+  if (running || subRunning) {
+    const state = el('span', `thread-state${running ? ' is-running' : ' is-subagent'}`, running ? 'running' : 'agents');
+    state.title = running ? 'Streaming' : 'Subagent running';
+    top.appendChild(state);
+  } else if (isError) {
+    const state = el('span', 'thread-state is-error', 'failed');
+    state.title = 'Last turn failed';
+    top.appendChild(state);
   } else if (thread.resolved) {
     const doneMark = svgIcon('check', 'ic resolved-mark');
     doneMark.setAttribute('title', 'Resolved');
     top.appendChild(doneMark);
   }
+  top.appendChild(el('span', 'thread-title', thread.title));
+  const stamp = thread.resolved ? (thread.resolvedAt || thread.updatedAt) : thread.updatedAt;
   if (stamp) top.appendChild(el('span', 'thread-time', relativeTime(stamp)));
   open.appendChild(top);
   row.appendChild(open);
@@ -527,9 +533,9 @@ export function toggleBranchField() {
 
 export function syncProjectSelection() {
   if (!dom.ntProjects) return;
-  const current = (dom.ntCwd.value || '').trim().replace(/\/+$/, '');
+  const current = (dom.ntCwd.value || '').trim().replace(/\/+$/, '').toLowerCase();
   for (const card of dom.ntProjects.children) {
-    card.classList.toggle('is-selected', card.dataset.path === current);
+    card.classList.toggle('is-selected', (card.dataset.path || '').toLowerCase() === current);
   }
 }
 
@@ -539,7 +545,7 @@ export function renderProjectPicker() {
   const projects = state.projects.slice(0, 8);
   if (dom.ntProjectsField) dom.ntProjectsField.hidden = projects.length === 0;
 
-  const current = (dom.ntCwd.value || '').trim().replace(/\/+$/, '');
+  const current = (dom.ntCwd.value || '').trim().replace(/\/+$/, '').toLowerCase();
   for (const project of projects) {
     const card = projectCard(project, (path) => {
       dom.ntCwd.value = path;
@@ -547,7 +553,7 @@ export function renderProjectPicker() {
       dom.ntCwd.focus();
     });
     card.dataset.path = project.path;
-    if (project.path === current) card.classList.add('is-selected');
+    if (project.path.toLowerCase() === current) card.classList.add('is-selected');
     dom.ntProjects.appendChild(card);
   }
 }
@@ -577,8 +583,13 @@ export async function pickFolder() {
 
 export function openNewThread(prefill) {
   showFormError('');
-  const startDir = typeof prefill === 'string' ? prefill : '';
-  dom.ntCwd.value = startDir || readStored(LAST_CWD_KEY) || '';
+  const startDir = typeof prefill === 'string' ? prefill.trim() : '';
+  const defaultDir = startDir
+    || state.currentThread?.cwd
+    || readStored(LAST_CWD_KEY)
+    || state.projects[0]?.path
+    || '';
+  dom.ntCwd.value = defaultDir;
   dom.ntWorktree.checked = false;
   dom.ntBranch.value = '';
   toggleBranchField();
@@ -587,6 +598,7 @@ export function openNewThread(prefill) {
   fillProviderSelect(dom.ntProvider, preferred);
   fillModalModels();
   renderProjectPicker();
+  syncProjectSelection();
 
   if (!dom.newThreadDialog.open) dom.newThreadDialog.showModal();
   setTimeout(() => {
@@ -676,35 +688,59 @@ export function renderUsageBadge() {
   if (!summary) {
     text.textContent = 'Usage';
     button.classList.remove('is-warn', 'is-danger');
-    button.title = 'Usage & daily limits';
+    button.title = 'Usage';
     return;
   }
 
   const today = combinedUsage('today') || sumUsageBuckets([]);
-  const limit = summary.limits.dailyTokens;
-  const costLimit = summary.limits.dailyCostUsd;
   const tokens = today.totalTokens;
-  const pct = limit > 0 ? (tokens / limit) * 100 : 0;
 
-  if (limit > 0) text.textContent = `${formatCompact(tokens)} / ${formatCompact(limit)}`;
-  else if (tokens > 0) text.textContent = `${formatCompact(tokens)} today`;
+  if (tokens > 0) text.textContent = `${formatCompact(tokens)} today`;
   else text.textContent = 'Usage';
 
-  button.classList.toggle('is-warn', pct >= 70 && pct < 90);
-  button.classList.toggle('is-danger', pct >= 90);
+  button.classList.remove('is-warn', 'is-danger');
 
   const parts = [
     `${tokens.toLocaleString()} tokens today`,
     `${formatCost(today.costUsd)} today`,
   ];
   if (today.turns) parts.push(`${today.turns} turn${today.turns === 1 ? '' : 's'}`);
-  if (limit > 0) parts.push(`daily limit ${limit.toLocaleString()} tokens`);
-  if (costLimit > 0) parts.push(`daily cost limit ${formatCost(costLimit)}`);
+  parts.push('Click for usage');
   button.title = parts.join(' · ');
 }
 
-/* Compact subscription meters in the sidebar footer. Hidden unless a provider
-   reported live quota windows or an observed tier. Clicking opens the drawer. */
+export function quotaProviderLabel(entry) {
+  const provider = String(entry?.provider || '').toLowerCase();
+  if (provider === 'acp') return 'Google';
+  if (provider === 'opencode') return 'OpenCode';
+  return providerLabel(provider) || entry?.plan || 'Quota';
+}
+
+/* Pick at most 1 tightest quota entry per provider for the sidebar footer:
+   prefer live window entries (lowest remaining %) over tier-only entries. */
+export function selectPrimaryQuotaMeters(entries) {
+  const byProvider = new Map();
+  for (const entry of entries) {
+    const key = String(entry.provider || entry.plan || entry.label || '');
+    const prev = byProvider.get(key);
+    if (!prev) {
+      byProvider.set(key, entry);
+      continue;
+    }
+    if (prev.kind !== 'window' && entry.kind === 'window') {
+      byProvider.set(key, entry);
+    } else if (prev.kind === 'window' && entry.kind === 'window' && entry.remaining < prev.remaining) {
+      byProvider.set(key, entry);
+    }
+  }
+  const picked = [...byProvider.values()];
+  if (picked.length <= 2) return picked;
+  picked.sort((a, b) => a.remaining - b.remaining);
+  return picked.slice(0, 2);
+}
+
+/* Compact provider-labeled quota chips in the sidebar footer. Hidden unless a
+   provider reported live quota windows or an observed tier. Clicking opens the drawer. */
 export function renderQuotaMeters() {
   const button = dom.quotaMeters;
   const list = dom.quotaMeterList;
@@ -715,34 +751,32 @@ export function renderQuotaMeters() {
     button.hidden = true;
     list.replaceChildren();
     button.classList.remove('is-warn', 'is-danger');
-    button.title = 'Subscription quota — click for usage & limits';
+    button.title = 'Subscription quota — click for usage';
     return;
   }
 
-  const nodes = [];
   let severity = '';
-  for (const entry of entries.slice(0, 4)) {
-    const node = el('span', 'quota-meter');
-    if (entry.state) node.classList.add(`is-${entry.state}`);
-    if (entry.kind === 'tier') {
-      node.classList.add('is-tier');
-      node.appendChild(el('span', 'quota-meter-label', shortQuotaLabel(entry.plan)));
-    } else {
-      node.appendChild(el('span', 'quota-meter-label', shortQuotaLabel(entry.label)));
-      const track = el('span', 'quota-meter-track');
-      const fill = el('span', 'quota-meter-fill');
-      const width = clampPercent(entry.remaining);
-      fill.style.width = `${width.toFixed(1)}%`;
-      track.appendChild(fill);
-      node.appendChild(track);
-      node.appendChild(el('span', 'quota-meter-pct', `${Math.round(width)}%`));
-    }
-    node.title = quotaMeterTitle(entry);
+  for (const entry of entries) {
     if (entry.state === 'danger') severity = 'danger';
     else if (entry.state === 'warn' && severity !== 'danger') severity = 'warn';
-    nodes.push(node);
   }
-  if (entries.length > 4) nodes.push(el('span', 'quota-meter-more', `+${entries.length - 4}`));
+
+  const visible = selectPrimaryQuotaMeters(entries);
+  const nodes = [];
+  for (const entry of visible) {
+    const statusClass = entry.state === 'danger' ? 'is-crit' : (entry.state === 'warn' ? 'is-warn' : 'is-ok');
+    const chip = el('span', `quota-chip ${statusClass}`);
+    chip.title = quotaMeterTitle(entry);
+    chip.appendChild(el('span', 'quota-chip-name', quotaProviderLabel(entry)));
+    if (entry.kind === 'tier') {
+      chip.classList.add('is-tier');
+      chip.appendChild(el('span', 'quota-chip-val', entry.plan || shortQuotaLabel(entry.label)));
+    } else {
+      const pct = Math.round(clampPercent(entry.remaining));
+      chip.appendChild(el('span', 'quota-chip-val', `${pct}%`));
+    }
+    nodes.push(chip);
+  }
 
   list.replaceChildren(...nodes);
   button.hidden = false;
@@ -753,6 +787,8 @@ export function renderQuotaMeters() {
 
 export function openSidebar() {
   dom.sidebar.classList.add('is-open');
+  dom.sidebar.inert = false;
+  dom.sidebar.setAttribute('aria-hidden', 'false');
   dom.scrim.hidden = false;
   requestAnimationFrame(() => dom.scrim.classList.add('is-open'));
   dom.menuBtn.setAttribute('aria-expanded', 'true');
@@ -773,6 +809,10 @@ export function closeSidebar() {
 export function applySidebarState() {
   const collapsed = Boolean(state.sidebarCollapsed);
   dom.app?.classList.toggle('is-sidebar-collapsed', collapsed);
+  if (dom.sidebar) {
+    dom.sidebar.inert = collapsed;
+    dom.sidebar.setAttribute('aria-hidden', collapsed ? 'true' : 'false');
+  }
   const label = collapsed ? 'Expand sidebar (⌘B)' : 'Collapse sidebar (⌘B)';
   for (const button of [dom.sidebarToggleBtn, dom.sidebarCollapseBtn]) {
     if (!button) continue;

@@ -50,7 +50,6 @@ test('normalizeUsageSummary keeps provider quota and drops empty snapshots', () 
         quota: { source: 'tier' },
       },
     },
-    limits: { dailyTokens: 1000 },
   });
 
   const quota = summary.providers.opencode.quota;
@@ -66,6 +65,7 @@ test('normalizeUsageSummary keeps provider quota and drops empty snapshots', () 
 
   assert.equal(summary.providers.acp.quota, null);
   assert.equal(summary.providers.opencode.today.totalTokens, 10);
+  assert.equal(summary.limits, undefined);
 });
 
 test('quotaMeterState applies warning and danger thresholds', () => {
@@ -164,4 +164,39 @@ test('safeHttpUrl only allows http(s) links', () => {
   assert.equal(app.safeHttpUrl('javascript:alert(1)'), '');
   assert.equal(app.safeHttpUrl('data:text/html,boom'), '');
   assert.equal(app.safeHttpUrl(''), '');
+});
+
+test('selectPrimaryQuotaMeters caps sidebar meters to 2 distinct lowest-remaining windows', () => {
+  const app = loadApp();
+  const picked = app.selectPrimaryQuotaMeters([
+    { kind: 'window', label: 'Gemini · 5-hour', remaining: 90 },
+    { kind: 'window', label: 'Claude · 5-hour', remaining: 40 },
+    { kind: 'window', label: 'Gemini · Weekly', remaining: 80 },
+    { kind: 'window', label: 'Claude · Weekly', remaining: 15 },
+    { kind: 'window', label: 'OpenCode · Monthly', remaining: 95 },
+  ]);
+  assert.equal(picked.length, 2);
+  assert.equal(picked[0].label, 'Claude · Weekly');
+  assert.equal(picked[1].label, 'Claude · 5-hour');
+});
+
+test('normalizeProjects and threadGroups deduplicate paths case-insensitively', () => {
+  const app = loadApp();
+  const projects = app.normalizeProjects([
+    { path: '/users/mr.mgeli/desktop/acp-connector', name: 'acp-connector', recent: true },
+    { path: '/Users/mr.mgeli/Desktop/acp-connector', name: 'acp-connector', isGit: true },
+  ]);
+  assert.equal(projects.length, 1);
+  assert.equal(projects[0].path, '/Users/mr.mgeli/Desktop/acp-connector');
+  assert.equal(projects[0].recent, true);
+  assert.equal(projects[0].isGit, true);
+
+  app.state.projects = projects;
+  const groups = app.threadGroups([
+    { id: 't1', cwd: '/users/mr.mgeli/desktop/acp-connector', title: 'A' },
+    { id: 't2', cwd: '/Users/mr.mgeli/Desktop/acp-connector', title: 'B' },
+  ]);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0][0], 'acp-connector');
+  assert.equal(groups[0][1].length, 2);
 });

@@ -111,9 +111,52 @@ test('native cards hide open-chat affordances and render read-only tools', () =>
   });
 
   assert.equal(card.native, true);
-  assert.equal(card.openBtn.hidden, true);
+  assert.equal(card.root.querySelector('.subagent-open-btn'), null);
+  assert.equal(card.root.querySelector('.subagent-actions'), null);
   assert.equal(card.inlineOpen.hidden, true);
+  assert.equal(card.root.querySelector('.subagent-dot'), null);
+  assert.equal(textOf(card.badge), 'running');
   const text = textOf(card.toolsWrap);
   assert.match(text, /read_file/);
   assert.match(text, /README\.md/);
+});
+
+test('delegated subagent cards keep only the header Open action and render markdown summary safely', () => {
+  const app = loadApp();
+  const card = app.createSubagentCard({
+    taskId: 'task-1',
+    childThreadId: 'child-1',
+    title: 'Worker',
+    status: 'done',
+    summary: 'Updated **sidebar** and `web/js/timeline.js` <script>alert(1)</script>',
+  });
+
+  assert.equal(card.inlineOpen.hidden, false);
+  assert.equal(textOf(card.inlineOpen), 'Open →');
+  assert.equal(card.root.querySelector('.subagent-open-btn'), null);
+  assert.equal(card.root.querySelector('.subagent-actions'), null);
+  assert.equal(card.root.querySelector('.subagent-open'), null);
+
+  assert.equal(card.summary.classList.contains('md'), true);
+  assert.equal(card.summary.querySelectorAll('strong').length, 1);
+  assert.equal(textOf(card.summary.querySelector('strong')), 'sidebar');
+  assert.equal(card.summary.querySelectorAll('code').length, 1);
+  assert.equal(textOf(card.summary.querySelector('code')), 'web/js/timeline.js');
+  assert.equal(card.summary.querySelector('script'), null);
+  assert.doesNotMatch(textOf(card.summary), /\*\*sidebar\*\*/);
+});
+
+test('renderSubagentBar hides duplicate bar when active turn wait banner is active', () => {
+  const app = loadApp();
+  app.dom.subagentBar = app.el('div', 'subagent-bar');
+  app.state.currentThreadId = 't1';
+  const turn = app.createAssistantTurn({ provider: 'acp', model: 'gemini' });
+  app.state.turn = turn;
+
+  app.renderSubagentBar([{ id: 'c1', title: 'Worker', status: 'running' }]);
+  assert.equal(app.dom.subagentBar.hidden, true);
+
+  turn.finished = true;
+  app.renderSubagentBar([{ id: 'c1', title: 'Worker', status: 'running' }]);
+  assert.equal(app.dom.subagentBar.hidden, false);
 });

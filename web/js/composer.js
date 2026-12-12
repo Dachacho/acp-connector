@@ -318,6 +318,14 @@ export function handleModelSearchKey(event) {
   }
 }
 
+export const NATIVE_COMMANDS = new Set(['resolve', 'reopen', 'new', 'usage']);
+
+export function isSupportedCommand(cmd) {
+  if (!cmd || !cmd.name) return false;
+  if (cmd.kind === 'native') return NATIVE_COMMANDS.has(cmd.name.toLowerCase());
+  return true;
+}
+
 export function currentCommandCwd() {
   return state.currentThread?.cwd || readStored(LAST_CWD_KEY) || '';
 }
@@ -337,7 +345,7 @@ export function loadCommands(cwd) {
   const request = api(`/api/commands?cwd=${encodeURIComponent(key)}`)
     .then((raw) => {
       const list = Array.isArray(raw?.commands) ? raw.commands : [];
-      const commands = list.map(normalizeCommand).filter(Boolean);
+      const commands = list.map(normalizeCommand).filter(isSupportedCommand);
       state.commands.set(key, commands);
       if (slashPick.open || /^\//.test(dom.prompt?.value || '')) updateSlashPop();
       return commands;
@@ -362,7 +370,7 @@ export function syncCommandsForThread(thread) {
 
 export function filterCommands(query) {
   const needle = String(query || '').trim().toLowerCase();
-  const commands = currentCommands();
+  const commands = currentCommands().filter(isSupportedCommand);
   if (!needle) return commands;
   return commands.filter((cmd) => cmd.name.toLowerCase().includes(needle)
     || cmd.description.toLowerCase().includes(needle));
@@ -1350,6 +1358,6 @@ export function renderContextMeter() {
   else parts.push(`Context ${formatCompact(used)} of unknown size`);
   if (total > 0) parts.push(`${formatCompact(total)} tokens total`);
   if (usage.costUsd > 0) parts.push(formatCost(usage.costUsd));
-  parts.push('Click for usage & limits');
+  parts.push('Click for usage');
   meter.title = parts.join(' · ');
 }

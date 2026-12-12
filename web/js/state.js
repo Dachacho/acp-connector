@@ -354,7 +354,7 @@ export function providerOk(providers, name) {
 }
 
 /* Drop every piece of per-thread client state so a deleted (or replaced)
-   thread never leaks streams, caches, or sidebar "running" dots. */
+   thread never leaks streams, caches, or sidebar "running" state. */
 export function pruneThreadState(id) {
   if (!id) return;
   state.runningThreads.delete(id);

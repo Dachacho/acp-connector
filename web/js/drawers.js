@@ -1,6 +1,6 @@
 /* acp-connector web UI — drawers module. Native ES module, zero build step. */
 import { PROVIDER_ORDER, basename, bucketTotal, clampPercent, dom, el, formatCompact, formatCost, loadingNote, safeHttpUrl, state, toast, runtime } from './state.js';
-import { api, combinedUsage, formatResetCountdown, normalizeUsageBucket, normalizeUsageSummary, pick, quotaMeterState, sumUsageBuckets } from './api.js';
+import { api, combinedUsage, formatResetCountdown, normalizeUsageBucket, normalizeUsageSummary, quotaMeterState, sumUsageBuckets } from './api.js';
 import { highlightCode } from './markdown.js';
 import { closeSidebar, renderQuotaMeters, renderUsageBadge } from './sidebar.js';
 import { closeModelPicker, closeSlashPop } from './composer.js';
@@ -12,9 +12,25 @@ export const MAX_CODE_TABS = 12;
 export const codeViewer = {
   tabs: [], /* [{ path, name, lang, line, endLine, content, truncated, binary, isDir, entries, size }] */
   activePath: '',
+  wrapped: false,
   timer: null,
   loadSeq: 0, /* monotonic token so stale openCodeTarget results are ignored */
 };
+
+export function applyCodeWrap() {
+  const wrapped = Boolean(codeViewer.wrapped);
+  dom.codeBody?.classList.toggle('is-wrapped', wrapped);
+  const wrapBtn = document.getElementById('wrapCodeBtn');
+  if (wrapBtn) {
+    wrapBtn.classList.toggle('is-active', wrapped);
+    wrapBtn.setAttribute('aria-pressed', String(wrapped));
+  }
+}
+
+export function toggleCodeWrap(force) {
+  codeViewer.wrapped = force === undefined ? !codeViewer.wrapped : Boolean(force);
+  applyCodeWrap();
+}
 
 export function showCodeDrawer() {
   closeUsageDrawer(true);
@@ -127,7 +143,11 @@ export function renderCodeViewer() {
     ? `${tab.path}:${tab.line}${tab.endLine > tab.line ? `-${tab.endLine}` : ''}`
     : tab.path;
   dom.codeFilePath.title = tab.path;
-  dom.copyCodeBtn.hidden = Boolean(tab.isDir || tab.binary || !tab.content);
+  const hideTextActions = Boolean(tab.isDir || tab.binary || !tab.content);
+  dom.copyCodeBtn.hidden = hideTextActions;
+  const wrapBtn = document.getElementById('wrapCodeBtn');
+  if (wrapBtn) wrapBtn.hidden = hideTextActions;
+  applyCodeWrap();
 
   const frag = document.createDocumentFragment();
   if (tab.isDir) {
@@ -260,269 +280,95 @@ export async function openCodeTarget(target) {
 
 /* ------------------------------------------------------ usage & context meter */
 
-const SVG_NS = 'http://www.w3.org/2000/svg';
-
-function svgNode(tag, attrs = {}, text) {
-  const node = document.createElementNS(SVG_NS, tag);
-  for (const [key, value] of Object.entries(attrs)) {
-    if (value !== undefined && value !== null) node.setAttribute(key, String(value));
-  }
-  if (text !== undefined && text !== null) node.textContent = String(text);
-  return node;
+function bucketTooltip(bucket) {
+  const data = bucket || normalizeUsageBucket({});
+  const parts = [
+    `${data.turns} turn${data.turns === 1 ? '' : 's'}`,
+    `in ${formatCompact(data.inputTokens)}`,
+    `out ${formatCompact(data.outputTokens)}`,
+  ];
+  if (data.costUsd > 0) parts.push(formatCost(data.costUsd));
+  return parts.join(' · ');
 }
 
-/* Uppercase metric label + large headline number for a hairline metric card. */
-export function buildUsageMetricHead(label, value, unit) {
-  const head = el('header', 'usage-metric-head');
-  head.appendChild(el('span', 'usage-metric-label', label));
-  const figure = el('span', 'usage-metric-value');
-  figure.appendChild(el('span', 'usage-metric-number', value));
-  if (unit) figure.appendChild(el('span', 'usage-metric-unit', unit));
-  head.appendChild(figure);
-  return head;
-}
-
-/* Zero-dependency monochrome SVG chart: dashed gridlines, right-aligned
-   value ticks, bottom window labels, clean bars, and an optional LIMIT line. */
-export function buildUsageChart({ points = [], limit = 0, formatValue = formatCompact, ariaLabel = 'Usage chart' } = {}) {
-  const width = 320;
-  const height = 132;
-  const padding = { top: 12, right: 46, bottom: 22, left: 10 };
-  const plotW = width - padding.left - padding.right;
-  const plotH = height - padding.top - padding.bottom;
-  const plotRight = padding.left + plotW;
-  const plotBottom = padding.top + plotH;
-  const values = points.map((point) => Math.max(0, Number(point.value) || 0));
-  const dataMax = Math.max(0, ...values);
-  const scaleMax = Math.max(dataMax, limit > 0 ? limit : 0, 1) * 1.08;
-
-  const px = (index) => padding.left + (points.length <= 1 ? plotW / 2 : (index / (points.length - 1)) * plotW);
-  const py = (value) => plotBottom - (Math.max(0, Math.min(value, scaleMax)) / scaleMax) * plotH;
-
-  const svg = svgNode('svg', {
-    class: 'usage-chart-svg',
-    viewBox: `0 0 ${width} ${height}`,
-    role: 'img',
-    'aria-label': ariaLabel,
-  });
-  svg.style.display = 'block';
-  svg.style.width = '100%';
-  svg.style.height = 'auto';
-
-  for (const tick of [scaleMax, scaleMax / 2, 0]) {
-    const y = py(tick);
-    svg.appendChild(svgNode('line', {
-      x1: padding.left,
-      x2: plotRight,
-      y1: y,
-      y2: y,
-      stroke: 'rgba(255,255,255,0.08)',
-      'stroke-dasharray': '2 3',
-      'stroke-width': 1,
-    }));
-    svg.appendChild(svgNode('text', {
-      x: width - 2,
-      y: y + 3,
-      'text-anchor': 'end',
-      fill: 'rgba(255,255,255,0.42)',
-      'font-size': 8.5,
-      'font-family': 'ui-monospace, SFMono-Regular, Menlo, monospace',
-    }, formatValue(tick)));
-  }
-
-  if (limit > 0 && limit <= scaleMax) {
-    const y = py(limit);
-    svg.appendChild(svgNode('line', {
-      x1: padding.left,
-      x2: plotRight,
-      y1: y,
-      y2: y,
-      stroke: 'rgba(255,255,255,0.32)',
-      'stroke-dasharray': '2 3',
-      'stroke-width': 1,
-    }));
-    svg.appendChild(svgNode('text', {
-      x: padding.left + 2,
-      y: Math.max(padding.top + 7, y - 4),
-      fill: 'rgba(255,255,255,0.5)',
-      'font-size': 8,
-      'letter-spacing': 0.08,
-      'font-family': 'ui-monospace, SFMono-Regular, Menlo, monospace',
-    }, 'LIMIT'));
-  }
-
-  const slot = plotW / Math.max(1, points.length);
-  const barW = Math.min(34, slot * 0.46);
-  points.forEach((point, index) => {
-    const value = Math.max(0, Number(point.value) || 0);
-    const x = px(index);
-    const top = py(value);
-    const barHeight = Math.max(value > 0 ? 2 : 0, plotBottom - top);
-    svg.appendChild(svgNode('rect', {
-      x: x - barW / 2,
-      y: plotBottom - barHeight,
-      width: barW,
-      height: barHeight,
-      rx: 2,
-      fill: 'rgba(237,237,237,0.82)',
-    }));
-    svg.appendChild(svgNode('text', {
-      x,
-      y: height - 6,
-      'text-anchor': 'middle',
-      fill: 'rgba(255,255,255,0.42)',
-      'font-size': 8.5,
-      'font-family': 'ui-monospace, SFMono-Regular, Menlo, monospace',
-    }, point.label));
-  });
-
-  return svg;
-}
-
-/* Hairline key/value row: label left, tabular value right, no dot chrome. */
-export function buildUsageMetricRow(label, bucket) {
+function buildUsageKpiCell(label, bucket, subtextOverride = '') {
   const data = bucket || normalizeUsageBucket({});
   const total = bucketTotal(data);
-  const row = el('div', 'usage-metric-row');
-  row.appendChild(el('span', 'usage-metric-key', label));
-  const value = el('span', 'usage-metric-val', `${formatCompact(total)} tok`);
-  const parts = [`${data.turns} turn${data.turns === 1 ? '' : 's'}`,
-    `in ${formatCompact(data.inputTokens)}`,
-    `out ${formatCompact(data.outputTokens)}`];
-  if (data.costUsd > 0) parts.push(formatCost(data.costUsd));
-  value.title = parts.join(' · ');
-  row.appendChild(value);
-  return row;
+  const cell = el('div', 'usage-kpi');
+  cell.title = bucketTooltip(data);
+  cell.appendChild(el('span', 'usage-kpi-label', label));
+  cell.appendChild(el('span', 'usage-kpi-val', formatCompact(total)));
+  let sub = subtextOverride;
+  if (!sub) {
+    if (data.costUsd > 0) sub = formatCost(data.costUsd);
+    else if (data.turns > 0) sub = `${data.turns} turn${data.turns === 1 ? '' : 's'}`;
+  }
+  if (sub) cell.appendChild(el('span', 'usage-kpi-sub', sub));
+  return cell;
 }
 
-export function buildUsageLimitsSection(summary) {
+/* Compact 3-column KPI strip + 6px stacked horizontal provider-share bar. */
+export function buildUsageOverviewSection(summary) {
   const today = combinedUsage('today') || sumUsageBuckets([]);
   const week = combinedUsage('week') || sumUsageBuckets([]);
   const allTime = combinedUsage('allTime') || sumUsageBuckets([]);
-  const limits = summary.limits;
+
   const section = el('section', 'usage-section');
-  const head = el('div', 'usage-section-head');
-  head.appendChild(el('h3', '', 'Daily goal / limit'));
-  section.appendChild(head);
+  const card = el('div', 'usage-card usage-overview-card');
 
-  const card = el('section', 'usage-card usage-metric-card');
-  const hasTokenLimit = limits.dailyTokens > 0;
-  const headline = hasTokenLimit
-    ? `${Math.max(0, Math.round(100 - (today.totalTokens / limits.dailyTokens) * 100))}%`
-    : formatCompact(today.totalTokens);
-  card.appendChild(buildUsageMetricHead('DAILY USAGE', headline, hasTokenLimit ? 'remaining' : 'tokens'));
-  card.appendChild(buildUsageChart({
-    points: [
-      { label: 'Today', value: today.totalTokens },
-      { label: '7-Day', value: week.totalTokens },
-      { label: 'All-Time', value: allTime.totalTokens },
-    ],
-    limit: limits.dailyTokens,
-    ariaLabel: 'Daily token usage against the daily limit',
+  const kpis = el('div', 'usage-kpi-strip');
+  kpis.append(
+    buildUsageKpiCell('Today', today),
+    buildUsageKpiCell('7-Day', week),
+    buildUsageKpiCell('All-Time', allTime),
+  );
+  card.appendChild(kpis);
+
+  /* Stacked horizontal provider-share bar + compact 1-line legend. */
+  const shares = PROVIDER_ORDER.map((name) => ({
+    name,
+    label: name === 'acp' ? 'Antigravity' : 'OpenCode',
+    tokens: bucketTotal(summary.providers?.[name]?.allTime) || bucketTotal(summary.providers?.[name]?.today),
   }));
-  const rows = el('div', 'usage-metric-rows');
-  rows.appendChild(buildUsageMetricRow('Today', today));
-  rows.appendChild(buildUsageMetricRow('7-Day', week));
-  rows.appendChild(buildUsageMetricRow('All-Time', allTime));
-  card.appendChild(rows);
+  const shareTotal = shares.reduce((sum, item) => sum + item.tokens, 0);
+
+  const shareWrap = el('div', 'usage-share');
+  const track = el('div', 'usage-share-track');
+  track.setAttribute('aria-label', 'Provider token share');
+  for (const item of shares) {
+    const pct = shareTotal > 0 ? (item.tokens / shareTotal) * 100 : 0;
+    if (pct <= 0) continue;
+    const seg = el('span', `usage-share-seg is-${item.name}`);
+    seg.style.width = `${pct.toFixed(2)}%`;
+    seg.title = `${item.label}: ${formatCompact(item.tokens)} (${Math.round(pct)}%)`;
+    track.appendChild(seg);
+  }
+  shareWrap.appendChild(track);
+
+  const legend = el('div', 'usage-share-legend');
+  for (const item of shares) {
+    const pct = shareTotal > 0 ? Math.round((item.tokens / shareTotal) * 100) : 0;
+    const entry = el('span', 'usage-share-item');
+    entry.appendChild(el('span', 'usage-share-name', item.label));
+    entry.appendChild(el('span', 'usage-share-pct', shareTotal > 0 ? `${pct}%` : '0%'));
+    legend.appendChild(entry);
+  }
+  shareWrap.appendChild(legend);
+  card.appendChild(shareWrap);
+
   section.appendChild(card);
-
-  const form = el('div', 'usage-limits-form');
-  const tokenField = el('label', 'usage-field');
-  tokenField.appendChild(el('span', 'usage-field-label', 'Daily tokens'));
-  const tokenInput = el('input', 'usage-limit-input');
-  tokenInput.type = 'number';
-  tokenInput.min = '0';
-  tokenInput.step = '1000';
-  tokenInput.placeholder = 'No limit';
-  tokenInput.value = limits.dailyTokens > 0 ? String(limits.dailyTokens) : '';
-  tokenField.appendChild(tokenInput);
-
-  const costField = el('label', 'usage-field');
-  costField.appendChild(el('span', 'usage-field-label', 'Daily cost (USD)'));
-  const costInput = el('input', 'usage-limit-input');
-  costInput.type = 'number';
-  costInput.min = '0';
-  costInput.step = '0.01';
-  costInput.placeholder = 'No limit';
-  costInput.value = limits.dailyCostUsd > 0 ? String(limits.dailyCostUsd) : '';
-  costField.appendChild(costInput);
-
-  const save = el('button', 'btn btn-primary usage-save', 'Save limits');
-  save.type = 'button';
-  save.addEventListener('click', async () => {
-    const dailyTokens = Math.max(0, Math.round(Number(tokenInput.value) || 0));
-    const dailyCostUsd = Math.max(0, Number(costInput.value) || 0);
-    const original = save.textContent;
-    save.disabled = true;
-    save.textContent = 'Saving…';
-    try {
-      const raw = await api('/api/usage/limits', {
-        method: 'PUT',
-        body: { dailyTokens, dailyCostUsd },
-      });
-      const saved = normalizeUsageSummary({ providers: summary.providers, limits: raw?.limits || { dailyTokens, dailyCostUsd } });
-      state.usageSummary = { ...summary, limits: saved.limits };
-      renderUsageDrawer();
-      renderUsageBadge();
-      toast('Daily limits saved', 'info', 2200);
-    } catch (err) {
-      toast(err.message || 'Could not save limits.', 'error');
-    } finally {
-      save.disabled = false;
-      save.textContent = original;
-    }
-  });
-
-  form.append(tokenField, costField, save);
-  section.appendChild(form);
   return section;
 }
 
-export function buildUsageWindowRow(label, bucket) {
-  return buildUsageMetricRow(label, bucket);
-}
-
-export function buildUsageProviderCard(name, entry) {
-  const card = el('section', 'usage-card usage-metric-card');
-  const allTime = bucketTotal(entry?.allTime);
-  const head = buildUsageMetricHead(name === 'acp' ? 'ANTIGRAVITY' : 'OPENCODE', formatCompact(allTime), 'tokens');
-  if (entry?.tier?.name) {
-    const tier = el('span', 'tier-pill', entry.tier.name);
-    tier.title = entry.tier.id || entry.tier.name;
-    head.appendChild(tier);
-  }
-  card.appendChild(head);
-
-  const points = [
-    { label: 'Today', value: bucketTotal(entry?.today) },
-    { label: '7-Day', value: bucketTotal(entry?.week) },
-    { label: 'All-Time', value: allTime },
-  ];
-  card.appendChild(buildUsageChart({
-    points,
-    limit: Number(state.usageSummary?.limits?.dailyTokens) || 0,
-    ariaLabel: `${name === 'acp' ? 'Antigravity' : 'OpenCode'} token usage`,
-  }));
-
-  const rows = el('div', 'usage-metric-rows');
-  rows.appendChild(buildUsageMetricRow('Today', entry?.today));
-  rows.appendChild(buildUsageMetricRow('7-Day', entry?.week));
-  rows.appendChild(buildUsageMetricRow('All-Time', entry?.allTime));
-  card.appendChild(rows);
-  if (entry?.quota) card.appendChild(buildUsageQuotaBlock(entry.quota));
-  return card;
-}
-
-/* Subscription quota block inside a provider card: live windows when present,
-   an observed tier otherwise, plus optional console/upgrade link. */
+/* Subscription quota block: live windows when present, an observed tier
+   otherwise, plus optional console/upgrade link. */
 export function buildUsageQuotaBlock(quota) {
   const wrap = el('div', 'usage-quota');
   const head = el('div', 'usage-quota-head');
   head.appendChild(el('span', 'usage-quota-title', 'Subscription quota'));
   if (quota.plan) head.appendChild(el('span', 'usage-quota-plan', quota.plan));
   const source = quota.source === 'tier' ? 'tier' : quota.source === 'live' ? 'live' : '';
-  if (source) head.appendChild(el('span', 'usage-quota-source', source));
+  if (source) head.appendChild(el('span', `usage-quota-source is-${source}`, source));
   wrap.appendChild(head);
 
   if (quota.windows?.length) {
@@ -532,7 +378,10 @@ export function buildUsageQuotaBlock(quota) {
       const top = el('div', 'usage-goal-head');
       top.appendChild(el('span', 'usage-goal-label', window.label));
       const pct = Math.round(clampPercent(window.remainingPercent));
-      top.appendChild(el('span', 'usage-goal-value', window.limited ? 'limit reached' : `${pct}% remaining`));
+      const val = el('span', 'usage-goal-value', window.limited ? 'limit reached' : `${pct}% remaining`);
+      const meterState = quotaMeterState(window);
+      if (meterState) val.classList.add(`is-${meterState}`);
+      top.appendChild(val);
       row.appendChild(top);
 
       const bar = el('div', 'usage-bar');
@@ -543,8 +392,7 @@ export function buildUsageQuotaBlock(quota) {
       bar.setAttribute('aria-valuenow', String(pct));
       const fill = el('span', 'usage-fill');
       fill.style.width = `${pct}%`;
-      const state = quotaMeterState(window);
-      if (state) fill.classList.add(`is-${state}`);
+      if (meterState) fill.classList.add(`is-${meterState}`);
       bar.appendChild(fill);
       row.appendChild(bar);
 
@@ -574,13 +422,63 @@ export function buildUsageQuotaBlock(quota) {
   const linkUrl = safeHttpUrl(quota.usageUrl);
   if (linkUrl) {
     const link = el('a', 'usage-quota-link',
-      quota.source === 'tier' ? 'Upgrade plan' : 'Open usage console');
+      quota.source === 'tier' ? 'Upgrade plan ↗' : 'Open usage console ↗');
     link.href = linkUrl;
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
     wrap.appendChild(link);
   }
   return wrap;
+}
+
+export function buildUsageQuotasSection(summary) {
+  const entries = PROVIDER_ORDER
+    .map((name) => ({ name, quota: summary.providers?.[name]?.quota }))
+    .filter((item) => Boolean(item.quota));
+  if (!entries.length) return null;
+
+  const section = el('section', 'usage-section');
+  const head = el('div', 'usage-section-head');
+  head.appendChild(el('h3', '', 'Live Subscription Quotas'));
+  section.appendChild(head);
+
+  for (const { name, quota } of entries) {
+    const card = el('div', 'usage-card usage-quota-card');
+    card.dataset.provider = name;
+    card.appendChild(buildUsageQuotaBlock(quota));
+    section.appendChild(card);
+  }
+  return section;
+}
+
+export function buildUsageProviderCard(name, entry) {
+  const card = el('section', 'usage-card usage-provider-card');
+  const head = el('div', 'usage-provider-head');
+  const titleWrap = el('div', 'usage-provider-title');
+  titleWrap.appendChild(el('span', 'usage-provider-name', name === 'acp' ? 'Antigravity' : 'OpenCode'));
+  if (entry?.tier?.name) {
+    const tier = el('span', 'tier-pill', entry.tier.name);
+    tier.title = entry.tier.id || entry.tier.name;
+    titleWrap.appendChild(tier);
+  }
+  head.appendChild(titleWrap);
+  head.appendChild(el('span', 'usage-provider-total', `${formatCompact(bucketTotal(entry?.allTime))} tok`));
+  card.appendChild(head);
+
+  const stats = el('div', 'usage-provider-stats');
+  for (const [label, bucket] of [
+    ['Today', entry?.today],
+    ['7-Day', entry?.week],
+    ['All-Time', entry?.allTime],
+  ]) {
+    const cell = el('div', 'usage-provider-stat');
+    cell.title = bucketTooltip(bucket);
+    cell.appendChild(el('span', 'usage-provider-stat-label', label));
+    cell.appendChild(el('span', 'usage-provider-stat-val', formatCompact(bucketTotal(bucket))));
+    stats.appendChild(cell);
+  }
+  card.appendChild(stats);
+  return card;
 }
 
 export function renderUsageDrawer() {
@@ -593,15 +491,19 @@ export function renderUsageDrawer() {
   }
 
   const fragment = document.createDocumentFragment();
-  fragment.appendChild(buildUsageLimitsSection(summary));
+  fragment.appendChild(buildUsageOverviewSection(summary));
 
+  const quotas = buildUsageQuotasSection(summary);
+  if (quotas) fragment.appendChild(quotas);
+
+  const providerSection = el('section', 'usage-section');
   const providerHead = el('div', 'usage-section-head');
   providerHead.appendChild(el('h3', '', 'Providers'));
-  fragment.appendChild(providerHead);
-
+  providerSection.appendChild(providerHead);
   for (const name of PROVIDER_ORDER) {
-    fragment.appendChild(buildUsageProviderCard(name, summary.providers?.[name]));
+    providerSection.appendChild(buildUsageProviderCard(name, summary.providers?.[name]));
   }
+  fragment.appendChild(providerSection);
 
   body.replaceChildren(fragment);
 }
