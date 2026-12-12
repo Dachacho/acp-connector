@@ -923,7 +923,8 @@ function highlightCode(code, lang) {
         const c = text[end];
         if (c === '\\') { end += 2; continue; }
         if (c === ch) { end++; break; }
-        if (c === '\n') break; /* unterminated: stay bounded to the line */
+        /* Template literals are the only JS string that may span lines. */
+        if (c === '\n' && ch !== '`') break;
         end++;
       }
       frag.appendChild(el('span', 'tok-str', text.slice(i, end)));
@@ -1403,7 +1404,7 @@ function renderMarkdown(text, depth = 0) {
     }
 
     if (LIST_ITEM_RE.test(line)) {
-      const lst = renderListBlock(lines, index);
+      const lst = renderListBlock(lines, index, depth);
       fragment.appendChild(lst.node);
       index = lst.nextIndex;
       continue;
@@ -2234,7 +2235,8 @@ function syncRunningFromList() {
     else if (!state.liveTurns.has(thread.id)) state.runningThreads.delete(thread.id);
   }
   for (const id of [...state.streams.keys()]) {
-    if (id !== state.currentThreadId && !listed.has(id)) closeThreadStream(id);
+    if (id === state.currentThreadId || state.subagentStreams.has(id)) continue;
+    if (!listed.has(id)) closeThreadStream(id);
   }
   for (const id of [...state.runningThreads]) {
     if (!listed.has(id) && !state.streams.has(id)) state.runningThreads.delete(id);
@@ -5477,6 +5479,7 @@ function closeCodeViewer(keepBackdrop = false) {
 function resetCodeViewer() {
   codeViewer.tabs = [];
   codeViewer.activePath = '';
+  codeViewer.loadSeq += 1; /* a response for the old context must not land here */
   closeCodeViewer();
 }
 

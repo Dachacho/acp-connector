@@ -11,11 +11,13 @@ test('blockquote: no stack overflow on deeply nested quote markers', () => {
 
 test('nested list: no stack overflow on deeply increasing indentation', () => {
   const lines = [];
-  for (let i = 0; i < 8000; i++) lines.push('  '.repeat(i) + '- item' + i);
+  /* One space per level is still >6k nested calls (the old stack ceiling),
+     without building a needlessly huge fixture. */
+  for (let i = 0; i < 8500; i++) lines.push(' '.repeat(i) + '- item' + i);
   const node = app.renderMarkdown(lines.join('\n'));
   const text = textOf(node);
   assert.match(text, /item0/);
-  assert.match(text, /item7999/);
+  assert.match(text, /item8499/);
 });
 
 test('fenced code block accepts an arbitrary info string', () => {

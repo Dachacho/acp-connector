@@ -35,6 +35,15 @@ test('normal JS produces tok-com/tok-str/tok-kw/tok-num spans', () => {
   assert.equal(textOf(frag), code, 'text preserved');
 });
 
+test('multi-line template literal stays one string token', () => {
+  const code = 'const s = `line one\nline two`;';
+  const frag = app.highlightCode(code, 'js');
+  const stringTok = frag.childNodes.find((node) => node.className === 'tok-str');
+  assert.ok(stringTok, 'has tok-str');
+  assert.equal(stringTok.textContent, '`line one\nline two`');
+  assert.equal(textOf(frag), code, 'text preserved');
+});
+
 test('unterminated string does not drop text', () => {
   const code = 'const s = "abc';
   const frag = app.highlightCode(code, 'js');
