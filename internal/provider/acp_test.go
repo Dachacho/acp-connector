@@ -429,7 +429,7 @@ func TestACPSendStreamsUpdatesAndAutoAllowsPermission(t *testing.T) {
 		t.Errorf("sessionID = %q", res.sessionID)
 	}
 	if res.text != "Hello world" {
-		t.Errorf("final text = %q, want %q", res.text, "Hello world")
+		t.Errorf("final text = %q, want %q (events: %#v)", res.text, "Hello world", collector.snapshot())
 	}
 	if len(res.summaries) != 1 || !strings.Contains(res.summaries[0], "Echo test") {
 		t.Errorf("toolSummaries = %#v, want one containing Echo test", res.summaries)
@@ -662,6 +662,55 @@ type acpNopWriteCloser struct{}
 func (acpNopWriteCloser) Write(p []byte) (int, error) { return len(p), nil }
 func (acpNopWriteCloser) Close() error                { return nil }
 
+func TestACPExitWaitsForFinalResponse(t *testing.T) {
+	readR, writeW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	killOne := sync.Once{}
+	transport := &ACPTransport{
+		Stdin:  acpNopWriteCloser{},
+		Stdout: readR,
+		Kill: func() error {
+			killOne.Do(func() { _ = writeW.Close() })
+			return nil
+		},
+		// The watcher sees the process exit immediately, before the reader has
+		// necessarily processed the response that is already in the pipe.
+		Wait: func() error { return nil },
+	}
+	prov := NewACP(ACPConfig{CommandFactory: func() (*ACPTransport, error) { return transport, nil }})
+	defer prov.Close()
+
+	prov.mu.Lock()
+	err = prov.spawnLocked()
+	prov.mu.Unlock()
+	if err != nil {
+		t.Fatalf("spawnLocked: %v", err)
+	}
+
+	_, responses, err := prov.sendRequest("initialize", nil)
+	if err != nil {
+		t.Fatalf("sendRequest: %v", err)
+	}
+	if _, err := io.WriteString(writeW, `{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`+"\n"); err != nil {
+		t.Fatalf("write response: %v", err)
+	}
+	_ = writeW.Close()
+
+	select {
+	case resp := <-responses:
+		if resp.Err != nil {
+			t.Fatalf("final response = %+v, want a result (exit won the race?)", resp.Err)
+		}
+		if !strings.Contains(string(resp.Result), `"ok":true`) {
+			t.Errorf("result = %s", resp.Result)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("reader never delivered the final response")
+	}
+}
+
 func TestACPDefaultFactoryRunsInWorkDir(t *testing.T) {
 	root := t.TempDir()
 	script := filepath.Join(root, "fake-acp")
@@ -694,6 +743,46 @@ func TestACPDefaultFactoryRunsInWorkDir(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("child never reported its working directory")
+	}
+}
+
+func TestACPDefaultFactoryDrainsStdoutBeforeWait(t *testing.T) {
+	root := t.TempDir()
+	script := filepath.Join(root, "fake-acp")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nyes a | head -c 1048576\n"), 0o755); err != nil {
+		t.Fatalf("write fake acp: %v", err)
+	}
+
+	transport, err := defaultACPCommandFactory(ACPConfig{
+		Binary:     script,
+		Args:       []string{},
+		AppDataDir: ".appdata",
+		WorkDir:    t.TempDir(),
+	})()
+	if err != nil {
+		t.Fatalf("factory: %v", err)
+	}
+
+	waited := make(chan error, 1)
+	go func() { waited <- transport.Wait() }()
+
+	data, err := io.ReadAll(transport.Stdout)
+	if err != nil {
+		t.Fatalf("read stdout: %v", err)
+	}
+	if len(data) != 1<<20 {
+		t.Fatalf("read %d bytes, want %d (Wait truncated the pipe?)", len(data), 1<<20)
+	}
+	for _, b := range data {
+		if b != 'a' && b != '\n' {
+			t.Fatalf("unexpected byte %q in stdout", b)
+		}
+	}
+
+	select {
+	case <-waited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Wait did not return")
 	}
 }
 

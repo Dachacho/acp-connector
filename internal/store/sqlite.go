@@ -17,7 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	_ "modernc.org/sqlite"
+	sqlite "modernc.org/sqlite"
 )
 
 // Providers supported by the connector.
@@ -169,22 +169,59 @@ func Open(path string) (*Store, error) {
 	// can reach journal_mode=WAL before busy_timeout is in effect and fail with
 	// SQLITE_BUSY. `_txlock=immediate` also makes `BEGIN` take the write lock up
 	// front, avoiding SQLITE_BUSY_SNAPSHOT on cross-connection writers.
-	db, err := sql.Open("sqlite", sqliteDSN(path))
-	if err != nil {
-		return nil, fmt.Errorf("store: open sqlite: %w", err)
+	//
+	// The very first open still races the WAL conversion itself: SQLite may
+	// return SQLITE_BUSY rather than invoking the busy handler while another
+	// process takes the exclusive lock to switch the journal mode. Retry the
+	// whole open bounded; once WAL + the migrations exist, every retry is a
+	// no-op.
+	dsn := sqliteDSN(path)
+	var lastErr error
+	for attempt := 1; attempt <= openMaxAttempts; attempt++ {
+		db, err := sql.Open("sqlite", dsn)
+		if err != nil {
+			return nil, fmt.Errorf("store: open sqlite: %w", err)
+		}
+
+		// A single connection serializes SQLite writes and keeps the
+		// per-connection DSN pragmas in effect for every statement.
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+
+		if err := migrate(db); err == nil {
+			return &Store{db: db, path: path}, nil
+		} else {
+			lastErr = err
+			_ = db.Close()
+		}
+
+		if !isSQLiteBusy(lastErr) || attempt == openMaxAttempts {
+			return nil, lastErr
+		}
+		time.Sleep(openRetryDelay(attempt))
 	}
+	return nil, lastErr
+}
 
-	// A single connection serializes SQLite writes and keeps the per-connection
-	// DSN pragmas in effect for every statement.
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
+const openMaxAttempts = 10
 
-	if err := migrate(db); err != nil {
-		_ = db.Close()
-		return nil, err
+// openRetryDelay grows from 25ms to a 1s cap. The total wait is about 6s,
+// comfortably inside a daemon startup budget.
+func openRetryDelay(attempt int) time.Duration {
+	delay := 25 * time.Millisecond << (attempt - 1)
+	if delay > time.Second {
+		delay = time.Second
 	}
+	return delay
+}
 
-	return &Store{db: db, path: path}, nil
+// isSQLiteBusy reports whether err is SQLITE_BUSY or SQLITE_BUSY_SNAPSHOT.
+func isSQLiteBusy(err error) bool {
+	var sqlErr *sqlite.Error
+	if !errors.As(err, &sqlErr) {
+		return false
+	}
+	return sqlErr.Code()&0xff == 5 // SQLITE_BUSY
 }
 
 // sqliteDSN appends the connection pragmas the daemon depends on. It works for
