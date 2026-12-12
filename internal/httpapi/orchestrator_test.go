@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -309,8 +310,18 @@ func TestActiveTurnSnapshotCollectsNativeSubagents(t *testing.T) {
 		t.Fatalf("subagents = %+v, want one native subagent", subs)
 	}
 	sub := subs[0]
-	if !sub.Native || sub.TaskID != uuid || sub.Title != "Explorer" {
-		t.Errorf("subagent = %+v, want native Explorer", sub)
+	if sub.Native || sub.ChildThreadID == "" || sub.TaskID != uuid || sub.Title != "Explorer" {
+		t.Errorf("subagent = %+v, want an openable Explorer with a mirrored thread", sub)
+	}
+	mirror, err := env.store.GetThread(sub.ChildThreadID)
+	if err != nil {
+		t.Fatalf("get mirrored thread: %v", err)
+	}
+	if mirror.ParentThreadID == nil || *mirror.ParentThreadID != thread.ID {
+		t.Errorf("mirror parent = %v, want %s", mirror.ParentThreadID, thread.ID)
+	}
+	if mirror.ACPSessionID == nil || *mirror.ACPSessionID != uuid {
+		t.Errorf("mirror acp session = %v, want %s", mirror.ACPSessionID, uuid)
 	}
 	if len(sub.Tools) != 2 {
 		t.Fatalf("subagent tools = %+v, want 2", sub.Tools)
@@ -323,6 +334,146 @@ func TestActiveTurnSnapshotCollectsNativeSubagents(t *testing.T) {
 	}
 
 	releaseTurn()
+}
+
+func TestOpenCodeChildSessionIsMirroredAsThread(t *testing.T) {
+	env := newTestEnv(t, "")
+	const childSessionID = "ses_child_mirror"
+
+	watcherStarted := make(chan struct{})
+	releaseWatcher := make(chan struct{})
+	var startOnce, releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseWatcher) }) }
+	t.Cleanup(release)
+
+	env.opencode.setWatch(func(ctx context.Context, sessionID, threadID, model string, emit func(provider.StreamEvent)) (string, []string, error) {
+		if sessionID != childSessionID {
+			t.Errorf("watched session = %q, want %q", sessionID, childSessionID)
+		}
+		emit(provider.StreamEvent{Type: provider.EventTextDelta, ThreadID: threadID, Text: "child working"})
+		emit(provider.StreamEvent{
+			Type: provider.EventToolStart, ThreadID: threadID,
+			ToolID: "call_1", ToolName: "read", Summary: "README.md",
+		})
+		startOnce.Do(func() { close(watcherStarted) })
+		select {
+		case <-releaseWatcher:
+		case <-ctx.Done():
+			return "", nil, ctx.Err()
+		}
+		return "child working", []string{"read: ok"}, nil
+	})
+
+	env.opencode.setSend(func(ctx context.Context, p provider.SendParams, emit func(provider.StreamEvent)) (string, string, []string, error) {
+		emit(provider.StreamEvent{
+			Type: provider.EventChildSession, ThreadID: p.ThreadID,
+			ChildSessionID: childSessionID, ToolName: "explorer",
+		})
+		select {
+		case <-watcherStarted:
+		case <-ctx.Done():
+			return p.ThreadID, "", nil, ctx.Err()
+		}
+		release()
+		return p.ThreadID, "parent done", nil, nil
+	})
+
+	parent := env.createThread(t, map[string]any{
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+	parentSSE, closeParentSSE := env.openSSE(t, parent.ID)
+	defer closeParentSSE()
+
+	resp := env.do(t, http.MethodPost, "/api/threads/"+parent.ID+"/messages", map[string]any{
+		"content": "spawn a subagent",
+	}, "")
+	if resp.StatusCode != http.StatusAccepted {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("send status = %d: %s", resp.StatusCode, payload)
+	}
+	resp.Body.Close()
+
+	// The parent stream announces the mirrored child as a subagent card.
+	events := readUntil(t, parentSSE, func(ev provider.StreamEvent) bool {
+		return ev.Type == provider.EventSubagent && ev.ChildThreadID != ""
+	})
+	var childID string
+	for _, ev := range events {
+		if ev.Type == provider.EventSubagent && ev.ChildThreadID != "" {
+			childID = ev.ChildThreadID
+		}
+	}
+	if childID == "" {
+		t.Fatal("parent stream never announced a child thread")
+	}
+
+	// Opening the child mirrors its turn: live events, then done.
+	childSSE, closeChildSSE := env.openSSE(t, childID)
+	defer closeChildSSE()
+	childEvents := readUntil(t, childSSE, isDone)
+	if last := childEvents[len(childEvents)-1]; last.Type != provider.EventDone {
+		t.Fatalf("child terminal = %+v, want done", last)
+	}
+
+	child, err := env.store.GetThread(childID)
+	if err != nil {
+		t.Fatalf("get child thread: %v", err)
+	}
+	if child.ParentThreadID == nil || *child.ParentThreadID != parent.ID {
+		t.Errorf("child parent = %v, want %s", child.ParentThreadID, parent.ID)
+	}
+	if child.OpenCodeSessionID == nil || *child.OpenCodeSessionID != childSessionID {
+		t.Errorf("child opencode session = %v, want %s", child.OpenCodeSessionID, childSessionID)
+	}
+	if child.Status != store.StatusIdle {
+		t.Errorf("child status = %q, want idle", child.Status)
+	}
+
+	childMessages, err := env.store.ListMessages(childID)
+	if err != nil {
+		t.Fatalf("list child messages: %v", err)
+	}
+	var sawText, sawSummary bool
+	for _, msg := range childMessages {
+		if msg.Role == store.RoleAssistant && msg.Content == "child working" {
+			sawText = true
+		}
+		if msg.Role == store.RoleToolSummary && msg.Content == "read: ok" {
+			sawSummary = true
+		}
+	}
+	if !sawText || !sawSummary {
+		t.Errorf("child messages missing mirrored transcript (text=%v summary=%v): %+v", sawText, sawSummary, childMessages)
+	}
+
+	// The terminal card update rewrites the persisted parent card.
+	readUntil(t, parentSSE, func(ev provider.StreamEvent) bool {
+		return ev.Type == provider.EventSubagent && ev.ChildThreadID == childID && ev.Status == "done"
+	})
+	parentMessages, err := env.store.ListMessages(parent.ID)
+	if err != nil {
+		t.Fatalf("list parent messages: %v", err)
+	}
+	var card subagentCard
+	found := false
+	for _, msg := range parentMessages {
+		if msg.Role != store.RoleSystem || !strings.Contains(msg.Content, `"kind":"subagent"`) {
+			continue
+		}
+		if err := json.Unmarshal([]byte(msg.Content), &card); err != nil {
+			t.Fatalf("decode card %q: %v", msg.Content, err)
+		}
+		found = true
+	}
+	if !found {
+		t.Fatal("parent transcript has no subagent card")
+	}
+	if card.TaskID != childSessionID || card.ChildThreadID != childID || card.Status != "done" {
+		t.Errorf("card = %+v, want done %s -> %s", card, childSessionID, childID)
+	}
 }
 
 func TestUpdateActiveToolIgnoresFinishedNameMatch(t *testing.T) {

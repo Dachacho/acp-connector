@@ -1475,3 +1475,27 @@ func TestUsageJSONUsesCamelCase(t *testing.T) {
 		}
 	}
 }
+
+func TestGetThreadByProviderSession(t *testing.T) {
+	s := newTestStore(t)
+	parent := mustCreateThread(t, s, CreateThreadParams{CWD: "/work"})
+	child := mustCreateThread(t, s, CreateThreadParams{CWD: "/work", ParentThreadID: parent.ID})
+	if err := s.SetProviderSession(child.ID, ProviderOpenCode, "ses_child"); err != nil {
+		t.Fatalf("SetProviderSession() error = %v", err)
+	}
+
+	got, err := s.GetThreadByProviderSession(ProviderOpenCode, "ses_child")
+	if err != nil {
+		t.Fatalf("GetThreadByProviderSession() error = %v", err)
+	}
+	if got.ID != child.ID || got.ParentThreadID == nil || *got.ParentThreadID != parent.ID {
+		t.Errorf("thread = %+v, want child %s under %s", got, child.ID, parent.ID)
+	}
+
+	if _, err := s.GetThreadByProviderSession(ProviderOpenCode, "ses_missing"); err != sql.ErrNoRows {
+		t.Errorf("missing session error = %v, want sql.ErrNoRows", err)
+	}
+	if _, err := s.GetThreadByProviderSession("gemini", "ses_child"); err == nil {
+		t.Error("unknown provider error = nil, want error")
+	}
+}

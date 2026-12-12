@@ -850,10 +850,27 @@ func (s *Server) runTurn(
 		}
 	}()
 
+	// Native subagent mirrors are turn-scoped; close any the provider did not
+	// finalize before the parent turn releases its slot.
+	defer s.finishNativeMirrors(thread.ID)
+
 	h := s.hubFor(thread.ID)
 	_ = s.store.SetThreadStatus(thread.ID, store.StatusRunning)
 
 	emit := func(event provider.StreamEvent) {
+		if event.Type == provider.EventChildSession {
+			// An OpenCode subagent started: mirror its session as a thread.
+			s.startMirroredChild(thread, event)
+			return
+		}
+		if event.Type == provider.EventSubagent && event.Native {
+			if childID := s.mirrorNativeSubagent(thread, event); childID != "" {
+				// The mirror is a real thread now, so the card opens like a
+				// delegated child instead of staying a read-only chip.
+				event.ChildThreadID = childID
+				event.Native = false
+			}
+		}
 		if event.Type == provider.EventUsage && event.Usage != nil {
 			s.trackUsage(thread.ID, providerName, model, event.Usage)
 		}
@@ -1470,6 +1487,12 @@ func (s *Server) runDelegated(ctx context.Context, turn *turnState, task *delega
 	// and a growing builder would make every update O(transcript).
 	progress := ""
 	emit := func(event provider.StreamEvent) {
+		if event.Type == provider.EventChildSession {
+			// The delegated worker spawned its own subagent: mirror it under
+			// the child thread so every level stays openable.
+			s.startMirroredChild(child, event)
+			return
+		}
 		if event.Type == provider.EventUsage && event.Usage != nil {
 			s.trackUsage(child.ID, store.ProviderOpenCode, model, event.Usage)
 		}
@@ -1610,6 +1633,407 @@ func (s *Server) updateSubagentCard(task *delegateTask, status, summary string) 
 		// ErrNoRows is expected when the parent thread was deleted while the
 		// child was finishing; the cascade removed its card message.
 		s.logger.Printf("update subagent card: %v", err)
+	}
+}
+
+// --- mirrored provider child sessions -----------------------------------
+
+// startMirroredChild turns a provider child-session announcement into a
+// delegated thread with a passive turn. OpenCode drives the child itself, so
+// the orchestrator only watches its stream and mirrors it into the thread.
+func (s *Server) startMirroredChild(parent *store.Thread, event provider.StreamEvent) {
+	if parent == nil {
+		return
+	}
+	sessionID := strings.TrimSpace(event.ChildSessionID)
+	if sessionID == "" {
+		return
+	}
+	if _, err := s.store.GetThreadByProviderSession(store.ProviderOpenCode, sessionID); err == nil {
+		return // already mirrored (a replayed announcement)
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		s.logger.Printf("mirror child session %s: %v", sessionID, err)
+		return
+	}
+
+	title := strings.TrimSpace(event.ToolName)
+	if title == "" {
+		title = "Subagent"
+	}
+	child, err := s.store.CreateThread(store.CreateThreadParams{
+		Title:          title,
+		CWD:            parent.CWD,
+		ParentThreadID: parent.ID,
+		ActiveProvider: store.ProviderOpenCode,
+		ActiveModel:    parent.ActiveModel,
+		Status:         store.StatusRunning,
+	})
+	if err != nil {
+		s.logger.Printf("mirror child session %s: create thread: %v", sessionID, err)
+		return
+	}
+	if err := s.store.SetProviderSession(child.ID, store.ProviderOpenCode, sessionID); err != nil {
+		s.logger.Printf("mirror child session %s: set session id: %v", sessionID, err)
+	}
+
+	ctx, turn, err := s.beginTurn(child.ID, store.ProviderOpenCode, child.ActiveModel)
+	if err != nil {
+		s.logger.Printf("mirror child session %s: begin turn: %v", sessionID, err)
+		_ = s.store.SetThreadStatus(child.ID, store.StatusIdle)
+		return
+	}
+
+	cardID := s.persistChildCard(parent.ID, sessionID, child.ID, title)
+	s.publishChildCard(parent.ID, sessionID, child.ID, title, "running", "")
+	if !s.spawn(func() {
+		s.watchChildSession(ctx, turn, child, sessionID, cardID, parent.ID, title)
+	}) {
+		s.endTurn(child.ID, turn)
+		_ = s.store.SetThreadStatus(child.ID, store.StatusIdle)
+	}
+}
+
+// watchChildSession mirrors one child session into its thread until the child
+// finishes, then persists the transcript and closes the passive turn.
+func (s *Server) watchChildSession(ctx context.Context, turn *turnState, child *store.Thread, sessionID, cardID, parentID, title string) {
+	h := s.hubFor(child.ID)
+	defer s.endTurn(child.ID, turn)
+
+	var finalText string
+	var summaries []string
+	var err error
+	if watcher, ok := s.providers[store.ProviderOpenCode].(provider.SessionWatcher); ok {
+		emit := func(event provider.StreamEvent) {
+			if event.Type == provider.EventChildSession {
+				// A subagent can spawn its own subagents: mirror them under it.
+				s.startMirroredChild(child, event)
+				return
+			}
+			if event.Type == provider.EventUsage && event.Usage != nil {
+				s.trackUsage(child.ID, store.ProviderOpenCode, child.ActiveModel, event.Usage)
+			}
+			s.trackProviderQuestion(child.ID, s.providers[store.ProviderOpenCode], event)
+			s.publishTurnEvent(h, turn, event, child.ID)
+		}
+		finalText, summaries, err = watcher.WatchSession(ctx, sessionID, child.ID, child.ActiveModel, emit)
+	} else {
+		err = errors.New("opencode provider cannot watch sessions")
+	}
+
+	lastSeq := 0
+	if strings.TrimSpace(finalText) != "" {
+		if row, appendErr := s.store.AppendMessage(store.AppendMessageParams{
+			ThreadID: child.ID,
+			Role:     store.RoleAssistant,
+			Provider: store.ProviderOpenCode,
+			Model:    child.ActiveModel,
+			Content:  finalText,
+		}); appendErr == nil {
+			lastSeq = row.Seq
+		} else {
+			s.logger.Printf("persist mirrored child message: %v", appendErr)
+		}
+	}
+	for _, summary := range summaries {
+		if strings.TrimSpace(summary) == "" {
+			continue
+		}
+		if row, appendErr := s.store.AppendMessage(store.AppendMessageParams{
+			ThreadID: child.ID,
+			Role:     store.RoleToolSummary,
+			Provider: store.ProviderOpenCode,
+			Model:    child.ActiveModel,
+			Content:  summary,
+		}); appendErr == nil {
+			lastSeq = row.Seq
+		}
+	}
+	if lastSeq > 0 {
+		_ = s.store.SetSyncedSeq(child.ID, store.ProviderOpenCode, lastSeq)
+	}
+
+	status := "done"
+	threadStatus := store.StatusIdle
+	summary := truncateText(finalText, subagentLimit)
+	if err != nil {
+		summary = err.Error()
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			status = "cancelled"
+		} else {
+			status = "error"
+			threadStatus = store.StatusError
+		}
+	}
+	_ = s.store.SetThreadStatus(child.ID, threadStatus)
+	s.updateChildCard(cardID, parentID, sessionID, child.ID, title, status, summary)
+
+	terminal := provider.StreamEvent{Type: provider.EventDone, ThreadID: child.ID, Status: status}
+	if status == "error" {
+		terminal = provider.StreamEvent{Type: provider.EventError, ThreadID: child.ID, Error: err.Error()}
+	}
+	s.finishTurn(h, turn, child.ID, terminal)
+}
+
+// persistChildCard appends the parent-thread card for a mirrored child and
+// returns its message id so the terminal status can rewrite it.
+func (s *Server) persistChildCard(parentID, sessionID, childThreadID, title string) string {
+	data, err := json.Marshal(subagentCard{
+		Kind:          "subagent",
+		TaskID:        sessionID,
+		ChildThreadID: childThreadID,
+		Title:         title,
+		Status:        "running",
+	})
+	if err != nil {
+		return ""
+	}
+	msg, err := s.store.AppendMessage(store.AppendMessageParams{
+		ThreadID: parentID,
+		Role:     store.RoleSystem,
+		Content:  string(data),
+	})
+	if err != nil {
+		s.logger.Printf("persist child card: %v", err)
+		return ""
+	}
+	return msg.ID
+}
+
+// updateChildCard rewrites the persisted card and publishes the terminal
+// subagent_update so the live card flips too.
+func (s *Server) updateChildCard(cardID, parentID, sessionID, childThreadID, title, status, summary string) {
+	if cardID != "" {
+		data, err := json.Marshal(subagentCard{
+			Kind:          "subagent",
+			TaskID:        sessionID,
+			ChildThreadID: childThreadID,
+			Title:         title,
+			Status:        status,
+			Summary:       truncateTail(strings.TrimSpace(summary), subagentLimit),
+		})
+		if err == nil {
+			if err := s.store.UpdateMessageContent(cardID, string(data)); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				s.logger.Printf("update child card: %v", err)
+			}
+		}
+	}
+	s.publishChildCard(parentID, sessionID, childThreadID, title, status, summary)
+}
+
+// publishChildCard emits a subagent_update for a mirrored child. When the
+// parent turn is active the event also updates its snapshot; after the turn
+// ends it goes straight to the hub so the card still flips.
+func (s *Server) publishChildCard(parentID, sessionID, childThreadID, title, status, summary string) {
+	event := provider.StreamEvent{
+		Type:          provider.EventSubagent,
+		ThreadID:      parentID,
+		ToolID:        sessionID,
+		ToolName:      title,
+		Status:        status,
+		Summary:       truncateTail(strings.TrimSpace(summary), subagentLimit),
+		ChildThreadID: childThreadID,
+	}
+	s.mu.Lock()
+	turn := s.turns[parentID]
+	s.mu.Unlock()
+	if turn != nil {
+		s.publishTurnEvent(s.hubFor(parentID), turn, event, parentID)
+		return
+	}
+	s.hubFor(parentID).publish(event)
+}
+
+// --- mirrored ACP-native subagents ---------------------------------------
+
+// nativeMirror is the synthetic read-only thread recording one ACP-native
+// subagent. ACP exposes no separate conversation for invoke_subagent children
+// (their tools arrive on the parent session), so the mirror is fed from those
+// prefixed tool updates and gives the card somewhere to open.
+type nativeMirror struct {
+	threadID string
+	cardID   string
+	parentID string
+	title    string
+	turn     *turnState
+	tools    map[string]struct{}
+}
+
+// nativeMirrorTerminal reports whether a native subagent status is final.
+func nativeMirrorTerminal(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "done", "completed", "cancelled", "canceled", "error", "failed":
+		return true
+	}
+	return false
+}
+
+// mirrorNativeSubagent folds one native subagent update into its synthetic
+// thread and returns that thread's id (empty when the mirror could not be set
+// up). The caller still publishes the update to the parent card.
+func (s *Server) mirrorNativeSubagent(parent *store.Thread, event provider.StreamEvent) string {
+	if parent == nil {
+		return ""
+	}
+	subID := strings.TrimSpace(event.ToolID)
+	if subID == "" {
+		return ""
+	}
+
+	s.mu.Lock()
+	m := s.nativeMirrors[subID]
+	s.mu.Unlock()
+
+	if m == nil {
+		title := strings.TrimSpace(event.ToolName)
+		if title == "" {
+			title = "Subagent"
+		}
+		child, err := s.store.CreateThread(store.CreateThreadParams{
+			Title:          title,
+			CWD:            parent.CWD,
+			ParentThreadID: parent.ID,
+			ActiveProvider: store.ProviderACP,
+			ActiveModel:    parent.ActiveModel,
+			Status:         store.StatusRunning,
+		})
+		if err != nil {
+			s.logger.Printf("mirror native subagent %s: create thread: %v", subID, err)
+			return ""
+		}
+		if err := s.store.SetProviderSession(child.ID, store.ProviderACP, subID); err != nil {
+			s.logger.Printf("mirror native subagent %s: set session id: %v", subID, err)
+		}
+		_, turn, err := s.beginTurn(child.ID, store.ProviderACP, child.ActiveModel)
+		if err != nil {
+			s.logger.Printf("mirror native subagent %s: begin turn: %v", subID, err)
+			_ = s.store.SetThreadStatus(child.ID, store.StatusIdle)
+			return ""
+		}
+		m = &nativeMirror{
+			threadID: child.ID,
+			cardID:   s.persistChildCard(parent.ID, subID, child.ID, title),
+			parentID: parent.ID,
+			title:    title,
+			turn:     turn,
+			tools:    make(map[string]struct{}),
+		}
+		s.mu.Lock()
+		s.nativeMirrors[subID] = m
+		s.mu.Unlock()
+	}
+
+	if title := strings.TrimSpace(event.ToolName); title != "" && title != m.title {
+		// The invoke completion carries the real Role/TypeName after the first
+		// prefixed tool call may have registered a placeholder title.
+		m.title = title
+		if _, err := s.store.UpdateThread(m.threadID, store.UpdateThreadParams{Title: &title}); err != nil {
+			s.logger.Printf("mirror native subagent %s: rename: %v", subID, err)
+		}
+	}
+
+	if tool := event.SubagentTool; tool != nil {
+		h := s.hubFor(m.threadID)
+		s.publishTurnEvent(h, m.turn, provider.StreamEvent{
+			Type:     provider.EventToolStart,
+			ThreadID: m.threadID,
+			ToolID:   tool.ID,
+			ToolName: tool.Name,
+			Summary:  tool.Summary,
+		}, m.threadID)
+		if tool.Status == "completed" || tool.Status == "failed" {
+			if _, seen := m.tools[tool.ID]; !seen {
+				m.tools[tool.ID] = struct{}{}
+				line := strings.TrimSpace(tool.Name + ": " + tool.Summary)
+				if line == "" {
+					line = tool.Name
+				}
+				if _, err := s.store.AppendMessage(store.AppendMessageParams{
+					ThreadID: m.threadID,
+					Role:     store.RoleToolSummary,
+					Provider: store.ProviderACP,
+					Model:    parent.ActiveModel,
+					Content:  line,
+				}); err != nil {
+					s.logger.Printf("mirror native subagent %s: append tool: %v", subID, err)
+				}
+			}
+			s.publishTurnEvent(h, m.turn, provider.StreamEvent{
+				Type:     provider.EventToolEnd,
+				ThreadID: m.threadID,
+				ToolID:   tool.ID,
+				ToolName: tool.Name,
+				Status:   tool.Status,
+				Summary:  tool.Summary,
+			}, m.threadID)
+		}
+	}
+
+	if nativeMirrorTerminal(event.Status) {
+		s.finishNativeMirror(subID, m, event.Status, event.Summary)
+	}
+	return m.threadID
+}
+
+// finishNativeMirror closes one synthetic subagent thread and its passive turn.
+func (s *Server) finishNativeMirror(subID string, m *nativeMirror, status, summary string) {
+	if m == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.nativeMirrors[subID] != m {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.nativeMirrors, subID)
+	s.mu.Unlock()
+
+	h := s.hubFor(m.threadID)
+	threadStatus := store.StatusIdle
+	cardStatus := "done"
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "error", "failed":
+		threadStatus = store.StatusError
+		cardStatus = "error"
+	case "cancelled", "canceled":
+		cardStatus = "cancelled"
+	}
+	text := strings.TrimSpace(summary)
+	if text != "" {
+		if _, err := s.store.AppendMessage(store.AppendMessageParams{
+			ThreadID: m.threadID,
+			Role:     store.RoleAssistant,
+			Provider: store.ProviderACP,
+			Content:  text,
+		}); err != nil {
+			s.logger.Printf("mirror native subagent %s: append summary: %v", subID, err)
+		}
+	}
+	_ = s.store.SetThreadStatus(m.threadID, threadStatus)
+	s.updateChildCard(m.cardID, m.parentID, subID, m.threadID, m.title, cardStatus, text)
+	s.finishTurn(h, m.turn, m.threadID, provider.StreamEvent{
+		Type:     provider.EventDone,
+		ThreadID: m.threadID,
+		Status:   cardStatus,
+	})
+	s.endTurn(m.threadID, m.turn)
+}
+
+// finishNativeMirrors is the turn-end safety net: any native subagent the
+// provider never finalized must not leave a thread stuck on running.
+func (s *Server) finishNativeMirrors(parentID string) {
+	s.mu.Lock()
+	ids := make([]string, 0, len(s.nativeMirrors))
+	mirrors := make([]*nativeMirror, 0, len(s.nativeMirrors))
+	for subID, m := range s.nativeMirrors {
+		if m.parentID != parentID {
+			continue
+		}
+		ids = append(ids, subID)
+		mirrors = append(mirrors, m)
+	}
+	s.mu.Unlock()
+	for i, m := range mirrors {
+		s.finishNativeMirror(ids[i], m, "done", "")
 	}
 }
 

@@ -259,6 +259,24 @@ An idle record is then present in the message list; **no `session.idle` event wa
 observed**, even though `session.idle` exists in the enum. Treat
 `session.execution.succeeded|failed|interrupted` as the terminal signal.
 
+#### Subagent child sessions
+
+A subagent runs as its own OpenCode session whose `parentID` is the spawning
+session. The child's events arrive on the same server-wide `/api/event` stream
+with `data.sessionID` = the **child** id; the parent stream does not repeat the
+child's output. `GET /api/session` lists every session with its `parentID`, and
+`session.created` announces a new child on the parent's stream with
+`data.parentID` set. Live-captured payload for a child created with
+`POST /api/session {"parentID":...}`:
+
+```json
+{"id":"evt_...","created":1797108492500,"type":"session.created","location":{"directory":"/abs"},"data":{"sessionID":"ses_d93fb3256ffev3XRLReRFUQNc7","parentID":"ses_d940366eaffeRltNwSSk3vM0NO","title":"probe-child","agent":null,"model":null,"location":{"directory":"/abs"}},"durable":{"aggregateID":"ses_d93fb3256ffev3XRLReRFUQNc7","seq":0,"version":1}}
+```
+
+`PATCH /api/session/{id}` and `DELETE /api/session/{id}` also exist. A client
+mirroring a child must subscribe to the child's `data.sessionID` and read its
+`GET /api/session/{id}/message` transcript.
+
 #### Exact payloads
 
 ```json

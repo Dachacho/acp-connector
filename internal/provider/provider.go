@@ -55,8 +55,11 @@ const (
 	EventToolStart EventType = "tool_start"
 	EventToolEnd   EventType = "tool_end"
 	EventSubagent  EventType = "subagent_update"
-	EventDone      EventType = "done"
-	EventError     EventType = "error"
+	// EventChildSession announces an OpenCode child session (a subagent) on
+	// its parent's stream. The orchestrator mirrors it as a delegated thread.
+	EventChildSession EventType = "child_session"
+	EventDone         EventType = "done"
+	EventError        EventType = "error"
 	// EventSnapshotRequired tells a reconnecting client that the replay ring
 	// evicted the events after its Last-Event-ID, so it must re-read the thread
 	// snapshot (GET /api/threads/{id}) instead of replaying the stream.
@@ -248,6 +251,13 @@ type QuestionResponder interface {
 	AnswerQuestion(ctx context.Context, sessionID, questionID string, reply QuestionReply) error
 }
 
+// SessionWatcher is an optional Provider capability: it mirrors an existing
+// provider session without prompting it. The orchestrator uses it to present a
+// subagent's child session as a delegated thread while the parent turn runs.
+type SessionWatcher interface {
+	WatchSession(ctx context.Context, sessionID, threadID, model string, emit func(StreamEvent)) (string, []string, error)
+}
+
 type StreamEvent struct {
 	Type     EventType `json:"type"`
 	ThreadID string    `json:"threadId"`
@@ -268,6 +278,10 @@ type StreamEvent struct {
 	// ChildThreadID names the delegated thread a subagent_update describes.
 	// ToolID stays populated (with the task id) so older clients keep working.
 	ChildThreadID string `json:"childThreadId,omitempty"`
+	// ChildSessionID carries the provider-side session id of a child session
+	// on child_session events. It is not a thread id; the orchestrator maps it
+	// to the mirrored thread it creates.
+	ChildSessionID string `json:"childSessionId,omitempty"`
 	// Native marks a subagent_update that describes an ACP-native subagent
 	// (invoke_subagent) rather than an MCP-delegated child thread.
 	Native bool `json:"native,omitempty"`

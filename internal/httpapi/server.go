@@ -92,13 +92,14 @@ type Server struct {
 	// process and handed to ACP sessions inside their mcpServers URL.
 	mcpKey string
 
-	mu          sync.Mutex
-	hubs        map[string]*hub
-	turns       map[string]*turnState
-	queues      map[string]*promptQueue
-	tasks       map[string]*delegateTask
-	questions   map[string]*pendingQuestionState
-	threadUsage map[string]*usageRecord
+	mu            sync.Mutex
+	hubs          map[string]*hub
+	turns         map[string]*turnState
+	queues        map[string]*promptQueue
+	tasks         map[string]*delegateTask
+	questions     map[string]*pendingQuestionState
+	threadUsage   map[string]*usageRecord
+	nativeMirrors map[string]*nativeMirror
 	// deleted remembers thread ids whose rows are gone, so a late ask_question
 	// defer (or a finishing turn) cannot resurrect a zombie hub.
 	deleted map[string]struct{}
@@ -152,6 +153,7 @@ func New(cfg Config) *Server {
 		tasks:          make(map[string]*delegateTask),
 		questions:      make(map[string]*pendingQuestionState),
 		threadUsage:    make(map[string]*usageRecord),
+		nativeMirrors:  make(map[string]*nativeMirror),
 		deleted:        make(map[string]struct{}),
 		stop:           make(chan struct{}),
 		closeDone:      make(chan struct{}),

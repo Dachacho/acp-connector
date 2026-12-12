@@ -42,6 +42,7 @@ type fakeProvider struct {
 	quota       *provider.QuotaInfo
 	quotaErr    error
 	send        func(context.Context, provider.SendParams, func(provider.StreamEvent)) (string, string, []string, error)
+	watch       func(context.Context, string, string, string, func(provider.StreamEvent)) (string, []string, error)
 	answer      func(context.Context, string, string, provider.QuestionReply) error
 }
 
@@ -96,6 +97,24 @@ func (f *fakeProvider) Cancel(_ context.Context, sessionID string) error {
 	f.cancel = append(f.cancel, sessionID)
 	f.mu.Unlock()
 	return nil
+}
+
+// WatchSession lets tests exercise mirrored child sessions: the orchestrator
+// type-asserts the optional provider.SessionWatcher capability.
+func (f *fakeProvider) WatchSession(ctx context.Context, sessionID, threadID, model string, emit func(provider.StreamEvent)) (string, []string, error) {
+	f.mu.Lock()
+	watch := f.watch
+	f.mu.Unlock()
+	if watch == nil {
+		return "", nil, nil
+	}
+	return watch(ctx, sessionID, threadID, model, emit)
+}
+
+func (f *fakeProvider) setWatch(fn func(context.Context, string, string, string, func(provider.StreamEvent)) (string, []string, error)) {
+	f.mu.Lock()
+	f.watch = fn
+	f.mu.Unlock()
 }
 
 // AnswerQuestion lets tests exercise provider-originated prompts.

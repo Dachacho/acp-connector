@@ -120,11 +120,17 @@ type Provider interface {
 	Cancel(ctx context.Context, sessionID string) error
 	Close() error
 }
+
+// Optional: a provider that can mirror an existing session without prompting it.
+type SessionWatcher interface {
+	WatchSession(ctx context.Context, sessionID, threadID, model string, emit func(StreamEvent)) (finalText string, toolSummaries []string, err error)
+}
 ```
 
 ### Provider 1: `internal/provider/opencode.go`
 - HTTP Basic Auth (`opencode:<password>`).
 - Single shared background SSE reader on `GET /api/event` dispatching events by `data.sessionID` to active turn subscribers (with reconnect backoff). Multi-line `data:` frames are joined per the SSE spec; a reconnect triggers reconciliation of active turns against `GET /api/session/{id}/message`, as does the idle timeout before a turn is failed.
+- **Subagent child sessions:** a `session.created` whose `data.parentID` is a subscribed session is also delivered to that parent's subscribers. The orchestrator mirrors each child as a delegated thread (`parent_thread_id` set, `opencode_session_id` = child id) and `WatchSession` streams the child's own events into it without prompting. Mirrored children are full threads: openable, persisted, and recursively mirrored when they spawn their own subagents.
 - `Send` waits (bounded to 5s) for the SSE stream to be connected before prompting.
 - `Send`: if `SessionID == ""`, `POST /api/session` with `{"title":..., "location":{"directory": p.CWD}}`. Then `POST /api/session/{id}/model` (split `providerID/modelID` on first `/`), then `POST /api/session/{id}/prompt` with `{"text": p.Prompt}`. Wait for `session.execution.succeeded|failed|interrupted`.
 - `Cancel`: `POST /api/session/{id}/interrupt`.
@@ -138,6 +144,7 @@ type Provider interface {
 - `session/new` passes `cwd` and, when `MCPURL != ""`, `mcpServers: [{"type":"http","name":"acp-connector","url": p.MCPURL, "headers":[]}]`.
 - Sets model via `session/set_model` when `Model != ""` and different from current session model.
 - Streams `session/update` (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`) until `session/prompt` returns.
+- **Native subagents:** `invoke_subagent` children have no separate ACP conversation; their tools arrive on the parent session with `<subagent-uuid>:<call-id>` ids. Each is mirrored as a synthetic read-only child thread fed from those updates, so its card opens like a delegated child instead of staying a chip.
 - `Cancel`: sends `session/cancel` notification.
 - **Idle reaper:** background timer kills the ACP process if no turns have been active for `idleTimeout`, clearing cached session IDs cleanly so the next turn re-initializes and triggers delta handoff.
 

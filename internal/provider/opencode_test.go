@@ -208,6 +208,133 @@ func TestOpenCodeSendCreatesSessionStreamsAndCompletes(t *testing.T) {
 	}
 }
 
+func TestOpenCodeWatchSessionMirrorsChildSession(t *testing.T) {
+	const (
+		password     = "pw"
+		childID      = "ses_child"
+		grandchildID = "ses_grand"
+	)
+	connected := make(chan struct{})
+	eventCh := make(chan string, 16)
+	var connectOnce sync.Once
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ocRequireAuth(t, w, r, password) {
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/session/"+childID+"/message":
+			ocWriteJSON(w, map[string]any{"data": []any{}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/event":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				t.Error("response writer is not a flusher")
+				return
+			}
+			flusher.Flush()
+			connectOnce.Do(func() { close(connected) })
+			for {
+				select {
+				case ev := <-eventCh:
+					if _, err := fmt.Fprintf(w, "data: %s\n\n", ev); err != nil {
+						return
+					}
+					flusher.Flush()
+				case <-r.Context().Done():
+					return
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := NewOpenCode(OpenCodeConfig{BaseURL: srv.URL, Password: password})
+	defer p.Close()
+
+	var events []StreamEvent
+	var eventsMu sync.Mutex
+	emit := func(ev StreamEvent) {
+		eventsMu.Lock()
+		events = append(events, ev)
+		eventsMu.Unlock()
+	}
+
+	type watchResult struct {
+		text      string
+		summaries []string
+		err       error
+	}
+	done := make(chan watchResult, 1)
+	go func() {
+		text, summaries, err := p.WatchSession(context.Background(), childID, "thr_child", "prov/model", emit)
+		done <- watchResult{text, summaries, err}
+	}()
+
+	<-connected
+	for _, ev := range []string{
+		ocSSE("session.created", grandchildID, map[string]any{"parentID": childID, "title": "nested"}),
+		ocSSE("session.text.delta", childID, map[string]any{"assistantMessageID": "msg_a", "ordinal": 0, "delta": "wor"}),
+		ocSSE("session.text.delta", childID, map[string]any{"assistantMessageID": "msg_a", "ordinal": 0, "delta": "king"}),
+		ocSSE("session.tool.called", childID, map[string]any{"id": "call_1", "input": map[string]any{"pattern": "TODO"}}),
+		ocSSE("session.tool.success", childID, map[string]any{
+			"id": "call_1", "content": []map[string]any{{"type": "text", "text": "found"}},
+		}),
+		ocSSE("session.execution.succeeded", childID, nil),
+	} {
+		eventCh <- ev
+	}
+
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatalf("WatchSession: %v", got.err)
+		}
+		if got.text != "working" {
+			t.Errorf("text = %q, want %q", got.text, "working")
+		}
+		if len(got.summaries) != 1 || !strings.Contains(got.summaries[0], "grep") {
+			t.Errorf("summaries = %#v, want one grep summary", got.summaries)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("WatchSession did not return after the terminal event")
+	}
+
+	eventsMu.Lock()
+	defer eventsMu.Unlock()
+	for _, ev := range events {
+		if ev.Type == EventChildSession && ev.ChildSessionID == grandchildID && ev.ToolName == "nested" {
+			return
+		}
+	}
+	t.Fatalf("no child_session event for %s in %#v", grandchildID, events)
+}
+
+func TestOpenCodeDispatchRoutesChildSessionToParent(t *testing.T) {
+	p := NewOpenCode(OpenCodeConfig{BaseURL: "http://127.0.0.1:1"})
+	defer p.Close()
+
+	parentEvents, unsubscribeParent := p.subscribe("ses_parent")
+	defer unsubscribeParent()
+
+	p.dispatch(openCodeEvent{
+		Type: "session.created",
+		Data: json.RawMessage(`{"sessionID":"ses_child","parentID":"ses_parent","title":"explore"}`),
+	})
+
+	select {
+	case ev := <-parentEvents:
+		if ev.Type != "session.created" {
+			t.Fatalf("parent received %q, want session.created", ev.Type)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("session.created was not routed to the parent subscriber")
+	}
+}
+
 func TestOpenCodeCancelInterruptsSession(t *testing.T) {
 	const password = "pw"
 	var mu sync.Mutex

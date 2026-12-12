@@ -531,6 +531,25 @@ func (s *Store) GetThread(id string) (*Thread, error) {
 	return &th, nil
 }
 
+// GetThreadByProviderSession finds the thread that mirrors a provider session
+// id (for example an OpenCode child session). It returns sql.ErrNoRows when no
+// thread has claimed the session yet.
+func (s *Store) GetThreadByProviderSession(provider, sessionID string) (*Thread, error) {
+	sessionCol, _, err := providerColumns(provider)
+	if err != nil {
+		return nil, err
+	}
+	th, err := scanThread(s.db.QueryRow(
+		threadSelect+` WHERE t.`+sessionCol+` = ? ORDER BY t.created_at ASC, t.id ASC LIMIT 1`, sessionID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, sql.ErrNoRows
+		}
+		return nil, fmt.Errorf("store: get thread by session %q: %w", sessionID, err)
+	}
+	return &th, nil
+}
+
 // ListThreads returns top-level threads (no parent) with their child counts.
 func (s *Store) ListThreads() ([]Thread, error) {
 	return s.listThreads(threadSelect + ` WHERE t.parent_thread_id IS NULL
