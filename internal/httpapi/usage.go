@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -155,20 +156,54 @@ func (s *Server) handleUsage(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-// handleUsageLimits serves PUT /api/usage/limits.
+// usageLimitsRequest distinguishes an omitted limit from an explicit null or
+// zero. null is already rejected by decodeJSON.
+type usageLimitsRequest struct {
+	DailyTokens  *int64   `json:"dailyTokens"`
+	DailyCostUSD *float64 `json:"dailyCostUsd"`
+}
+
+// handleUsageLimits serves PUT /api/usage/limits. Omitted limits keep their
+// stored value; at least one must be present.
 func (s *Server) handleUsageLimits(w http.ResponseWriter, r *http.Request) {
-	var limits usageLimits
-	if err := decodeJSON(w, r, &limits); err != nil {
+	var req usageLimitsRequest
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if limits.DailyTokens < 0 {
-		writeError(w, http.StatusBadRequest, "dailyTokens must not be negative")
+	if req.DailyTokens == nil && req.DailyCostUSD == nil {
+		writeError(w, http.StatusBadRequest, "dailyTokens or dailyCostUsd is required")
 		return
 	}
-	if limits.DailyCostUSD < 0 {
-		writeError(w, http.StatusBadRequest, "dailyCostUsd must not be negative")
+
+	limits, err := s.readUsageLimits()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+
+	if req.DailyTokens != nil {
+		if *req.DailyTokens < 0 {
+			writeError(w, http.StatusBadRequest, "dailyTokens must not be negative")
+			return
+		}
+		limits.DailyTokens = *req.DailyTokens
+	}
+	if req.DailyCostUSD != nil {
+		cost := *req.DailyCostUSD
+		if math.IsNaN(cost) || math.IsInf(cost, 0) {
+			writeError(w, http.StatusBadRequest, "dailyCostUsd must be a finite number")
+			return
+		}
+		if cost < 0 {
+			writeError(w, http.StatusBadRequest, "dailyCostUsd must not be negative")
+			return
+		}
+		// JSON can encode -0.0; normalize it so the persisted string is "0".
+		if cost == 0 {
+			cost = 0
+		}
+		limits.DailyCostUSD = cost
 	}
 
 	if err := s.store.SetSetting(settingDailyTokens, strconv.FormatInt(limits.DailyTokens, 10)); err != nil {

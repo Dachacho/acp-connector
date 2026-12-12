@@ -136,17 +136,21 @@ type Provider interface {
 
 ## 4. Built-in Delegation MCP (`internal/mcp/server.go`)
 
-Served directly at `POST /mcp` (Streamable HTTP JSON-RPC 2.0) inside the same Go binary!
-Exposes 2 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1 Flash workers):
-1. `delegate_task({ title, task, model?, cwd? })`:
+Served directly at `POST /mcp` (Streamable HTTP JSON-RPC 2.0) inside the same Go binary.
+Every request must carry the per-process secret in `?key=...` (the URL placed in `session/new` `mcpServers`) or an `X-MCP-Key` header; otherwise the endpoint returns `401`. Browser cross-site writes are rejected before dispatch.
+Exposes 4 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1 Flash workers):
+1. `delegate_task({ title, task, model?, cwd?, wait? })`:
    - Creates a child thread (`parent_thread_id` set), defaults to `opencode` + `opencode-go/deepseek-v4.1-flash`.
    - Runs the child turn asynchronously in a goroutine, emits `subagent_update` events to the parent thread's SSE stream, and returns `{ taskId, childThreadId, status: "running" }` immediately (or supports `wait: true` to block and return the child's final summary directly!).
+   - At most 4 active tasks per parent thread and 8 globally; extra calls return a tool error instead of forking more provider turns.
 2. `cancel_task({ taskId })`:
    - Cancels the running child turn via `provider.Cancel`.
 3. `task_result({ taskId })`:
    - Returns `{ status, summary }` for a delegated child task.
-
-*(Supporting `wait: true` as an option plus async status/result lets `agy` run parallel workers cleanly with zero complex callback plumbing in v0.1!)*
+4. `ask_question({ questions: [{ question, options, is_multi_select? }] })`:
+   - Publishes `question` on the parent SSE stream and blocks until the UI answers, the turn is cancelled, or the thread is deleted.
+   - Bounded to 8 questions, 12 options each, 2000-byte question text, and 500-byte options.
+   - JSON-RPC envelopes, ids, and tool arguments are validated strictly (`additionalProperties: false`).
 
 ---
 
@@ -158,13 +162,19 @@ Exposes 2 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1
 - `GET /api/threads` — list top-level threads (with child task counts).
 - `POST /api/threads` — `{ title?, cwd, provider, model, createWorktree?, branch? }` → creates thread (and optional `git worktree add`).
 - `GET /api/threads/{id}` — thread details + messages + child subagent summaries; includes the live `activeTurn` snapshot while a turn runs.
-- `PATCH /api/threads/{id}` — update `title`, `active_provider`, `active_model`.
-- `DELETE /api/threads/{id}` — delete thread.
-- `POST /api/threads/{id}/messages` — `{ content, provider?, model? }` → starts turn (triggers delta handoff if provider changed).
+- `PATCH /api/threads/{id}` — update `title`, `active_provider`, `active_model`, `resolved`; rejects blank/invalid values, client-forced `status: "running"`, and provider switches while a turn runs (`409`).
+- `DELETE /api/threads/{id}` — deletes the thread tree recursively, cancels its turns, pending questions, delegated tasks, and git worktrees it created.
+- `POST /api/threads/{id}/messages` — `{ content, provider?, model? }` (camelCase `activeProvider`/`activeModel` accepted) → starts turn (triggers delta handoff if provider changed).
 - `POST /api/threads/{id}/cancel` — cancels active turn.
 - `GET /api/threads/{id}/events` — SSE stream (`text_delta`, `thought_delta`, `tool_start`, `tool_end`, `subagent_update`, `done`, `error`).
 - `GET /api/threads/{id}/diff` — runs `git status --short` + `git diff` in thread `cwd`.
-- `POST /mcp` — MCP JSON-RPC endpoint for delegation.
+- `POST /mcp` — MCP JSON-RPC endpoint for delegation (requires the per-process key).
+
+Security invariants:
+- `GET /api/file` and `POST /api/open` resolve symlinks and confine the result to canonical project roots plus registered thread working directories; devices, FIFOs, sockets, non-local `file://` hosts, and escapes return `403`/`400`.
+- State-changing methods (`POST`/`PUT`/`PATCH`/`DELETE`) reject cross-site `Origin`/`Sec-Fetch-Site` values (`403`) and require `Content-Type: application/json`; JSON bodies may not be `null` or carry trailing data.
+- `POST /api/threads` requires an absolute existing cwd and a real parent thread, and rolls back a created worktree if the insert fails.
+- `GET /api/threads/{id}/diff` bounds status (256 KiB) and diff (1 MiB) output and reports `truncated`.
 
 ---
 

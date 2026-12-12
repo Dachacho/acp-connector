@@ -214,6 +214,12 @@ func newTestEnvWith(t *testing.T, token string, configure func(*Config)) *testEn
 
 func (e *testEnv) do(t *testing.T, method, path string, body any, token string) *http.Response {
 	t.Helper()
+	return e.doWithHeaders(t, method, path, body, token, nil)
+}
+
+// doWithHeaders is do plus extra request headers (Origin, Sec-Fetch-Site, ...).
+func (e *testEnv) doWithHeaders(t *testing.T, method, path string, body any, token string, headers map[string]string) *http.Response {
+	t.Helper()
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -232,11 +238,36 @@ func (e *testEnv) do(t *testing.T, method, path string, body any, token string) 
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	for name, value := range headers {
+		req.Header.Set(name, value)
+	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("%s %s: %v", method, path, err)
 	}
 	return resp
+}
+
+// doRaw sends a literal body with an explicit Content-Type (empty = omit).
+func (e *testEnv) doRaw(t *testing.T, method, path, contentType, body string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(method, e.ts.URL+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("new raw request: %v", err)
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	return resp
+}
+
+// mcpPath returns the authenticated /mcp request path for a thread.
+func (e *testEnv) mcpPath(threadID string) string {
+	return strings.TrimPrefix(e.server.mcpURL(threadID), e.server.mcpBase)
 }
 
 func decodeResponse[T any](t *testing.T, resp *http.Response) T {
@@ -546,6 +577,9 @@ func TestMidThreadProviderSwitchAndHandoff(t *testing.T) {
 	if !strings.Contains(call.MCPURL, "/mcp?thread_id="+thread.ID) {
 		t.Errorf("acp MCPURL = %q, want thread scoped /mcp", call.MCPURL)
 	}
+	if !strings.Contains(call.MCPURL, "key="+env.server.mcpKey) {
+		t.Errorf("acp MCPURL = %q, want the per-process mcp key", call.MCPURL)
+	}
 
 	stored, err := env.store.GetThread(thread.ID)
 	if err != nil {
@@ -569,6 +603,46 @@ func TestMidThreadProviderSwitchAndHandoff(t *testing.T) {
 	}
 	if strings.Join(roles, ",") != strings.Join(wantRoles, ",") {
 		t.Fatalf("message roles = %v, want %v", roles, wantRoles)
+	}
+}
+
+func TestSendMessageCamelCaseProviderSelection(t *testing.T) {
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"title":    "Camel",
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+
+	scanner, closeSSE := env.openSSE(t, thread.ID)
+	defer closeSSE()
+
+	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{
+		"content":        "use the camel case selection",
+		"activeProvider": store.ProviderACP,
+		"activeModel":    store.DefaultACPModel,
+	}, "")
+	if resp.StatusCode != http.StatusAccepted {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("send status = %d: %s", resp.StatusCode, payload)
+	}
+	resp.Body.Close()
+
+	events := readUntil(t, scanner, isDone)
+	if events[len(events)-1].Type != provider.EventDone {
+		t.Fatalf("turn ended with %+v", events[len(events)-1])
+	}
+	stored, err := env.store.GetThread(thread.ID)
+	if err != nil {
+		t.Fatalf("get thread: %v", err)
+	}
+	if stored.ActiveProvider != store.ProviderACP || stored.ActiveModel != store.DefaultACPModel {
+		t.Fatalf("stored selection = %s/%s, want acp/%s", stored.ActiveProvider, stored.ActiveModel, store.DefaultACPModel)
+	}
+	if got := env.acp.lastCall(t).Model; got != store.DefaultACPModel {
+		t.Errorf("acp model = %q, want %q", got, store.DefaultACPModel)
 	}
 }
 
@@ -821,14 +895,27 @@ func TestAuthMiddleware(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	// MCP stays open for local ACP agents.
-	resp = env.do(t, http.MethodPost, "/mcp", map[string]any{
+	// MCP now requires the per-process secret even when no bearer token is set.
+	initialize := map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
 		"method":  "initialize",
-	}, "")
+	}
+	resp = env.do(t, http.MethodPost, "/mcp", initialize, "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated mcp initialize = %d, want 401", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = env.do(t, http.MethodPost, "/mcp?key=wrong", initialize, "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong-key mcp initialize = %d, want 401", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = env.do(t, http.MethodPost, env.mcpPath("thr_auth"), initialize, "")
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("mcp initialize = %d, want 200", resp.StatusCode)
+		t.Fatalf("authenticated mcp initialize = %d, want 200", resp.StatusCode)
 	}
 	resp.Body.Close()
 
@@ -842,6 +929,380 @@ func TestAuthMiddleware(t *testing.T) {
 	closeSSE()
 }
 
+func TestCrossSiteRequestProtection(t *testing.T) {
+	env := newTestEnv(t, "")
+	body := map[string]any{
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	}
+
+	tests := []struct {
+		name    string
+		headers map[string]string
+		want    int
+	}{
+		{
+			name:    "cross origin rejected",
+			headers: map[string]string{"Origin": "https://evil.test"},
+			want:    http.StatusForbidden,
+		},
+		{
+			name:    "null origin rejected",
+			headers: map[string]string{"Origin": "null"},
+			want:    http.StatusForbidden,
+		},
+		{
+			name:    "unparsable origin rejected",
+			headers: map[string]string{"Origin": "http://[::1"},
+			want:    http.StatusForbidden,
+		},
+		{
+			name:    "same origin accepted",
+			headers: map[string]string{"Origin": env.ts.URL},
+			want:    http.StatusCreated,
+		},
+		{
+			name:    "sec-fetch cross-site rejected",
+			headers: map[string]string{"Sec-Fetch-Site": "cross-site"},
+			want:    http.StatusForbidden,
+		},
+		{
+			name:    "sec-fetch same-site rejected",
+			headers: map[string]string{"Sec-Fetch-Site": "same-site"},
+			want:    http.StatusForbidden,
+		},
+		{
+			name:    "sec-fetch same-origin accepted",
+			headers: map[string]string{"Sec-Fetch-Site": "same-origin"},
+			want:    http.StatusCreated,
+		},
+		{
+			name:    "sec-fetch none accepted",
+			headers: map[string]string{"Sec-Fetch-Site": "none"},
+			want:    http.StatusCreated,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := env.doWithHeaders(t, http.MethodPost, "/api/threads", body, "", tc.headers)
+			defer resp.Body.Close()
+			if resp.StatusCode != tc.want {
+				payload, _ := io.ReadAll(resp.Body)
+				t.Fatalf("status = %d, want %d: %s", resp.StatusCode, tc.want, payload)
+			}
+		})
+	}
+
+	// MCP is state changing too: a cross-site call is rejected before auth.
+	initialize := map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize"}
+	resp := env.doWithHeaders(t, http.MethodPost, env.mcpPath("thr_csrf"), initialize, "",
+		map[string]string{"Origin": "https://evil.test"})
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-site mcp status = %d, want 403", resp.StatusCode)
+	}
+}
+
+func TestDecodeJSONStrictness(t *testing.T) {
+	env := newTestEnv(t, "")
+	cwd := t.TempDir()
+	valid, err := json.Marshal(map[string]any{
+		"cwd":      cwd,
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+	if err != nil {
+		t.Fatalf("marshal body: %v", err)
+	}
+
+	tests := []struct {
+		name        string
+		contentType string
+		body        string
+		want        int
+	}{
+		{
+			name:        "text/plain rejected",
+			contentType: "text/plain",
+			body:        string(valid),
+			want:        http.StatusBadRequest,
+		},
+		{
+			name: "missing content type rejected",
+			body: string(valid),
+			want: http.StatusBadRequest,
+		},
+		{
+			name:        "charset parameter accepted",
+			contentType: "application/json; charset=utf-8",
+			body:        string(valid),
+			want:        http.StatusCreated,
+		},
+		{
+			name:        "trailing value rejected",
+			contentType: "application/json",
+			body:        string(valid) + "{}",
+			want:        http.StatusBadRequest,
+		},
+		{
+			name:        "null rejected",
+			contentType: "application/json",
+			body:        "null",
+			want:        http.StatusBadRequest,
+		},
+		{
+			name:        "empty body rejected",
+			contentType: "application/json",
+			body:        "",
+			want:        http.StatusBadRequest,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := env.doRaw(t, http.MethodPost, "/api/threads", tc.contentType, tc.body)
+			defer resp.Body.Close()
+			if resp.StatusCode != tc.want {
+				payload, _ := io.ReadAll(resp.Body)
+				t.Fatalf("status = %d, want %d: %s", resp.StatusCode, tc.want, payload)
+			}
+		})
+	}
+}
+
+func TestCreateThreadValidation(t *testing.T) {
+	worktreeRoot := t.TempDir()
+	env := newTestEnvWith(t, "", func(cfg *Config) {
+		cfg.WorktreeRoot = worktreeRoot
+	})
+
+	tests := []struct {
+		name string
+		body map[string]any
+	}{
+		{name: "relative cwd", body: map[string]any{"cwd": "."}},
+		{name: "empty cwd", body: map[string]any{"cwd": "   "}},
+		{name: "cwd is a file", body: map[string]any{"cwd": writeTempFile(t)}},
+		{name: "missing parent", body: map[string]any{"cwd": t.TempDir(), "parentThreadId": "thr_missing"}},
+		{name: "snake missing parent", body: map[string]any{"cwd": t.TempDir(), "parent_thread_id": "thr_missing"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := env.do(t, http.MethodPost, "/api/threads", tc.body, "")
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				payload, _ := io.ReadAll(resp.Body)
+				t.Fatalf("status = %d, want 400: %s", resp.StatusCode, payload)
+			}
+		})
+	}
+
+	t.Run("invalid parent does not create a worktree", func(t *testing.T) {
+		resp := env.do(t, http.MethodPost, "/api/threads", map[string]any{
+			"cwd":            t.TempDir(),
+			"parentThreadId": "thr_missing",
+			"createWorktree": true,
+			"branch":         "feature/orphan",
+		}, "")
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			payload, _ := io.ReadAll(resp.Body)
+			t.Fatalf("status = %d, want 400: %s", resp.StatusCode, payload)
+		}
+		entries, err := os.ReadDir(worktreeRoot)
+		if err != nil {
+			t.Fatalf("read worktree root: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("worktree root has %d entries after a rejected create", len(entries))
+		}
+	})
+}
+
+func writeTempFile(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "file.txt")
+	if err := os.WriteFile(path, []byte("not a directory"), 0o644); err != nil {
+		t.Fatalf("write temp file: %v", err)
+	}
+	return path
+}
+
+func TestPatchThreadValidation(t *testing.T) {
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+
+	tests := []struct {
+		name string
+		body map[string]any
+	}{
+		{name: "unknown provider", body: map[string]any{"active_provider": "bogus"}},
+		{name: "unknown camel provider", body: map[string]any{"activeProvider": "bogus"}},
+		{name: "blank title", body: map[string]any{"title": "   "}},
+		{name: "forced running", body: map[string]any{"status": "running"}},
+		{name: "unknown status", body: map[string]any{"status": "paused"}},
+		{name: "blank model", body: map[string]any{"activeModel": "  "}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := env.do(t, http.MethodPatch, "/api/threads/"+thread.ID, tc.body, "")
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				payload, _ := io.ReadAll(resp.Body)
+				t.Fatalf("status = %d, want 400: %s", resp.StatusCode, payload)
+			}
+		})
+	}
+
+	// The resolved toggle still works.
+	resp := env.do(t, http.MethodPatch, "/api/threads/"+thread.ID, map[string]any{"resolved": true}, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("resolve status = %d, want 200", resp.StatusCode)
+	}
+	resolved := decodeResponse[struct {
+		Thread store.Thread `json:"thread"`
+	}](t, resp)
+	if !resolved.Thread.Resolved {
+		t.Fatal("resolved = false, want true")
+	}
+
+	// A provider switch during a running turn is refused with 409.
+	started := make(chan struct{})
+	returned := make(chan struct{})
+	var startOnce, returnOnce sync.Once
+	env.opencode.setSend(func(ctx context.Context, p provider.SendParams, emit func(provider.StreamEvent)) (string, string, []string, error) {
+		startOnce.Do(func() { close(started) })
+		<-ctx.Done()
+		returnOnce.Do(func() { close(returned) })
+		return p.ThreadID, "", nil, ctx.Err()
+	})
+
+	send := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{
+		"content": "hold the turn",
+	}, "")
+	if send.StatusCode != http.StatusAccepted {
+		payload, _ := io.ReadAll(send.Body)
+		send.Body.Close()
+		t.Fatalf("send status = %d: %s", send.StatusCode, payload)
+	}
+	send.Body.Close()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("provider never started")
+	}
+
+	switchResp := env.do(t, http.MethodPatch, "/api/threads/"+thread.ID, map[string]any{
+		"active_provider": store.ProviderACP,
+		"active_model":    store.DefaultACPModel,
+	}, "")
+	if switchResp.StatusCode != http.StatusConflict {
+		payload, _ := io.ReadAll(switchResp.Body)
+		switchResp.Body.Close()
+		t.Fatalf("mid-turn provider switch = %d, want 409: %s", switchResp.StatusCode, payload)
+	}
+	switchResp.Body.Close()
+
+	// Unrelated patches remain allowed while the turn runs.
+	titleResp := env.do(t, http.MethodPatch, "/api/threads/"+thread.ID, map[string]any{"title": "Renamed mid-turn"}, "")
+	if titleResp.StatusCode != http.StatusOK {
+		t.Fatalf("mid-turn title patch = %d, want 200", titleResp.StatusCode)
+	}
+	titleResp.Body.Close()
+
+	cancel := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/cancel", nil, "")
+	if cancel.StatusCode != http.StatusAccepted {
+		t.Fatalf("cancel status = %d, want 202", cancel.StatusCode)
+	}
+	cancel.Body.Close()
+
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled provider never returned")
+	}
+
+	stored, err := env.store.GetThread(thread.ID)
+	if err != nil {
+		t.Fatalf("get thread: %v", err)
+	}
+	if stored.ActiveProvider != store.ProviderOpenCode {
+		t.Errorf("active provider = %q, want opencode after rejected switch", stored.ActiveProvider)
+	}
+}
+
+func TestDeleteThreadTreeCleansUpDescendants(t *testing.T) {
+	env := newTestEnv(t, "")
+	parent := env.createThread(t, map[string]any{
+		"title": "Parent", "cwd": t.TempDir(),
+		"provider": store.ProviderOpenCode, "model": store.DefaultOpenCodeModel,
+	})
+	child := env.createThread(t, map[string]any{
+		"title": "Child", "cwd": t.TempDir(),
+		"provider": store.ProviderOpenCode, "model": store.DefaultOpenCodeModel,
+		"parentThreadId": parent.ID,
+	})
+	grandchild := env.createThread(t, map[string]any{
+		"title": "Grandchild", "cwd": t.TempDir(),
+		"provider": store.ProviderOpenCode, "model": store.DefaultOpenCodeModel,
+		"parentThreadId": child.ID,
+	})
+
+	resp := env.do(t, http.MethodDelete, "/api/threads/"+parent.ID, nil, "")
+	if resp.StatusCode != http.StatusNoContent {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("delete status = %d: %s", resp.StatusCode, payload)
+	}
+	resp.Body.Close()
+
+	for _, id := range []string{parent.ID, child.ID, grandchild.ID} {
+		resp := env.do(t, http.MethodGet, "/api/threads/"+id, nil, "")
+		if resp.StatusCode != http.StatusNotFound {
+			resp.Body.Close()
+			t.Fatalf("get %s after tree delete = %d, want 404", id, resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
+
+	// A second delete is a clean 404, not a 500.
+	resp = env.do(t, http.MethodDelete, "/api/threads/"+parent.ID, nil, "")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("second delete status = %d, want 404", resp.StatusCode)
+	}
+
+	list := decodeResponse[struct {
+		Threads []store.Thread `json:"threads"`
+	}](t, env.do(t, http.MethodGet, "/api/threads", nil, ""))
+	if len(list.Threads) != 0 {
+		t.Fatalf("threads after tree delete = %+v, want none", list.Threads)
+	}
+
+	// hubFor must hand back a closed throwaway hub instead of resurrecting the
+	// deleted thread's stream (a late ask_question defer does exactly this).
+	env.server.mu.Lock()
+	_, stored := env.server.hubs[parent.ID]
+	env.server.mu.Unlock()
+	if stored {
+		t.Fatal("deleted thread still has a live hub")
+	}
+	sub := env.server.hubFor(parent.ID).subscribeFrom(0)
+	select {
+	case _, open := <-sub.events:
+		if open {
+			t.Fatal("deleted thread hub is still live")
+		}
+	default:
+		t.Fatal("deleted thread hub subscription was not closed")
+	}
+}
+
 func TestMCPDelegateTask(t *testing.T) {
 	env := newTestEnv(t, "")
 	parent := env.createThread(t, map[string]any{
@@ -853,7 +1314,7 @@ func TestMCPDelegateTask(t *testing.T) {
 
 	call := func(t *testing.T, arguments map[string]any) map[string]any {
 		t.Helper()
-		resp := env.do(t, http.MethodPost, "/mcp?thread_id="+parent.ID, map[string]any{
+		resp := env.do(t, http.MethodPost, env.mcpPath(parent.ID), map[string]any{
 			"jsonrpc": "2.0",
 			"id":      1,
 			"method":  "tools/call",
@@ -898,7 +1359,7 @@ func TestMCPDelegateTask(t *testing.T) {
 	}
 
 	// task_result returns the finished task even after wait returned.
-	body = decodeResponse[map[string]any](t, env.do(t, http.MethodPost, "/mcp?thread_id="+parent.ID, map[string]any{
+	body = decodeResponse[map[string]any](t, env.do(t, http.MethodPost, env.mcpPath(parent.ID), map[string]any{
 		"jsonrpc": "2.0",
 		"id":      2,
 		"method":  "tools/call",
@@ -930,7 +1391,7 @@ func TestMCPDelegateTask(t *testing.T) {
 		t.Fatalf("non-waiting delegate = %+v, want running", running)
 	}
 
-	body = decodeResponse[map[string]any](t, env.do(t, http.MethodPost, "/mcp?thread_id="+parent.ID, map[string]any{
+	body = decodeResponse[map[string]any](t, env.do(t, http.MethodPost, env.mcpPath(parent.ID), map[string]any{
 		"jsonrpc": "2.0",
 		"id":      3,
 		"method":  "tools/call",
@@ -949,7 +1410,7 @@ func TestMCPDelegateTask(t *testing.T) {
 		t.Fatal("cancelled child provider did not return")
 	}
 
-	body = decodeResponse[map[string]any](t, env.do(t, http.MethodPost, "/mcp?thread_id="+parent.ID, map[string]any{
+	body = decodeResponse[map[string]any](t, env.do(t, http.MethodPost, env.mcpPath(parent.ID), map[string]any{
 		"jsonrpc": "2.0",
 		"id":      4,
 		"method":  "tools/call",
@@ -1039,6 +1500,18 @@ func TestCreateThreadWorktree(t *testing.T) {
 	}](t, resp)
 	if diff.Status != "" || diff.Diff != "" {
 		t.Errorf("fresh worktree diff = %+v, want clean", diff)
+	}
+
+	// Deleting the thread removes the git worktree it created.
+	deleteResp := env.do(t, http.MethodDelete, "/api/threads/"+thread.ID, nil, "")
+	if deleteResp.StatusCode != http.StatusNoContent {
+		payload, _ := io.ReadAll(deleteResp.Body)
+		deleteResp.Body.Close()
+		t.Fatalf("delete worktree thread status = %d: %s", deleteResp.StatusCode, payload)
+	}
+	deleteResp.Body.Close()
+	if info, err := os.Stat(thread.CWD); !os.IsNotExist(err) {
+		t.Fatalf("worktree dir still exists after delete: info=%v err=%v", info, err)
 	}
 }
 
@@ -1382,7 +1855,7 @@ func TestDelegatedChildStreamsLiveEvents(t *testing.T) {
 	parentScanner, closeParent := env.openSSE(t, parent.ID)
 	defer closeParent()
 
-	resp := env.do(t, http.MethodPost, "/mcp?thread_id="+parent.ID, map[string]any{
+	resp := env.do(t, http.MethodPost, env.mcpPath(parent.ID), map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
 		"method":  "tools/call",
@@ -1942,7 +2415,7 @@ func TestDelegatedSubagentCardPersistsInParent(t *testing.T) {
 		return "oc-card", tail, nil, nil
 	})
 
-	body := env.do(t, http.MethodPost, "/mcp?thread_id="+parent.ID, map[string]any{
+	body := env.do(t, http.MethodPost, env.mcpPath(parent.ID), map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
 		"method":  "tools/call",

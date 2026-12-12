@@ -19,6 +19,7 @@ type fakeDelegator struct {
 	cancelled        []string
 	resultStatus     DelegateStatus
 	resultErr        error
+	results          []string
 }
 
 func (f *fakeDelegator) DelegateTask(_ context.Context, req DelegateRequest) (DelegateStatus, error) {
@@ -35,9 +36,10 @@ func (f *fakeDelegator) CancelTask(_ context.Context, taskID string) error {
 	return f.cancelErr
 }
 
-func (f *fakeDelegator) TaskResult(_ context.Context, _ string) (DelegateStatus, error) {
+func (f *fakeDelegator) TaskResult(_ context.Context, taskID string) (DelegateStatus, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.results = append(f.results, taskID)
 	return f.resultStatus, f.resultErr
 }
 
@@ -51,6 +53,12 @@ func (f *fakeDelegator) cancelledIDs() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.cancelled...)
+}
+
+func (f *fakeDelegator) resultIDs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.results...)
 }
 
 // fakeAsker is a Delegator that also implements QuestionAsker.
@@ -327,6 +335,9 @@ func TestToolsList(t *testing.T) {
 	if min, _ := questionsSchema["minItems"].(float64); min != 1 {
 		t.Errorf("ask_question questions minItems = %v, want 1", questionsSchema["minItems"])
 	}
+	if max, _ := questionsSchema["maxItems"].(float64); max != maxQuestions {
+		t.Errorf("ask_question questions maxItems = %v, want %d", questionsSchema["maxItems"], maxQuestions)
+	}
 	itemSchema, _ := questionsSchema["items"].(map[string]any)
 	itemProps, _ := itemSchema["properties"].(map[string]any)
 	for _, field := range []string{"question", "options", "is_multi_select"} {
@@ -334,12 +345,23 @@ func TestToolsList(t *testing.T) {
 			t.Errorf("ask_question item schema missing %q", field)
 		}
 	}
+	questionSchema, _ := itemProps["question"].(map[string]any)
+	if max, _ := questionSchema["maxLength"].(float64); max != maxQuestionBytes {
+		t.Errorf("ask_question question maxLength = %v, want %d", questionSchema["maxLength"], maxQuestionBytes)
+	}
 	optionsSchema, _ := itemProps["options"].(map[string]any)
 	if kind, _ := optionsSchema["type"].(string); kind != "array" {
 		t.Errorf("ask_question options type = %q, want array", kind)
 	}
 	if min, _ := optionsSchema["minItems"].(float64); min != 1 {
 		t.Errorf("ask_question options minItems = %v, want 1", optionsSchema["minItems"])
+	}
+	if max, _ := optionsSchema["maxItems"].(float64); max != maxOptionsPerQuestion {
+		t.Errorf("ask_question options maxItems = %v, want %d", optionsSchema["maxItems"], maxOptionsPerQuestion)
+	}
+	optionSchema, _ := optionsSchema["items"].(map[string]any)
+	if max, _ := optionSchema["maxLength"].(float64); max != maxOptionBytes {
+		t.Errorf("ask_question option maxLength = %v, want %d", optionSchema["maxLength"], maxOptionBytes)
 	}
 	multiSchema, _ := itemProps["is_multi_select"].(map[string]any)
 	if kind, _ := multiSchema["type"].(string); kind != "boolean" {
@@ -515,6 +537,13 @@ func TestToolErrors(t *testing.T) {
 			wantToolErr: false,
 		},
 		{
+			name:        "delegate unknown argument field",
+			body:        `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delegate_task","arguments":{"task":"x","bogus":true}}}`,
+			delegator:   &fakeDelegator{},
+			wantCode:    codeInvalidParams,
+			wantToolErr: false,
+		},
+		{
 			name:        "cancel missing taskId",
 			body:        `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cancel_task","arguments":{}}}`,
 			delegator:   &fakeDelegator{},
@@ -522,8 +551,50 @@ func TestToolErrors(t *testing.T) {
 			wantToolErr: false,
 		},
 		{
+			name:        "cancel null arguments",
+			body:        `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cancel_task","arguments":null}}`,
+			delegator:   &fakeDelegator{},
+			wantCode:    codeInvalidParams,
+			wantToolErr: false,
+		},
+		{
+			name:        "cancel string arguments",
+			body:        `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cancel_task","arguments":"nope"}}`,
+			delegator:   &fakeDelegator{},
+			wantCode:    codeInvalidParams,
+			wantToolErr: false,
+		},
+		{
+			name:        "cancel whitespace taskId",
+			body:        `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cancel_task","arguments":{"taskId":"   "}}}`,
+			delegator:   &fakeDelegator{},
+			wantCode:    codeInvalidParams,
+			wantToolErr: false,
+		},
+		{
 			name:        "task result missing taskId",
 			body:        `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"task_result","arguments":{}}}`,
+			delegator:   &fakeDelegator{},
+			wantCode:    codeInvalidParams,
+			wantToolErr: false,
+		},
+		{
+			name:        "task result null arguments",
+			body:        `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"task_result","arguments":null}}`,
+			delegator:   &fakeDelegator{},
+			wantCode:    codeInvalidParams,
+			wantToolErr: false,
+		},
+		{
+			name:        "task result string arguments",
+			body:        `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"task_result","arguments":"nope"}}`,
+			delegator:   &fakeDelegator{},
+			wantCode:    codeInvalidParams,
+			wantToolErr: false,
+		},
+		{
+			name:        "task result whitespace taskId",
+			body:        `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"task_result","arguments":{"taskId":" \t "}}}`,
 			delegator:   &fakeDelegator{},
 			wantCode:    codeInvalidParams,
 			wantToolErr: false,
@@ -574,6 +645,15 @@ func TestToolErrors(t *testing.T) {
 			if !tt.wantToolErr {
 				if code := errorCode(t, body); code != tt.wantCode {
 					t.Fatalf("error code = %d, want %d", code, tt.wantCode)
+				}
+				if calls := tt.delegator.requests(); len(calls) != 0 {
+					t.Errorf("DelegateTask calls = %d, want 0", len(calls))
+				}
+				if calls := tt.delegator.cancelledIDs(); len(calls) != 0 {
+					t.Errorf("CancelTask calls = %d, want 0", len(calls))
+				}
+				if calls := tt.delegator.resultIDs(); len(calls) != 0 {
+					t.Errorf("TaskResult calls = %d, want 0", len(calls))
 				}
 				return
 			}
@@ -626,6 +706,7 @@ func TestMethodAndEnvelopeValidation(t *testing.T) {
 		wantNullID bool
 	}{
 		{name: "malformed JSON", body: `{`, wantCode: codeParseError, wantNullID: true},
+		{name: "trailing garbage", body: `{"jsonrpc":"2.0","id":1,"method":"ping"}{"x":1}`, wantCode: codeParseError, wantNullID: true},
 		{name: "missing jsonrpc", body: `{"id":1,"method":"ping"}`, wantCode: codeInvalidRequest},
 		{name: "missing method", body: `{"jsonrpc":"2.0","id":1}`, wantCode: codeInvalidRequest},
 	}
@@ -643,6 +724,62 @@ func TestMethodAndEnvelopeValidation(t *testing.T) {
 				if id, ok := body["id"]; !ok || id != nil {
 					t.Errorf("error id = %v, want null", body["id"])
 				}
+			}
+		})
+	}
+}
+
+func TestInvalidIDTypes(t *testing.T) {
+	h := NewServer(&fakeDelegator{})
+
+	t.Run("accepted ids", func(t *testing.T) {
+		tests := []struct {
+			name string
+			body string
+		}{
+			{name: "string id", body: `{"jsonrpc":"2.0","id":"abc","method":"ping"}`},
+			{name: "numeric id", body: `{"jsonrpc":"2.0","id":1,"method":"ping"}`},
+			{name: "fractional id", body: `{"jsonrpc":"2.0","id":1.5,"method":"ping"}`},
+			{name: "null id", body: `{"jsonrpc":"2.0","id":null,"method":"ping"}`},
+			{name: "trailing whitespace", body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				rec := postRPC(t, h, "/mcp", tt.body, nil)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status = %d, want 200", rec.Code)
+				}
+				body := decodeBody(t, rec)
+				if _, ok := body["error"]; ok {
+					t.Fatalf("response error = %v, want result", body["error"])
+				}
+				if _, ok := body["result"].(map[string]any); !ok {
+					t.Errorf("result = %v, want object", body["result"])
+				}
+			})
+		}
+	})
+
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "boolean id", body: `{"jsonrpc":"2.0","id":true,"method":"ping"}`},
+		{name: "object id", body: `{"jsonrpc":"2.0","id":{},"method":"ping"}`},
+		{name: "array id", body: `{"jsonrpc":"2.0","id":[],"method":"ping"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := postRPC(t, h, "/mcp", tt.body, nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rec.Code)
+			}
+			body := decodeBody(t, rec)
+			if code := errorCode(t, body); code != codeInvalidRequest {
+				t.Errorf("error code = %d, want %d", code, codeInvalidRequest)
+			}
+			if id, ok := body["id"]; !ok || id != nil {
+				t.Errorf("error id = %v, want null", body["id"])
 			}
 		})
 	}
@@ -761,6 +898,16 @@ func TestAskQuestionErrors(t *testing.T) {
 			wantCode: codeInvalidParams,
 		},
 		{
+			name:     "unknown argument field",
+			args:     `{"questions":[{"question":"Q","options":["A"]}],"bogus":true}`,
+			wantCode: codeInvalidParams,
+		},
+		{
+			name:     "unknown question field",
+			args:     `{"questions":[{"question":"Q","options":["A"],"bogus":true}]}`,
+			wantCode: codeInvalidParams,
+		},
+		{
 			name:     "malformed arguments",
 			args:     `"nope"`,
 			wantCode: codeInvalidParams,
@@ -808,4 +955,97 @@ func TestAskQuestionErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func askQuestionArgs(t *testing.T, questions []QuestionItem) string {
+	t.Helper()
+	data, err := json.Marshal(map[string]any{"questions": questions})
+	if err != nil {
+		t.Fatalf("marshal questions: %v", err)
+	}
+	return string(data)
+}
+
+func repeatStrings(n int, value string) []string {
+	values := make([]string, n)
+	for i := range values {
+		values[i] = value
+	}
+	return values
+}
+
+func TestAskQuestionBounds(t *testing.T) {
+	repeatQuestions := func(n int) []QuestionItem {
+		questions := make([]QuestionItem, n)
+		for i := range questions {
+			questions[i] = QuestionItem{Question: "Q", Options: []string{"A"}}
+		}
+		return questions
+	}
+
+	tests := []struct {
+		name string
+		args string
+	}{
+		{
+			name: "too many questions",
+			args: askQuestionArgs(t, repeatQuestions(maxQuestions+1)),
+		},
+		{
+			name: "too many options",
+			args: askQuestionArgs(t, []QuestionItem{{Question: "Q", Options: repeatStrings(maxOptionsPerQuestion+1, "A")}}),
+		},
+		{
+			name: "question too long",
+			args: askQuestionArgs(t, []QuestionItem{{Question: strings.Repeat("q", maxQuestionBytes+1), Options: []string{"A"}}}),
+		},
+		{
+			name: "option too long",
+			args: askQuestionArgs(t, []QuestionItem{{Question: "Q", Options: []string{strings.Repeat("a", maxOptionBytes+1)}}}),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeAsker{}
+			h := NewServer(fake)
+			payload := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ask_question","arguments":` + tt.args + `}}`
+			rec := postRPC(t, h, "/mcp", payload, nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rec.Code)
+			}
+			body := decodeBody(t, rec)
+			if code := errorCode(t, body); code != codeInvalidParams {
+				t.Fatalf("error code = %d, want %d", code, codeInvalidParams)
+			}
+			if calls := fake.asks(); len(calls) != 0 {
+				t.Errorf("AskQuestion calls = %d, want 0", len(calls))
+			}
+		})
+	}
+
+	t.Run("at limits accepted", func(t *testing.T) {
+		questions := make([]QuestionItem, maxQuestions)
+		for i := range questions {
+			questions[i] = QuestionItem{
+				Question: strings.Repeat("q", maxQuestionBytes),
+				Options:  repeatStrings(maxOptionsPerQuestion, strings.Repeat("a", maxOptionBytes)),
+			}
+		}
+
+		fake := &fakeAsker{}
+		h := NewServer(fake)
+		payload := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ask_question","arguments":` + askQuestionArgs(t, questions) + `}}`
+		rec := postRPC(t, h, "/mcp", payload, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		body := decodeBody(t, rec)
+		if _, ok := body["error"]; ok {
+			t.Fatalf("response error = %v, want result", body["error"])
+		}
+		if calls := fake.asks(); len(calls) != 1 {
+			t.Errorf("AskQuestion calls = %d, want 1", len(calls))
+		}
+	})
 }

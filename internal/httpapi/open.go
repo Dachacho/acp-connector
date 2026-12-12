@@ -28,7 +28,11 @@ const (
 // is greater than zero, editor-aware openers may jump directly to that line.
 type TargetOpener func(ctx context.Context, path string, line int) error
 
-var errOpenUnsupported = errors.New("opening local paths is not supported on this platform")
+var (
+	errOpenUnsupported  = errors.New("opening local paths is not supported on this platform")
+	errPathOutsideRoots = errors.New("target is outside the allowed project roots")
+	errTargetNotRegular = errors.New("target is not a regular file or directory")
+)
 
 var (
 	hashLineRe  = regexp.MustCompile(`(?i)#L(\d+)(?:-L?(\d+))?$`)
@@ -41,21 +45,13 @@ func (s *Server) handleReadFile(w http.ResponseWriter, r *http.Request) {
 
 	path, startLine, endLine, err := resolveOpenTargetRange(target, cwd)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			writeError(w, http.StatusNotFound, err.Error())
-			return
-		}
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeOpenTargetError(w, err)
 		return
 	}
 
-	info, err := os.Stat(path)
+	info, err := s.authorizeOpenTarget(path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			writeError(w, http.StatusNotFound, err.Error())
-			return
-		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeOpenTargetError(w, err)
 		return
 	}
 
@@ -173,11 +169,11 @@ func (s *Server) handleOpen(w http.ResponseWriter, r *http.Request) {
 
 	path, line, err := resolveOpenTarget(req.Target, req.CWD)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			writeError(w, http.StatusNotFound, err.Error())
-			return
-		}
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeOpenTargetError(w, err)
+		return
+	}
+	if _, err := s.authorizeOpenTarget(path); err != nil {
+		writeOpenTargetError(w, err)
 		return
 	}
 
@@ -211,33 +207,34 @@ func resolveOpenTargetRange(rawTarget, cwd string) (string, int, int, error) {
 		return "", 0, 0, errors.New("invalid target")
 	}
 
-	var path string
-	var line, endLine int
-
 	if strings.HasPrefix(strings.ToLower(target), "file://") {
-		u, err := url.Parse(target)
-		if err != nil {
-			return "", 0, 0, fmt.Errorf("invalid file URL: %w", err)
+		return resolveFileURLRange(target, cwd)
+	}
+
+	// A plain path may legitimately contain '#'. Try the literal path first and
+	// only interpret a trailing #... / #L... fragment when it does not exist.
+	if resolved, err := resolveExistingPath(target, cwd); err == nil {
+		return resolved, 0, 0, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", 0, 0, err
+	}
+
+	path := target
+	var line, endLine int
+	if m := hashLineRe.FindStringSubmatchIndex(path); m != nil {
+		if n, err := strconv.Atoi(path[m[2]:m[3]]); err == nil && n > 0 {
+			line = n
 		}
-		path = u.Path
-		if u.Fragment != "" {
-			line, endLine = parseLineFragmentRange(u.Fragment)
-		}
-	} else {
-		path = target
-		if m := hashLineRe.FindStringSubmatchIndex(path); m != nil {
-			if n, err := strconv.Atoi(path[m[2]:m[3]]); err == nil && n > 0 {
-				line = n
+		if m[4] >= 0 && m[5] >= 0 {
+			if n2, err := strconv.Atoi(path[m[4]:m[5]]); err == nil && n2 >= line {
+				endLine = n2
 			}
-			if m[4] >= 0 && m[5] >= 0 {
-				if n2, err := strconv.Atoi(path[m[4]:m[5]]); err == nil && n2 >= line {
-					endLine = n2
-				}
-			}
-			path = path[:m[0]]
-		} else if idx := strings.IndexByte(path, '#'); idx >= 0 {
-			path = path[:idx]
 		}
+		path = path[:m[0]]
+	} else if idx := strings.LastIndexByte(path, '#'); idx > strings.LastIndexByte(path, filepath.Separator) {
+		// Only strip a fragment from the final path component; '#' earlier in
+		// the path belongs to a directory name.
+		path = path[:idx]
 	}
 
 	path = strings.TrimSpace(path)
@@ -245,7 +242,41 @@ func resolveOpenTargetRange(rawTarget, cwd string) (string, int, int, error) {
 		return "", 0, 0, errors.New("empty path")
 	}
 
-	// Only strip :line(:col) if the raw path does not itself exist on disk.
+	return resolvePathWithColonLine(path, line, endLine, cwd)
+}
+
+// resolveFileURLRange parses a file:// URL, rejecting non-local hosts and
+// userinfo so the URL can only name a path on this machine.
+func resolveFileURLRange(target, cwd string) (string, int, int, error) {
+	u, err := url.Parse(target)
+	if err != nil {
+		return "", 0, 0, fmt.Errorf("invalid file URL: %w", err)
+	}
+	if u.User != nil {
+		return "", 0, 0, errors.New("file URL must not contain userinfo")
+	}
+	if host := u.Host; host != "" && !strings.EqualFold(host, "localhost") {
+		return "", 0, 0, fmt.Errorf("unsupported file URL host %q", host)
+	}
+	if u.Path == "" {
+		return "", 0, 0, errors.New("empty path")
+	}
+
+	var line, endLine int
+	if u.Fragment != "" {
+		line, endLine = parseLineFragmentRange(u.Fragment)
+	}
+
+	resolved, err := resolveExistingPath(u.Path, cwd)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	return resolved, line, endLine, nil
+}
+
+// resolvePathWithColonLine resolves path, falling back to a :line(:col)
+// stripped variant when the literal path does not exist.
+func resolvePathWithColonLine(path string, line, endLine int, cwd string) (string, int, int, error) {
 	var strippedColonLine int
 	var pathWithoutColon string
 	if line == 0 {
@@ -295,6 +326,9 @@ func parseLineFragmentRange(frag string) (int, int) {
 	return start, end
 }
 
+// resolveExistingPath expands ~, resolves relative paths against cwd, and
+// returns a canonical absolute path. Symlinks are fully resolved so callers can
+// compare the result against canonical roots.
 func resolveExistingPath(rawPath, cwd string) (string, error) {
 	p := rawPath
 	if p == "~" || strings.HasPrefix(p, "~/") {
@@ -314,11 +348,110 @@ func resolveExistingPath(rawPath, cwd string) (string, error) {
 		}
 		p = filepath.Join(base, p)
 	}
-	p = filepath.Clean(p)
-	if _, err := os.Stat(p); err != nil {
-		return "", fmt.Errorf("path not found: %w", os.ErrNotExist)
+
+	p, err := filepath.Abs(p)
+	if err != nil {
+		return "", fmt.Errorf("resolve path: %w", err)
 	}
-	return p, nil
+	resolved, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("path not found: %w", os.ErrNotExist)
+		}
+		return "", err
+	}
+	return resolved, nil
+}
+
+// authorizeOpenTarget stats a resolved path, rejects special files (devices,
+// FIFOs, sockets), and confirms it lives inside a registered root.
+func (s *Server) authorizeOpenTarget(path string) (os.FileInfo, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("path not found: %w", os.ErrNotExist)
+		}
+		return nil, err
+	}
+	if !info.IsDir() && !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s", errTargetNotRegular, filepath.Base(path))
+	}
+	if !pathWithinRoots(path, s.openRoots()) {
+		return nil, fmt.Errorf("%w: %s", errPathOutsideRoots, path)
+	}
+	return info, nil
+}
+
+// openRoots returns the canonical project roots plus every thread working
+// directory. Roots that no longer exist are skipped.
+func (s *Server) openRoots() []string {
+	raw := make([]string, 0, len(s.projectRoots)+4)
+	raw = append(raw, s.projectRoots...)
+	if s.store != nil {
+		cwds, err := s.store.ListThreadCWDs()
+		if err != nil {
+			s.logger.Printf("httpapi: list thread cwds for file access: %v", err)
+		} else {
+			raw = append(raw, cwds...)
+		}
+	}
+
+	roots := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, root := range raw {
+		resolved, ok := canonicalizeExistingPath(root)
+		if !ok {
+			continue
+		}
+		if _, dup := seen[resolved]; dup {
+			continue
+		}
+		seen[resolved] = struct{}{}
+		roots = append(roots, resolved)
+	}
+	return roots
+}
+
+func canonicalizeExistingPath(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false
+	}
+	abs, err := filepath.Abs(raw)
+	if err != nil {
+		return "", false
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", false
+	}
+	return resolved, true
+}
+
+// pathWithinRoots reports whether target is a root or a descendant of one.
+func pathWithinRoots(target string, roots []string) bool {
+	for _, root := range roots {
+		rel, err := filepath.Rel(root, target)
+		if err != nil {
+			continue
+		}
+		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func writeOpenTargetError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		writeError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, errPathOutsideRoots):
+		writeError(w, http.StatusForbidden, err.Error())
+	default:
+		writeError(w, http.StatusBadRequest, err.Error())
+	}
 }
 
 func defaultTargetOpener(ctx context.Context, path string, line int) error {

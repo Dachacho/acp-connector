@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/Dachacho/acp-connector/internal/provider"
@@ -187,6 +188,124 @@ func TestExpandSlashPrompt(t *testing.T) {
 			t.Errorf("body bytes = %d, want %d", count, slashInstructionsMaxBytes)
 		}
 	})
+}
+
+func TestCommandDiscoverySkipsNonRegularFiles(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cwd := t.TempDir()
+
+	commandDir := filepath.Join(cwd, ".opencode", "commands")
+	if err := os.MkdirAll(commandDir, 0o755); err != nil {
+		t.Fatalf("mkdir commands: %v", err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(commandDir, "evil.md"), 0o644); err != nil {
+		t.Skipf("mkfifo unavailable: %v", err)
+	}
+	skillDir := filepath.Join(cwd, ".opencode", "skills", "evil")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatalf("mkdir skill: %v", err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(skillDir, "SKILL.md"), 0o644); err != nil {
+		t.Skipf("mkfifo unavailable: %v", err)
+	}
+	writeSlashFile(t, filepath.Join(commandDir, "ok.md"),
+		"---\ndescription: Fine\n---\nbody")
+
+	var sawOK bool
+	for _, command := range projectCommands(cwd) {
+		if command.Name == "evil" {
+			t.Errorf("FIFO command %q was discovered", command.Name)
+		}
+		if command.Name == "ok" {
+			sawOK = true
+		}
+	}
+	if !sawOK {
+		t.Errorf("regular command ok.md was not discovered")
+	}
+	for _, skill := range projectSkills(cwd) {
+		if skill.Name == "evil" {
+			t.Errorf("FIFO skill %q was discovered", skill.Name)
+		}
+	}
+}
+
+func TestCommandDiscoveryBoundsLargeMarkdown(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cwd := t.TempDir()
+
+	hugeBody := strings.Repeat("y", 96*1024)
+	writeSlashFile(t, filepath.Join(cwd, ".opencode", "commands", "bigbody.md"),
+		"---\ndescription: Big body\n---\n"+hugeBody)
+	writeSlashFile(t, filepath.Join(cwd, ".opencode", "skills", "bigskill", "SKILL.md"),
+		"---\nname: bigskill\ndescription: Big skill\n---\n"+hugeBody)
+
+	// The description fits inside the read cap even though the file itself is
+	// larger than 64 KiB.
+	longDescription := strings.Repeat("d", 40*1024)
+	writeSlashFile(t, filepath.Join(cwd, ".opencode", "commands", "bigdesc.md"),
+		"---\ndescription: "+longDescription+"\n---\n"+strings.Repeat("z", 40*1024))
+
+	var bigBody, bigDesc *provider.CommandInfo
+	for _, command := range projectCommands(cwd) {
+		switch command.Name {
+		case "bigbody":
+			copied := command
+			bigBody = &copied
+		case "bigdesc":
+			copied := command
+			bigDesc = &copied
+		}
+	}
+	if bigBody == nil {
+		t.Fatalf("bigbody command was not discovered")
+	}
+	if bigBody.Description != "Big body" {
+		t.Errorf("bigbody description = %q, want Big body", bigBody.Description)
+	}
+	if bigDesc == nil {
+		t.Fatalf("bigdesc command was not discovered")
+	}
+	if bigDesc.Description == "" || len(bigDesc.Description) > commandReadMaxBytes {
+		t.Errorf("bigdesc description length = %d, want 1..%d", len(bigDesc.Description), commandReadMaxBytes)
+	}
+
+	var bigSkill *provider.CommandInfo
+	for _, skill := range projectSkills(cwd) {
+		if skill.Name == "bigskill" {
+			copied := skill
+			bigSkill = &copied
+		}
+	}
+	if bigSkill == nil {
+		t.Fatalf("bigskill was not discovered")
+	}
+	if bigSkill.Description != "Big skill" {
+		t.Errorf("bigskill description = %q, want Big skill", bigSkill.Description)
+	}
+}
+
+func TestExpandSlashPromptBoundsLargeInstructions(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cwd := t.TempDir()
+
+	writeSlashFile(t, filepath.Join(cwd, ".opencode", "commands", "bigbody.md"),
+		"---\ndescription: Big body\n---\n"+strings.Repeat("y", 96*1024))
+
+	input := "/bigbody go"
+	got := expandSlashPrompt(cwd, input)
+	if !strings.HasPrefix(got, `<skill_instructions name="bigbody">`) {
+		t.Fatalf("prompt does not start with skill block:\n%.120s", got)
+	}
+	if count := strings.Count(got, "y"); count == 0 || count > slashInstructionsMaxBytes {
+		t.Errorf("instruction bytes = %d, want 1..%d", count, slashInstructionsMaxBytes)
+	}
+	if limit := slashInstructionsMaxBytes + 256 + len(input); len(got) > limit {
+		t.Errorf("expanded prompt length = %d, want <= %d", len(got), limit)
+	}
 }
 
 func TestSendMessageExpandsSlashPromptButStoresOriginal(t *testing.T) {

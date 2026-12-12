@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -60,6 +61,12 @@ func (s *Server) AskQuestion(ctx context.Context, req mcp.AskQuestionRequest) (m
 	}
 
 	s.mu.Lock()
+	if _, gone := s.deleted[req.ParentThreadID]; gone {
+		// A DELETE that already committed must not let the tool wedge in
+		// s.questions: nothing would ever answer it.
+		s.mu.Unlock()
+		return mcp.AskQuestionResult{Cancelled: true}, errThreadDeleted
+	}
 	if old := s.questions[req.ParentThreadID]; old != nil {
 		// A newer prompt supersedes the one still waiting for this thread.
 		deliverQuestionResult(old, mcp.AskQuestionResult{Cancelled: true})
@@ -124,6 +131,35 @@ func (s *Server) cancelPendingQuestion(threadID string) {
 
 // --- HTTP ----------------------------------------------------------------
 
+// validQuestionAnswer reports whether an answer payload says something: either
+// an explicit cancellation or at least one answer that selects an option or
+// fills in the free-form "other" field. A bare `{}` or `{"answers":[]}` is not
+// an answer and must not resolve the pending question.
+func validQuestionAnswer(res mcp.AskQuestionResult) bool {
+	if res.Cancelled {
+		return true
+	}
+	if len(res.Answers) == 0 {
+		return false
+	}
+	for _, answer := range res.Answers {
+		if strings.TrimSpace(answer.Question) == "" {
+			return false
+		}
+		chosen := strings.TrimSpace(answer.Other) != ""
+		for _, option := range answer.Selected {
+			if strings.TrimSpace(option) != "" {
+				chosen = true
+				break
+			}
+		}
+		if !chosen {
+			return false
+		}
+	}
+	return true
+}
+
 // handleAnswerQuestion delivers the UI's answer to one pending question.
 func (s *Server) handleAnswerQuestion(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
@@ -134,14 +170,23 @@ func (s *Server) handleAnswerQuestion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if !validQuestionAnswer(res) {
+		writeError(w, http.StatusBadRequest, "an answer or cancellation is required")
+		return
+	}
 
+	// Claim the question in the same critical section that verifies its id:
+	// exactly one concurrent answer can find and remove the pending state, so
+	// the loser gets a 404 instead of delivering a second result.
 	s.mu.Lock()
 	st := s.questions[id]
-	s.mu.Unlock()
 	if st == nil || st.pq.ID != qid {
+		s.mu.Unlock()
 		writeError(w, http.StatusNotFound, "question not found")
 		return
 	}
+	delete(s.questions, id)
+	s.mu.Unlock()
 
 	deliverQuestionResult(st, res)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

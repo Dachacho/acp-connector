@@ -9,11 +9,67 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/Dachacho/acp-connector/internal/provider"
 	"github.com/Dachacho/acp-connector/internal/store"
 )
+
+// canonicalPath resolves symlinks so expectations match the canonical paths the
+// file API returns (t.TempDir() lives under /var which is /private/var on macOS).
+func canonicalPath(t *testing.T, path string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatalf("eval symlinks %q: %v", path, err)
+	}
+	return resolved
+}
+
+func newOpenTestServer(t *testing.T, roots []string, opener TargetOpener) (*Server, *store.Store) {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	srv := New(Config{
+		Store:        st,
+		Providers:    map[string]provider.Provider{},
+		ProjectRoots: roots,
+		OpenTarget:   opener,
+	})
+	t.Cleanup(func() {
+		srv.Close()
+		st.Close()
+	})
+	return srv, st
+}
+
+func postOpen(t *testing.T, srv *Server, target, cwd string) *httptest.ResponseRecorder {
+	t.Helper()
+	body, err := json.Marshal(map[string]string{"target": target, "cwd": cwd})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/open", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	return rec
+}
+
+func getFile(t *testing.T, srv *Server, target, cwd string) *httptest.ResponseRecorder {
+	t.Helper()
+	q := url.Values{"target": {target}}
+	if cwd != "" {
+		q.Set("cwd", cwd)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/file?"+q.Encode(), nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	return rec
+}
 
 func TestHandleOpen(t *testing.T) {
 	dir := t.TempDir()
@@ -21,55 +77,82 @@ func TestHandleOpen(t *testing.T) {
 	if err := os.WriteFile(filePath, []byte("package main\n"), 0o644); err != nil {
 		t.Fatalf("write temp file: %v", err)
 	}
-
-	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
-	if err != nil {
-		t.Fatalf("open store: %v", err)
+	hashPath := filepath.Join(dir, "a#b.txt")
+	if err := os.WriteFile(hashPath, []byte("hash name\n"), 0o644); err != nil {
+		t.Fatalf("write hash file: %v", err)
 	}
-	defer st.Close()
+
+	// An outside file reachable from dir via ../ must stay forbidden.
+	outsidePath := filepath.Join(filepath.Dir(dir), "open-escape-secret.txt")
+	if err := os.WriteFile(outsidePath, []byte("secret\n"), 0o644); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+	symlinkPath := filepath.Join(dir, "escape-link")
+	if err := os.Symlink(outsidePath, symlinkPath); err != nil {
+		t.Fatalf("create escape symlink: %v", err)
+	}
+
+	fifoPath := filepath.Join(dir, "pipe.fifo")
+	fifoOK := syscall.Mkfifo(fifoPath, 0o600) == nil
 
 	var openedPath string
 	var openedLine int
-	srv := New(Config{
-		Store:     st,
-		Providers: map[string]provider.Provider{},
-		OpenTarget: func(_ context.Context, path string, line int) error {
-			openedPath = path
-			openedLine = line
-			return nil
-		},
+	srv, _ := newOpenTestServer(t, []string{dir}, func(_ context.Context, path string, line int) error {
+		openedPath = path
+		openedLine = line
+		return nil
 	})
-	defer srv.Close()
 
-	tests := []struct {
+	type testCase struct {
 		name       string
 		target     string
 		cwd        string
 		wantStatus int
 		wantPath   string
 		wantLine   int
-	}{
+	}
+	tests := []testCase{
 		{
 			name:       "file URL with line range",
 			target:     "file://" + filePath + "#L12-L20",
 			wantStatus: http.StatusOK,
-			wantPath:   filePath,
+			wantPath:   canonicalPath(t, filePath),
 			wantLine:   12,
+		},
+		{
+			name:       "file URL with localhost host",
+			target:     "file://localhost" + filePath,
+			wantStatus: http.StatusOK,
+			wantPath:   canonicalPath(t, filePath),
 		},
 		{
 			name:       "relative path with cwd and colon line",
 			target:     "hello.go:42",
 			cwd:        dir,
 			wantStatus: http.StatusOK,
-			wantPath:   filePath,
+			wantPath:   canonicalPath(t, filePath),
 			wantLine:   42,
 		},
 		{
 			name:       "absolute directory",
 			target:     dir,
 			wantStatus: http.StatusOK,
-			wantPath:   dir,
-			wantLine:   0,
+			wantPath:   canonicalPath(t, dir),
+		},
+		{
+			name:       "filename containing hash",
+			target:     "a#b.txt",
+			cwd:        dir,
+			wantStatus: http.StatusOK,
+			wantPath:   canonicalPath(t, hashPath),
+		},
+		{
+			name:       "filename containing hash plus line fragment",
+			target:     "a#b.txt#L3",
+			cwd:        dir,
+			wantStatus: http.StatusOK,
+			wantPath:   canonicalPath(t, hashPath),
+			wantLine:   3,
 		},
 		{
 			name:       "missing file returns 404",
@@ -86,6 +169,44 @@ func TestHandleOpen(t *testing.T) {
 			target:     filePath + "\nrm -rf",
 			wantStatus: http.StatusBadRequest,
 		},
+		{
+			name:       "outside absolute path returns 403",
+			target:     "/etc/hosts",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "parent traversal returns 403",
+			target:     "../open-escape-secret.txt",
+			cwd:        dir,
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "symlink escape returns 403",
+			target:     symlinkPath,
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "file URL with remote host returns 400",
+			target:     "file://evil.com/etc/hosts",
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "file URL with userinfo returns 400",
+			target:     "file://user:pass@localhost" + filePath,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "device file returns 400",
+			target:     "/dev/null",
+			wantStatus: http.StatusBadRequest,
+		},
+	}
+	if fifoOK {
+		tests = append(tests, testCase{
+			name:       "named pipe returns 400",
+			target:     fifoPath,
+			wantStatus: http.StatusBadRequest,
+		})
 	}
 
 	for _, tc := range tests {
@@ -93,57 +214,103 @@ func TestHandleOpen(t *testing.T) {
 			openedPath = ""
 			openedLine = -1
 
-			body, _ := json.Marshal(map[string]string{
-				"target": tc.target,
-				"cwd":    tc.cwd,
-			})
-			req := httptest.NewRequest(http.MethodPost, "/api/open", bytes.NewReader(body))
-			rec := httptest.NewRecorder()
-			srv.ServeHTTP(rec, req)
+			rec := postOpen(t, srv, tc.target, tc.cwd)
 
 			if rec.Code != tc.wantStatus {
 				t.Fatalf("status = %d, want %d (body=%s)", rec.Code, tc.wantStatus, rec.Body.String())
 			}
-			if tc.wantStatus == http.StatusOK {
-				if openedPath != tc.wantPath {
-					t.Errorf("openedPath = %q, want %q", openedPath, tc.wantPath)
-				}
-				if openedLine != tc.wantLine {
-					t.Errorf("openedLine = %d, want %d", openedLine, tc.wantLine)
-				}
+			if tc.wantStatus != http.StatusOK {
+				return
+			}
+			if openedPath != tc.wantPath {
+				t.Errorf("openedPath = %q, want %q", openedPath, tc.wantPath)
+			}
+			if !filepath.IsAbs(openedPath) {
+				t.Errorf("openedPath = %q, want absolute path", openedPath)
+			}
+			if openedLine != tc.wantLine {
+				t.Errorf("openedLine = %d, want %d", openedLine, tc.wantLine)
+			}
+
+			var resp struct {
+				OK   bool   `json:"ok"`
+				Path string `json:"path"`
+				Line int    `json:"line"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode json: %v", err)
+			}
+			if !resp.OK || resp.Path != tc.wantPath || !filepath.IsAbs(resp.Path) {
+				t.Fatalf("unexpected response: %+v", resp)
 			}
 		})
+	}
+}
+
+func TestHandleOpenRequiresRegisteredRoot(t *testing.T) {
+	root := t.TempDir()
+	other := t.TempDir()
+	target := filepath.Join(other, "outside.txt")
+	if err := os.WriteFile(target, []byte("outside\n"), 0o644); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+
+	var opened string
+	srv, _ := newOpenTestServer(t, []string{root}, func(_ context.Context, path string, _ int) error {
+		opened = path
+		return nil
+	})
+
+	rec := postOpen(t, srv, target, other)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if opened != "" {
+		t.Fatalf("opener called for forbidden path %q", opened)
 	}
 }
 
 func TestHandleReadFile(t *testing.T) {
 	dir := t.TempDir()
 	filePath := filepath.Join(dir, "sample.go")
-	if err := os.WriteFile(filePath, []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
+	content := "package main\n\nfunc main() {}\n"
+	if err := os.WriteFile(filePath, []byte(content), 0o644); err != nil {
 		t.Fatalf("write sample.go: %v", err)
 	}
 	binPath := filepath.Join(dir, "blob.bin")
 	if err := os.WriteFile(binPath, []byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0x01}, 0o644); err != nil {
 		t.Fatalf("write blob.bin: %v", err)
 	}
-
-	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
-	if err != nil {
-		t.Fatalf("open store: %v", err)
+	hashPath := filepath.Join(dir, "a#b.txt")
+	if err := os.WriteFile(hashPath, []byte("hash-content\n"), 0o644); err != nil {
+		t.Fatalf("write a#b.txt: %v", err)
 	}
-	defer st.Close()
 
-	srv := New(Config{
-		Store:     st,
-		Providers: map[string]provider.Provider{},
-	})
-	defer srv.Close()
+	listDir := filepath.Join(dir, "listdir")
+	if err := os.Mkdir(listDir, 0o755); err != nil {
+		t.Fatalf("mkdir listdir: %v", err)
+	}
+	for _, name := range []string{"one.txt", "two.txt"} {
+		if err := os.WriteFile(filepath.Join(listDir, name), []byte("x"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+
+	outsidePath := filepath.Join(filepath.Dir(dir), "read-escape-secret.txt")
+	if err := os.WriteFile(outsidePath, []byte("secret\n"), 0o644); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+	symlinkPath := filepath.Join(dir, "escape-link")
+	if err := os.Symlink(outsidePath, symlinkPath); err != nil {
+		t.Fatalf("create escape symlink: %v", err)
+	}
+	fifoPath := filepath.Join(dir, "pipe.fifo")
+	fifoOK := syscall.Mkfifo(fifoPath, 0o600) == nil
+
+	srv, _ := newOpenTestServer(t, []string{dir}, nil)
 
 	t.Run("reads text file with line range", func(t *testing.T) {
-		q := url.Values{"target": {"file://" + filePath + "#L2-L3"}}
-		req := httptest.NewRequest(http.MethodGet, "/api/file?"+q.Encode(), nil)
-		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, req)
+		rec := getFile(t, srv, "file://"+filePath+"#L2-L3", "")
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 		}
@@ -157,19 +324,16 @@ func TestHandleReadFile(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 			t.Fatalf("decode json: %v", err)
 		}
-		if resp.Path != filePath || resp.Lang != "go" || resp.Line != 2 || resp.EndLine != 3 {
+		if resp.Path != canonicalPath(t, filePath) || resp.Lang != "go" || resp.Line != 2 || resp.EndLine != 3 {
 			t.Fatalf("unexpected meta: %+v", resp)
 		}
-		if resp.Content != "package main\n\nfunc main() {}\n" {
+		if resp.Content != content {
 			t.Fatalf("content = %q", resp.Content)
 		}
 	})
 
 	t.Run("detects binary file", func(t *testing.T) {
-		q := url.Values{"target": {"blob.bin"}, "cwd": {dir}}
-		req := httptest.NewRequest(http.MethodGet, "/api/file?"+q.Encode(), nil)
-		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, req)
+		rec := getFile(t, srv, "blob.bin", dir)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 		}
@@ -186,10 +350,7 @@ func TestHandleReadFile(t *testing.T) {
 	})
 
 	t.Run("lists directory entries", func(t *testing.T) {
-		q := url.Values{"target": {dir}}
-		req := httptest.NewRequest(http.MethodGet, "/api/file?"+q.Encode(), nil)
-		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, req)
+		rec := getFile(t, srv, listDir, "")
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 		}
@@ -208,12 +369,126 @@ func TestHandleReadFile(t *testing.T) {
 	})
 
 	t.Run("missing file returns 404", func(t *testing.T) {
-		q := url.Values{"target": {"nope.go"}, "cwd": {dir}}
-		req := httptest.NewRequest(http.MethodGet, "/api/file?"+q.Encode(), nil)
-		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, req)
+		rec := getFile(t, srv, "nope.go", dir)
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("status = %d, want 404", rec.Code)
 		}
 	})
+
+	t.Run("filename containing hash reads literal file", func(t *testing.T) {
+		rec := getFile(t, srv, "a#b.txt", dir)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Path    string `json:"path"`
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode json: %v", err)
+		}
+		if resp.Path != canonicalPath(t, hashPath) || resp.Content != "hash-content\n" {
+			t.Fatalf("unexpected response: %+v", resp)
+		}
+	})
+
+	t.Run("hash filename with line fragment", func(t *testing.T) {
+		rec := getFile(t, srv, "a#b.txt#L2", dir)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Path string `json:"path"`
+			Line int    `json:"line"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode json: %v", err)
+		}
+		if resp.Path != canonicalPath(t, hashPath) || resp.Line != 2 {
+			t.Fatalf("unexpected response: %+v", resp)
+		}
+	})
+
+	t.Run("outside absolute path returns 403", func(t *testing.T) {
+		rec := getFile(t, srv, "/etc/hosts", "")
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("parent traversal returns 403", func(t *testing.T) {
+		rec := getFile(t, srv, "../read-escape-secret.txt", dir)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("symlink escape returns 403", func(t *testing.T) {
+		rec := getFile(t, srv, symlinkPath, "")
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("file URL with remote host returns 400", func(t *testing.T) {
+		rec := getFile(t, srv, "file://evil.com/etc/hosts", "")
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("device file returns 400", func(t *testing.T) {
+		rec := getFile(t, srv, "/dev/null", "")
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+		}
+	})
+
+	if fifoOK {
+		t.Run("named pipe returns 400", func(t *testing.T) {
+			rec := getFile(t, srv, fifoPath, "")
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestHandleReadFileThreadCWD(t *testing.T) {
+	threadDir := t.TempDir()
+	filePath := filepath.Join(threadDir, "thread-file.txt")
+	if err := os.WriteFile(filePath, []byte("thread content\n"), 0o644); err != nil {
+		t.Fatalf("write thread file: %v", err)
+	}
+
+	srv, st := newOpenTestServer(t, nil, nil)
+	if _, err := st.CreateThread(store.CreateThreadParams{CWD: threadDir}); err != nil {
+		t.Fatalf("create thread: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		target string
+		cwd    string
+	}{
+		{name: "absolute target", target: filePath},
+		{name: "relative target with cwd", target: "thread-file.txt", cwd: threadDir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := getFile(t, srv, tc.target, tc.cwd)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+			}
+			var resp struct {
+				Path    string `json:"path"`
+				Content string `json:"content"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode json: %v", err)
+			}
+			if resp.Path != canonicalPath(t, filePath) || resp.Content != "thread content\n" {
+				t.Fatalf("unexpected response: %+v", resp)
+			}
+		})
+	}
 }
