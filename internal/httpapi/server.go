@@ -569,7 +569,9 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 			found, err := p.Models(ctx, cwd)
 			fellBack := false
 			if err != nil || len(found) == 0 {
-				if err != nil {
+				// ErrNoModels is expected while OpenCode boots or is signed out;
+				// only real transport failures are worth logging.
+				if err != nil && !errors.Is(err, provider.ErrNoModels) {
 					s.logger.Printf("models: %s: %v", name, err)
 				}
 				found = fallbackModels(name)

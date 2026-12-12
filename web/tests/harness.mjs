@@ -289,7 +289,7 @@ export function loadApp() {
   const exposure = [
     'renderMarkdown', 'renderMarkdownInto', 'renderInline', 'renderListBlock',
     'splitTableRow', 'highlightCode', 'codeBlock', 'shouldHighlightLine',
-    'prettifyModelId', 'modelGroups', 'newLiveTurn', 'liveTurnFromSnapshot',
+    'prettifyModelId', 'modelGroups', 'resolveModels', 'newLiveTurn', 'liveTurnFromSnapshot',
     'mergeLiveTurn', 'upsertLiveTool', 'upsertLiveSub', 'applyLiveEvent',
     'alignTextDelta', 'isFinalToolStatus', 'isStaleTurnEvent', 'liveHasContent',
     'pruneThreadState', 'state', 'normalizeQueueState', 'normalizeQueuedItems',

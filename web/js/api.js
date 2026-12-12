@@ -554,6 +554,14 @@ export function normalizeModels(raw) {
   return out;
 }
 
+/* A transient provider failure must never shrink a populated picker back to the
+   two-model fallback: keep the richer list and let the retry loop refresh it.
+   A real (non-fallback) catalog always wins, even when it is smaller. */
+export function resolveModels(current, incoming, fallback) {
+  if (fallback && current.length > incoming.length) return current;
+  return incoming;
+}
+
 /* --------------------------------------------------------------- helpers */
 
 export function normalizeUsageBucket(raw) {

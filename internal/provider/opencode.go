@@ -20,9 +20,22 @@ import (
 // errProviderClosed is returned when work is attempted on a closed provider.
 var errProviderClosed = errors.New("provider: closed")
 
+// ErrNoModels reports that the OpenCode server exposed no chat models. It is
+// returned while the server is still booting or signed out, so callers can
+// serve their own fallback list and keep the UI retrying instead of treating
+// a two-model placeholder as the real catalog.
+var ErrNoModels = errors.New("opencode: no models available")
+
 // defaultTurnIdleTimeout bounds how long a turn may go without a single stream
 // event. A lost terminal event can therefore never wedge a thread forever.
 const defaultTurnIdleTimeout = 4 * time.Minute
+
+// openCodeTurnSilentCap bounds how far a still-working but silent turn may
+// extend the idle window. OpenCode emits nothing between session.tool.called
+// and the tool's terminal event, and reasoning-only stretches can be silent
+// too, so a long build or a slow model would otherwise be mistaken for a
+// wedged turn and aborted after four silent minutes.
+const openCodeTurnSilentCap = 30 * time.Minute
 
 // OpenCodeConfig configures the OpenCode v2 HTTP/SSE adapter.
 type OpenCodeConfig struct {
@@ -587,7 +600,8 @@ func (o *OpenCodeProvider) request(ctx context.Context, method, path string, bod
 // consulted for display names and for legacy servers that embed a `models`
 // map. Results put `opencode-go` first, keep human labels, and disambiguate
 // same-named models from different providers. When the server is unreachable
-// (or returns nothing) the two default DeepSeek refs are used.
+// or exposes nothing, it returns ErrNoModels so the caller can fall back and
+// flag the list as provisional.
 func (o *OpenCodeProvider) Models(ctx context.Context, cwd string) ([]ModelInfo, error) {
 	type candidate struct {
 		providerID    string // upstream provider, e.g. opencode-go
@@ -701,7 +715,10 @@ func (o *OpenCodeProvider) Models(ctx context.Context, cwd string) ([]ModelInfo,
 	}
 
 	if len(candidates) == 0 {
-		return defaultOpenCodeModels(), nil
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, ErrNoModels
 	}
 
 	// Same display name under two providers (e.g. opencode-go vs opencode):
@@ -1016,6 +1033,7 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 	startSummaries := make(map[string]string)
 	toolNames := make(map[string]string)
 
+	turnStarted := time.Now()
 	idle := time.NewTimer(o.turnIdle)
 	defer idle.Stop()
 
@@ -1038,7 +1056,8 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 			// silently). Reconcile against the persisted turn before giving up:
 			// a completed turn must not be reported as an idle failure, and a
 			// still-running one must be stopped instead of wedging the thread.
-			if outcome, ok := o.reconcileOutcome(ctx, sessionID, baselineIdle, promptedAt); ok {
+			outcome, toolActive, ok := o.reconcileOutcome(ctx, sessionID, baselineIdle, promptedAt)
+			if ok {
 				return finishReconciled(outcome)
 			}
 			if len(activeForms) > 0 {
@@ -1047,17 +1066,28 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 				resetTimer(idle, o.turnIdle)
 				continue
 			}
+			if (toolActive || o.sessionRunning(ctx, sessionID)) && time.Since(turnStarted) < openCodeTurnSilentCap {
+				// Silent but demonstrably alive: a long tool or a model still
+				// reasoning. Keep waiting; only a turn past the cap is a wedge.
+				resetTimer(idle, o.turnIdle)
+				continue
+			}
 			o.cancelBounded(sessionID)
 			return sessionID, joinParts(), summaries,
 				fmt.Errorf("opencode: turn idle for %s with no events", o.turnIdle)
 		case ev := <-events:
 			if ev.Type == eventReconnected {
-				if outcome, ok := o.reconcileOutcome(ctx, sessionID, baselineIdle, promptedAt); ok {
+				outcome, toolActive, ok := o.reconcileOutcome(ctx, sessionID, baselineIdle, promptedAt)
+				if ok {
 					return finishReconciled(outcome)
 				}
 				// Events emitted while the stream was down are lost. A pending
 				// form is exactly such an event, so recover it from the API.
 				o.recoverPendingForms(ctx, sessionID, p.ThreadID, activeForms, emit)
+				if toolActive {
+					// Do not charge the disconnected window to the idle timer.
+					resetTimer(idle, o.turnIdle)
+				}
 				continue
 			}
 			resetTimer(idle, o.turnIdle)
@@ -1586,6 +1616,12 @@ type openCodeMessage struct {
 	Time    struct {
 		Created int64 `json:"created"`
 	} `json:"time"`
+	Content []struct {
+		Type  string `json:"type"`
+		State struct {
+			Status string `json:"status"`
+		} `json:"state"`
+	} `json:"content"`
 }
 
 // sessionMessages fetches the persisted message list (newest first). It decodes
@@ -1621,13 +1657,15 @@ func (o *OpenCodeProvider) latestIdleMessageID(ctx context.Context, sessionID st
 
 // reconcileOutcome asks the server whether the prompt actually finished while
 // the SSE stream was down or silent. A new idle record (or, without a baseline,
-// one created after the prompt) is the terminal signal.
-func (o *OpenCodeProvider) reconcileOutcome(ctx context.Context, sessionID, baselineIdle string, promptedAt int64) (string, bool) {
+// one created after the prompt) is the terminal signal. When no terminal record
+// exists, toolActive reports whether the newest assistant record for this
+// prompt still has a tool executing, which is live work rather than a wedge.
+func (o *OpenCodeProvider) reconcileOutcome(ctx context.Context, sessionID, baselineIdle string, promptedAt int64) (outcome string, toolActive bool, ok bool) {
 	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	messages, err := o.sessionMessages(reqCtx, sessionID)
 	if err != nil {
-		return "", false
+		return "", false, false
 	}
 	for _, msg := range messages {
 		if msg.Type != "idle" || msg.Outcome == "" {
@@ -1635,19 +1673,60 @@ func (o *OpenCodeProvider) reconcileOutcome(ctx context.Context, sessionID, base
 		}
 		if baselineIdle != "" {
 			if msg.ID == baselineIdle {
-				return "", false // the previous turn's idle record, not ours
+				return "", false, false // the previous turn's idle record, not ours
 			}
-			return msg.Outcome, true
+			return msg.Outcome, false, true
 		}
 		// The baseline lookup failed: require a timestamp after the prompt
 		// (with 1s of clock tolerance) so a stale record is not mistaken for
 		// this turn.
 		if msg.Time.Created >= promptedAt-1000 {
-			return msg.Outcome, true
+			return msg.Outcome, false, true
 		}
-		return "", false
+		return "", false, false
 	}
-	return "", false
+	return "", runningToolSince(messages, promptedAt), false
+}
+
+// runningToolSince reports whether the newest assistant record for this prompt
+// still has a tool in flight. Only that record counts: an older turn's crashed
+// tool must not keep a new turn alive.
+func runningToolSince(messages []openCodeMessage, promptedAt int64) bool {
+	for _, msg := range messages {
+		if msg.Type != "assistant" {
+			continue
+		}
+		if promptedAt > 0 && msg.Time.Created < promptedAt-1000 {
+			return false // newest assistant record predates this prompt
+		}
+		for _, part := range msg.Content {
+			if part.Type == "tool" && part.State.Status == "running" {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+// sessionRunning reports whether the server still considers the session busy
+// (busy was set and no idle record has landed since). A model that reasons for
+// minutes without streaming deltas is working, not stuck.
+func (o *OpenCodeProvider) sessionRunning(ctx context.Context, sessionID string) bool {
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var payload struct {
+		Data struct {
+			Time struct {
+				Busy int64 `json:"busy"`
+				Idle int64 `json:"idle"`
+			} `json:"time"`
+		} `json:"data"`
+	}
+	if err := o.request(reqCtx, http.MethodGet, "/api/session/"+url.PathEscape(sessionID), nil, &payload); err != nil {
+		return false
+	}
+	return payload.Data.Time.Busy > 0 && payload.Data.Time.Idle < payload.Data.Time.Busy
 }
 
 func splitModelRef(ref string) (providerID, modelID string, err error) {
@@ -1835,13 +1914,6 @@ func unwrapData(raw json.RawMessage) json.RawMessage {
 		return envelope.Data
 	}
 	return raw
-}
-
-func defaultOpenCodeModels() []ModelInfo {
-	return []ModelInfo{
-		{Provider: "opencode", ID: "opencode-go/deepseek-v4.1-flash", Label: "DeepSeek V4.1 Flash"},
-		{Provider: "opencode", ID: "opencode-go/deepseek-v4-pro", Label: "DeepSeek V4 Pro"},
-	}
 }
 
 func summarizeToolInput(raw json.RawMessage) string {

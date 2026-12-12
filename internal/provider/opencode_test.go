@@ -621,11 +621,11 @@ func TestOpenCodeModelsFromProviderAndFallback(t *testing.T) {
 	fallback := NewOpenCode(OpenCodeConfig{BaseURL: srv.URL, Password: password})
 	defer fallback.Close()
 	models, err = fallback.Models(context.Background(), cwd)
-	if err != nil {
-		t.Fatalf("fallback Models: %v", err)
+	if !errors.Is(err, ErrNoModels) {
+		t.Fatalf("fallback Models error = %v, want ErrNoModels", err)
 	}
-	if len(models) != 2 || models[0].ID != "opencode-go/deepseek-v4.1-flash" {
-		t.Fatalf("fallback models = %#v", models)
+	if len(models) != 0 {
+		t.Fatalf("fallback models = %#v, want none", models)
 	}
 }
 
@@ -991,6 +991,184 @@ func TestOpenCodeTurnIdleTimeoutAborts(t *testing.T) {
 	case <-interrupted:
 	default:
 		t.Fatal("idle timeout did not interrupt the orphaned run")
+	}
+}
+
+func TestOpenCodeIdleTimeoutWaitsForRunningTool(t *testing.T) {
+	const (
+		password  = "pw"
+		sessionID = "ses_idle_tool"
+	)
+
+	var mu sync.Mutex
+	messageCalls := 0
+	interrupted := make(chan struct{}, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ocRequireAuth(t, w, r, password) {
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/session/"+sessionID+"/message":
+			mu.Lock()
+			messageCalls++
+			call := messageCalls
+			mu.Unlock()
+			// Call 1 is the baseline lookup. Calls 2 and 3 are idle reconciles
+			// that still see a running tool, so the turn must survive them.
+			// Call 4 reports the terminal record.
+			if call >= 4 {
+				ocWriteJSON(w, map[string]any{"data": []map[string]any{{
+					"id": "msg_idle", "type": "idle", "outcome": "succeeded",
+					"time": map[string]any{"created": time.Now().UnixMilli()},
+				}}})
+				return
+			}
+			ocWriteJSON(w, map[string]any{"data": []map[string]any{{
+				"id":   "msg_assistant",
+				"type": "assistant",
+				"time": map[string]any{"created": time.Now().UnixMilli()},
+				"content": []map[string]any{{
+					"type":  "tool",
+					"id":    "call_sleep",
+					"name":  "shell",
+					"state": map[string]any{"status": "running"},
+				}},
+			}}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/"+sessionID+"/prompt":
+			ocWriteJSON(w, map[string]any{"data": map[string]any{"id": "msg_user"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/"+sessionID+"/interrupt":
+			select {
+			case interrupted <- struct{}{}:
+			default:
+			}
+			ocWriteJSON(w, map[string]any{"interrupted": true})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/event":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := NewOpenCode(OpenCodeConfig{
+		BaseURL:         srv.URL,
+		Password:        password,
+		TurnIdleTimeout: 50 * time.Millisecond,
+	})
+	defer p.Close()
+
+	_, _, _, err := p.Send(context.Background(), SendParams{
+		SessionID: sessionID,
+		CWD:       t.TempDir(),
+		Prompt:    "run a long build",
+	}, func(StreamEvent) {})
+
+	if err != nil {
+		t.Fatalf("Send error = %v, want a silent turn with a running tool to keep waiting", err)
+	}
+	select {
+	case <-interrupted:
+		t.Fatal("interrupted a turn whose tool was still running")
+	default:
+	}
+
+	mu.Lock()
+	calls := messageCalls
+	mu.Unlock()
+	if calls < 4 {
+		t.Fatalf("message calls = %d, want at least 4 reconciles", calls)
+	}
+}
+
+func TestOpenCodeIdleTimeoutWaitsForBusySession(t *testing.T) {
+	const (
+		password  = "pw"
+		sessionID = "ses_idle_busy"
+	)
+
+	var mu sync.Mutex
+	messageCalls := 0
+	interrupted := make(chan struct{}, 1)
+
+	done := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return messageCalls >= 4
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ocRequireAuth(t, w, r, password) {
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/session/"+sessionID+"/message":
+			mu.Lock()
+			messageCalls++
+			call := messageCalls
+			mu.Unlock()
+			if call >= 4 {
+				ocWriteJSON(w, map[string]any{"data": []map[string]any{{
+					"id": "msg_idle", "type": "idle", "outcome": "succeeded",
+					"time": map[string]any{"created": time.Now().UnixMilli()},
+				}}})
+				return
+			}
+			// No tool part: the model is still reasoning, not executing.
+			ocWriteJSON(w, map[string]any{"data": []map[string]any{}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/session/"+sessionID:
+			busy := time.Now().UnixMilli()
+			times := map[string]any{"busy": busy}
+			if done() {
+				times["idle"] = busy
+			}
+			ocWriteJSON(w, map[string]any{"data": map[string]any{"time": times}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/"+sessionID+"/prompt":
+			ocWriteJSON(w, map[string]any{"data": map[string]any{"id": "msg_user"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/"+sessionID+"/interrupt":
+			select {
+			case interrupted <- struct{}{}:
+			default:
+			}
+			ocWriteJSON(w, map[string]any{"interrupted": true})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/event":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := NewOpenCode(OpenCodeConfig{
+		BaseURL:         srv.URL,
+		Password:        password,
+		TurnIdleTimeout: 50 * time.Millisecond,
+	})
+	defer p.Close()
+
+	_, _, _, err := p.Send(context.Background(), SendParams{
+		SessionID: sessionID,
+		CWD:       t.TempDir(),
+		Prompt:    "think hard",
+	}, func(StreamEvent) {})
+
+	if err != nil {
+		t.Fatalf("Send error = %v, want a busy session to keep waiting", err)
+	}
+	select {
+	case <-interrupted:
+		t.Fatal("interrupted a session the server still reports as busy")
+	default:
 	}
 }
 

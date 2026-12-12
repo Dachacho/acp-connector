@@ -1,6 +1,6 @@
 /* acp-connector web UI — main module. Native ES module, zero build step. */
 import { FALLBACK_MODELS, HEALTH_MS, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, dom, el, firstSelection, loadingNote, modelLabel, modelPick, persistedSubCards, providerLabel, providerOk, scrollToBottom, slashPick, state, svgIcon, threadIdFromHash, toast, writeStored, runtime } from './state.js';
-import { api, closeAllStreams, closeEvents, closeThreadStream, connectEvents, isStaleTurnEvent, liveTurnFromSnapshot, mergeLiveTurn, normalizeModels, normalizeThreadDetail, persistToken } from './api.js';
+import { api, closeAllStreams, closeEvents, closeThreadStream, connectEvents, isStaleTurnEvent, liveTurnFromSnapshot, mergeLiveTurn, normalizeModels, normalizeThreadDetail, persistToken, resolveModels } from './api.js';
 import { copyText, openExternalTarget } from './markdown.js';
 import { appendTurnText, appendTurnThought, closeLightbox, closeSubagentStreams, ensureTurn, finishTurn, handleSubagentUpdate, handleToolEnd, handleToolStart, registerChildren, renderMessages, renderSubagentBar, seedLiveTurn, updateJumpButton } from './timeline.js';
 import { applySidebarState, applyThreadTitle, closeNewThread, closeSidebar, closeThreadMenu, createThread, fillModalModels, fillProviderSelect, loadHealth, loadProjects, loadThreads, openNewThread, openThreadMenu, pickFolder, projectCard, quickCreate, renameThread, renderThreads, setConn, startSidebarRename, syncProjectSelection, toggleBranchField, toggleResolveThread, toggleSidebar } from './sidebar.js';
@@ -12,11 +12,14 @@ export async function loadModels() {
   try {
     const raw = await api('/api/models');
     fallback = Boolean(raw && typeof raw === 'object' && !Array.isArray(raw) && raw.fallback === true);
-    const models = normalizeModels(raw);
-    state.models = models.length ? models : FALLBACK_MODELS.slice();
+    const incoming = normalizeModels(raw);
+    const models = incoming.length ? incoming : FALLBACK_MODELS.slice();
+    state.models = resolveModels(state.models, models, fallback);
   } catch {
-    /* A failed fetch is not the fallback contract; health polling will retry. */
+    /* A failed fetch is itself provisional: retry on the timer and let the
+       health poll recover as soon as the daemon answers again. */
     state.models = state.models.length ? state.models : FALLBACK_MODELS.slice();
+    fallback = true;
   }
   state.modelsFallback = fallback;
   renderModelPill();
