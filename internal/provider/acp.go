@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,6 +33,12 @@ const (
 	// acpReadDrainWait bounds how long process exit waits for the stdout reader
 	// to drain the final record before state is cleared anyway.
 	acpReadDrainWait = 5 * time.Second
+	// acpUsageCacheTTL is how long a live `agy usage --json` answer is reused.
+	// The CLI reads the signed-in account's quota; polling it per request would
+	// spawn a process every few seconds.
+	acpUsageCacheTTL = 30 * time.Second
+	// acpUsageProbeTimeout bounds the out-of-band CLI probe.
+	acpUsageProbeTimeout = 10 * time.Second
 )
 
 // ACPConfig configures the Antigravity ACP stdio adapter.
@@ -59,6 +66,9 @@ type ACPConfig struct {
 	WorkDir string
 	// CommandFactory overrides process creation, primarily for tests.
 	CommandFactory func() (*ACPTransport, error)
+	// UsageProbe overrides the out-of-band `agy usage --json` quota probe,
+	// primarily for tests. It must not spawn an ACP session.
+	UsageProbe func(context.Context) ([]QuotaWindow, error)
 }
 
 // ACPTransport abstracts the child process pipes so tests can use io.Pipe.
@@ -101,14 +111,19 @@ type ACPProvider struct {
 	modelCache   []ModelInfo
 	tier         *TierInfo
 	quotaWindows []QuotaWindow
-	commands     []CommandInfo
-	subs         map[string]map[uint64]chan acpEnvelope
-	nextSubID    uint64
-	activeTurns  int
-	idleTimer    *time.Timer
-	initialized  bool
-	closed       bool
-	procDone     chan struct{}
+	// usageMu serializes the out-of-band quota probe and guards its cache.
+	usageMu        sync.Mutex
+	usageWindows   []QuotaWindow
+	usageCheckedAt time.Time
+	usageProbed    bool
+	commands       []CommandInfo
+	subs           map[string]map[uint64]chan acpEnvelope
+	nextSubID      uint64
+	activeTurns    int
+	idleTimer      *time.Timer
+	initialized    bool
+	closed         bool
+	procDone       chan struct{}
 	// transportGen identifies the current child process so a late read-loop
 	// exit cannot clear or reap a newer one.
 	transportGen uint64
@@ -164,6 +179,9 @@ func NewACP(cfg ACPConfig) *ACPProvider {
 	}
 	if cfg.CommandFactory == nil {
 		cfg.CommandFactory = defaultACPCommandFactory(cfg)
+	}
+	if cfg.UsageProbe == nil {
+		cfg.UsageProbe = defaultACPUsageProbe(cfg)
 	}
 	return &ACPProvider{
 		cfg:      cfg,
@@ -1083,10 +1101,11 @@ func (o *ACPProvider) Tier() *TierInfo {
 	return &cp
 }
 
-// Quota implements QuotaProvider without spawning a child process. Antigravity
-// v1.5.27 reports a subscription tier (and no live quota RPC) on session/new,
-// so this returns Source "tier" until a session was observed. If a newer ACP
-// version includes quota windows, Source becomes "live".
+// Quota implements QuotaProvider without spawning an ACP child. Antigravity
+// reports the subscription tier on session/new; live percentages come from
+// `agy usage --json`, which reads the same signed-in account out of band.
+// When the CLI cannot answer (signed out, too old, or no binary) the tier
+// snapshot is still returned.
 func (o *ACPProvider) Quota(ctx context.Context) (*QuotaInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -1095,6 +1114,10 @@ func (o *ACPProvider) Quota(ctx context.Context) (*QuotaInfo, error) {
 	tier := o.tier
 	windows := append([]QuotaWindow(nil), o.quotaWindows...)
 	o.mu.Unlock()
+
+	if len(windows) == 0 {
+		windows = o.liveUsageWindows(ctx)
+	}
 
 	if tier == nil && len(windows) == 0 {
 		return nil, nil
@@ -1113,6 +1136,200 @@ func (o *ACPProvider) Quota(ctx context.Context) (*QuotaInfo, error) {
 		info.Windows = windows
 	}
 	return info, nil
+}
+
+// liveUsageWindows returns the CLI-reported quota, cached for acpUsageCacheTTL.
+// Failures are cached too: a signed-out account must not spawn a probe on
+// every /api/usage poll.
+func (o *ACPProvider) liveUsageWindows(ctx context.Context) []QuotaWindow {
+	if err := ctx.Err(); err != nil {
+		return nil
+	}
+
+	o.usageMu.Lock()
+	defer o.usageMu.Unlock()
+
+	if o.usageProbed && time.Since(o.usageCheckedAt) < acpUsageCacheTTL {
+		return append([]QuotaWindow(nil), o.usageWindows...)
+	}
+
+	windows, _ := o.cfg.UsageProbe(ctx)
+	// A caller-cancelled request says nothing about the account; retry later.
+	if err := ctx.Err(); err != nil {
+		return nil
+	}
+	o.usageWindows = append([]QuotaWindow(nil), windows...)
+	o.usageCheckedAt = time.Now()
+	o.usageProbed = true
+	return windows
+}
+
+// defaultACPUsageProbe shells out to the vendor CLI instead of guessing a
+// private Google endpoint. Credential variables that would switch the CLI into
+// API-key/Vertex mode are stripped so the probe reads the same account as the
+// ACP child.
+func defaultACPUsageProbe(cfg ACPConfig) func(context.Context) ([]QuotaWindow, error) {
+	return func(ctx context.Context) ([]QuotaWindow, error) {
+		binary := strings.TrimSpace(cfg.Binary)
+		if binary == "" {
+			binary = DetectACPBinary()
+		}
+		if binary == "" {
+			return nil, errors.New("acp: no antigravity binary for usage probe")
+		}
+
+		probeCtx, cancel := context.WithTimeout(ctx, acpUsageProbeTimeout)
+		defer cancel()
+
+		cmd := exec.CommandContext(probeCtx, binary, "usage", "--json")
+		cmd.Dir = cfg.WorkDir
+		cmd.Env = acpUsageEnvironment(os.Environ())
+		// Never let a helper that inherited stdout keep Output blocked.
+		cmd.WaitDelay = 2 * time.Second
+		out, err := cmd.Output()
+		if err != nil {
+			return nil, fmt.Errorf("acp: usage probe: %w", err)
+		}
+		return parseACPUsageOutput(out, time.Now())
+	}
+}
+
+// acpUsageEnvBlocklist are the variables that change which account or backend
+// the CLI talks to. An inherited API key must not shadow the OAuth sign-in.
+var acpUsageEnvBlocklist = map[string]struct{}{
+	"AGY_ACP_CCPA_PROJECT":           {},
+	"AGY_ACP_ENABLE_OAUTH":           {},
+	"AGY_ACP_FORCE_FILE_STORAGE":     {},
+	"AGY_CLI_DISABLE_AUTO_UPDATE":    {},
+	"CLOUDSDK_CORE_PROJECT":          {},
+	"GCLOUD_PROJECT":                 {},
+	"GEMINI_API_KEY":                 {},
+	"GEMINI_HOME":                    {},
+	"GOOGLE_API_KEY":                 {},
+	"GOOGLE_APPLICATION_CREDENTIALS": {},
+	"GOOGLE_CLOUD_LOCATION":          {},
+	"GOOGLE_CLOUD_PROJECT":           {},
+	"GOOGLE_CLOUD_QUOTA_PROJECT":     {},
+	"GOOGLE_GENAI_USE_VERTEXAI":      {},
+}
+
+func acpUsageEnvironment(environ []string) []string {
+	out := make([]string, 0, len(environ)+1)
+	for _, entry := range environ {
+		key := entry
+		if i := strings.IndexByte(entry, '='); i >= 0 {
+			key = entry[:i]
+		}
+		if _, blocked := acpUsageEnvBlocklist[strings.ToUpper(key)]; blocked {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, "AGY_CLI_DISABLE_AUTO_UPDATE=true")
+}
+
+// acpUsageOutput mirrors `agy usage --json`. Only the fields needed for the
+// meters are decoded; the CLI also returns human-readable descriptions.
+type acpUsageOutput struct {
+	Status  string `json:"status"`
+	Command struct {
+		Name string `json:"name"`
+		Data struct {
+			Groups []acpUsageGroup `json:"groups"`
+		} `json:"data"`
+	} `json:"command"`
+}
+
+type acpUsageGroup struct {
+	Name    string           `json:"name"`
+	Buckets []acpUsageBucket `json:"buckets"`
+}
+
+type acpUsageBucket struct {
+	ID                string   `json:"id"`
+	Name              string   `json:"name"`
+	Window            string   `json:"window"`
+	RemainingFraction *float64 `json:"remaining_fraction"`
+	ResetTime         string   `json:"reset_time"`
+}
+
+// parseACPUsageOutput converts the CLI's quota groups into UI meters. Groups
+// stay in CLI order; within a group the 5-hour window precedes the weekly one.
+func parseACPUsageOutput(raw []byte, now time.Time) ([]QuotaWindow, error) {
+	var payload acpUsageOutput
+	if err := json.Unmarshal(bytes.TrimSpace(raw), &payload); err != nil {
+		return nil, fmt.Errorf("acp: decode usage probe: %w", err)
+	}
+	if payload.Status != "SUCCESS" {
+		return nil, fmt.Errorf("acp: usage probe status %q", payload.Status)
+	}
+
+	var windows []QuotaWindow
+	for _, group := range payload.Command.Data.Groups {
+		prefix := strings.TrimSpace(group.Name)
+		if prefix == "" {
+			prefix = "Antigravity"
+		}
+
+		type ranked struct {
+			rank   int
+			window QuotaWindow
+		}
+		rankedWindows := make([]ranked, 0, len(group.Buckets))
+		for _, bucket := range group.Buckets {
+			if bucket.RemainingFraction == nil || math.IsNaN(*bucket.RemainingFraction) || math.IsInf(*bucket.RemainingFraction, 0) {
+				continue
+			}
+			remaining := math.Max(0, math.Min(1, *bucket.RemainingFraction))
+			name, rank := acpUsageWindowName(bucket)
+			window := quotaWindowFromPercent(prefix+" · "+name, (1-remaining)*100, remaining <= 0, 0)
+			if reset := acpUsageResetMillis(bucket.ResetTime, now); reset > 0 {
+				window.ResetsAt = reset
+			}
+			rankedWindows = append(rankedWindows, ranked{rank: rank, window: window})
+		}
+		sort.SliceStable(rankedWindows, func(i, j int) bool {
+			return rankedWindows[i].rank < rankedWindows[j].rank
+		})
+		for _, item := range rankedWindows {
+			windows = append(windows, item.window)
+		}
+	}
+	if len(windows) == 0 {
+		return nil, errors.New("acp: usage probe returned no usable windows")
+	}
+	return windows, nil
+}
+
+func acpUsageWindowName(bucket acpUsageBucket) (string, int) {
+	switch bucket.Window {
+	case "5h":
+		return "5-hour", 0
+	case "weekly":
+		return "Weekly", 1
+	case "monthly":
+		return "Monthly", 2
+	}
+	name := strings.TrimSpace(bucket.Name)
+	if name == "" {
+		name = strings.TrimSpace(bucket.ID)
+	}
+	if name == "" {
+		name = "Quota"
+	}
+	return name, 3
+}
+
+func acpUsageResetMillis(value string, now time.Time) int64 {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	reset, err := time.Parse(time.RFC3339, value)
+	if err != nil || !reset.After(now) {
+		return 0
+	}
+	return reset.UnixMilli()
 }
 
 // acpQuotaWindow is the optional quota window shape a future ACP version may

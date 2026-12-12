@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -479,6 +480,9 @@ func acpProviderWithSessionMeta(t *testing.T, meta map[string]any) *ACPProvider 
 	prov := NewACP(ACPConfig{
 		CommandFactory: func() (*ACPTransport, error) { return conn.transport(), nil },
 		IdleTimeout:    time.Hour,
+		UsageProbe: func(context.Context) ([]QuotaWindow, error) {
+			return nil, errors.New("no live quota in this test")
+		},
 	})
 	t.Cleanup(func() { _ = prov.Close() })
 
@@ -517,6 +521,9 @@ func TestACPQuotaBeforeSessionIsNil(t *testing.T) {
 		CommandFactory: func() (*ACPTransport, error) {
 			t.Error("Quota must not spawn an ACP child")
 			return nil, errors.New("spawn called")
+		},
+		UsageProbe: func(context.Context) ([]QuotaWindow, error) {
+			return nil, errors.New("no live quota in this test")
 		},
 	})
 	defer prov.Close()
@@ -603,6 +610,185 @@ func TestACPQuotaPrefersLiveWindows(t *testing.T) {
 	}
 	if w := quota.Windows[1]; w.Label != "Extra" || w.UsedPercent != 30 || w.RemainingPercent != 70 {
 		t.Errorf("windows[1] = %+v", w)
+	}
+}
+
+func TestACPQuotaUsesLiveUsageProbe(t *testing.T) {
+	calls := 0
+	prov := NewACP(ACPConfig{
+		UsageProbe: func(context.Context) ([]QuotaWindow, error) {
+			calls++
+			return []QuotaWindow{
+				{Label: "Gemini Models · 5-hour", UsedPercent: 21.55, RemainingPercent: 78.45, ResetsAt: 1797100131000},
+				{Label: "Gemini Models · Weekly", UsedPercent: 91.77, RemainingPercent: 8.23, ResetsAt: 1797255706000},
+			}, nil
+		},
+	})
+	defer prov.Close()
+
+	quota, err := prov.Quota(context.Background())
+	if err != nil {
+		t.Fatalf("Quota: %v", err)
+	}
+	if quota == nil {
+		t.Fatal("Quota returned nil for a live probe")
+	}
+	if quota.Source != "live" || len(quota.Windows) != 2 {
+		t.Fatalf("quota = %+v, want source live and 2 windows", quota)
+	}
+	if quota.Windows[0].Label != "Gemini Models · 5-hour" {
+		t.Errorf("windows[0] = %+v", quota.Windows[0])
+	}
+
+	// A second poll inside the TTL must reuse the probe result.
+	if _, err := prov.Quota(context.Background()); err != nil {
+		t.Fatalf("second Quota: %v", err)
+	}
+	if calls != 1 {
+		t.Errorf("usage probe calls = %d, want 1 inside the cache TTL", calls)
+	}
+}
+
+func TestACPQuotaLiveProbeKeepsObservedPlan(t *testing.T) {
+	prov := acpProviderWithSessionMeta(t, map[string]any{
+		"antigravity": map[string]any{
+			"tier": map[string]any{
+				"name":       "Google AI Pro",
+				"id":         "g1-pro-tier",
+				"upgradeUri": "https://antigravity.test/g1-upgrade",
+			},
+		},
+	})
+	prov.cfg.UsageProbe = func(context.Context) ([]QuotaWindow, error) {
+		return []QuotaWindow{{Label: "Gemini Models · Weekly", UsedPercent: 90, RemainingPercent: 10}}, nil
+	}
+
+	quota, err := prov.Quota(context.Background())
+	if err != nil {
+		t.Fatalf("Quota: %v", err)
+	}
+	if quota == nil {
+		t.Fatal("Quota returned nil")
+	}
+	if quota.Source != "live" || quota.Plan != "Google AI Pro" {
+		t.Errorf("source/plan = %q/%q, want live/Google AI Pro", quota.Source, quota.Plan)
+	}
+	if quota.UsageURL != "https://antigravity.test/g1-upgrade" {
+		t.Errorf("usageURL = %q", quota.UsageURL)
+	}
+	if len(quota.Windows) != 1 || quota.Windows[0].RemainingPercent != 10 {
+		t.Errorf("windows = %+v", quota.Windows)
+	}
+}
+
+func TestACPQuotaFallsBackToTierWhenProbeFails(t *testing.T) {
+	prov := acpProviderWithSessionMeta(t, map[string]any{
+		"antigravity": map[string]any{
+			"tier": map[string]any{"name": "Google AI Pro"},
+		},
+	})
+	prov.cfg.UsageProbe = func(context.Context) ([]QuotaWindow, error) {
+		return nil, errors.New("signed out")
+	}
+
+	quota, err := prov.Quota(context.Background())
+	if err != nil {
+		t.Fatalf("Quota: %v", err)
+	}
+	if quota == nil || quota.Source != "tier" || quota.Plan != "Google AI Pro" {
+		t.Fatalf("quota = %+v, want tier fallback", quota)
+	}
+	if len(quota.Windows) != 0 {
+		t.Errorf("windows = %+v, want none", quota.Windows)
+	}
+}
+
+func TestParseACPUsageOutput(t *testing.T) {
+	now := time.Date(2026, 12, 12, 20, 0, 0, 0, time.UTC)
+	raw := []byte(`{
+		"status": "SUCCESS",
+		"command": {"name": "usage", "data": {"groups": [
+			{"name": "Gemini Models", "buckets": [
+				{"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.08229859918355942, "reset_time": "2026-12-14T13:41:46Z"},
+				{"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.7844952940940857, "reset_time": "2026-12-12T21:08:51Z"}
+			]},
+			{"name": "Claude and GPT models", "buckets": [
+				{"id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.9896898865699768, "reset_time": "2026-12-18T19:14:43Z"},
+				{"id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 1}
+			]}
+		]}}
+	}`)
+
+	windows, err := parseACPUsageOutput(raw, now)
+	if err != nil {
+		t.Fatalf("parseACPUsageOutput: %v", err)
+	}
+	if len(windows) != 4 {
+		t.Fatalf("windows = %+v, want 4", windows)
+	}
+
+	want := []struct {
+		label     string
+		used      float64
+		remaining float64
+		resetsAt  int64
+	}{
+		{"Gemini Models · 5-hour", 21.55047, 78.44953, time.Date(2026, 12, 12, 21, 8, 51, 0, time.UTC).UnixMilli()},
+		{"Gemini Models · Weekly", 91.77014, 8.22986, time.Date(2026, 12, 14, 13, 41, 46, 0, time.UTC).UnixMilli()},
+		{"Claude and GPT models · 5-hour", 0, 100, 0},
+		{"Claude and GPT models · Weekly", 1.03101, 98.96899, time.Date(2026, 12, 18, 19, 14, 43, 0, time.UTC).UnixMilli()},
+	}
+	for i, wantWindow := range want {
+		got := windows[i]
+		if got.Label != wantWindow.label {
+			t.Errorf("windows[%d].Label = %q, want %q", i, got.Label, wantWindow.label)
+		}
+		if math.Abs(got.UsedPercent-wantWindow.used) > 0.001 || math.Abs(got.RemainingPercent-wantWindow.remaining) > 0.001 {
+			t.Errorf("windows[%d] = %.5f/%.5f, want %.5f/%.5f",
+				i, got.UsedPercent, got.RemainingPercent, wantWindow.used, wantWindow.remaining)
+		}
+		if got.ResetsAt != wantWindow.resetsAt {
+			t.Errorf("windows[%d].ResetsAt = %d, want %d", i, got.ResetsAt, wantWindow.resetsAt)
+		}
+	}
+	if windows[2].Limited {
+		t.Errorf("100%% remaining must not be limited: %+v", windows[2])
+	}
+}
+
+func TestParseACPUsageOutputRejectsFailures(t *testing.T) {
+	now := time.Now()
+	for name, raw := range map[string]string{
+		"error status": `{"status":"ERROR","command":{"data":{"groups":[]}}}`,
+		"no windows":   `{"status":"SUCCESS","command":{"data":{"groups":[]}}}`,
+		"invalid json": `not json`,
+	} {
+		if _, err := parseACPUsageOutput([]byte(raw), now); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+}
+
+func TestACPUsageEnvironmentStripsCredentialOverrides(t *testing.T) {
+	environ := []string{
+		"HOME=/Users/test",
+		"GEMINI_API_KEY=secret",
+		"GOOGLE_CLOUD_PROJECT=proj",
+		"AGY_CLI_DISABLE_AUTO_UPDATE=false",
+		"PATH=/usr/bin",
+	}
+	got := acpUsageEnvironment(environ)
+	joined := strings.Join(got, "\n")
+	for _, blocked := range []string{"GEMINI_API_KEY", "GOOGLE_CLOUD_PROJECT", "AGY_CLI_DISABLE_AUTO_UPDATE=false"} {
+		if strings.Contains(joined, blocked) {
+			t.Errorf("environment still contains %q: %v", blocked, got)
+		}
+	}
+	if !strings.Contains(joined, "HOME=/Users/test") || !strings.Contains(joined, "PATH=/usr/bin") {
+		t.Errorf("environment dropped inherited keys: %v", got)
+	}
+	if strings.Count(joined, "AGY_CLI_DISABLE_AUTO_UPDATE=true") != 1 {
+		t.Errorf("environment must set AGY_CLI_DISABLE_AUTO_UPDATE exactly once: %v", got)
 	}
 }
 

@@ -646,11 +646,27 @@ Immediately after the response, the server also emits notifications:
 ```
 
 There is **no live percentage quota RPC** in this version (`initialize` only
-advertises `_meta.antigravity.tier: true`), so the adapter reports the tier and
-falls back to local token/cost budgets. Do not spawn an idle ACP child just to
-fetch quota. A future ACP version may add
-`_meta.antigravity.quota` with `rolling`/`weekly`/`monthly` or a `windows`
-array; parse it leniently when present and keep the tier fallback when absent.
+advertises `_meta.antigravity.tier: true`). Do not spawn an idle ACP child just
+to fetch quota. Instead the adapter probes the signed-in CLI out of band with
+`agy usage --json` (verified v1.5.30), after stripping `GEMINI_API_KEY`,
+`GOOGLE_*`, `AGY_ACP_*`, and `GEMINI_HOME` so the probe cannot silently switch
+to an API-key/Vertex account:
+
+```json
+{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+  {"name":"Gemini Models","buckets":[
+    {"window":"5h","remaining_fraction":0.78,"reset_time":"2026-12-12T21:08:51Z"},
+    {"window":"weekly","remaining_fraction":0.08,"reset_time":"2026-12-14T13:41:46Z"}
+  ]}
+]}}}
+```
+
+Map `5h` to a 5-hour window, `weekly` to a 7-day window, and
+`usedPercent = (1 - remaining_fraction) × 100`. Cache the answer for 30 seconds
+(failures included), and keep the tier snapshot when the CLI is missing, too
+old, or signed out. A future ACP version may add `_meta.antigravity.quota` with
+`rolling`/`weekly`/`monthly` or a `windows` array; parse it leniently when
+present and prefer it over the CLI probe.
 
 ### 2.5 `session/prompt`
 
