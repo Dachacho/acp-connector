@@ -60,6 +60,10 @@ const state = {
   runningThreads: new Set(),
   cancelling: new Set(),
   streams: new Map(), // threadId -> { es, open, reconnected, retry, closed }
+  /* Child threads streamed solely because an expanded subagent card needs live
+     inline updates. Kept apart from main/background streams so lifecycle
+     operations can tear them down without touching running threads. */
+  subagentStreams: new Set(), // childThreadId
   activeStreamId: null,
   /* Resume cursors: `after` on EventSource + idempotent drop of replays. */
   lastSeq: new Map(), // threadId -> highest seq applied
@@ -722,7 +726,7 @@ function loadingNote(text = 'Loading…') {
 
 /* ------------------------------------------------------ markdown renderer */
 
-const FENCE_RE = /^\s{0,3}(```+|~~~+)\s*([A-Za-z0-9+#._-]*)\s*$/;
+const FENCE_RE = /^\s{0,3}(```+|~~~+)\s*(.*)$/;
 const HEADING_RE = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
 const HR_RE = /^\s{0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/;
 const LIST_ITEM_RE = /^(\s*)(?:([-*+])|(\d{1,9})[.)])\s+(.*)$/;
@@ -731,6 +735,7 @@ const QUOTE_RE = /^\s{0,3}>\s?(.*)$/;
 const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
 const BARE_URL_RE = /^https?:\/\/[^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*/i;
 const ESCAPABLE = new Set(['\\', '`', '*', '_', '~', '[', ']', '(', ')', '#', '>', '-', '+', '.', '!', '|', '{', '}']);
+const MAX_MD_DEPTH = 24;
 
 function isTableStart(lines, index) {
   if (index + 1 >= lines.length) return false;
@@ -750,6 +755,20 @@ function splitTableRow(line) {
     if (trimmed[i] === '\\' && trimmed[i + 1] === '|') {
       current += '|';
       i++;
+      continue;
+    }
+    if (trimmed[i] === '`') {
+      let run = 1;
+      while (trimmed[i + run] === '`') run++;
+      const close = trimmed.indexOf('`'.repeat(run), i + run);
+      if (close > i + run) {
+        current += trimmed.slice(i, close + run);
+        i = close + run - 1;
+        continue;
+      }
+      /* Unclosed run: copy it verbatim and skip ahead in one step. */
+      current += trimmed.slice(i, i + run);
+      i += run - 1;
       continue;
     }
     if (trimmed[i] === '|') {
@@ -840,7 +859,10 @@ const CODE_KEYWORDS = new Set([
   'True', 'False', 'try', 'type', 'typeof', 'undefined', 'var', 'void', 'while', 'with', 'yield',
 ]);
 
-/* Zero-dependency syntax highlighter emitting plain text & span nodes only. */
+/* Zero-dependency syntax highlighter emitting plain text & span nodes only.
+   A hand-written scanner keeps it linear on pathological input: an unclosed
+   block comment or string no longer makes the engine rescan the rest of the
+   file from every candidate position (the old /\/\*[\s\S]*?\*\// was O(N^2)). */
 function highlightCode(code, lang) {
   const frag = document.createDocumentFragment();
   const text = String(code ?? '');
@@ -859,30 +881,94 @@ function highlightCode(code, lang) {
   }
 
   const hashComments = new Set(['py', 'python', 'sh', 'bash', 'zsh', 'shell', 'yaml', 'yml', 'toml', 'rb', 'ruby', 'r']);
-  const tokenRe = hashComments.has(lang)
-    ? /(#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g
-    : /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|`(?:\\.|[^`\\])*`|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+  const hashLang = hashComments.has(lang);
+  const n = text.length;
+  const isWord = (c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c === '_';
+  const isDigit = (c) => c >= '0' && c <= '9';
 
   let last = 0;
-  let match;
-  while ((match = tokenRe.exec(text)) !== null) {
-    if (match.index > last) frag.appendChild(document.createTextNode(text.slice(last, match.index)));
-    const tok = match[0];
-    const ch = tok[0];
-    if (ch === '#' || tok.startsWith('//') || tok.startsWith('/*')) {
-      frag.appendChild(el('span', 'tok-com', tok));
-    } else if (ch === '"' || ch === "'" || ch === '`') {
-      frag.appendChild(el('span', 'tok-str', tok));
-    } else if (ch >= '0' && ch <= '9') {
-      frag.appendChild(el('span', 'tok-num', tok));
-    } else if (CODE_KEYWORDS.has(tok)) {
-      frag.appendChild(el('span', 'tok-kw', tok));
-    } else {
-      frag.appendChild(document.createTextNode(tok));
+  let i = 0;
+  const flushText = (end) => {
+    if (end > last) frag.appendChild(document.createTextNode(text.slice(last, end)));
+  };
+
+  while (i < n) {
+    const ch = text[i];
+    const next = text[i + 1];
+
+    /* Line comments: // (JS family) and # (hash-comment languages). */
+    if ((!hashLang && ch === '/' && next === '/') || (hashLang && ch === '#')) {
+      flushText(i);
+      let end = i + (ch === '#' ? 1 : 2);
+      while (end < n && text[end] !== '\n') end++;
+      frag.appendChild(el('span', 'tok-com', text.slice(i, end)));
+      i = end;
+      last = i;
+      continue;
     }
-    last = tokenRe.lastIndex;
+
+    /* Block comments, scanned once to the closing (or EOF if unclosed). */
+    if (!hashLang && ch === '/' && next === '*') {
+      flushText(i);
+      let end = i + 2;
+      while (end < n && !(text[end] === '*' && text[end + 1] === '/')) end++;
+      if (end < n) end += 2;
+      frag.appendChild(el('span', 'tok-com', text.slice(i, end)));
+      i = end;
+      last = i;
+      continue;
+    }
+
+    /* Strings: ' " ` (backtick only in the JS family). */
+    if (ch === '"' || ch === "'" || (ch === '`' && !hashLang)) {
+      flushText(i);
+      let end = i + 1;
+      while (end < n) {
+        const c = text[end];
+        if (c === '\\') { end += 2; continue; }
+        if (c === ch) { end++; break; }
+        /* Template literals are the only JS string that may span lines. */
+        if (c === '\n' && ch !== '`') break;
+        end++;
+      }
+      frag.appendChild(el('span', 'tok-str', text.slice(i, end)));
+      i = end;
+      last = i;
+      continue;
+    }
+
+    /* Numbers. */
+    if (isDigit(ch)) {
+      flushText(i);
+      let end = i;
+      while (end < n && isDigit(text[end])) end++;
+      if (text[end] === '.' && isDigit(text[end + 1])) {
+        end++;
+        while (end < n && isDigit(text[end])) end++;
+      }
+      frag.appendChild(el('span', 'tok-num', text.slice(i, end)));
+      i = end;
+      last = i;
+      continue;
+    }
+
+    /* Identifiers & keywords. */
+    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_') {
+      flushText(i);
+      let end = i + 1;
+      while (end < n && isWord(text[end])) end++;
+      const word = text.slice(i, end);
+      if (CODE_KEYWORDS.has(word)) frag.appendChild(el('span', 'tok-kw', word));
+      else frag.appendChild(document.createTextNode(word));
+      i = end;
+      last = i;
+      continue;
+    }
+
+    i++;
   }
-  if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+
+  flushText(n);
   return frag;
 }
 
@@ -936,6 +1022,113 @@ async function copyText(text, button) {
   }, 1400);
 }
 
+/* Find the closing occurrence of `marker` starting at `from`, skipping
+   escaped characters and backtick code spans so a delimiter inside
+   `\`code\`` is never mistaken for the real closer. */
+function findInlineClose(text, marker, from) {
+  const ch = marker[0];
+  let i = from;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === '\\' && i + 1 < text.length && ESCAPABLE.has(text[i + 1])) {
+      i += 2;
+      continue;
+    }
+    if (c === '`') {
+      let run = 1;
+      while (text[i + run] === '`') run++;
+      const close = text.indexOf('`'.repeat(run), i + run);
+      if (close > i + run) {
+        i = close + run;
+        continue;
+      }
+      i += run;
+      continue;
+    }
+    if (text.startsWith(marker, i)) {
+      /* Intraword underscores (snake_case) are neither openers nor closers. */
+      if (ch === '_') {
+        const prev = i > 0 ? text[i - 1] : '';
+        const next = text[i + marker.length] || '';
+        if (/\w/.test(prev) && /\w/.test(next)) {
+          i += marker.length;
+          continue;
+        }
+      }
+      return i;
+    }
+    i++;
+  }
+  return -1;
+}
+
+/* Parse `[label](dest "title")` starting at `start`, balancing parentheses in
+   the destination so Wikipedia-style `Foo_(bar)` URLs survive intact. Returns
+   null when the text at `start` is not a well-formed link. */
+const MAX_LINK_LABEL = 512;
+const MAX_LINK_DEST = 1024;
+const MAX_LINK_TITLE = 256;
+
+function parseLink(text, start) {
+  if (text[start] !== '[') return null;
+  let i = start + 1;
+  let label = '';
+  while (i < text.length && text[i] !== ']' && text[i] !== '\n' && label.length < MAX_LINK_LABEL) {
+    label += text[i];
+    i++;
+  }
+  if (text[i] !== ']' || !label) return null;
+  i++;
+  if (text[i] !== '(') return null;
+  i++;
+
+  while (i < text.length && /\s/.test(text[i])) i++;
+  let href = '';
+  if (text[i] === '<') {
+    let end = i + 1;
+    const limit = Math.min(text.length, end + MAX_LINK_DEST);
+    while (end < limit && text[end] !== '>') end++;
+    if (text[end] !== '>') return null;
+    href = text.slice(i + 1, end);
+    i = end + 1;
+  } else {
+    let depth = 0;
+    let length = 0;
+    while (i < text.length && length < MAX_LINK_DEST) {
+      const c = text[i];
+      if (c === ')') {
+        if (depth === 0) break;
+        depth--;
+      } else if (c === '(') {
+        depth++;
+      } else if (c === ' ' || c === '\t' || c === '\n') {
+        break;
+      }
+      href += c;
+      length++;
+      i++;
+    }
+    if (length >= MAX_LINK_DEST) return null;
+  }
+
+  while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i++;
+  let title = '';
+  if (text[i] === '"' || text[i] === "'") {
+    const q = text[i];
+    let end = i + 1;
+    const limit = Math.min(text.length, end + MAX_LINK_TITLE);
+    while (end < limit && text[end] !== q) end++;
+    if (text[end] === q) {
+      title = text.slice(i + 1, end);
+      i = end + 1;
+    }
+  }
+  while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i++;
+  if (text[i] !== ')') return null;
+
+  return { label, href, title, length: i - start + 1 };
+}
+
 function renderInline(parent, text) {
   let index = 0;
   let buffer = '';
@@ -965,13 +1158,16 @@ function renderInline(parent, text) {
         index = close + run;
         continue;
       }
-      buffer += '`';
-      index++;
+      /* No matching run: the whole opener is literal. Advancing by the run
+         (not one char) keeps runs of unmatched backticks linear. */
+      buffer += text.slice(index, index + run);
+      index += run;
       continue;
     }
 
     if (ch === '*' || ch === '_' || ch === '~') {
       const doubled = text[index + 1] === ch;
+      const tripled = ch !== '~' && doubled && text[index + 2] === ch;
       if (ch === '~' && !doubled) {
         buffer += ch;
         index++;
@@ -982,7 +1178,7 @@ function renderInline(parent, text) {
         index++;
         continue;
       }
-      const markerLength = doubled ? 2 : 1;
+      const markerLength = tripled ? 3 : (doubled ? 2 : 1);
       const innerStart = index + markerLength;
       const afterOpen = text[innerStart] || '';
       if (!afterOpen || /\s/.test(afterOpen)) {
@@ -991,8 +1187,8 @@ function renderInline(parent, text) {
         continue;
       }
       const marker = ch.repeat(markerLength);
-      const close = text.indexOf(marker, innerStart);
-      if (close <= innerStart) {
+      const close = findInlineClose(text, marker, innerStart);
+      if (close < 0) {
         buffer += ch;
         index++;
         continue;
@@ -1004,22 +1200,29 @@ function renderInline(parent, text) {
         continue;
       }
       flush();
-      const node = doubled ? el(ch === '~' ? 'del' : 'strong') : el('em');
-      renderInline(node, inner);
-      parent.appendChild(node);
+      if (tripled) {
+        const em = el('em');
+        renderInline(em, inner);
+        const strong = el('strong');
+        strong.appendChild(em);
+        parent.appendChild(strong);
+      } else {
+        const node = doubled ? el(ch === '~' ? 'del' : 'strong') : el('em');
+        renderInline(node, inner);
+        parent.appendChild(node);
+      }
       index = close + markerLength;
       continue;
     }
 
     if (ch === '[') {
-      const match = /^\[([^\]\n]+)\]\(\s*(<[^>\n]*>|[^)\s]+)(?:\s+"([^"]*)")?\s*\)/.exec(text.slice(index));
-      if (match) {
-        const rawHref = match[2].replace(/^<|>$/g, '');
-        const link = anchorFor(rawHref, match[1], match[3] || '');
-        if (link) {
+      const link = parseLink(text, index);
+      if (link) {
+        const anchor = anchorFor(link.href, link.label, link.title);
+        if (anchor) {
           flush();
-          parent.appendChild(link);
-          index += match[0].length;
+          parent.appendChild(anchor);
+          index += link.length;
           continue;
         }
       }
@@ -1062,7 +1265,7 @@ function renderInline(parent, text) {
   flush();
 }
 
-function renderListBlock(lines, startIndex) {
+function renderListBlock(lines, startIndex, depth = 0) {
   const first = LIST_ITEM_RE.exec(lines[startIndex]);
   const baseIndent = first[1].replace(/\t/g, '  ').length;
   const ordered = Boolean(first[3]);
@@ -1077,8 +1280,15 @@ function renderListBlock(lines, startIndex) {
     const itemOrdered = Boolean(match[3]);
     if (indent < baseIndent) break;
     if (indent > baseIndent) {
+      if (depth >= MAX_MD_DEPTH) {
+        const li = el('li');
+        renderInline(li, match[4]);
+        list.appendChild(li);
+        index++;
+        continue;
+      }
       const parentLi = list.lastElementChild;
-      const nested = renderListBlock(lines, index);
+      const nested = renderListBlock(lines, index, depth + 1);
       if (parentLi) parentLi.appendChild(nested.node);
       else list.appendChild(nested.node);
       index = nested.nextIndex;
@@ -1144,7 +1354,18 @@ function renderTableBlock(lines, startIndex) {
   return { node: wrap, nextIndex: index };
 }
 
-function renderMarkdown(text) {
+/* Extract the language token from a fenced code block info string. Accepts an
+   arbitrary info string (`ts title="app.ts"`, `{.python}`) and returns the
+   first whitespace-delimited token with quotes/braces stripped. */
+function fenceLang(info) {
+  const token = String(info || '').trim().split(/\s+/)[0] || '';
+  let lang = token.replace(/^["']+|["']+$/g, '');
+  const cls = /^\{\.([\w+#._-]+)/.exec(lang);
+  if (cls) lang = cls[1];
+  return lang;
+}
+
+function renderMarkdown(text, depth = 0) {
   const fragment = document.createDocumentFragment();
   const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
   let index = 0;
@@ -1172,7 +1393,7 @@ function renderMarkdown(text) {
         body.push(lines[index]);
         index++;
       }
-      fragment.appendChild(codeBlock(body.join('\n'), fence[2]));
+      fragment.appendChild(codeBlock(body.join('\n'), fenceLang(fence[2])));
       continue;
     }
 
@@ -1200,7 +1421,7 @@ function renderMarkdown(text) {
     }
 
     if (LIST_ITEM_RE.test(line)) {
-      const lst = renderListBlock(lines, index);
+      const lst = renderListBlock(lines, index, depth);
       fragment.appendChild(lst.node);
       index = lst.nextIndex;
       continue;
@@ -1215,7 +1436,13 @@ function renderMarkdown(text) {
         index++;
       }
       const box = el('blockquote');
-      box.appendChild(renderMarkdown(quoted.join('\n')));
+      if (depth >= MAX_MD_DEPTH) {
+        const p = el('p', 'md-p');
+        renderInline(p, quoted.join('\n'));
+        box.appendChild(p);
+      } else {
+        box.appendChild(renderMarkdown(quoted.join('\n'), depth + 1));
+      }
       fragment.appendChild(box);
       continue;
     }
@@ -1325,7 +1552,7 @@ function modelGroups() {
       group.provider,
       PROVIDER_SECTIONS[group.provider] || '',
       providerLabel(group.provider),
-      ...group.variants.values().flatMap((model) => [model.id, model.label]),
+      ...[...group.variants.values()].flatMap((model) => [model.id, model.label]),
     ].join(' ').toLowerCase();
     out.push(group);
   }
@@ -1505,6 +1732,8 @@ function renderModelList() {
 
   dom.modelList.replaceChildren();
   modelPick.rows = [];
+  modelPick.active = -1;
+  if (dom.modelSearch) dom.modelSearch.removeAttribute('aria-activedescendant');
 
   if (!state.currentThreadId) {
     dom.modelList.appendChild(el('div', 'model-empty', 'Select a thread to choose a model.'));
@@ -1558,6 +1787,7 @@ function setModelPickActive(index, scroll = true) {
   const rows = [...dom.modelList.querySelectorAll('.model-row')];
   if (!rows.length) {
     modelPick.active = -1;
+    if (dom.modelSearch) dom.modelSearch.removeAttribute('aria-activedescendant');
     return;
   }
   const next = Math.max(0, Math.min(index, rows.length - 1));
@@ -1956,6 +2186,9 @@ function threadRow(thread) {
 }
 
 function renderThreads() {
+  /* A background refresh (SSE, poll) must not clobber an in-progress inline
+     rename; the rename's own finish path removes the input and re-renders. */
+  if (dom.threadList?.querySelector('.thread-rename')) return;
   dom.threadList.replaceChildren();
   let activeRow = null;
 
@@ -2016,10 +2249,11 @@ function syncRunningFromList() {
   const listed = new Set(state.threads.map((thread) => thread.id));
   for (const thread of state.threads) {
     if (thread.status === 'running') state.runningThreads.add(thread.id);
-    else if (!state.streams.has(thread.id)) state.runningThreads.delete(thread.id);
+    else if (!state.liveTurns.has(thread.id)) state.runningThreads.delete(thread.id);
   }
   for (const id of [...state.streams.keys()]) {
-    if (id !== state.currentThreadId && !listed.has(id)) closeThreadStream(id);
+    if (id === state.currentThreadId || state.subagentStreams.has(id)) continue;
+    if (!listed.has(id)) closeThreadStream(id);
   }
   for (const id of [...state.runningThreads]) {
     if (!listed.has(id) && !state.streams.has(id)) state.runningThreads.delete(id);
@@ -2325,6 +2559,33 @@ async function toggleResolveThread(id) {
   }
 }
 
+/* Drop every piece of per-thread client state so a deleted (or replaced)
+   thread never leaks streams, caches, or sidebar "running" dots. */
+function pruneThreadState(id) {
+  if (!id) return;
+  state.runningThreads.delete(id);
+  state.cancelling.delete(id);
+  state.liveTurns.delete(id);
+  state.lastSeq.delete(id);
+  state.drafts.delete(id);
+  state.pendingQuestions.delete(id);
+  state.resyncAt.delete(id);
+  state.offsetGaps.delete(id);
+  state.threadUsage.delete(id);
+  /* Remove id both as a parent key and as a child value of any other parent. */
+  state.subagentChildren.delete(id);
+  for (const children of state.subagentChildren.values()) {
+    for (const [key, childId] of children) {
+      if (childId === id) children.delete(key);
+    }
+  }
+  for (const [key, card] of persistedSubCards) {
+    if (card?.childId === id) persistedSubCards.delete(key);
+  }
+  state.subagentStreams.delete(id);
+  closeThreadStream(id);
+}
+
 async function deleteThread(id) {
   const thread = state.threads.find((item) => item.id === id);
   const title = thread?.title || 'this thread';
@@ -2332,7 +2593,7 @@ async function deleteThread(id) {
   try {
     await api(`/api/threads/${encodeURIComponent(id)}`, { method: 'DELETE' });
     state.threads = state.threads.filter((item) => item.id !== id);
-    state.threadUsage.delete(id);
+    pruneThreadState(id);
     renderThreads();
     if (state.currentThreadId === id) clearThread();
     toast('Thread deleted');
@@ -2543,20 +2804,22 @@ function startSidebarRename(id) {
   input.select();
 
   let done = false;
+  const finish = async (commit) => {
+    if (done) return;
+    done = true;
+    const value = input.value.trim();
+    input.remove();
+    if (commit && value && value !== thread.title) await renameThread(id, value);
+    else renderThreads();
+  };
   input.addEventListener('click', (event) => event.stopPropagation());
   input.addEventListener('dblclick', (event) => event.stopPropagation());
   input.addEventListener('keydown', (event) => {
     event.stopPropagation();
-    if (event.key === 'Enter') { event.preventDefault(); input.blur(); }
-    else if (event.key === 'Escape') { event.preventDefault(); done = true; renderThreads(); }
+    if (event.key === 'Enter') { event.preventDefault(); finish(true); }
+    else if (event.key === 'Escape') { event.preventDefault(); finish(false); }
   });
-  input.addEventListener('blur', async () => {
-    if (done) return;
-    done = true;
-    const value = input.value.trim();
-    if (value && value !== thread.title) await renameThread(id, value);
-    else renderThreads();
-  });
+  input.addEventListener('blur', () => finish(true));
 }
 
 function projectCard(project, onPick) {
@@ -3199,13 +3462,34 @@ function mergeLiveTurn(remote, local) {
   if (String(local.text || '').length >= String(remote.text || '').length) remote.text = local.text;
   if (String(local.thought || '').length > String(remote.thought || '').length) remote.thought = local.thought;
   /* Only add entries the snapshot lacks: the snapshot may already hold a newer
-     terminal status than the cache, and statuses must never move backwards. */
+     terminal status than the cache, and statuses must never move backwards.
+     When the snapshot *does* already know the tool/sub, a local terminal status
+     or a non-empty local summary still wins over a remote running/empty one. */
   for (const tool of local.tools) {
-    if (!remote.toolIndex.has(tool.id)) upsertLiveTool(remote, tool);
+    const at = remote.toolIndex.get(tool.id);
+    if (at === undefined) {
+      upsertLiveTool(remote, tool);
+      continue;
+    }
+    const remoteTool = remote.tools[at];
+    if (isFinalToolStatus(tool.status) && !isFinalToolStatus(remoteTool.status)) {
+      remoteTool.status = tool.status;
+    }
+    if (!remoteTool.summary && tool.summary) remoteTool.summary = tool.summary;
   }
   for (const sub of local.subs) {
     const key = sub.taskId || sub.childThreadId;
-    if (key && !remote.subIndex.has(key)) upsertLiveSub(remote, sub);
+    if (!key) continue;
+    const at = remote.subIndex.get(key);
+    if (at === undefined) {
+      upsertLiveSub(remote, sub);
+      continue;
+    }
+    const remoteSub = remote.subs[at];
+    if (isFinalToolStatus(sub.status) && !isFinalToolStatus(remoteSub.status)) {
+      remoteSub.status = sub.status;
+    }
+    if (!remoteSub.summary && sub.summary) remoteSub.summary = sub.summary;
   }
   return remote;
 }
@@ -3510,6 +3794,7 @@ function setRunningUI() {
 
 function clearThread() {
   closeEvents();
+  closeSubagentStreams();
   if (state.currentThreadId) state.drafts.delete(state.currentThreadId);
   state.currentThreadId = null;
   state.currentThread = null;
@@ -3538,6 +3823,8 @@ function clearThread() {
   dom.subagentBar.hidden = true;
   dom.subagentBar.replaceChildren();
   dom.diffCwd.textContent = '';
+  resetCodeViewer();
+  closeDiff();
   renderEmptyState();
   setConn(state.health ? 'live' : 'idle', state.health ? 'online' : 'connecting');
   document.title = 'acp-connector';
@@ -3554,11 +3841,17 @@ async function selectThread(id) {
     return;
   }
 
+  /* Switching threads (or projects, via quickCreate/createThread) scopes the
+     code viewer: stale tabs and their large DOM must not leak across contexts. */
+  if (id !== state.currentThreadId) resetCodeViewer();
+
   const listThread = state.threads.find((thread) => thread.id === id);
   /* Keep streaming threads connected in the background; drop idle ones. */
   if (state.activeStreamId && state.activeStreamId !== id && !isThreadRunning(state.activeStreamId)) {
     closeThreadStream(state.activeStreamId);
   }
+  /* Leaving this thread drops its expanded subagent cards; tear down idle ones. */
+  closeSubagentStreams();
   /* Drafts are per thread so switching never carries text across conversations. */
   if (state.currentThreadId) state.drafts.set(state.currentThreadId, dom.prompt.value);
   state.currentThreadId = id;
@@ -3668,7 +3961,7 @@ async function loadThreadDetail(id) {
   } else if (thread.status !== 'running') {
     state.liveTurns.delete(id);
   }
-  if (thread.status === 'running' || activeTurn || isThreadRunning(id)) markThreadRunning(id);
+  if (thread.status === 'running' || activeTurn) markThreadRunning(id);
   else state.runningThreads.delete(id);
   state.cancelling.delete(id);
 
@@ -3740,7 +4033,7 @@ function createAssistantTurn(selection) {
     fullText: '',
     tools: new Map(),
     subs: new Map(),
-    raf: 0,
+    renderTimer: 0,
     finished: false,
     autoOpenedThought: false,
     collapsedThought: false,
@@ -3770,15 +4063,17 @@ function ensureTurn() {
   return beginTurn(state.selection);
 }
 
+const RENDER_THROTTLE_MS = 75;
+
 function scheduleTurnRender(turn) {
-  if (turn.raf) return;
-  turn.raf = requestAnimationFrame(() => {
-    turn.raf = 0;
+  if (turn.renderTimer) return;
+  turn.renderTimer = setTimeout(() => {
+    turn.renderTimer = 0;
     if (!turn.textEl) return;
     const stick = isNearBottom();
     renderMarkdownInto(turn.textEl, turn.textRaw);
     if (stick) scrollToBottom();
-  });
+  }, RENDER_THROTTLE_MS);
 }
 
 function appendTurnText(turn, text) {
@@ -3801,9 +4096,9 @@ function appendTurnText(turn, text) {
 /* Finalize the current text block so later tool cards / text keep true order. */
 function flushTextBoundary(turn) {
   if (!turn.textEl) return;
-  if (turn.raf) {
-    cancelAnimationFrame(turn.raf);
-    turn.raf = 0;
+  if (turn.renderTimer) {
+    clearTimeout(turn.renderTimer);
+    turn.renderTimer = 0;
   }
   renderMarkdownInto(turn.textEl, turn.textRaw);
   if (!turn.textRaw.trim()) turn.textEl.remove();
@@ -4017,8 +4312,8 @@ function createSubagentCard(seed = {}) {
     if (root.open) {
       ensureSubagentStream(card);
       ensureSubagentDetail(card);
-    } else if (card.childId && !isThreadRunning(card.childId)) {
-      closeThreadStream(card.childId);
+    } else {
+      closeSubagentStream(card.childId);
     }
   });
 
@@ -4185,7 +4480,21 @@ function openSubagentChat(card) {
 function ensureSubagentStream(card) {
   if (!card?.childId) return;
   openThreadStream(card.childId);
+  state.subagentStreams.add(card.childId);
   refreshSubagentLive(card);
+}
+
+/* Close one expanded subagent's stream. A still-running child is a background
+   thread whose stream the sidebar still needs, so only idle ones tear down. */
+function closeSubagentStream(childId) {
+  if (!childId) return;
+  state.subagentStreams.delete(childId);
+  if (childId === state.currentThreadId || isThreadRunning(childId)) return;
+  closeThreadStream(childId);
+}
+
+function closeSubagentStreams() {
+  for (const childId of [...state.subagentStreams]) closeSubagentStream(childId);
 }
 
 function refreshSubagentLive(card) {
@@ -4254,9 +4563,9 @@ function finishTurn(turn) {
   if (!turn || turn.finished) return;
   turn.finished = true;
 
-  if (turn.raf) {
-    cancelAnimationFrame(turn.raf);
-    turn.raf = 0;
+  if (turn.renderTimer) {
+    clearTimeout(turn.renderTimer);
+    turn.renderTimer = 0;
   }
   if (turn.textEl) {
     renderMarkdownInto(turn.textEl, turn.textRaw);
@@ -4319,6 +4628,19 @@ function endRunning(threadId, status = 'idle') {
   scheduleThreadsRefresh();
 }
 
+/* A done/error for a *previous* turn (a late or replayed event that lands after
+   a follow-up turn started) must not finish the active turn or stop the thread.
+   Only ignore when both sides carry an id; a missing id on either side means we
+   cannot disambiguate and must let the turn finish normally. */
+function isStaleTurnEvent(threadId, event) {
+  const eventTurn = String(event?.turnId || '');
+  if (!eventTurn) return false;
+  const live = state.liveTurns.get(threadId);
+  const current = live ? String(live.turnId || '') : '';
+  if (!current) return false;
+  return current !== eventTurn;
+}
+
 function handleStreamEvent(event) {
   if (!event || typeof event !== 'object') return;
   const type = String(event.type || '');
@@ -4360,6 +4682,7 @@ function handleStreamEvent(event) {
       handleSubagentUpdate(ensureTurn(), event);
       break;
     case 'done': {
+      if (isStaleTurnEvent(state.currentThreadId, event)) return;
       const turn = state.turn && !state.turn.finished ? state.turn : null;
       const empty = !turn || (!turn.fullText.trim() && turn.tools.size === 0 && turn.subs.size === 0);
       const threadId = state.currentThreadId;
@@ -4374,6 +4697,7 @@ function handleStreamEvent(event) {
       break;
     }
     case 'error': {
+      if (isStaleTurnEvent(state.currentThreadId, event)) return;
       const message = event.error || event.text || 'The turn failed.';
       const turn = state.turn && !state.turn.finished ? state.turn : null;
       if (turn) {
@@ -4393,6 +4717,7 @@ function handleStreamEvent(event) {
    status (and the persisted transcript) honest while you look elsewhere. */
 function closeThreadStream(threadId) {
   const rec = state.streams.get(threadId);
+  state.subagentStreams.delete(threadId);
   if (!rec) return;
   state.streams.delete(threadId);
   rec.closed = true;
@@ -4725,6 +5050,7 @@ function handleBackgroundStreamEvent(threadId, event) {
   }
 
   if (type === 'done' || type === 'error') {
+    if (isStaleTurnEvent(threadId, event)) return;
     endRunning(threadId, type === 'error' ? 'error' : 'idle');
     return;
   }
@@ -5125,6 +5451,7 @@ function closeDiff(keepBackdrop = false) {
   clearTimeout(drawerTimer);
   drawerTimer = setTimeout(() => {
     dom.diffDrawer.hidden = true;
+    dom.diffBody.replaceChildren(); /* release large diff DOM once hidden */
     if (!keepBackdrop && dom.codeDrawer?.hidden && dom.usageDrawer?.hidden) dom.drawerBackdrop.hidden = true;
   }, 260);
 }
@@ -5136,6 +5463,7 @@ const codeViewer = {
   tabs: [], /* [{ path, name, lang, line, endLine, content, truncated, binary, isDir, entries, size }] */
   activePath: '',
   timer: null,
+  loadSeq: 0, /* monotonic token so stale openCodeTarget results are ignored */
 };
 
 function showCodeDrawer() {
@@ -5159,8 +5487,17 @@ function closeCodeViewer(keepBackdrop = false) {
   clearTimeout(codeViewer.timer);
   codeViewer.timer = setTimeout(() => {
     dom.codeDrawer.hidden = true;
+    dom.codeBody.replaceChildren(); /* release large highlighted DOM once hidden */
     if (!keepBackdrop && dom.diffDrawer?.hidden && dom.usageDrawer?.hidden) dom.drawerBackdrop.hidden = true;
   }, 260);
+}
+
+/* Drop viewer tabs and release their DOM when the active thread/project changes. */
+function resetCodeViewer() {
+  codeViewer.tabs = [];
+  codeViewer.activePath = '';
+  codeViewer.loadSeq += 1; /* a response for the old context must not land here */
+  closeCodeViewer();
 }
 
 function activeCodeTab() {
@@ -5225,6 +5562,12 @@ function closeCodeTab(path) {
   renderCodeViewer();
 }
 
+/* Syntax highlighting is linear but still builds a span per token, so large
+   inputs render as plain text to keep the tab responsive and under budget. */
+function shouldHighlightLine(contentLength, lineLength) {
+  return contentLength <= 50000 && lineLength <= 2000;
+}
+
 function renderCodeViewer() {
   renderCodeTabs();
   const tab = activeCodeTab();
@@ -5278,7 +5621,9 @@ function renderCodeViewer() {
     frag.appendChild(el('div', 'code-banner', 'Large file truncated at 512 KB for preview. Use "Open in Editor" for the full file.'));
   }
 
-  const lines = String(tab.content || '').split('\n');
+  const content = String(tab.content || '');
+  const contentLength = content.length;
+  const lines = content.split('\n');
   const startLine = tab.line > 0 ? tab.line : 0;
   const endLine = tab.endLine >= startLine && startLine > 0 ? tab.endLine : startLine;
 
@@ -5294,10 +5639,10 @@ function renderCodeViewer() {
     }
     const tdLn = el('td', 'code-ln', String(ln));
     const tdSrc = el('td', 'code-src');
-    if (lines[i].length) {
+    if (lines[i].length && shouldHighlightLine(contentLength, lines[i].length)) {
       tdSrc.appendChild(highlightCode(lines[i], tab.lang || ''));
     } else {
-      tdSrc.textContent = ' ';
+      tdSrc.textContent = lines[i] || ' ';
     }
     tr.append(tdLn, tdSrc);
     tbody.appendChild(tr);
@@ -5316,6 +5661,7 @@ function renderCodeViewer() {
 async function openCodeTarget(target) {
   if (!target) return;
   showCodeDrawer();
+  const seq = ++codeViewer.loadSeq;
   dom.codeFileName.textContent = 'Loading…';
   dom.codeFilePath.textContent = target;
   dom.codeBody.replaceChildren(el('div', 'diff-empty', 'Loading file…'));
@@ -5323,6 +5669,7 @@ async function openCodeTarget(target) {
   try {
     const qs = new URLSearchParams({ target, cwd: state.currentThread?.cwd || '' });
     const data = await api(`/api/file?${qs.toString()}`);
+    if (seq !== codeViewer.loadSeq) return; /* a newer open superseded this one */
     const entry = {
       path: data.path,
       name: data.name || data.path.split('/').pop(),
@@ -5346,10 +5693,18 @@ async function openCodeTarget(target) {
     codeViewer.activePath = entry.path;
     renderCodeViewer();
   } catch (err) {
-    const box = el('div', 'diff-empty');
-    box.appendChild(el('span', 'big', '!'));
-    box.appendChild(document.createTextNode(err.message || `Could not load ${target}`));
-    dom.codeBody.replaceChildren(box);
+    if (seq !== codeViewer.loadSeq) return; /* stale error: never clobber a newer open */
+    if (codeViewer.tabs.length) {
+      /* Restore the active tab so a failure never leaves "Loading…" behind. */
+      renderCodeViewer();
+    } else {
+      dom.codeFileName.textContent = basename(target);
+      dom.codeFilePath.textContent = target;
+      const box = el('div', 'diff-empty');
+      box.appendChild(el('span', 'big', '!'));
+      box.appendChild(document.createTextNode(err.message || `Could not load ${target}`));
+      dom.codeBody.replaceChildren(box);
+    }
     toast(err.message || `Could not open ${target}`, 'error');
   }
 }
@@ -5714,6 +6069,16 @@ function cacheDom() {
   dom.cancelBtnText = dom.cancelBtn?.querySelector('span') || null;
 }
 
+/* Global shortcuts must never fire while the user is typing in a rename field,
+   the model search, a modal input, etc. The main prompt keeps ⌘N on purpose. */
+function isEditableTarget(target) {
+  if (!target) return false;
+  if (target === dom.prompt) return false;
+  const tag = String(target.tagName || '').toLowerCase();
+  if (tag === 'input' || tag === 'textarea' || tag === 'select') return true;
+  return Boolean(target.isContentEditable);
+}
+
 function wireEvents() {
   dom.newThreadBtn.addEventListener('click', openNewThread);
   dom.refreshThreadsBtn.addEventListener('click', loadThreads);
@@ -5889,6 +6254,7 @@ function wireEvents() {
   document.addEventListener('keydown', (event) => {
     if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey
       && String(event.key).toLowerCase() === 'n') {
+      if (isEditableTarget(event.target)) return;
       event.preventDefault();
       openNewThread();
       return;
