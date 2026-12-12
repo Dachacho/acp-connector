@@ -1,9 +1,13 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -141,7 +145,7 @@ func TestAskQuestionRoundTrip(t *testing.T) {
 
 	// The question is gone, so answering it again is a 404.
 	resp = env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/questions/"+question.ID, map[string]any{
-		"answers": []map[string]any{},
+		"cancelled": true,
 	}, "")
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("repeat answer status = %d, want 404", resp.StatusCode)
@@ -202,7 +206,7 @@ func TestAnswerQuestionNotFound(t *testing.T) {
 
 	// No pending question at all.
 	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/questions/q_missing", map[string]any{
-		"answers": []map[string]any{},
+		"cancelled": true,
 	}, "")
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", resp.StatusCode)
@@ -235,5 +239,184 @@ func TestAnswerQuestionNotFound(t *testing.T) {
 	outcome := waitAskOutcome(t, outcomes)
 	if outcome.err != nil || !outcome.result.Cancelled {
 		t.Errorf("cancelled outcome = %+v, err = %v", outcome.result, outcome.err)
+	}
+}
+
+func TestAnswerQuestionRejectsEmptyPayloads(t *testing.T) {
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"title": "Invalid answers",
+		"cwd":   t.TempDir(),
+	})
+
+	scanner, closeSSE := env.openSSE(t, thread.ID)
+	defer closeSSE()
+
+	outcomes := startAskQuestion(t, env, thread.ID)
+	events := readUntil(t, scanner, func(event provider.StreamEvent) bool {
+		return event.Type == provider.EventQuestion
+	})
+	question := events[len(events)-1].Question
+	if question == nil {
+		t.Fatal("question event carried no question payload")
+	}
+	answerPath := "/api/threads/" + thread.ID + "/questions/" + question.ID
+
+	invalid := []struct {
+		name string
+		body any
+	}{
+		{name: "empty object", body: map[string]any{}},
+		{name: "empty answers", body: map[string]any{"answers": []map[string]any{}}},
+		{name: "null body", body: json.RawMessage("null")},
+		{name: "answer without selection", body: map[string]any{
+			"answers": []map[string]any{{"question": "Which branch?"}},
+		}},
+		{name: "answer without question", body: map[string]any{
+			"answers": []map[string]any{{"selected": []string{"main"}}},
+		}},
+		{name: "blank selection and other", body: map[string]any{
+			"answers": []map[string]any{{
+				"question": "Which branch?",
+				"selected": []string{"   "},
+				"other":    "  ",
+			}},
+		}},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := env.do(t, http.MethodPost, answerPath, tc.body, "")
+			if resp.StatusCode != http.StatusBadRequest {
+				payload, _ := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				t.Fatalf("status = %d, want 400: %s", resp.StatusCode, payload)
+			}
+			resp.Body.Close()
+
+			pending := env.server.pendingQuestion(thread.ID)
+			if pending == nil || pending.ID != question.ID {
+				t.Fatalf("pendingQuestion after invalid answer = %+v, want still pending %q", pending, question.ID)
+			}
+		})
+	}
+
+	// A real cancellation is a valid payload and resolves the pending question.
+	resp := env.do(t, http.MethodPost, answerPath, map[string]any{"cancelled": true}, "")
+	if resp.StatusCode != http.StatusOK {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("cancel status = %d, want 200: %s", resp.StatusCode, payload)
+	}
+	resp.Body.Close()
+
+	outcome := waitAskOutcome(t, outcomes)
+	if outcome.err != nil {
+		t.Fatalf("AskQuestion error = %v", outcome.err)
+	}
+	if !outcome.result.Cancelled {
+		t.Errorf("result = %+v, want cancelled", outcome.result)
+	}
+	if pending := env.server.pendingQuestion(thread.ID); pending != nil {
+		t.Errorf("pendingQuestion after cancel = %+v, want nil", pending)
+	}
+}
+
+func TestConcurrentQuestionAnswersResolveOnce(t *testing.T) {
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"title": "Double answer",
+		"cwd":   t.TempDir(),
+	})
+
+	scanner, closeSSE := env.openSSE(t, thread.ID)
+	defer closeSSE()
+
+	outcomes := startAskQuestion(t, env, thread.ID)
+	events := readUntil(t, scanner, func(event provider.StreamEvent) bool {
+		return event.Type == provider.EventQuestion
+	})
+	question := events[len(events)-1].Question
+	if question == nil {
+		t.Fatal("question event carried no question payload")
+	}
+
+	post := func(selected string) (int, error) {
+		data, err := json.Marshal(map[string]any{
+			"answers": []map[string]any{{
+				"question": "Which branch?",
+				"selected": []string{selected},
+			}},
+		})
+		if err != nil {
+			return 0, err
+		}
+		req, err := http.NewRequest(http.MethodPost,
+			env.ts.URL+"/api/threads/"+thread.ID+"/questions/"+question.ID,
+			bytes.NewReader(data))
+		if err != nil {
+			return 0, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode, nil
+	}
+
+	type answerResult struct {
+		index  int
+		status int
+		err    error
+	}
+	selections := []string{"main", "release"}
+	start := make(chan struct{})
+	results := make(chan answerResult, len(selections))
+	var wg sync.WaitGroup
+	for i, selection := range selections {
+		wg.Add(1)
+		go func(index int, selected string) {
+			defer wg.Done()
+			<-start
+			status, err := post(selected)
+			results <- answerResult{index: index, status: status, err: err}
+		}(i, selection)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	statuses := make(map[int]int, len(selections))
+	winner := -1
+	for result := range results {
+		if result.err != nil {
+			t.Fatalf("answer %d failed: %v", result.index, result.err)
+		}
+		statuses[result.status]++
+		if result.status == http.StatusOK {
+			winner = result.index
+		}
+	}
+	if statuses[http.StatusOK] != 1 || statuses[http.StatusNotFound] != 1 {
+		t.Fatalf("statuses = %v, want exactly one 200 and one 404", statuses)
+	}
+
+	outcome := waitAskOutcome(t, outcomes)
+	if outcome.err != nil {
+		t.Fatalf("AskQuestion error = %v", outcome.err)
+	}
+	if outcome.result.Cancelled {
+		t.Error("result cancelled = true, want false")
+	}
+	if len(outcome.result.Answers) != 1 || len(outcome.result.Answers[0].Selected) != 1 {
+		t.Fatalf("answers = %+v", outcome.result.Answers)
+	}
+	if got := outcome.result.Answers[0].Selected[0]; got != selections[winner] {
+		t.Errorf("delivered selection = %q, want the winning %q", got, selections[winner])
+	}
+	if pending := env.server.pendingQuestion(thread.ID); pending != nil {
+		t.Errorf("pendingQuestion after double answer = %+v, want nil", pending)
 	}
 }
