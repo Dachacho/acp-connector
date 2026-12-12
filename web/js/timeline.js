@@ -510,6 +510,7 @@ export function createAssistantTurn(selection) {
 
   const thought = el('details', 'thought');
   thought.hidden = true;
+  /* Stays closed until the user opens it; the label still shows progress. */
   const summary = el('summary');
   summary.appendChild(el('span', 'chev'));
   summary.appendChild(el('span', 'thought-label', 'Thinking…'));
@@ -539,8 +540,6 @@ export function createAssistantTurn(selection) {
     subs: new Map(),
     renderTimer: 0,
     finished: false,
-    autoOpenedThought: false,
-    collapsedThought: false,
   };
 }
 
@@ -589,10 +588,6 @@ export function appendTurnText(turn, text) {
     turn.textRaw = '';
     turn.toolsWrap = null;
   }
-  if (!turn.collapsedThought && turn.thought && !turn.thought.hidden && turn.thought.open) {
-    turn.thought.open = false;
-    turn.collapsedThought = true;
-  }
   turn.textRaw += text;
   turn.fullText += text;
   scheduleTurnRender(turn);
@@ -616,17 +611,14 @@ export function appendTurnThought(turn, text) {
   const stick = isNearBottom();
   turn.thought.hidden = false;
   turn.thoughtBody.textContent += text;
-  if (!turn.autoOpenedThought) {
-    turn.thought.open = true;
-    turn.autoOpenedThought = true;
-  }
   if (stick) scrollToBottom();
 }
 
 export function toolsContainer(turn) {
   if (!turn.toolsWrap) {
+    /* Collapsed by default: the head keeps updating ("Working…", then
+       "Used N tools"), but the pills only appear when the user clicks. */
     const group = el('details', 'tool-group is-running');
-    group.open = true;
     const head = el('summary', 'tool-group-head');
     const label = el('span', 'tool-group-label', 'Working…');
     head.append(el('span', 'status-dot'), label, el('span', 'tool-group-chev', '▸'));

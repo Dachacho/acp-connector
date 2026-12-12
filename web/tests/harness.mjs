@@ -301,6 +301,7 @@ export function loadApp() {
     'quotaMeterState', 'quotaMeterEntries', 'shortQuotaLabel', 'formatResetCountdown',
     'quotaMeterTitle', 'safeHttpUrl', 'buildUsageQuotaBlock',
     'activitySummary', 'foldActivity', 'updateJumpButton', 'el',
+    'createAssistantTurn', 'appendTurnThought', 'handleToolStart',
   ];
   const trailer = `\n;globalThis.__testApp = { ${exposure.join(', ')} };\n`;
 

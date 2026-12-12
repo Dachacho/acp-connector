@@ -34,3 +34,16 @@ test('foldActivity wraps completed work in one closed details line', () => {
   assert.equal(thought.open, true);
   assert.equal(tools.open, true);
 });
+
+test('live thought and tool groups start collapsed', () => {
+  const turn = app.createAssistantTurn({ provider: 'opencode', model: 'deepseek' });
+
+  app.appendTurnThought(turn, 'thinking about it');
+  assert.equal(turn.thought.hidden, false);
+  assert.notEqual(turn.thought.open, true);
+
+  app.handleToolStart(turn, { toolId: 't1', toolName: 'read', summary: 'a.txt' });
+  const group = turn.flow.querySelector('.tool-group');
+  assert.ok(group, 'tool group is rendered');
+  assert.notEqual(group.open, true);
+});
