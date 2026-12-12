@@ -14,17 +14,20 @@ import (
 	"github.com/Dachacho/acp-connector/internal/provider"
 )
 
-// pendingQuestionState is one ask_question tool call waiting for the UI.
+// pendingQuestionState is one interactive prompt waiting for the UI. MCP-backed
+// questions (answerCh) unblock a tool call; provider-backed questions (respond)
+// forward the answer back to the provider.
 type pendingQuestionState struct {
 	pq       provider.PendingQuestion
 	answerCh chan mcp.AskQuestionResult
 	once     sync.Once
 	resolved sync.Once
+	respond  func(context.Context, mcp.AskQuestionResult) error
 }
 
 // deliverQuestionResult hands res to the waiting tool call at most once.
 func deliverQuestionResult(q *pendingQuestionState, res mcp.AskQuestionResult) {
-	if q == nil {
+	if q == nil || q.answerCh == nil {
 		return
 	}
 	q.once.Do(func() {
@@ -45,6 +48,62 @@ func (s *Server) resolveQuestion(q *pendingQuestionState) {
 			ToolID:   q.pq.ID,
 		})
 	})
+}
+
+// registerProviderQuestion records a prompt that originated inside a provider
+// (the OpenCode Form API). The answer route forwards the reply through respond.
+// It must be called before the EventQuestion is published so GET
+// /api/threads/{id} immediately observes the same pending state as SSE.
+func (s *Server) registerProviderQuestion(threadID string, pq provider.PendingQuestion, respond func(context.Context, mcp.AskQuestionResult) error) {
+	if threadID == "" || pq.ID == "" {
+		return
+	}
+	pq.Questions = append([]provider.QuestionItem(nil), pq.Questions...)
+	st := &pendingQuestionState{pq: pq, respond: respond}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	if _, gone := s.deleted[threadID]; gone {
+		s.mu.Unlock()
+		return
+	}
+	superseded := s.questions[threadID]
+	s.questions[threadID] = st
+	s.mu.Unlock()
+
+	if superseded != nil && superseded.pq.ID != pq.ID {
+		// A newer prompt replaces the old one: resolve the old one before the
+		// replacement so the client never sees a resolution after it.
+		deliverQuestionResult(superseded, mcp.AskQuestionResult{Cancelled: true})
+		s.resolveQuestion(superseded)
+	}
+}
+
+// resolveProviderQuestion drops the matching provider prompt without publishing:
+// the provider's own EventQuestionResolved is what announced the resolution.
+func (s *Server) resolveProviderQuestion(threadID, qid string) {
+	s.mu.Lock()
+	st := s.questions[threadID]
+	if st != nil && st.pq.ID == qid {
+		delete(s.questions, threadID)
+	}
+	s.mu.Unlock()
+}
+
+// providerQuestionReply converts the UI payload into the provider-facing shape.
+func providerQuestionReply(res mcp.AskQuestionResult) provider.QuestionReply {
+	reply := provider.QuestionReply{Cancelled: res.Cancelled}
+	for _, answer := range res.Answers {
+		reply.Answers = append(reply.Answers, provider.QuestionAnswer{
+			Question: answer.Question,
+			Selected: append([]string(nil), answer.Selected...),
+			Other:    answer.Other,
+		})
+	}
+	return reply
 }
 
 // AskQuestion implements mcp.QuestionAsker. It publishes the prompt on the
@@ -161,13 +220,26 @@ func (s *Server) pendingQuestion(threadID string) *provider.PendingQuestion {
 	return &pq
 }
 
-// cancelPendingQuestion removes and unblocks an ask_question call. AskQuestion's
-// defer publishes question_resolved once the waiter observes the cancellation.
+// cancelPendingQuestion removes and unblocks a pending prompt. MCP-backed
+// questions are woken through their answer channel; provider-backed prompts are
+// cancelled upstream (bounded so a wedged provider cannot hang cancellation).
 func (s *Server) cancelPendingQuestion(threadID string) {
 	s.mu.Lock()
 	st := s.questions[threadID]
 	delete(s.questions, threadID)
 	s.mu.Unlock()
+	if st == nil {
+		return
+	}
+	if st.respond != nil {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = st.respond(ctx, mcp.AskQuestionResult{Cancelled: true})
+		}()
+		s.resolveQuestion(st)
+		return
+	}
 	deliverQuestionResult(st, mcp.AskQuestionResult{Cancelled: true})
 }
 
@@ -229,6 +301,23 @@ func (s *Server) handleAnswerQuestion(w http.ResponseWriter, r *http.Request) {
 	}
 	delete(s.questions, id)
 	s.mu.Unlock()
+
+	if st.respond != nil {
+		if err := st.respond(r.Context(), res); err != nil {
+			// Put the prompt back unless a newer one replaced it while the
+			// provider call was in flight, so the user can retry.
+			s.mu.Lock()
+			if _, replaced := s.questions[id]; !replaced {
+				s.questions[id] = st
+			}
+			s.mu.Unlock()
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		s.resolveQuestion(st)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
 
 	deliverQuestionResult(st, res)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

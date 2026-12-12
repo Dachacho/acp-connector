@@ -654,6 +654,29 @@ func (s *Server) publishTurnEvent(h *hub, turn *turnState, event provider.Stream
 	return published
 }
 
+// trackProviderQuestion keeps s.questions in sync with interactive prompts that
+// originate inside a provider (OpenCode Form API). Registration happens before
+// the event is published so the thread snapshot and answer route never lag SSE.
+func (s *Server) trackProviderQuestion(threadID string, p provider.Provider, event provider.StreamEvent) {
+	switch event.Type {
+	case provider.EventQuestion:
+		if event.Question == nil {
+			return
+		}
+		responder, ok := p.(provider.QuestionResponder)
+		if !ok {
+			return
+		}
+		pq := *event.Question
+		pq.Questions = append([]provider.QuestionItem(nil), event.Question.Questions...)
+		s.registerProviderQuestion(threadID, pq, func(ctx context.Context, res mcp.AskQuestionResult) error {
+			return responder.AnswerQuestion(ctx, "", pq.ID, providerQuestionReply(res))
+		})
+	case provider.EventQuestionResolved:
+		s.resolveProviderQuestion(threadID, event.ToolID)
+	}
+}
+
 func (s *Server) runTurn(
 	ctx context.Context,
 	turn *turnState,
@@ -681,6 +704,7 @@ func (s *Server) runTurn(
 		if event.Type == provider.EventUsage && event.Usage != nil {
 			s.trackUsage(thread.ID, providerName, model, event.Usage)
 		}
+		s.trackProviderQuestion(thread.ID, s.providers[providerName], event)
 		s.publishTurnEvent(h, turn, event, thread.ID)
 	}
 
@@ -1294,6 +1318,7 @@ func (s *Server) runDelegated(ctx context.Context, turn *turnState, task *delega
 		if event.Type == provider.EventUsage && event.Usage != nil {
 			s.trackUsage(child.ID, store.ProviderOpenCode, model, event.Usage)
 		}
+		s.trackProviderQuestion(child.ID, p, event)
 		// Child turns stream through the same hub + snapshot path as normal
 		// turns, so opening the child thread shows live thoughts and tools.
 		s.publishTurnEvent(h, turn, event, child.ID)

@@ -85,8 +85,16 @@ A pre-existing server was already running for T3:
 | POST | `/api/session/{id}/model` | select model |
 | POST | `/api/session/{id}/prompt` | enqueue user message + start run |
 | POST | `/api/session/{id}/interrupt` | abort current run |
+| GET | `/api/session/{id}/form` | list pending Form API prompts (`{"data":[Form.Info,...]}`) |
+| POST | `/api/session/{id}/form/{formID}/reply` | answer a form with `{"answer":{"<fieldKey>":<value>}}` (`204`) |
+| DELETE | `/api/session/{id}/form/{formID}` | cancel a form (`204`) |
 | POST | `/api/experimental/session/{id}/wait` | completion wait (returned empty in probe; prefer events) |
 | GET | `/api/event` | SSE event stream (server-wide) |
+
+**Form API:** the OpenAPI group is `form` (`/api/form`), but prompts are
+session-scoped: `GET /api/session/{id}/form`,
+`POST /api/session/{id}/form/{formID}/reply`, and
+`DELETE /api/session/{id}/form/{formID}` (see 1.6).
 
 **Location encoding:** query parameters use deepObject form,
 `location[directory]=/abs/path` (URL-encoded as
@@ -291,6 +299,44 @@ on these events; it lives on the persisted assistant message content part
 If the adapter must show tool names live, map them from the assistant message via
 `GET /api/session/{id}/message` or from `native`.
 
+#### Form API (interactive prompts)
+
+OpenCode v2 replaced the v1 `question.asked` event with forms. A form is an
+ordered set of fields the agent wants the user to fill before it continues.
+
+SSE events:
+
+```json
+{"id":"evt_...","created":<ms>,"type":"form.created","location":{"directory":"/abs"},"data":{"form":{"id":"frm_...","sessionID":"ses_...","title":"Deploy","fields":[...]}}}
+
+{"id":"evt_...","created":<ms>,"type":"form.replied","data":{"id":"frm_...","sessionID":"ses_...","answer":{"branch":"release"}}}
+
+{"id":"evt_...","created":<ms>,"type":"form.cancelled","data":{"id":"frm_...","sessionID":"ses_..."}}
+```
+
+`Form.Field`:
+
+```json
+{"key":"branch","title":"Which branch?","description":"Pick one",
+ "type":"string|multiselect|boolean|number|integer|external",
+ "hidden":false,"required":true,"custom":false,
+ "options":[{"value":"release","label":"Release","description":"ship it"}]}
+```
+
+`Form.Value` in a reply is `string | number | boolean | []string` and is keyed
+by `field.key`. `hidden: true` and `type: "external"` fields are not user input
+and must not be rendered. `multiselect` maps to `[]string`, `boolean` to a JSON
+bool, `integer` to an integer, `number` to a float, and everything else to a
+string.
+
+HTTP surface:
+
+- `GET /api/session/{sessionID}/form` -> `200 {"data":[Form.Info,...]}` (the
+  pending forms; clients recovering from an SSE gap re-read this).
+- `POST /api/session/{sessionID}/form/{formID}/reply` with
+  `{"answer":{"<fieldKey>":<value>}}` -> `204 No Content`.
+- `DELETE /api/session/{sessionID}/form/{formID}` -> `204 No Content`.
+
 Other lifecycle events you must tolerate: `session.reasoning.started|delta|ended`,
 `session.step.failed`, `session.retry.scheduled`, `session.compaction.*`,
 `permission.asked` / `permission.replied`, `filesystem.changed`,
@@ -325,7 +371,13 @@ Order defaults to newest first (`desc`). Assistant `content[]` parts are
 
 - Prompt is fire-and-forget. Do not block on its HTTP response for completion.
 - Events are **server-wide and cross-location**: filter on `data.sessionID` and
-  track `durable.seq` for gaps.
+  track `durable.seq` for gaps. **Exception:** `form.created` nests the session
+  id under `data.form.sessionID`, not at `data.sessionID`.
+- Form prompts must never be dropped when a subscriber queue is full: treat
+  `form.*` like terminal events and evict the oldest frame. On reconnect,
+  recover forms via `GET /api/session/{id}/form`.
+- A turn waiting on a form is still running: do not abort it on the idle timer,
+  and do not reconcile it as finished just because no terminal event arrived.
 - SSE is documented as volatile: a slow consumer overflows and the stream fails;
   events during disconnection are missed. On (re)connect, reconcile via
   `GET /api/session/{id}/message`.

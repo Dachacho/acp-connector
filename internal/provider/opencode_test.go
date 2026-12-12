@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -989,5 +990,556 @@ func TestOpenCodeTurnIdleTimeoutAborts(t *testing.T) {
 	case <-interrupted:
 	default:
 		t.Fatal("idle timeout did not interrupt the orphaned run")
+	}
+}
+
+// ocCollect returns a thread-safe emitter and the events it saw after Send.
+func ocCollect() (func(StreamEvent), func() []StreamEvent) {
+	var mu sync.Mutex
+	var events []StreamEvent
+	emit := func(ev StreamEvent) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	}
+	return emit, func() []StreamEvent {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]StreamEvent(nil), events...)
+	}
+}
+
+func ocQuestionForm(sessionID string) map[string]any {
+	return map[string]any{
+		"id":        "frm_1",
+		"sessionID": sessionID,
+		"title":     "Deploy",
+		"fields": []map[string]any{
+			{"key": "branch", "title": "Which branch?", "type": "string", "options": []map[string]any{
+				{"value": "main", "label": "Main"},
+				{"value": "release", "label": "Release", "description": "ship it"},
+			}},
+			{"key": "targets", "title": "Targets", "description": "pick hosts", "type": "multiselect", "options": []map[string]any{
+				{"value": "a", "label": "Alpha"},
+				{"value": "b", "label": "Beta"},
+			}},
+			{"key": "proceed", "title": "Proceed?", "type": "boolean"},
+			{"key": "secret", "title": "Hidden", "type": "string", "hidden": true},
+			{"key": "ext", "title": "External", "type": "external"},
+		},
+	}
+}
+
+// TestOpenCodeFormCreatedEmitsQuestion verifies the form.created dispatch path,
+// including the nested data.form.sessionID and label/description rendering.
+func TestOpenCodeFormCreatedEmitsQuestion(t *testing.T) {
+	const (
+		password  = "pw"
+		sessionID = "ses_form"
+	)
+	events := make(chan string, 8)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ocRequireAuth(t, w, r, password) {
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/session/"+sessionID+"/message":
+			ocWriteJSON(w, map[string]any{"data": []any{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/"+sessionID+"/prompt":
+			ocWriteJSON(w, map[string]any{"data": map[string]any{"id": "msg_user"}})
+			// The top-level sessionID is empty on purpose: form.created nests it.
+			events <- ocSSE("form.created", "", map[string]any{"form": ocQuestionForm(sessionID)})
+			events <- ocSSE("form.replied", "", map[string]any{
+				"id": "frm_1", "answer": map[string]any{"branch": "release"},
+			})
+			events <- ocSSE("session.execution.succeeded", sessionID, nil)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/event":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				t.Error("response writer is not a flusher")
+				return
+			}
+			flusher.Flush()
+			for {
+				select {
+				case ev := <-events:
+					if _, err := fmt.Fprintf(w, "data: %s\n\n", ev); err != nil {
+						return
+					}
+					flusher.Flush()
+				case <-r.Context().Done():
+					return
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := NewOpenCode(OpenCodeConfig{BaseURL: srv.URL, Password: password})
+	defer p.Close()
+
+	emit, collected := ocCollect()
+	if _, _, _, err := p.Send(context.Background(), SendParams{
+		ThreadID:  "thr_form",
+		SessionID: sessionID,
+		CWD:       t.TempDir(),
+		Prompt:    "deploy",
+	}, emit); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+
+	var question *PendingQuestion
+	var resolved []string
+	for _, ev := range collected() {
+		switch ev.Type {
+		case EventQuestion:
+			question = ev.Question
+		case EventQuestionResolved:
+			resolved = append(resolved, ev.ToolID)
+		}
+	}
+	if question == nil {
+		t.Fatal("form.created produced no question event")
+	}
+	if question.ID != "frm_1" || question.ThreadID != "thr_form" {
+		t.Errorf("question = %+v", question)
+	}
+	if len(question.Questions) != 3 {
+		t.Fatalf("questions = %+v, want 3 visible fields", question.Questions)
+	}
+	if got := question.Questions[0]; got.Question != "Which branch?" ||
+		!reflect.DeepEqual(got.Options, []string{"Main", "Release — ship it"}) || got.IsMultiSelect {
+		t.Errorf("branch question = %+v", got)
+	}
+	if got := question.Questions[1]; got.Question != "Targets — pick hosts" ||
+		!reflect.DeepEqual(got.Options, []string{"Alpha", "Beta"}) || !got.IsMultiSelect {
+		t.Errorf("targets question = %+v", got)
+	}
+	if got := question.Questions[2]; got.Question != "Proceed?" ||
+		!reflect.DeepEqual(got.Options, []string{"Yes", "No"}) {
+		t.Errorf("proceed question = %+v", got)
+	}
+	if len(resolved) != 1 || resolved[0] != "frm_1" {
+		t.Errorf("resolved ids = %v, want [frm_1]", resolved)
+	}
+	p.mu.Lock()
+	pending := len(p.pendingForms)
+	p.mu.Unlock()
+	if pending != 0 {
+		t.Errorf("pendingForms = %d after reply, want 0", pending)
+	}
+}
+
+// TestOpenCodeFormCancelledEmitsResolved verifies a cancelled form also clears
+// the prompt on the stream.
+func TestOpenCodeFormCancelledEmitsResolved(t *testing.T) {
+	const (
+		password  = "pw"
+		sessionID = "ses_form_cancel"
+	)
+	events := make(chan string, 4)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ocRequireAuth(t, w, r, password) {
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/session/"+sessionID+"/message":
+			ocWriteJSON(w, map[string]any{"data": []any{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/"+sessionID+"/prompt":
+			ocWriteJSON(w, map[string]any{"data": map[string]any{"id": "msg_user"}})
+			events <- ocSSE("form.created", "", map[string]any{"form": map[string]any{
+				"id": "frm_cancel", "sessionID": sessionID, "title": "Cancel me",
+				"fields": []map[string]any{{"key": "x", "title": "X", "type": "string"}},
+			}})
+			events <- ocSSE("form.cancelled", "", map[string]any{"id": "frm_cancel"})
+			events <- ocSSE("session.execution.succeeded", sessionID, nil)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/event":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				t.Error("response writer is not a flusher")
+				return
+			}
+			flusher.Flush()
+			for {
+				select {
+				case ev := <-events:
+					if _, err := fmt.Fprintf(w, "data: %s\n\n", ev); err != nil {
+						return
+					}
+					flusher.Flush()
+				case <-r.Context().Done():
+					return
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := NewOpenCode(OpenCodeConfig{BaseURL: srv.URL, Password: password})
+	defer p.Close()
+
+	emit, collected := ocCollect()
+	if _, _, _, err := p.Send(context.Background(), SendParams{
+		ThreadID:  "thr_cancel",
+		SessionID: sessionID,
+		CWD:       t.TempDir(),
+		Prompt:    "cancel",
+	}, emit); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+
+	var sawQuestion, sawResolved bool
+	for _, ev := range collected() {
+		switch {
+		case ev.Type == EventQuestion && ev.Question != nil && ev.Question.ID == "frm_cancel":
+			sawQuestion = true
+		case ev.Type == EventQuestionResolved && ev.ToolID == "frm_cancel":
+			sawResolved = true
+		}
+	}
+	if !sawQuestion || !sawResolved {
+		t.Fatalf("question=%v resolved=%v, want both", sawQuestion, sawResolved)
+	}
+}
+
+// TestOpenCodeAnswerQuestionMapsLabelsToValues covers every Form.Value type and
+// proves the stored session id is used when the caller has none yet.
+func TestOpenCodeAnswerQuestionMapsLabelsToValues(t *testing.T) {
+	const password = "pw"
+	var mu sync.Mutex
+	var posted map[string]any
+	deleteCalled := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ocRequireAuth(t, w, r, password) {
+			return
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/ses_answer/form/frm_map/reply":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode reply body: %v", err)
+			}
+			mu.Lock()
+			posted = body
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/session/ses_answer/form/frm_cancel":
+			mu.Lock()
+			deleteCalled = true
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := NewOpenCode(OpenCodeConfig{BaseURL: srv.URL, Password: password})
+	defer p.Close()
+
+	form := &openCodeForm{
+		ID: "frm_map", SessionID: "ses_answer", Title: "Map",
+		Fields: []openCodeFormField{
+			{Key: "branch", Title: "Branch", Type: "string", Options: []openCodeFormOption{
+				{Value: "main", Label: "Main"},
+				{Value: "release", Label: "Release", Description: "ship it"},
+			}},
+			{Key: "features", Title: "Features", Type: "multiselect", Options: []openCodeFormOption{
+				{Value: "a", Label: "Alpha"},
+				{Value: "b", Label: "Beta"},
+			}},
+			{Key: "confirm", Title: "Confirm", Type: "boolean"},
+			{Key: "count", Title: "Count", Type: "integer"},
+			{Key: "ratio", Title: "Ratio", Type: "number"},
+			{Key: "note", Title: "Note", Type: "string"},
+			{Key: "hidden", Title: "Hidden", Type: "string", Hidden: true},
+		},
+	}
+	pending := newOpenCodePendingForm(form)
+	p.mu.Lock()
+	p.pendingForms[form.ID] = pending
+	p.mu.Unlock()
+
+	reply := QuestionReply{Answers: []QuestionAnswer{
+		{Question: "Branch", Selected: []string{"Release — ship it"}},
+		{Question: "Features", Selected: []string{"Alpha", "Beta"}},
+		{Question: "Confirm", Selected: []string{"Yes"}},
+		{Question: "Count", Other: "42"},
+		{Question: "Ratio", Other: "0.5"},
+		{Question: "Note", Other: "hello"},
+	}}
+	// An empty caller session id forces the stored form's session to be used.
+	if err := p.AnswerQuestion(context.Background(), "", form.ID, reply); err != nil {
+		t.Fatalf("AnswerQuestion: %v", err)
+	}
+
+	mu.Lock()
+	got := posted
+	mu.Unlock()
+	if got == nil {
+		t.Fatal("reply endpoint was not called")
+	}
+	answer, _ := got["answer"].(map[string]any)
+	want := map[string]any{
+		"branch":   "release",
+		"features": []any{"a", "b"},
+		"confirm":  true,
+		"count":    float64(42),
+		"ratio":    0.5,
+		"note":     "hello",
+	}
+	if !reflect.DeepEqual(answer, want) {
+		t.Fatalf("answer = %#v, want %#v", answer, want)
+	}
+	p.mu.Lock()
+	_, stillPending := p.pendingForms[form.ID]
+	p.mu.Unlock()
+	if stillPending {
+		t.Error("answered form stayed in pendingForms")
+	}
+
+	// Cancellation issues DELETE and forgets the form.
+	p.mu.Lock()
+	p.pendingForms["frm_cancel"] = openCodePendingForm{SessionID: "ses_answer"}
+	p.mu.Unlock()
+	if err := p.AnswerQuestion(context.Background(), "ses_answer", "frm_cancel", QuestionReply{Cancelled: true}); err != nil {
+		t.Fatalf("AnswerQuestion(cancel): %v", err)
+	}
+	mu.Lock()
+	gotDelete := deleteCalled
+	mu.Unlock()
+	if !gotDelete {
+		t.Error("cancel did not DELETE the form")
+	}
+	p.mu.Lock()
+	_, stillPending = p.pendingForms["frm_cancel"]
+	p.mu.Unlock()
+	if stillPending {
+		t.Error("cancelled form stayed in pendingForms")
+	}
+}
+
+// TestOpenCodeIdleTimerWaitsForPendingForm proves a turn blocked on user input
+// is not falsely aborted by the idle timeout.
+func TestOpenCodeIdleTimerWaitsForPendingForm(t *testing.T) {
+	const (
+		password  = "pw"
+		sessionID = "ses_idle_form"
+	)
+	events := make(chan string, 8)
+	var mu sync.Mutex
+	messageCalls := 0
+	var triggerOnce sync.Once
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ocRequireAuth(t, w, r, password) {
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/session/"+sessionID+"/message":
+			mu.Lock()
+			messageCalls++
+			call := messageCalls
+			mu.Unlock()
+			ocWriteJSON(w, map[string]any{"data": []any{}})
+			if call == 2 {
+				// The idle timer fired and reconciled; answer now.
+				triggerOnce.Do(func() {
+					events <- ocSSE("form.replied", "", map[string]any{"id": "frm_idle"})
+					events <- ocSSE("session.execution.succeeded", sessionID, nil)
+				})
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/"+sessionID+"/prompt":
+			ocWriteJSON(w, map[string]any{"data": map[string]any{"id": "msg_user"}})
+			events <- ocSSE("form.created", "", map[string]any{"form": map[string]any{
+				"id": "frm_idle", "sessionID": sessionID, "title": "Waiting",
+				"fields": []map[string]any{{"key": "name", "title": "Name", "type": "string"}},
+			}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/event":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				t.Error("response writer is not a flusher")
+				return
+			}
+			flusher.Flush()
+			for {
+				select {
+				case ev := <-events:
+					if _, err := fmt.Fprintf(w, "data: %s\n\n", ev); err != nil {
+						return
+					}
+					flusher.Flush()
+				case <-r.Context().Done():
+					return
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := NewOpenCode(OpenCodeConfig{
+		BaseURL:         srv.URL,
+		Password:        password,
+		TurnIdleTimeout: 80 * time.Millisecond,
+	})
+	defer p.Close()
+
+	emit, collected := ocCollect()
+	if _, _, _, err := p.Send(context.Background(), SendParams{
+		ThreadID:  "thr_idle_form",
+		SessionID: sessionID,
+		CWD:       t.TempDir(),
+		Prompt:    "wait for me",
+	}, emit); err != nil {
+		t.Fatalf("Send aborted a turn waiting on a form: %v", err)
+	}
+
+	var sawQuestion, sawResolved bool
+	for _, ev := range collected() {
+		switch {
+		case ev.Type == EventQuestion && ev.Question != nil && ev.Question.ID == "frm_idle":
+			sawQuestion = true
+		case ev.Type == EventQuestionResolved && ev.ToolID == "frm_idle":
+			sawResolved = true
+		}
+	}
+	if !sawQuestion || !sawResolved {
+		t.Fatalf("question=%v resolved=%v, want both", sawQuestion, sawResolved)
+	}
+}
+
+// TestOpenCodeReconnectRecoversPendingForm proves a form created while the SSE
+// stream was down is fetched and emitted after reconnect.
+func TestOpenCodeReconnectRecoversPendingForm(t *testing.T) {
+	const (
+		password  = "pw"
+		sessionID = "ses_reconnect_form"
+	)
+	var mu sync.Mutex
+	connections := 0
+	formServed := make(chan struct{})
+	var formOnce sync.Once
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ocRequireAuth(t, w, r, password) {
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/session/"+sessionID+"/message":
+			ocWriteJSON(w, map[string]any{"data": []any{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/"+sessionID+"/prompt":
+			ocWriteJSON(w, map[string]any{"data": map[string]any{"id": "msg_user"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/session/"+sessionID+"/form":
+			ocWriteJSON(w, map[string]any{"data": []map[string]any{{
+				"id": "frm_recover", "sessionID": sessionID, "title": "Recover",
+				"fields": []map[string]any{{"key": "name", "title": "Name", "type": "string"}},
+			}}})
+			formOnce.Do(func() { close(formServed) })
+		case r.Method == http.MethodGet && r.URL.Path == "/api/event":
+			mu.Lock()
+			connections++
+			n := connections
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				t.Error("response writer is not a flusher")
+				return
+			}
+			flusher.Flush()
+			if n == 1 {
+				// Drop the first connection so the provider must reconnect.
+				return
+			}
+			select {
+			case <-formServed:
+			case <-r.Context().Done():
+				return
+			}
+			if _, err := fmt.Fprintf(w, "data: %s\n\n", ocSSE("session.execution.succeeded", sessionID, nil)); err != nil {
+				return
+			}
+			flusher.Flush()
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := NewOpenCode(OpenCodeConfig{BaseURL: srv.URL, Password: password})
+	defer p.Close()
+
+	emit, collected := ocCollect()
+	if _, _, _, err := p.Send(context.Background(), SendParams{
+		ThreadID:  "thr_recover",
+		SessionID: sessionID,
+		CWD:       t.TempDir(),
+		Prompt:    "reconnect",
+	}, emit); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+
+	var question *PendingQuestion
+	for _, ev := range collected() {
+		if ev.Type == EventQuestion {
+			question = ev.Question
+		}
+	}
+	if question == nil {
+		t.Fatal("reconnect did not recover the pending form")
+	}
+	if question.ID != "frm_recover" || len(question.Questions) != 1 ||
+		question.Questions[0].Question != "Name" {
+		t.Fatalf("recovered question = %+v", question)
+	}
+}
+
+// TestOpenCodeDispatchKeepsFormEventOnFullQueue proves form.* events use the
+// critical-event path and are never dropped by a full subscriber queue.
+func TestOpenCodeDispatchKeepsFormEventOnFullQueue(t *testing.T) {
+	p := NewOpenCode(OpenCodeConfig{BaseURL: "http://127.0.0.1:1"})
+	defer p.Close()
+
+	events, unsubscribe := p.subscribe("ses_full_form")
+	defer unsubscribe()
+
+	data, _ := json.Marshal(map[string]any{"sessionID": "ses_full_form"})
+	for i := 0; i < 256; i++ {
+		p.dispatch(openCodeEvent{Type: "session.text.delta", Data: data})
+	}
+	formData, _ := json.Marshal(map[string]any{
+		"form": map[string]any{"id": "frm_full", "sessionID": "ses_full_form"},
+	})
+	p.dispatch(openCodeEvent{Type: "form.created", Data: formData})
+
+	received := 0
+	last := ""
+	for len(events) > 0 {
+		ev := <-events
+		received++
+		last = ev.Type
+	}
+	if received != 256 {
+		t.Fatalf("received %d events, want a bounded queue of 256", received)
+	}
+	if last != "form.created" {
+		t.Errorf("last event = %q, want form.created", last)
 	}
 }

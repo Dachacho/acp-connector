@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -548,5 +549,279 @@ func TestAskQuestionRejectsDeletedThread(t *testing.T) {
 	}
 	if pending := env.server.pendingQuestion(thread.ID); pending != nil {
 		t.Errorf("pendingQuestion on deleted thread = %+v, want nil", pending)
+	}
+}
+
+// providerPendingQuestion is the form prompt the fake provider emits.
+func providerPendingQuestion(threadID, questionID string) *provider.PendingQuestion {
+	return &provider.PendingQuestion{
+		ID:       questionID,
+		ThreadID: threadID,
+		Questions: []provider.QuestionItem{{
+			Question:      "Pick environments",
+			Options:       []string{"staging", "prod"},
+			IsMultiSelect: true,
+		}},
+		CreatedAt: 1,
+	}
+}
+
+// startProviderQuestionSend makes the fake provider emit one question and block
+// until release is closed or the turn is cancelled.
+func startProviderQuestionSend(env *testEnv, questionID string, release <-chan struct{}) {
+	env.opencode.setSend(func(ctx context.Context, p provider.SendParams, emit func(provider.StreamEvent)) (string, string, []string, error) {
+		emit(provider.StreamEvent{
+			Type:     provider.EventQuestion,
+			ThreadID: p.ThreadID,
+			Question: providerPendingQuestion(p.ThreadID, questionID),
+		})
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return p.SessionID, "", nil, ctx.Err()
+		}
+		return "ses_provider", "done", nil, nil
+	})
+}
+
+// beginProviderQuestion starts a turn and waits until its question is live.
+func beginProviderQuestion(t *testing.T, env *testEnv, threadID, questionID string, release <-chan struct{}) *bufio.Scanner {
+	t.Helper()
+	startProviderQuestionSend(env, questionID, release)
+
+	scanner, closeSSE := env.openSSE(t, threadID)
+	t.Cleanup(closeSSE)
+
+	resp := env.do(t, http.MethodPost, "/api/threads/"+threadID+"/messages", map[string]any{
+		"content":  "ask me",
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	}, "")
+	if resp.StatusCode != http.StatusAccepted {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("send status = %d: %s", resp.StatusCode, payload)
+	}
+	resp.Body.Close()
+
+	events := readUntil(t, scanner, func(event provider.StreamEvent) bool {
+		return event.Type == provider.EventQuestion
+	})
+	question := events[len(events)-1].Question
+	if question == nil || question.ID != questionID {
+		t.Fatalf("question event = %+v, want id %q", question, questionID)
+	}
+	return scanner
+}
+
+func TestProviderQuestionHydratesAndForwardsAnswer(t *testing.T) {
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"title": "Provider question",
+		"cwd":   t.TempDir(),
+	})
+
+	answered := make(chan provider.QuestionReply, 1)
+	env.opencode.setAnswer(func(_ context.Context, sessionID, questionID string, reply provider.QuestionReply) error {
+		if sessionID != "" {
+			t.Errorf("AnswerQuestion sessionID = %q, want empty so the provider resolves it", sessionID)
+		}
+		if questionID != "frm_1" {
+			t.Errorf("AnswerQuestion questionID = %q, want frm_1", questionID)
+		}
+		answered <- reply
+		return nil
+	})
+
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	scanner := beginProviderQuestion(t, env, thread.ID, "frm_1", release)
+
+	detail := decodeResponse[struct {
+		PendingQuestion *provider.PendingQuestion `json:"pendingQuestion"`
+	}](t, env.do(t, http.MethodGet, "/api/threads/"+thread.ID, nil, ""))
+	if detail.PendingQuestion == nil || detail.PendingQuestion.ID != "frm_1" {
+		t.Fatalf("thread detail pendingQuestion = %+v, want frm_1", detail.PendingQuestion)
+	}
+
+	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/questions/frm_1", map[string]any{
+		"answers": []map[string]any{{
+			"question": "Pick environments",
+			"selected": []string{"prod"},
+		}},
+	}, "")
+	if resp.StatusCode != http.StatusOK {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("answer status = %d: %s", resp.StatusCode, payload)
+	}
+	resp.Body.Close()
+
+	select {
+	case reply := <-answered:
+		if reply.Cancelled {
+			t.Error("reply cancelled = true, want false")
+		}
+		if len(reply.Answers) != 1 || reply.Answers[0].Question != "Pick environments" ||
+			len(reply.Answers[0].Selected) != 1 || reply.Answers[0].Selected[0] != "prod" {
+			t.Fatalf("forwarded reply = %+v", reply)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("answer was not forwarded to the provider")
+	}
+
+	releaseOnce.Do(func() { close(release) })
+	readUntil(t, scanner, isDone)
+
+	after := decodeResponse[struct {
+		PendingQuestion *provider.PendingQuestion `json:"pendingQuestion"`
+	}](t, env.do(t, http.MethodGet, "/api/threads/"+thread.ID, nil, ""))
+	if after.PendingQuestion != nil {
+		t.Errorf("pendingQuestion after answer = %+v, want nil", after.PendingQuestion)
+	}
+}
+
+func TestProviderQuestionAnswerErrorRestoresPrompt(t *testing.T) {
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"title": "Provider question retry",
+		"cwd":   t.TempDir(),
+	})
+
+	var mu sync.Mutex
+	failures := 1
+	env.opencode.setAnswer(func(context.Context, string, string, provider.QuestionReply) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if failures > 0 {
+			failures--
+			return errors.New("upstream unavailable")
+		}
+		return nil
+	})
+
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	scanner := beginProviderQuestion(t, env, thread.ID, "frm_retry", release)
+
+	answer := map[string]any{"cancelled": true}
+	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/questions/frm_retry", answer, "")
+	if resp.StatusCode != http.StatusBadGateway {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("failed answer status = %d, want 502: %s", resp.StatusCode, payload)
+	}
+	resp.Body.Close()
+
+	detail := decodeResponse[struct {
+		PendingQuestion *provider.PendingQuestion `json:"pendingQuestion"`
+	}](t, env.do(t, http.MethodGet, "/api/threads/"+thread.ID, nil, ""))
+	if detail.PendingQuestion == nil || detail.PendingQuestion.ID != "frm_retry" {
+		t.Fatalf("pendingQuestion after failure = %+v, want the prompt restored", detail.PendingQuestion)
+	}
+
+	resp = env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/questions/frm_retry", answer, "")
+	if resp.StatusCode != http.StatusOK {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("retry status = %d, want 200: %s", resp.StatusCode, payload)
+	}
+	resp.Body.Close()
+
+	detail = decodeResponse[struct {
+		PendingQuestion *provider.PendingQuestion `json:"pendingQuestion"`
+	}](t, env.do(t, http.MethodGet, "/api/threads/"+thread.ID, nil, ""))
+	if detail.PendingQuestion != nil {
+		t.Errorf("pendingQuestion after retry = %+v, want nil", detail.PendingQuestion)
+	}
+
+	releaseOnce.Do(func() { close(release) })
+	readUntil(t, scanner, isDone)
+}
+
+func TestProviderQuestionCancelForwardsCancelled(t *testing.T) {
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"title": "Cancel provider question",
+		"cwd":   t.TempDir(),
+	})
+
+	cancelled := make(chan provider.QuestionReply, 1)
+	env.opencode.setAnswer(func(_ context.Context, _, questionID string, reply provider.QuestionReply) error {
+		if questionID != "frm_cancel" {
+			t.Errorf("AnswerQuestion questionID = %q, want frm_cancel", questionID)
+		}
+		cancelled <- reply
+		return nil
+	})
+
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	scanner := beginProviderQuestion(t, env, thread.ID, "frm_cancel", release)
+
+	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/cancel", nil, "")
+	if resp.StatusCode != http.StatusAccepted {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("cancel status = %d: %s", resp.StatusCode, payload)
+	}
+	resp.Body.Close()
+
+	select {
+	case reply := <-cancelled:
+		if !reply.Cancelled {
+			t.Fatalf("forwarded reply = %+v, want cancelled", reply)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancel was not forwarded to the provider")
+	}
+
+	readUntil(t, scanner, isDone)
+
+	if pending := env.server.pendingQuestion(thread.ID); pending != nil {
+		t.Errorf("pendingQuestion after cancel = %+v, want nil", pending)
+	}
+}
+
+func TestDeleteThreadForwardsProviderQuestionCancel(t *testing.T) {
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"title": "Delete provider question",
+		"cwd":   t.TempDir(),
+	})
+
+	cancelled := make(chan provider.QuestionReply, 1)
+	env.opencode.setAnswer(func(context.Context, string, string, provider.QuestionReply) error {
+		cancelled <- provider.QuestionReply{Cancelled: true}
+		return nil
+	})
+
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	beginProviderQuestion(t, env, thread.ID, "frm_delete", release)
+
+	resp := env.do(t, http.MethodDelete, "/api/threads/"+thread.ID, nil, "")
+	if resp.StatusCode != http.StatusNoContent {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("delete status = %d: %s", resp.StatusCode, payload)
+	}
+	resp.Body.Close()
+
+	select {
+	case reply := <-cancelled:
+		if !reply.Cancelled {
+			t.Fatalf("forwarded reply = %+v, want cancelled", reply)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("delete did not cancel the provider question")
+	}
+
+	if pending := env.server.pendingQuestion(thread.ID); pending != nil {
+		t.Errorf("pendingQuestion after delete = %+v, want nil", pending)
 	}
 }

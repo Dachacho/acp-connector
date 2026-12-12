@@ -40,6 +40,7 @@ type fakeProvider struct {
 	commands    []provider.CommandInfo
 	tier        *provider.TierInfo
 	send        func(context.Context, provider.SendParams, func(provider.StreamEvent)) (string, string, []string, error)
+	answer      func(context.Context, string, string, provider.QuestionReply) error
 }
 
 func newFakeProvider(name string, models []provider.ModelInfo) *fakeProvider {
@@ -93,6 +94,23 @@ func (f *fakeProvider) Cancel(_ context.Context, sessionID string) error {
 	f.cancel = append(f.cancel, sessionID)
 	f.mu.Unlock()
 	return nil
+}
+
+// AnswerQuestion lets tests exercise provider-originated prompts.
+func (f *fakeProvider) AnswerQuestion(ctx context.Context, sessionID, questionID string, reply provider.QuestionReply) error {
+	f.mu.Lock()
+	answer := f.answer
+	f.mu.Unlock()
+	if answer == nil {
+		return nil
+	}
+	return answer(ctx, sessionID, questionID, reply)
+}
+
+func (f *fakeProvider) setAnswer(fn func(context.Context, string, string, provider.QuestionReply) error) {
+	f.mu.Lock()
+	f.answer = fn
+	f.mu.Unlock()
 }
 
 func (f *fakeProvider) Close() error { return nil }

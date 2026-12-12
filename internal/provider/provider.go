@@ -75,6 +75,29 @@ type PendingQuestion struct {
 	CreatedAt int64          `json:"createdAt"`
 }
 
+// QuestionAnswer is the user's selection for one provider-originated question.
+// Question echoes the prompt shown in the UI, Selected holds the option labels
+// the user chose, and Other carries a free-form answer.
+type QuestionAnswer struct {
+	Question string   `json:"question"`
+	Selected []string `json:"selected,omitempty"`
+	Other    string   `json:"other,omitempty"`
+}
+
+// QuestionReply is the UI's response to a provider-originated prompt: either
+// one answer per question or an explicit cancellation.
+type QuestionReply struct {
+	Answers   []QuestionAnswer `json:"answers,omitempty"`
+	Cancelled bool             `json:"cancelled,omitempty"`
+}
+
+// QuestionResponder is an optional Provider capability: it forwards a user's
+// reply for a provider-originated interactive prompt back to the provider.
+// Providers that do not implement it keep compiling unchanged.
+type QuestionResponder interface {
+	AnswerQuestion(ctx context.Context, sessionID, questionID string, reply QuestionReply) error
+}
+
 type StreamEvent struct {
 	Type     EventType `json:"type"`
 	ThreadID string    `json:"threadId"`
