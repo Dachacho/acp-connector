@@ -335,6 +335,9 @@ func TestToolsList(t *testing.T) {
 	if min, _ := questionsSchema["minItems"].(float64); min != 1 {
 		t.Errorf("ask_question questions minItems = %v, want 1", questionsSchema["minItems"])
 	}
+	if max, _ := questionsSchema["maxItems"].(float64); max != maxQuestions {
+		t.Errorf("ask_question questions maxItems = %v, want %d", questionsSchema["maxItems"], maxQuestions)
+	}
 	itemSchema, _ := questionsSchema["items"].(map[string]any)
 	itemProps, _ := itemSchema["properties"].(map[string]any)
 	for _, field := range []string{"question", "options", "is_multi_select"} {
@@ -342,12 +345,23 @@ func TestToolsList(t *testing.T) {
 			t.Errorf("ask_question item schema missing %q", field)
 		}
 	}
+	questionSchema, _ := itemProps["question"].(map[string]any)
+	if max, _ := questionSchema["maxLength"].(float64); max != maxQuestionBytes {
+		t.Errorf("ask_question question maxLength = %v, want %d", questionSchema["maxLength"], maxQuestionBytes)
+	}
 	optionsSchema, _ := itemProps["options"].(map[string]any)
 	if kind, _ := optionsSchema["type"].(string); kind != "array" {
 		t.Errorf("ask_question options type = %q, want array", kind)
 	}
 	if min, _ := optionsSchema["minItems"].(float64); min != 1 {
 		t.Errorf("ask_question options minItems = %v, want 1", optionsSchema["minItems"])
+	}
+	if max, _ := optionsSchema["maxItems"].(float64); max != maxOptionsPerQuestion {
+		t.Errorf("ask_question options maxItems = %v, want %d", optionsSchema["maxItems"], maxOptionsPerQuestion)
+	}
+	optionSchema, _ := optionsSchema["items"].(map[string]any)
+	if max, _ := optionSchema["maxLength"].(float64); max != maxOptionBytes {
+		t.Errorf("ask_question option maxLength = %v, want %d", optionSchema["maxLength"], maxOptionBytes)
 	}
 	multiSchema, _ := itemProps["is_multi_select"].(map[string]any)
 	if kind, _ := multiSchema["type"].(string); kind != "boolean" {

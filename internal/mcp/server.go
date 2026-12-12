@@ -474,20 +474,24 @@ func toolDefinitions() []map[string]any {
 					"questions": map[string]any{
 						"type":        "array",
 						"minItems":    1,
+						"maxItems":    maxQuestions,
 						"description": "One or more questions to present to the user.",
 						"items": map[string]any{
 							"type": "object",
 							"properties": map[string]any{
 								"question": map[string]any{
 									"type":        "string",
+									"maxLength":   maxQuestionBytes,
 									"description": "The question text shown to the user.",
 								},
 								"options": map[string]any{
 									"type":        "array",
 									"minItems":    1,
+									"maxItems":    maxOptionsPerQuestion,
 									"description": "Selectable options; put the recommended option first.",
 									"items": map[string]any{
-										"type": "string",
+										"type":      "string",
+										"maxLength": maxOptionBytes,
 									},
 								},
 								"is_multi_select": map[string]any{
@@ -514,10 +518,6 @@ func parentThreadID(r *http.Request) string {
 		return id
 	}
 	return strings.TrimSpace(r.Header.Get("X-Thread-ID"))
-}
-
-func isNotification(id json.RawMessage) bool {
-	return len(bytes.TrimSpace(id)) == 0
 }
 
 // classifyID inspects a request id before dispatch. Missing ids mark a
@@ -568,7 +568,8 @@ func writeResult(w http.ResponseWriter, id json.RawMessage, result any) {
 }
 
 func writeError(w http.ResponseWriter, id json.RawMessage, code int, message string) {
-	if isNotification(id) {
+	if len(bytes.TrimSpace(id)) == 0 {
+		// Notifications carry no id; a response to one uses null.
 		id = json.RawMessage(`null`)
 	}
 	w.Header().Set("Content-Type", "application/json")

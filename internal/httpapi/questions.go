@@ -61,6 +61,12 @@ func (s *Server) AskQuestion(ctx context.Context, req mcp.AskQuestionRequest) (m
 	}
 
 	s.mu.Lock()
+	if _, gone := s.deleted[req.ParentThreadID]; gone {
+		// A DELETE that already committed must not let the tool wedge in
+		// s.questions: nothing would ever answer it.
+		s.mu.Unlock()
+		return mcp.AskQuestionResult{Cancelled: true}, errThreadDeleted
+	}
 	if old := s.questions[req.ParentThreadID]; old != nil {
 		// A newer prompt supersedes the one still waiting for this thread.
 		deliverQuestionResult(old, mcp.AskQuestionResult{Cancelled: true})

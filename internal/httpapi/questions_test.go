@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -453,5 +454,39 @@ func TestConcurrentQuestionAnswersResolveOnce(t *testing.T) {
 	}
 	if pending := env.server.pendingQuestion(thread.ID); pending != nil {
 		t.Errorf("pendingQuestion after double answer = %+v, want nil", pending)
+	}
+}
+
+func TestAskQuestionRejectsDeletedThread(t *testing.T) {
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"title":    "Deleted question thread",
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+
+	resp := env.do(t, http.MethodDelete, "/api/threads/"+thread.ID, nil, "")
+	if resp.StatusCode != http.StatusNoContent {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("delete status = %d: %s", resp.StatusCode, payload)
+	}
+	resp.Body.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	result, err := env.server.AskQuestion(ctx, mcp.AskQuestionRequest{
+		ParentThreadID: thread.ID,
+		Questions:      []mcp.QuestionItem{{Question: "Late?", Options: []string{"yes"}}},
+	})
+	if !errors.Is(err, errThreadDeleted) {
+		t.Fatalf("AskQuestion after delete error = %v, want %v", err, errThreadDeleted)
+	}
+	if !result.Cancelled {
+		t.Error("AskQuestion result cancelled = false, want true")
+	}
+	if pending := env.server.pendingQuestion(thread.ID); pending != nil {
+		t.Errorf("pendingQuestion on deleted thread = %+v, want nil", pending)
 	}
 }

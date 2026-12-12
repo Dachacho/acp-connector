@@ -264,3 +264,135 @@ func TestDeleteParentCancelsDelegatedTask(t *testing.T) {
 		t.Errorf("child thread after parent delete error = %v, want sql.ErrNoRows", err)
 	}
 }
+
+func TestDelegateTaskRejectsDeletedParent(t *testing.T) {
+	env := newTestEnv(t, "")
+	parent := env.createThread(t, map[string]any{
+		"title":    "Deleted parent",
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+
+	resp := env.do(t, http.MethodDelete, "/api/threads/"+parent.ID, nil, "")
+	if resp.StatusCode != http.StatusNoContent {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("delete status = %d: %s", resp.StatusCode, payload)
+	}
+	resp.Body.Close()
+
+	_, err := env.server.DelegateTask(context.Background(), mcp.DelegateRequest{
+		ParentThreadID: parent.ID,
+		Task:           "late work",
+		Wait:           false,
+	})
+	if !errors.Is(err, errThreadDeleted) {
+		t.Fatalf("DelegateTask after parent delete error = %v, want %v", err, errThreadDeleted)
+	}
+
+	env.server.mu.Lock()
+	registered := len(env.server.tasks)
+	env.server.mu.Unlock()
+	if registered != 0 {
+		t.Errorf("tasks registered after rejected delegate = %d, want 0", registered)
+	}
+	children, err := env.store.ListChildThreads(parent.ID)
+	if err != nil {
+		t.Fatalf("ListChildThreads(%s): %v", parent.ID, err)
+	}
+	if len(children) != 0 {
+		t.Errorf("child threads after rejected delegate = %d, want 0", len(children))
+	}
+}
+
+func TestCancelTaskDuringReservationWindow(t *testing.T) {
+	env := newTestEnv(t, "")
+	parent := env.createThread(t, map[string]any{
+		"title":    "Reservation cancel",
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+
+	if err := env.server.CancelTask(context.Background(), "task_missing"); err == nil {
+		t.Fatal("CancelTask(unknown) error = nil, want an unknown-task error")
+	}
+
+	// Publish a reservation exactly as reserveDelegation does, but leave the
+	// turn unarmed to model a cancellation landing inside that window.
+	task := newDelegateTask(parent.ID, "reserved")
+	env.server.mu.Lock()
+	env.server.tasks[task.id] = task
+	env.server.mu.Unlock()
+	t.Cleanup(func() { env.server.releaseDelegation(task) })
+
+	if err := env.server.CancelTask(context.Background(), task.id); err != nil {
+		t.Fatalf("CancelTask(reserved) error = %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if !task.armTurn("thr_reserved_child", cancel) {
+		t.Fatal("armTurn did not report the cancellation that arrived before the turn was armed")
+	}
+	cancel()
+	select {
+	case <-ctx.Done():
+	default:
+		t.Fatal("armed turn context was not cancelled")
+	}
+}
+
+func TestDeleteRacingDelegateLeavesNoOrphan(t *testing.T) {
+	env := newTestEnv(t, "")
+	started, release := blockingSend(t, env)
+	defer release()
+
+	for i := 0; i < 12; i++ {
+		parent := env.createThread(t, map[string]any{
+			"title":    fmt.Sprintf("Race parent %d", i),
+			"cwd":      t.TempDir(),
+			"provider": store.ProviderOpenCode,
+			"model":    store.DefaultOpenCodeModel,
+		})
+
+		delegated := make(chan struct{})
+		go func() {
+			defer close(delegated)
+			_, _ = env.server.DelegateTask(context.Background(), mcp.DelegateRequest{
+				ParentThreadID: parent.ID,
+				Task:           "race the delete",
+				Wait:           false,
+			})
+		}()
+
+		resp := env.do(t, http.MethodDelete, "/api/threads/"+parent.ID, nil, "")
+		if resp.StatusCode != http.StatusNoContent {
+			payload, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			t.Fatalf("iteration %d delete status = %d: %s", i, resp.StatusCode, payload)
+		}
+		resp.Body.Close()
+		<-delegated
+
+		// Drain any child that did start, so its turn is torn down before the
+		// next iteration reuses the fake provider.
+	drain:
+		for {
+			select {
+			case <-started:
+			default:
+				break drain
+			}
+		}
+
+		children, err := env.store.ListChildThreads(parent.ID)
+		if err != nil {
+			t.Fatalf("iteration %d: ListChildThreads(%s): %v", i, parent.ID, err)
+		}
+		if len(children) != 0 {
+			t.Fatalf("iteration %d left %d orphaned child threads", i, len(children))
+		}
+	}
+}

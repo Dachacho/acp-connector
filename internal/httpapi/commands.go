@@ -237,7 +237,8 @@ func scanSkillRoot(root, source string) []provider.CommandInfo {
 	return skills
 }
 
-// readRegularFileLimited reads at most limit bytes from path. It rejects
+// readRegularFileLimited reads at most limit bytes from path, ignoring any
+// remainder: callers only need the head of a command or skill file. It rejects
 // anything that is not a regular file: a FIFO, device, or socket would block
 // the read (or produce endless data) and must never stall discovery. The open
 // uses O_NONBLOCK so even a FIFO swapped in after a stat cannot hang the
@@ -246,14 +247,9 @@ func readRegularFileLimited(path string, limit int64) ([]byte, error) {
 	if limit <= 0 {
 		return nil, fmt.Errorf("read %s: invalid limit %d", path, limit)
 	}
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
-	}
-	file := os.NewFile(uintptr(fd), path)
-	if file == nil {
-		_ = syscall.Close(fd)
-		return nil, fmt.Errorf("read %s: could not wrap file descriptor", path)
 	}
 	defer file.Close()
 
@@ -264,14 +260,7 @@ func readRegularFileLimited(path string, limit int64) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("read %s: not a regular file", path)
 	}
-	data, err := io.ReadAll(io.LimitReader(file, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > limit {
-		data = data[:limit]
-	}
-	return data, nil
+	return io.ReadAll(io.LimitReader(file, limit))
 }
 
 // --- markdown frontmatter ------------------------------------------------

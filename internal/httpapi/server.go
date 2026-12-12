@@ -687,6 +687,10 @@ func (s *Server) handlePatchThread(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"thread": thread})
 }
 
+// errThreadDeleted rejects work addressed to a thread whose DELETE has already
+// committed. Callers surface it to the tool that raced the deletion.
+var errThreadDeleted = errors.New("thread was deleted")
+
 func (s *Server) handleDeleteThread(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 
@@ -710,6 +714,7 @@ func (s *Server) handleDeleteThread(w http.ResponseWriter, r *http.Request) {
 	turns := make(map[string]*turnState, len(ids))
 	hubs := make([]*hub, 0, len(ids))
 	taskCancels := make([]context.CancelFunc, 0, len(s.tasks))
+	orphanChildren := make([]string, 0, len(s.tasks))
 	for _, threadID := range ids {
 		s.deleted[threadID] = struct{}{}
 		if turn := s.turns[threadID]; turn != nil {
@@ -722,10 +727,18 @@ func (s *Server) handleDeleteThread(w http.ResponseWriter, r *http.Request) {
 		delete(s.threadUsage, threadID)
 	}
 	for taskID, task := range s.tasks {
-		if _, parentGone := deleted[task.parentID]; !parentGone {
-			if _, childGone := deleted[task.childThreadID]; !childGone {
-				continue
-			}
+		_, parentGone := deleted[task.parentID]
+		childID := task.childID()
+		_, childGone := deleted[childID]
+		if !parentGone && !childGone {
+			continue
+		}
+		if childID != "" && !childGone {
+			// The child row appeared after DeleteThreadTree ran, so its cascade
+			// missed it; delete it below to leave no orphan behind.
+			orphanChildren = append(orphanChildren, childID)
+			deleted[childID] = struct{}{}
+			s.deleted[childID] = struct{}{}
 		}
 		if task.cancel != nil {
 			taskCancels = append(taskCancels, task.cancel)
@@ -744,6 +757,9 @@ func (s *Server) handleDeleteThread(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, cancel := range taskCancels {
 		cancel()
+	}
+	for _, childID := range orphanChildren {
+		_, _ = s.store.DeleteThreadTree(childID)
 	}
 	for _, h := range hubs {
 		h.close()

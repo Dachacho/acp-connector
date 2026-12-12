@@ -18,8 +18,8 @@ const (
 	// maxGitDiffBytes bounds `git diff` output so a huge change set cannot
 	// exhaust the daemon's memory budget.
 	maxGitDiffBytes = 1 << 20
-	// maxGitStderrBytes bounds stderr, which is only used for error messages.
-	maxGitStderrBytes = 64 << 10
+	// maxGitAuxBytes bounds stderr and the small control outputs runGit needs.
+	maxGitAuxBytes = 64 << 10
 	// gitTruncationMarker tells the UI that output was clipped.
 	gitTruncationMarker = "\n[...output truncated]"
 )
@@ -90,19 +90,11 @@ func validateWorktreeBranch(ctx context.Context, repo, branch string) error {
 	return nil
 }
 
+// runGit runs git and returns trimmed stdout. Its outputs are small control
+// data (ref names, worktree bookkeeping), so the aux byte cap is ample.
 func runGit(ctx context.Context, cwd string, args ...string) (string, error) {
-	full := append([]string{"-C", cwd}, args...)
-	cmd := exec.CommandContext(ctx, "git", full...)
-	out, err := cmd.CombinedOutput()
-	text := strings.TrimRight(string(out), "\n")
-	if err != nil {
-		message := strings.TrimSpace(text)
-		if message == "" {
-			message = err.Error()
-		}
-		return "", fmt.Errorf("git %s: %s", strings.Join(args, " "), message)
-	}
-	return text, nil
+	out, _, err := runGitBounded(ctx, cwd, maxGitAuxBytes, args...)
+	return out, err
 }
 
 // runGitBounded runs git with stdout capped at maxBytes. Bytes past the limit
@@ -112,7 +104,7 @@ func runGitBounded(ctx context.Context, cwd string, maxBytes int, args ...string
 	full := append([]string{"-C", cwd}, args...)
 	cmd := exec.CommandContext(ctx, "git", full...)
 	stdout := &boundedBuffer{max: maxBytes}
-	stderr := &boundedBuffer{max: maxGitStderrBytes}
+	stderr := &boundedBuffer{max: maxGitAuxBytes}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
