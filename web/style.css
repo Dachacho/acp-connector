@@ -366,12 +366,6 @@ kbd {
   font-variant-numeric: tabular-nums;
   color: var(--faint);
   opacity: 0.8;
-  transition: opacity 120ms var(--ease-out);
-}
-.thread-row:hover .thread-time,
-.thread-row:focus-within .thread-time {
-  opacity: 0;
-  pointer-events: none;
 }
 .thread-row.is-active .thread-open {
   background: var(--surface-2);
@@ -1685,8 +1679,9 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
 
 /* ------------------------------------------------------ thread row actions */
 
-/* Resolve/reopen and ⋯ ride beside the thread row and fade in on hover.
-   They overlay the timestamp, which fades out at the same moment. */
+/* Resolve/reopen and ⋯ sit in a reserved slot at the end of the row, so the
+   truncated title and the timestamp never run underneath them. */
+.thread-open { padding-right: 60px; }
 .thread-actions {
   position: absolute;
   right: 4px;
@@ -1694,7 +1689,7 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   transform: translateY(-50%);
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   opacity: 0;
   pointer-events: none;
   transition: opacity 120ms var(--ease-out);
@@ -1719,7 +1714,7 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   line-height: var(--lh-none);
   transition: background 120ms var(--ease-out), color 120ms var(--ease-out);
 }
-.thread-action-btn .ic { width: 13px; height: 13px; }
+.thread-action-btn .ic { width: 14px; height: 14px; }
 .thread-action-btn:hover { background: var(--hover); color: var(--text); }
 .thread-resolve-btn.is-resolved { color: var(--faint); }
 .thread-resolve-btn.is-resolved:hover { color: var(--text); }
