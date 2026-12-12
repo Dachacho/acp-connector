@@ -851,7 +851,10 @@ const CODE_KEYWORDS = new Set([
   'True', 'False', 'try', 'type', 'typeof', 'undefined', 'var', 'void', 'while', 'with', 'yield',
 ]);
 
-/* Zero-dependency syntax highlighter emitting plain text & span nodes only. */
+/* Zero-dependency syntax highlighter emitting plain text & span nodes only.
+   A hand-written scanner keeps it linear on pathological input: an unclosed
+   block comment or string no longer makes the engine rescan the rest of the
+   file from every candidate position (the old /\/\*[\s\S]*?\*\// was O(N^2)). */
 function highlightCode(code, lang) {
   const frag = document.createDocumentFragment();
   const text = String(code ?? '');
@@ -870,30 +873,93 @@ function highlightCode(code, lang) {
   }
 
   const hashComments = new Set(['py', 'python', 'sh', 'bash', 'zsh', 'shell', 'yaml', 'yml', 'toml', 'rb', 'ruby', 'r']);
-  const tokenRe = hashComments.has(lang)
-    ? /(#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g
-    : /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|`(?:\\.|[^`\\])*`|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+  const hashLang = hashComments.has(lang);
+  const n = text.length;
+  const isWord = (c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c === '_';
+  const isDigit = (c) => c >= '0' && c <= '9';
 
   let last = 0;
-  let match;
-  while ((match = tokenRe.exec(text)) !== null) {
-    if (match.index > last) frag.appendChild(document.createTextNode(text.slice(last, match.index)));
-    const tok = match[0];
-    const ch = tok[0];
-    if (ch === '#' || tok.startsWith('//') || tok.startsWith('/*')) {
-      frag.appendChild(el('span', 'tok-com', tok));
-    } else if (ch === '"' || ch === "'" || ch === '`') {
-      frag.appendChild(el('span', 'tok-str', tok));
-    } else if (ch >= '0' && ch <= '9') {
-      frag.appendChild(el('span', 'tok-num', tok));
-    } else if (CODE_KEYWORDS.has(tok)) {
-      frag.appendChild(el('span', 'tok-kw', tok));
-    } else {
-      frag.appendChild(document.createTextNode(tok));
+  let i = 0;
+  const flushText = (end) => {
+    if (end > last) frag.appendChild(document.createTextNode(text.slice(last, end)));
+  };
+
+  while (i < n) {
+    const ch = text[i];
+    const next = text[i + 1];
+
+    /* Line comments: // (JS family) and # (hash-comment languages). */
+    if ((!hashLang && ch === '/' && next === '/') || (hashLang && ch === '#')) {
+      flushText(i);
+      let end = i + (ch === '#' ? 1 : 2);
+      while (end < n && text[end] !== '\n') end++;
+      frag.appendChild(el('span', 'tok-com', text.slice(i, end)));
+      i = end;
+      last = i;
+      continue;
     }
-    last = tokenRe.lastIndex;
+
+    /* Block comments, scanned once to the closing (or EOF if unclosed). */
+    if (!hashLang && ch === '/' && next === '*') {
+      flushText(i);
+      let end = i + 2;
+      while (end < n && !(text[end] === '*' && text[end + 1] === '/')) end++;
+      if (end < n) end += 2;
+      frag.appendChild(el('span', 'tok-com', text.slice(i, end)));
+      i = end;
+      last = i;
+      continue;
+    }
+
+    /* Strings: ' " ` (backtick only in the JS family). */
+    if (ch === '"' || ch === "'" || (ch === '`' && !hashLang)) {
+      flushText(i);
+      let end = i + 1;
+      while (end < n) {
+        const c = text[end];
+        if (c === '\\') { end += 2; continue; }
+        if (c === ch) { end++; break; }
+        if (c === '\n') break; /* unterminated: stay bounded to the line */
+        end++;
+      }
+      frag.appendChild(el('span', 'tok-str', text.slice(i, end)));
+      i = end;
+      last = i;
+      continue;
+    }
+
+    /* Numbers. */
+    if (isDigit(ch)) {
+      flushText(i);
+      let end = i;
+      while (end < n && isDigit(text[end])) end++;
+      if (text[end] === '.' && isDigit(text[end + 1])) {
+        end++;
+        while (end < n && isDigit(text[end])) end++;
+      }
+      frag.appendChild(el('span', 'tok-num', text.slice(i, end)));
+      i = end;
+      last = i;
+      continue;
+    }
+
+    /* Identifiers & keywords. */
+    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_') {
+      flushText(i);
+      let end = i + 1;
+      while (end < n && isWord(text[end])) end++;
+      const word = text.slice(i, end);
+      if (CODE_KEYWORDS.has(word)) frag.appendChild(el('span', 'tok-kw', word));
+      else frag.appendChild(document.createTextNode(word));
+      i = end;
+      last = i;
+      continue;
+    }
+
+    i++;
   }
-  if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+
+  flushText(n);
   return frag;
 }
 
@@ -3677,6 +3743,8 @@ function clearThread() {
   dom.subagentBar.hidden = true;
   dom.subagentBar.replaceChildren();
   dom.diffCwd.textContent = '';
+  resetCodeViewer();
+  closeDiff();
   renderEmptyState();
   setConn(state.health ? 'live' : 'idle', state.health ? 'online' : 'connecting');
   document.title = 'acp-connector';
@@ -3692,6 +3760,10 @@ async function selectThread(id) {
     closeSidebar();
     return;
   }
+
+  /* Switching threads (or projects, via quickCreate/createThread) scopes the
+     code viewer: stale tabs and their large DOM must not leak across contexts. */
+  if (id !== state.currentThreadId) resetCodeViewer();
 
   const listThread = state.threads.find((thread) => thread.id === id);
   /* Keep streaming threads connected in the background; drop idle ones. */
@@ -5266,6 +5338,7 @@ function closeDiff(keepBackdrop = false) {
   clearTimeout(drawerTimer);
   drawerTimer = setTimeout(() => {
     dom.diffDrawer.hidden = true;
+    dom.diffBody.replaceChildren(); /* release large diff DOM once hidden */
     if (!keepBackdrop && dom.codeDrawer?.hidden && dom.usageDrawer?.hidden) dom.drawerBackdrop.hidden = true;
   }, 260);
 }
@@ -5277,6 +5350,7 @@ const codeViewer = {
   tabs: [], /* [{ path, name, lang, line, endLine, content, truncated, binary, isDir, entries, size }] */
   activePath: '',
   timer: null,
+  loadSeq: 0, /* monotonic token so stale openCodeTarget results are ignored */
 };
 
 function showCodeDrawer() {
@@ -5300,8 +5374,16 @@ function closeCodeViewer(keepBackdrop = false) {
   clearTimeout(codeViewer.timer);
   codeViewer.timer = setTimeout(() => {
     dom.codeDrawer.hidden = true;
+    dom.codeBody.replaceChildren(); /* release large highlighted DOM once hidden */
     if (!keepBackdrop && dom.diffDrawer?.hidden && dom.usageDrawer?.hidden) dom.drawerBackdrop.hidden = true;
   }, 260);
+}
+
+/* Drop viewer tabs and release their DOM when the active thread/project changes. */
+function resetCodeViewer() {
+  codeViewer.tabs = [];
+  codeViewer.activePath = '';
+  closeCodeViewer();
 }
 
 function activeCodeTab() {
@@ -5366,6 +5448,12 @@ function closeCodeTab(path) {
   renderCodeViewer();
 }
 
+/* Syntax highlighting is linear but still builds a span per token, so large
+   inputs render as plain text to keep the tab responsive and under budget. */
+function shouldHighlightLine(contentLength, lineLength) {
+  return contentLength <= 50000 && lineLength <= 2000;
+}
+
 function renderCodeViewer() {
   renderCodeTabs();
   const tab = activeCodeTab();
@@ -5419,7 +5507,9 @@ function renderCodeViewer() {
     frag.appendChild(el('div', 'code-banner', 'Large file truncated at 512 KB for preview. Use "Open in Editor" for the full file.'));
   }
 
-  const lines = String(tab.content || '').split('\n');
+  const content = String(tab.content || '');
+  const contentLength = content.length;
+  const lines = content.split('\n');
   const startLine = tab.line > 0 ? tab.line : 0;
   const endLine = tab.endLine >= startLine && startLine > 0 ? tab.endLine : startLine;
 
@@ -5435,10 +5525,10 @@ function renderCodeViewer() {
     }
     const tdLn = el('td', 'code-ln', String(ln));
     const tdSrc = el('td', 'code-src');
-    if (lines[i].length) {
+    if (lines[i].length && shouldHighlightLine(contentLength, lines[i].length)) {
       tdSrc.appendChild(highlightCode(lines[i], tab.lang || ''));
     } else {
-      tdSrc.textContent = ' ';
+      tdSrc.textContent = lines[i] || ' ';
     }
     tr.append(tdLn, tdSrc);
     tbody.appendChild(tr);
@@ -5457,6 +5547,7 @@ function renderCodeViewer() {
 async function openCodeTarget(target) {
   if (!target) return;
   showCodeDrawer();
+  const seq = ++codeViewer.loadSeq;
   dom.codeFileName.textContent = 'Loading…';
   dom.codeFilePath.textContent = target;
   dom.codeBody.replaceChildren(el('div', 'diff-empty', 'Loading file…'));
@@ -5464,6 +5555,7 @@ async function openCodeTarget(target) {
   try {
     const qs = new URLSearchParams({ target, cwd: state.currentThread?.cwd || '' });
     const data = await api(`/api/file?${qs.toString()}`);
+    if (seq !== codeViewer.loadSeq) return; /* a newer open superseded this one */
     const entry = {
       path: data.path,
       name: data.name || data.path.split('/').pop(),
@@ -5487,10 +5579,18 @@ async function openCodeTarget(target) {
     codeViewer.activePath = entry.path;
     renderCodeViewer();
   } catch (err) {
-    const box = el('div', 'diff-empty');
-    box.appendChild(el('span', 'big', '!'));
-    box.appendChild(document.createTextNode(err.message || `Could not load ${target}`));
-    dom.codeBody.replaceChildren(box);
+    if (seq !== codeViewer.loadSeq) return; /* stale error: never clobber a newer open */
+    if (codeViewer.tabs.length) {
+      /* Restore the active tab so a failure never leaves "Loading…" behind. */
+      renderCodeViewer();
+    } else {
+      dom.codeFileName.textContent = basename(target);
+      dom.codeFilePath.textContent = target;
+      const box = el('div', 'diff-empty');
+      box.appendChild(el('span', 'big', '!'));
+      box.appendChild(document.createTextNode(err.message || `Could not load ${target}`));
+      dom.codeBody.replaceChildren(box);
+    }
     toast(err.message || `Could not open ${target}`, 'error');
   }
 }
