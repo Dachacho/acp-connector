@@ -26,7 +26,9 @@ Graceful shutdown on `SIGINT`/`SIGTERM`: cancel active turns, close ACP child pr
 Pure Go `modernc.org/sqlite`. Connection pragmas are bound via the DSN
 (`busy_timeout(5000)`, `foreign_keys(1)`, `journal_mode(WAL)`) and transactions
 use `_txlock=immediate`, so a concurrent `Open()` cannot race the WAL switch or
-migration check-and-apply.
+migration check-and-apply. The first open additionally retries `SQLITE_BUSY`
+with bounded backoff, because SQLite can return it (bypassing the busy handler)
+while another process converts a brand-new database to WAL.
 
 ```sql
 CREATE TABLE IF NOT EXISTS threads (

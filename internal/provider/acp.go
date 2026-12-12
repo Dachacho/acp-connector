@@ -27,6 +27,9 @@ const (
 	// acpCancelWaitTimeout bounds how long a cancelled prompt may wait for the
 	// agent's terminal response before the turn is released anyway.
 	acpCancelWaitTimeout = 10 * time.Second
+	// acpReadDrainWait bounds how long process exit waits for the stdout reader
+	// to drain the final record before state is cleared anyway.
+	acpReadDrainWait = 5 * time.Second
 )
 
 // ACPConfig configures the Antigravity ACP stdio adapter.
@@ -339,6 +342,58 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 		}
 	}()
 
+	applyPromptResponse := func(resp acpResponse) error {
+		resetTimer(idle, o.cfg.TurnIdleTimeout)
+		// The reader writes updates before the prompt response. If both
+		// are already buffered, drain the updates so the final chunks
+		// are not lost to select ordering.
+		drainUpdates(updates, turn)
+		if resp.Err != nil {
+			return resp.Err
+		}
+		var result struct {
+			StopReason string `json:"stopReason"`
+			Usage      *struct {
+				InputTokens       int64 `json:"inputTokens"`
+				OutputTokens      int64 `json:"outputTokens"`
+				CachedReadTokens  int64 `json:"cachedReadTokens"`
+				CachedWriteTokens int64 `json:"cachedWriteTokens"`
+				ThoughtTokens     int64 `json:"thoughtTokens"`
+				TotalTokens       int64 `json:"totalTokens"`
+			} `json:"usage"`
+		}
+		if len(resp.Result) > 0 {
+			_ = json.Unmarshal(resp.Result, &result)
+		}
+		if result.Usage != nil {
+			total := result.Usage.TotalTokens
+			if total == 0 {
+				total = result.Usage.InputTokens + result.Usage.OutputTokens + result.Usage.ThoughtTokens
+			}
+			emit(StreamEvent{
+				Type:     EventUsage,
+				ThreadID: p.ThreadID,
+				Usage: &UsageInfo{
+					Provider:          "acp",
+					Model:             p.Model,
+					InputTokens:       result.Usage.InputTokens,
+					OutputTokens:      result.Usage.OutputTokens,
+					CachedReadTokens:  result.Usage.CachedReadTokens,
+					CachedWriteTokens: result.Usage.CachedWriteTokens,
+					ThoughtTokens:     result.Usage.ThoughtTokens,
+					TotalTokens:       total,
+					ContextUsed:       turn.contextUsed,
+					ContextSize:       turn.contextSize,
+					Final:             true,
+				},
+			})
+		}
+		if cancelled {
+			return ctx.Err()
+		}
+		return nil
+	}
+
 	for {
 		select {
 		case <-ctxDone:
@@ -359,57 +414,18 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 			resetTimer(idle, o.cfg.TurnIdleTimeout)
 			turn.apply(env.update)
 		case resp := <-responses:
-			resetTimer(idle, o.cfg.TurnIdleTimeout)
-			// The reader writes updates before the prompt response. If both
-			// are already buffered, drain the updates so the final chunks
-			// are not lost to select ordering.
-			drainUpdates(updates, turn)
-			if resp.Err != nil {
-				return sessionID, turn.text(), turn.summaries, resp.Err
-			}
-			var result struct {
-				StopReason string `json:"stopReason"`
-				Usage      *struct {
-					InputTokens       int64 `json:"inputTokens"`
-					OutputTokens      int64 `json:"outputTokens"`
-					CachedReadTokens  int64 `json:"cachedReadTokens"`
-					CachedWriteTokens int64 `json:"cachedWriteTokens"`
-					ThoughtTokens     int64 `json:"thoughtTokens"`
-					TotalTokens       int64 `json:"totalTokens"`
-				} `json:"usage"`
-			}
-			if len(resp.Result) > 0 {
-				_ = json.Unmarshal(resp.Result, &result)
-			}
-			if result.Usage != nil {
-				total := result.Usage.TotalTokens
-				if total == 0 {
-					total = result.Usage.InputTokens + result.Usage.OutputTokens + result.Usage.ThoughtTokens
-				}
-				emit(StreamEvent{
-					Type:     EventUsage,
-					ThreadID: p.ThreadID,
-					Usage: &UsageInfo{
-						Provider:          "acp",
-						Model:             p.Model,
-						InputTokens:       result.Usage.InputTokens,
-						OutputTokens:      result.Usage.OutputTokens,
-						CachedReadTokens:  result.Usage.CachedReadTokens,
-						CachedWriteTokens: result.Usage.CachedWriteTokens,
-						ThoughtTokens:     result.Usage.ThoughtTokens,
-						TotalTokens:       total,
-						ContextUsed:       turn.contextUsed,
-						ContextSize:       turn.contextSize,
-						Final:             true,
-					},
-				})
-			}
-			if cancelled {
-				return sessionID, turn.text(), turn.summaries, ctx.Err()
-			}
-			return sessionID, turn.text(), turn.summaries, nil
+			err := applyPromptResponse(resp)
+			return sessionID, turn.text(), turn.summaries, err
 		case <-procDone:
-			return sessionID, turn.text(), turn.summaries, errors.New("acp: process exited during turn")
+			// A response written just before the process exited is already in
+			// the channel; prefer it over reporting a spurious exit.
+			select {
+			case resp := <-responses:
+				err := applyPromptResponse(resp)
+				return sessionID, turn.text(), turn.summaries, err
+			default:
+				return sessionID, turn.text(), turn.summaries, errors.New("acp: process exited during turn")
+			}
 		case <-o.closedCh:
 			return sessionID, turn.text(), turn.summaries, errProviderClosed
 		}
@@ -561,6 +577,9 @@ func (o *ACPProvider) spawnLocked() error {
 		return fmt.Errorf("acp: start process: %w", err)
 	}
 	if transport == nil || transport.Stdin == nil || transport.Stdout == nil {
+		if transport != nil {
+			killTransport(transport)
+		}
 		return errors.New("acp: command factory returned an invalid transport")
 	}
 	done := make(chan struct{})
@@ -575,8 +594,16 @@ func (o *ACPProvider) spawnLocked() error {
 		exitOnce.Do(func() { o.transportExited(done, gen) })
 	}
 
+	// The watcher may not clear pending requests until the reader has drained
+	// the final record: the process can exit immediately after writing the
+	// prompt response, and clearing first would turn a successful turn into
+	// "process exited".
+	readDone := make(chan struct{})
 	o.wg.Add(1)
-	go o.readLoop(transport, exited)
+	go o.readLoop(transport, func() {
+		close(readDone)
+		exited()
+	})
 	if transport.Wait != nil {
 		// Wait() runs in its own goroutine for the whole process lifetime, so a
 		// crashed child is always reaped (no <defunct>) even when the reader
@@ -585,6 +612,12 @@ func (o *ACPProvider) spawnLocked() error {
 		go func() {
 			defer o.wg.Done()
 			_ = transport.Wait()
+			select {
+			case <-readDone:
+			case <-time.After(acpReadDrainWait):
+				// A descendant that inherited stdout can keep the pipe open.
+				// Do not let that hang shutdown forever.
+			}
 			exited()
 		}()
 	}
@@ -620,22 +653,20 @@ func (o *ACPProvider) readLoop(transport *ACPTransport, exited func()) {
 	// Whatever ended the reader, the child must not outlive it. Without this a
 	// too-long line, a closed pipe, or a protocol error leaves an orphaned
 	// `antigravity acp` process (and possibly workers) behind.
+	_ = transport.Stdout.Close()
 	killTransport(transport)
 	exited()
 }
 
 // readACPLine reads one newline-terminated record without a scanner token cap.
 // It returns the bytes read (which may be a partial final line) and the
-// underlying error. A record above limit is drained and reported as
-// errACPLineTooLong so the reader stops deliberately instead of silently.
+// underlying error. A record above limit stops the reader deliberately with
+// errACPLineTooLong instead of growing memory or draining forever.
 func readACPLine(reader *bufio.Reader, limit int) ([]byte, error) {
 	line := make([]byte, 0, 256)
 	for {
 		chunk, err := reader.ReadSlice('\n')
 		if len(line)+len(chunk) > limit {
-			for errors.Is(err, bufio.ErrBufferFull) {
-				_, err = reader.ReadSlice('\n')
-			}
 			return nil, errACPLineTooLong
 		}
 		line = append(line, chunk...)
@@ -905,8 +936,7 @@ func (o *ACPProvider) call(ctx context.Context, method string, params any, out a
 	}
 	defer o.removePending(key)
 
-	select {
-	case resp := <-responses:
+	apply := func(resp acpResponse) error {
 		if resp.Err != nil {
 			return resp.Err
 		}
@@ -914,8 +944,19 @@ func (o *ACPProvider) call(ctx context.Context, method string, params any, out a
 			return json.Unmarshal(resp.Result, out)
 		}
 		return nil
+	}
+
+	select {
+	case resp := <-responses:
+		return apply(resp)
 	case <-procDone:
-		return errors.New("acp: process exited")
+		// Prefer a response the reader delivered just before the child exited.
+		select {
+		case resp := <-responses:
+			return apply(resp)
+		default:
+			return errors.New("acp: process exited")
+		}
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-o.closedCh:
@@ -1062,6 +1103,12 @@ func killTransport(t *ACPTransport) {
 	}
 	if t.Stdin != nil {
 		_ = t.Stdin.Close()
+	}
+	// Closing the read end unblocks a reader whose child (or a descendant that
+	// inherited stdout) refuses to exit. It is only called on shutdown/reap or
+	// after the reader has already stopped, so it cannot truncate a live turn.
+	if t.Stdout != nil {
+		_ = t.Stdout.Close()
 	}
 	if t.Kill != nil {
 		_ = t.Kill()
@@ -1307,18 +1354,35 @@ func defaultACPCommandFactory(cfg ACPConfig) func() (*ACPTransport, error) {
 		// Own process group: killing the child also reaches any workers it
 		// spawned (--process-per-session).
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		stdin, err := cmd.StdinPipe()
+
+		// Use explicit os.Pipe files rather than StdinPipe/StdoutPipe. cmd.Wait
+		// closes the parent ends of the latter, and waiting concurrently with
+		// the reader (which the process watcher must do) can truncate the final
+		// NDJSON record. With explicit pipes the child's exit is the only thing
+		// that closes the write end, so the reader drains every byte first.
+		stdinR, stdinW, err := os.Pipe()
 		if err != nil {
 			return nil, fmt.Errorf("acp: stdin pipe: %w", err)
 		}
-		stdout, err := cmd.StdoutPipe()
+		stdoutR, stdoutW, err := os.Pipe()
 		if err != nil {
+			_ = stdinR.Close()
+			_ = stdinW.Close()
 			return nil, fmt.Errorf("acp: stdout pipe: %w", err)
 		}
+		cmd.Stdin = stdinR
+		cmd.Stdout = stdoutW
 		cmd.Stderr = os.Stderr
 		if err := cmd.Start(); err != nil {
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+			_ = stdoutR.Close()
+			_ = stdoutW.Close()
 			return nil, fmt.Errorf("acp: start %s: %w", binary, err)
 		}
+		// The child owns its duplicated ends now.
+		_ = stdinR.Close()
+		_ = stdoutW.Close()
 
 		// Reap the process once, for its whole lifetime: a crash must never
 		// leave a <defunct> child behind. Kill waits on this instead of calling
@@ -1334,7 +1398,15 @@ func defaultACPCommandFactory(cfg ACPConfig) func() (*ACPTransport, error) {
 		kill := func() error {
 			var killErr error
 			killOne.Do(func() {
-				_ = stdin.Close()
+				_ = stdinW.Close()
+				select {
+				case <-waitDone:
+					// Already exited and reaped; do not signal a pid that may
+					// have been reused.
+					killErr = waitErr
+					return
+				default:
+				}
 				if cmd.Process == nil {
 					return
 				}
@@ -1353,8 +1425,8 @@ func defaultACPCommandFactory(cfg ACPConfig) func() (*ACPTransport, error) {
 		}
 
 		return &ACPTransport{
-			Stdin:  stdin,
-			Stdout: stdout,
+			Stdin:  stdinW,
+			Stdout: stdoutR,
 			Kill:   kill,
 			Wait: func() error {
 				<-waitDone

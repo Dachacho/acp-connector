@@ -349,6 +349,17 @@ func (o *OpenCodeProvider) broadcastReconnect() {
 		select {
 		case ch <- ev:
 		default:
+			// Control signal: never lose it to a full queue. Drop the oldest
+			// frame so the turn reconciles promptly instead of waiting for the
+			// idle timeout.
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- ev:
+			default:
+			}
 		}
 	}
 }
