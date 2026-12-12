@@ -210,11 +210,6 @@ Vanilla HTML + CSS + ES modules (`web/index.html`, `web/style.css`, `web/app.js`
   - Collapsible tool-call pills + live subagent status cards
   - Stop/Cancel button + quick Git Diff drawer + live server RSS badge in the sidebar footer!
   - Prompt queue while a turn streams: compact queue bar with pause badge, resume/clear, per-item send-now/edit/remove, and live hydration across tabs.
-
----
-
-## 7. Next Up (Post-Bootstrap Roadmap)
-
-- **Subscription Quotas:** Live Antigravity (Gemini 4 Neon) + OpenCode Go quota/remaining-limit meters in the sidebar footer.
-- **Image Paste Attachments:** Paste screenshots/images directly into the composer.
+  - Image paste/drop attachments: up to 4 images per message, persisted on disk and rendered as thumbnails with a lightbox.
+  - Live subscription quota meters (Antigravity tier, OpenCode Go windows/budgets) in the sidebar footer and usage drawer.
 

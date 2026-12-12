@@ -323,11 +323,19 @@ func (s *Server) Close() {
 	for _, question := range s.questions {
 		questions = append(questions, question)
 	}
-	// Queued follow-ups die with the process: they are in-memory only.
+	// Queued follow-ups die with the process: they are in-memory only and no
+	// persisted message references their attachment bytes yet.
+	queued := make([]provider.QueuedPrompt, 0, len(s.queues))
+	for _, q := range s.queues {
+		queued = append(queued, q.items...)
+	}
 	s.queues = make(map[string]*promptQueue)
 	s.mu.Unlock()
 
 	close(s.stop)
+	for _, item := range queued {
+		s.removeAttachmentFiles(queueAttachments(item))
+	}
 	for _, turn := range turns {
 		turn.cancel()
 	}

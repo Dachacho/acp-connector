@@ -1824,7 +1824,6 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   gap: 8px;
   padding: 12px 14px 0;
 }
-.attachment-tray[hidden] { display: none; }
 
 .attachment-chip {
   position: relative;
@@ -1908,7 +1907,6 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   background: rgba(4, 5, 7, 0.88);
   backdrop-filter: blur(4px);
 }
-.lightbox[hidden] { display: none; }
 .lightbox-img {
   max-width: 94vw;
   max-height: 90vh;

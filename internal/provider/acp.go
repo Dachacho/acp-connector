@@ -1088,10 +1088,8 @@ func (o *ACPProvider) Tier() *TierInfo {
 // so this returns Source "tier" until a session was observed. If a newer ACP
 // version includes quota windows, Source becomes "live".
 func (o *ACPProvider) Quota(ctx context.Context) (*QuotaInfo, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	o.mu.Lock()
 	tier := o.tier
@@ -1273,11 +1271,9 @@ type acpTurn struct {
 
 // nativeSubagent is one ACP-native subagent observed on the parent session.
 type nativeSubagent struct {
-	id      string
 	title   string
 	status  string
 	summary string
-	prompt  string
 }
 
 // nativeSubagentInvoke is the start payload of one invoke_subagent tool call.
@@ -1384,18 +1380,14 @@ func (t *acpTurn) handleToolUpdate(u acpUpdatePayload, initial bool) {
 	}
 
 	terminal := u.Status == "completed" || u.Status == "failed"
-	if initial {
-		t.startTool(u)
-		if terminal {
-			t.finishTool(u)
-		}
-	} else if terminal {
-		t.finishTool(u)
-	} else if !t.toolStarted[id] {
+	if initial || (!terminal && !t.toolStarted[id]) {
 		t.startTool(u)
 	}
-	if terminal && isManageSubagentsTool(name) {
-		t.handleManageSubagents(u)
+	if terminal {
+		t.finishTool(u)
+		if isManageSubagentsTool(name) {
+			t.handleManageSubagents(u)
+		}
 	}
 }
 
@@ -1468,10 +1460,8 @@ func (t *acpTurn) splitNativeSubagentToolID(toolCallID string) (subID, callID st
 	if isUUID(left) {
 		return left, right, true
 	}
-	if t != nil {
-		if _, tracked := t.nativeSubagents[left]; tracked {
-			return left, right, true
-		}
+	if _, tracked := t.nativeSubagents[left]; tracked {
+		return left, right, true
 	}
 	return "", "", false
 }
@@ -1485,7 +1475,7 @@ func (t *acpTurn) ensureNativeSubagent(subID string) *nativeSubagent {
 	}
 	sub := t.nativeSubagents[subID]
 	if sub == nil {
-		sub = &nativeSubagent{id: subID, title: "Subagent", status: "running"}
+		sub = &nativeSubagent{title: "Subagent", status: "running"}
 		t.nativeSubagents[subID] = sub
 	}
 	return sub
@@ -1515,20 +1505,14 @@ func (t *acpTurn) handleInvokeSubagent(u acpUpdatePayload) {
 		return
 	}
 
-	if u.Status == "failed" {
-		// A failed invocation has no subagent to group; keep a normal failed
-		// tool row so the parent turn still shows what happened.
-		if !t.toolStarted[id] {
-			t.startTool(u)
-		}
-		t.finishTool(u)
-		return
+	// A failed invocation has no subagent to group, and one without a
+	// conversation id has nothing to group under; keep a normal parent tool row
+	// so the turn still shows what happened.
+	subID := ""
+	if u.Status != "failed" {
+		subID = extractSubagentUUID(acpToolOutput(u))
 	}
-
-	subID := extractSubagentUUID(acpToolOutput(u))
 	if subID == "" {
-		// Without a conversation id there is nothing to group under; fall back
-		// to a normal tool row rather than dropping the invocation.
 		if !t.toolStarted[id] {
 			t.startTool(u)
 		}
@@ -1537,13 +1521,8 @@ func (t *acpTurn) handleInvokeSubagent(u acpUpdatePayload) {
 	}
 
 	sub := t.ensureNativeSubagent(subID)
-	title := firstNonEmpty(invoke.role, invoke.typeName, "Subagent")
-	if title != "Subagent" || strings.TrimSpace(sub.title) == "" {
+	if title := firstNonEmpty(invoke.role, invoke.typeName, "Subagent"); title != "Subagent" {
 		sub.title = title
-	}
-	sub.prompt = invoke.prompt
-	if sub.status == "" {
-		sub.status = "running"
 	}
 	t.emit(StreamEvent{
 		Type:     EventSubagent,
@@ -1570,52 +1549,34 @@ func (t *acpTurn) handleNativeSubagentTool(u acpUpdatePayload, subID, callID, na
 	}
 	output := ""
 	if terminal {
+		// A finished call is described by its output, which is more useful than
+		// the invocation arguments.
 		output = acpToolOutput(u)
-		finishSummary := truncate(oneLine(output), 200)
-		if finishSummary == "" {
-			finishSummary = truncate(oneLine(u.Title), 200)
-		}
-		if finishSummary != "" {
+		if finishSummary := truncate(oneLine(output), 200); finishSummary != "" {
 			summary = finishSummary
 		}
 	}
 
-	if !t.toolStarted[fullID] {
-		t.toolStarted[fullID] = true
-	}
-	t.toolNames[fullID] = name
 	if summary != "" {
 		t.toolSummary[fullID] = summary
 	}
 
 	status := strings.TrimSpace(u.Status)
 	if status == "" {
-		if terminal {
-			status = "completed"
-		} else {
-			status = "running"
-		}
+		status = "running"
 	}
-
 	eventSummary := name
 	if summary != "" {
 		eventSummary = truncate(name+": "+summary, 200)
 	}
-	if eventSummary != "" {
-		sub.summary = eventSummary
-	}
-	subStatus := sub.status
-	if subStatus == "" {
-		sub.status = "running"
-		subStatus = "running"
-	}
+	sub.summary = eventSummary
 
 	t.emit(StreamEvent{
 		Type:     EventSubagent,
 		ThreadID: t.threadID,
 		ToolID:   subID,
 		ToolName: sub.title,
-		Status:   subStatus,
+		Status:   sub.status,
 		Summary:  eventSummary,
 		Native:   true,
 		SubagentTool: &SubagentToolUpdate{

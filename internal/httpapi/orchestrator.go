@@ -453,9 +453,7 @@ func updateActiveSubagent(subs *[]ActiveSubagent, next ActiveSubagent) {
 			return
 		}
 	}
-	if next.Summary != "" {
-		next.Summary = truncateText(next.Summary, summaryLimit)
-	}
+	// observe already truncates a subagent summary to subagentLimit.
 	incoming := next.Tools
 	next.Tools = nil
 	mergeActiveSubagentTools(&next.Tools, incoming)
@@ -567,11 +565,14 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !errors.Is(err, errTurnRunning) || s.isClosed() {
-			status := http.StatusConflict
-			if errors.Is(err, errServerClosed) {
+			status := http.StatusInternalServerError
+			switch {
+			case errors.Is(err, errServerClosed):
 				// The message (and its attachment rows) may already be
 				// persisted; never delete bytes it references.
 				keepAttachments = true
+				status = http.StatusServiceUnavailable
+			case s.isClosed():
 				status = http.StatusServiceUnavailable
 			}
 			writeError(w, status, err.Error())
@@ -581,7 +582,8 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		item := queuedPrompt(content, providerName, model, attachmentMetas(attachments))
 		queued, full := s.enqueueIfBusy(id, item)
 		if full {
-			writeError(w, http.StatusBadRequest, "queue is full (max 20 prompts)")
+			writeError(w, http.StatusBadRequest,
+				fmt.Sprintf("queue is full (max %d prompts)", maxQueuedPrompts))
 			return
 		}
 		if !queued {
@@ -812,7 +814,6 @@ func (s *Server) trackProviderQuestion(threadID string, p provider.Provider, eve
 			return
 		}
 		pq := *event.Question
-		pq.Questions = append([]provider.QuestionItem(nil), event.Question.Questions...)
 		s.registerProviderQuestion(threadID, pq, func(ctx context.Context, res mcp.AskQuestionResult) error {
 			return responder.AnswerQuestion(ctx, "", pq.ID, providerQuestionReply(res))
 		})

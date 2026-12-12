@@ -896,18 +896,24 @@ func (s *Store) listMessages(query string, args ...any) ([]Message, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: list messages: %w", err)
 	}
-	defer rows.Close()
 
 	messages := make([]Message, 0)
 	for rows.Next() {
 		msg, err := scanMessage(rows)
 		if err != nil {
+			_ = rows.Close()
 			return nil, fmt.Errorf("store: scan message: %w", err)
 		}
 		messages = append(messages, msg)
 	}
 	if err := rows.Err(); err != nil {
+		_ = rows.Close()
 		return nil, fmt.Errorf("store: iterate messages: %w", err)
+	}
+	// Close the transcript cursor before opening the attachment query so both
+	// never sit on the same connection pool at once.
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("store: close messages: %w", err)
 	}
 	if err := s.hydrateAttachments(messages); err != nil {
 		return nil, err

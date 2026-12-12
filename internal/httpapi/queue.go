@@ -24,6 +24,11 @@ type promptQueue struct {
 	sendNow string
 }
 
+// empty reports whether the queue holds nothing worth keeping in the map.
+func (q *promptQueue) empty() bool {
+	return q == nil || (len(q.items) == 0 && !q.paused && q.sendNow == "")
+}
+
 // queueStateLocked returns a copy of the queue for publishing or REST output.
 // The Items slice is always non-nil so JSON serializes `items: []`.
 func queueStateLocked(q *promptQueue) *provider.QueueState {
@@ -49,7 +54,7 @@ func (s *Server) queueSnapshot(threadID string) *provider.QueueState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	q := s.queues[threadID]
-	if q == nil || (len(q.items) == 0 && !q.paused && q.sendNow == "") {
+	if q.empty() {
 		return nil
 	}
 	return queueStateLocked(q)
@@ -74,8 +79,7 @@ func (s *Server) publishQueue(threadID string) {
 // pruneQueueLocked drops an empty queue so the map cannot accumulate dead
 // entries for idle threads.
 func (s *Server) pruneQueueLocked(threadID string) {
-	q := s.queues[threadID]
-	if q != nil && len(q.items) == 0 && !q.paused && q.sendNow == "" {
+	if s.queues[threadID].empty() {
 		delete(s.queues, threadID)
 	}
 }
@@ -156,6 +160,7 @@ func (s *Server) dispatchQueued(threadID string, item provider.QueuedPrompt) {
 	thread, err := s.store.GetThread(threadID)
 	if err != nil {
 		// The thread (and its queue) went away while we held the item.
+		s.removeAttachmentFiles(queueAttachments(item))
 		return
 	}
 	providerName := item.Provider

@@ -153,7 +153,6 @@ type openCodeFormOption struct {
 // orchestrator has persisted OpenCodeSessionID.
 type openCodePendingForm struct {
 	SessionID string
-	Title     string
 	Fields    []openCodePendingField
 }
 
@@ -807,9 +806,6 @@ type openCodeUsageLimits struct {
 // negative result for QuotaErrorTTL. A signed-out server (data: null) or an
 // unavailable endpoint degrades to nil without failing the usage API.
 func (o *OpenCodeProvider) Quota(ctx context.Context) (*QuotaInfo, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	now := o.now()
 
 	o.quotaMu.Lock()
@@ -1082,25 +1078,7 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 				if form.SessionID == "" {
 					form.SessionID = sessionID
 				}
-				items := openCodeQuestionItems(form)
-				if len(items) == 0 {
-					continue // every field is hidden/external: nothing to ask
-				}
-				pending := newOpenCodePendingForm(form)
-				o.mu.Lock()
-				o.pendingForms[form.ID] = pending
-				o.mu.Unlock()
-				activeForms[form.ID] = struct{}{}
-				emit(StreamEvent{
-					Type:     EventQuestion,
-					ThreadID: p.ThreadID,
-					Question: &PendingQuestion{
-						ID:        form.ID,
-						ThreadID:  p.ThreadID,
-						Questions: items,
-						CreatedAt: time.Now().UnixMilli(),
-					},
-				})
+				o.registerPendingForm(p.ThreadID, form, activeForms, emit)
 			case "form.replied", "form.cancelled":
 				id := data.ID
 				if id == "" {
@@ -1274,6 +1252,36 @@ func (o *OpenCodeProvider) forgetPendingForm(id string) {
 	o.mu.Unlock()
 }
 
+// registerPendingForm snapshots one form for a later AnswerQuestion call and
+// announces it to the UI. The live SSE path and reconnect recovery share it so
+// both register identical state. Reports whether the form was announced.
+func (o *OpenCodeProvider) registerPendingForm(threadID string, form *openCodeForm, active map[string]struct{}, emit func(StreamEvent)) bool {
+	if form == nil || form.ID == "" {
+		return false
+	}
+	items := openCodeQuestionItems(form)
+	if len(items) == 0 {
+		// Every field is hidden/external: nothing to ask.
+		return false
+	}
+	pending := newOpenCodePendingForm(form)
+	o.mu.Lock()
+	o.pendingForms[form.ID] = pending
+	o.mu.Unlock()
+	active[form.ID] = struct{}{}
+	emit(StreamEvent{
+		Type:     EventQuestion,
+		ThreadID: threadID,
+		Question: &PendingQuestion{
+			ID:        form.ID,
+			ThreadID:  threadID,
+			Questions: items,
+			CreatedAt: time.Now().UnixMilli(),
+		},
+	})
+	return true
+}
+
 // recoverPendingForms re-registers forms that were created while the SSE stream
 // was down and therefore never reached the turn.
 func (o *OpenCodeProvider) recoverPendingForms(ctx context.Context, sessionID, threadID string, active map[string]struct{}, emit func(StreamEvent)) {
@@ -1300,25 +1308,7 @@ func (o *OpenCodeProvider) recoverPendingForms(ctx context.Context, sessionID, t
 		if form.SessionID == "" {
 			form.SessionID = sessionID
 		}
-		items := openCodeQuestionItems(form)
-		if len(items) == 0 {
-			continue
-		}
-		pending := newOpenCodePendingForm(form)
-		o.mu.Lock()
-		o.pendingForms[form.ID] = pending
-		o.mu.Unlock()
-		active[form.ID] = struct{}{}
-		emit(StreamEvent{
-			Type:     EventQuestion,
-			ThreadID: threadID,
-			Question: &PendingQuestion{
-				ID:        form.ID,
-				ThreadID:  threadID,
-				Questions: items,
-				CreatedAt: time.Now().UnixMilli(),
-			},
-		})
+		o.registerPendingForm(threadID, form, active, emit)
 	}
 }
 
@@ -1382,7 +1372,7 @@ func openCodeFieldOptions(field openCodeFormField) []string {
 // newOpenCodePendingForm snapshots the visible fields and their label->value
 // mappings for a later AnswerQuestion call.
 func newOpenCodePendingForm(form *openCodeForm) openCodePendingForm {
-	pending := openCodePendingForm{SessionID: form.SessionID, Title: form.Title}
+	pending := openCodePendingForm{SessionID: form.SessionID}
 	for _, field := range form.Fields {
 		if field.Hidden || field.Type == "external" {
 			continue
@@ -1448,7 +1438,7 @@ func matchOpenCodeField(fields []openCodePendingField, question string, index, c
 	if count == 1 && len(fields) == 1 {
 		return fields[0], true
 	}
-	if count == len(fields) && index < len(fields) {
+	if count == len(fields) {
 		return fields[index], true
 	}
 	return openCodePendingField{}, false

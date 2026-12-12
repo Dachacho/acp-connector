@@ -799,9 +799,9 @@ function normalizeQuotaWindow(raw) {
   const usedRaw = Number(pick(obj, 'usedPercent', 'used_percent'));
   const remainingRaw = Number(pick(obj, 'remainingPercent', 'remaining_percent'));
   let used = Number.isFinite(usedRaw) ? usedRaw : (Number.isFinite(remainingRaw) ? 100 - remainingRaw : 0);
-  used = Math.max(0, Math.min(100, used));
+  used = clampPercent(used);
   let remaining = Number.isFinite(remainingRaw) ? remainingRaw : 100 - used;
-  remaining = Math.max(0, Math.min(100, remaining));
+  remaining = clampPercent(remaining);
   return {
     label: String(pick(obj, 'label', 'name') || 'Quota'),
     usedPercent: used,
@@ -848,6 +848,12 @@ function quotaMeterState(window) {
   if (window.limited || left <= 5) return 'danger';
   if (left <= 20) return 'warn';
   return '';
+}
+
+function clampPercent(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(100, n));
 }
 
 function quotaMeterEntries(summary) {
@@ -3157,7 +3163,9 @@ function renderUserAttachments(container, attachments) {
     img.alt = att.name || 'Attached image';
     img.loading = 'lazy';
     button.appendChild(img);
-    button.addEventListener('click', () => openLightbox(attachmentSrc(att.url), att.name));
+    /* Read img.src at click time so an optimistic blob preview that was later
+       swapped for the persisted URL still opens the right image. */
+    button.addEventListener('click', () => openLightbox(img.src, att.name));
     wrap.appendChild(button);
   }
   container.appendChild(wrap);
@@ -4292,6 +4300,8 @@ async function loadThreadDetail(id) {
 
   registerChildren(children, id);
   renderModelPill();
+  /* The snapshot replaces every bubble, so optimistic echoes are stale. */
+  clearPendingUserEchoes(id);
   renderMessages(messages);
   const live = state.liveTurns.get(id);
   if (live && (activeTurn || isThreadRunning(id))) seedLiveTurn(live);
@@ -5534,7 +5544,6 @@ function fileToAttachment(file) {
     id: `att-local-${localAttachmentSeq}`,
     name: String(file.name || 'image'),
     mimeType: String(file.type || ''),
-    size: Number(file.size || 0),
     file,
     url: URL.createObjectURL(file),
   };
@@ -5714,6 +5723,8 @@ function applyUserMessageEvent(threadId, event) {
     const entry = state.pendingUserEchoes[i];
     if (entry.threadId !== threadId || entry.text.trim() !== text.trim()) continue;
     state.pendingUserEchoes.splice(i, 1);
+    /* A reload replaced the optimistic node; append from this echo instead. */
+    if (!entry.node?.parentNode) continue;
     if (messageId && entry.node?.dataset) entry.node.dataset.messageId = messageId;
     if (attachments.length && entry.node) {
       const existing = entry.node.querySelector?.('.msg-attachments');
@@ -5920,7 +5931,6 @@ async function sendMessage() {
   renderAttachmentTray();
   let turn = null;
   if (!wasRunning) {
-    removeEmptyNote();
     appendUserMessage(content, true, optimisticAttachments);
     /* A new turn starts from a clean cache; the server snapshot takes over once
        the first delta/reload happens. */
@@ -5952,7 +5962,16 @@ async function sendMessage() {
     });
     if (raw && typeof raw === 'object' && raw.queued) {
       /* The turn ended in the race window and the server queued it instead. */
-      if (!wasRunning) dropPendingUserEcho(threadId, content);
+      if (!wasRunning) {
+        dropPendingUserEcho(threadId, content);
+        /* Discard the empty assistant bubble this optimistic send created; the
+           running turn's done event reloads the snapshot if it streamed here. */
+        if (turn) {
+          finishTurn(turn);
+          turn.root.remove();
+          if (state.turn === turn) state.turn = null;
+        }
+      }
       revokeAttachmentUrls(pendingAttachments);
       updateQueueFromResponse(threadId, raw);
       toast('Added to queue', 'info', 1800);
@@ -5979,6 +5998,9 @@ async function sendMessage() {
       state.pendingAttachments = pendingAttachments;
       renderAttachmentTray();
       setRunningUI();
+    } else {
+      /* The user moved on (or typed a new draft): release the blob previews. */
+      revokeAttachmentUrls(pendingAttachments);
     }
     toast(err.message || 'Send failed.', 'error');
   }
@@ -6650,7 +6672,7 @@ function renderQuotaMeters() {
       node.appendChild(el('span', 'quota-meter-label', shortQuotaLabel(entry.label)));
       const track = el('span', 'quota-meter-track');
       const fill = el('span', 'quota-meter-fill');
-      const width = Math.max(0, Math.min(100, Number(entry.remaining) || 0));
+      const width = clampPercent(entry.remaining);
       fill.style.width = `${width.toFixed(1)}%`;
       track.appendChild(fill);
       node.appendChild(track);
@@ -6818,7 +6840,7 @@ function buildUsageQuotaBlock(quota) {
       const row = el('div', 'usage-quota-window');
       const top = el('div', 'usage-goal-head');
       top.appendChild(el('span', 'usage-goal-label', window.label));
-      const pct = Math.round(Number(window.remainingPercent) || 0);
+      const pct = Math.round(clampPercent(window.remainingPercent));
       top.appendChild(el('span', 'usage-goal-value', window.limited ? 'limit reached' : `${pct}% remaining`));
       row.appendChild(top);
 
@@ -6829,7 +6851,7 @@ function buildUsageQuotaBlock(quota) {
       bar.setAttribute('aria-valuemax', '100');
       bar.setAttribute('aria-valuenow', String(pct));
       const fill = el('span', 'usage-fill');
-      fill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+      fill.style.width = `${pct}%`;
       const state = quotaMeterState(window);
       if (state) fill.classList.add(`is-${state}`);
       bar.appendChild(fill);

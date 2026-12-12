@@ -232,11 +232,13 @@ func (s *Server) cancelPendingQuestion(threadID string) {
 		return
 	}
 	if st.respond != nil {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		// The provider call is bounded and tracked so shutdown drains it instead
+		// of leaving a stray goroutine behind.
+		s.spawn(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), cancelProviderWait)
 			defer cancel()
 			_ = st.respond(ctx, mcp.AskQuestionResult{Cancelled: true})
-		}()
+		})
 		s.resolveQuestion(st)
 		return
 	}

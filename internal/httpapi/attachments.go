@@ -75,9 +75,12 @@ func newAttachmentID() string {
 // <attachmentsDir>/<threadID>/, returning store rows ready for AppendMessage.
 // On any failure the files written so far are removed so a rejected message
 // leaves nothing behind.
-func (s *Server) persistAttachments(threadID string, inputs []attachmentInput) ([]store.Attachment, error) {
+func (s *Server) persistAttachments(threadID string, inputs []attachmentInput) (atts []store.Attachment, err error) {
 	if len(inputs) == 0 {
 		return nil, nil
+	}
+	if s.attachmentsDir == "" {
+		return nil, errors.New("attachment storage is not configured")
 	}
 	if len(inputs) > maxAttachments {
 		return nil, fmt.Errorf("too many images (max %d)", maxAttachments)
@@ -87,37 +90,33 @@ func (s *Server) persistAttachments(threadID string, inputs []attachmentInput) (
 	if err != nil {
 		return nil, err
 	}
-	if s.attachmentsDir == "" {
-		return nil, errors.New("attachment storage is not configured")
-	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create attachment directory: %w", err)
 	}
+	defer func() {
+		if err != nil {
+			s.removeAttachmentFiles(atts)
+		}
+	}()
 
-	out := make([]store.Attachment, 0, len(inputs))
 	total := 0
 	for _, in := range inputs {
 		mimeType, data, err := decodeAttachment(in)
 		if err != nil {
-			s.removeAttachmentFiles(out)
 			return nil, err
 		}
 		if len(data) > maxAttachmentBytes {
-			s.removeAttachmentFiles(out)
 			return nil, fmt.Errorf("image %q is larger than %d MiB", attachmentName(in.Name), maxAttachmentBytes>>20)
 		}
 		total += len(data)
 		if total > maxTotalAttachmentBytes {
-			s.removeAttachmentFiles(out)
 			return nil, fmt.Errorf("attachments exceed %d MiB total", maxTotalAttachmentBytes>>20)
 		}
 		if !allowedImageMime(mimeType) {
-			s.removeAttachmentFiles(out)
 			return nil, fmt.Errorf("unsupported image type %q (allowed: png, jpeg, webp, gif)", mimeType)
 		}
 		detected := normalizeImageMime(http.DetectContentType(data))
 		if detected == "" || detected != mimeType {
-			s.removeAttachmentFiles(out)
 			return nil, fmt.Errorf("image %q content does not match declared type %q", attachmentName(in.Name), mimeType)
 		}
 
@@ -125,14 +124,12 @@ func (s *Server) persistAttachments(threadID string, inputs []attachmentInput) (
 		relPath := filepath.Join(threadID, id+imageExtensions[mimeType])
 		fullPath := filepath.Join(s.attachmentsDir, relPath)
 		if !pathWithin(s.attachmentsDir, fullPath) {
-			s.removeAttachmentFiles(out)
 			return nil, errors.New("invalid attachment path")
 		}
 		if err := os.WriteFile(fullPath, data, 0o600); err != nil {
-			s.removeAttachmentFiles(out)
 			return nil, fmt.Errorf("write attachment: %w", err)
 		}
-		out = append(out, store.Attachment{
+		atts = append(atts, store.Attachment{
 			ID:        id,
 			ThreadID:  threadID,
 			Name:      attachmentName(in.Name),
@@ -142,11 +139,11 @@ func (s *Server) persistAttachments(threadID string, inputs []attachmentInput) (
 			CreatedAt: time.Now().UnixMilli(),
 		})
 	}
-	return out, nil
+	return atts, nil
 }
 
-func decodeAttachment(in attachmentInput) (mimeType string, data []byte, err error) {
-	mimeType = strings.ToLower(strings.TrimSpace(in.MimeType))
+func decodeAttachment(in attachmentInput) (string, []byte, error) {
+	mimeType := strings.ToLower(strings.TrimSpace(in.MimeType))
 	raw := strings.TrimSpace(in.Data)
 	if raw == "" {
 		return "", nil, fmt.Errorf("image %q has no data", attachmentName(in.Name))
