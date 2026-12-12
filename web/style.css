@@ -481,28 +481,6 @@ kbd {
 .rss-badge.is-bad { border-color: rgba(223, 107, 107, 0.34); color: var(--danger); }
 .rss-badge.is-muted { color: var(--faint); }
 
-.usage-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--sp-3);
-  height: 22px;
-  padding: 0 var(--sp-4);
-  border: 1px solid var(--line);
-  background: var(--surface);
-  border-radius: var(--r-sm);
-  font-family: var(--mono);
-  font-size: var(--fs-2xs);
-  line-height: var(--lh-none);
-  color: var(--dim);
-  white-space: nowrap;
-  transition: background 120ms var(--ease-out), border-color 120ms var(--ease-out), color 120ms var(--ease-out);
-}
-.usage-badge:hover { background: var(--surface-2); border-color: var(--line-strong); color: var(--text); }
-.usage-badge.is-warn { border-color: rgba(217, 169, 89, 0.34); color: var(--warn); }
-.usage-badge.is-danger { border-color: rgba(223, 107, 107, 0.36); color: var(--danger); }
-.usage-text { font-variant-numeric: tabular-nums; }
-
 .quota-meters {
   display: flex;
   align-items: center;
@@ -733,8 +711,7 @@ kbd {
   transition: background 120ms var(--ease-out), color 120ms var(--ease-out), border-color 120ms var(--ease-out);
 }
 .icon-btn:hover { background: var(--hover); color: var(--text); border-color: var(--line); }
-.icon-btn.tiny,
-#tokenBtn { width: 28px; height: 28px; }
+.icon-btn.tiny { width: 28px; height: 28px; }
 .icon-btn.tiny .ic { width: 13px; height: 13px; }
 
 .menu-btn { display: none; }
@@ -3526,8 +3503,7 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
   .icon-btn,
   .icon-btn.tiny,
   .topbar-controls .icon-btn,
-  .thread-menu-btn,
-  #tokenBtn {
+  .thread-menu-btn {
     width: 36px;
     height: 36px;
   }

@@ -1,6 +1,6 @@
 /* acp-connector web UI — sidebar module. Native ES module, zero build step. */
-import { LAST_CWD_KEY, PROVIDER_ORDER, SIDEBAR_KEY, basename, clampPercent, dom, el, firstSelection, formatCompact, formatCost, providerLabel, pruneThreadState, readStored, relativeTime, state, svgIcon, toast, truthyStatus, writeStored } from './state.js';
-import { api, closeThreadStream, combinedUsage, normalizeProjects, normalizeThread, normalizeThreads, openThreadStream, pick, preferCasedPath, projectsFromThreads, quotaMeterEntries, quotaMeterTitle, shortQuotaLabel, sumUsageBuckets } from './api.js';
+import { LAST_CWD_KEY, PROVIDER_ORDER, SIDEBAR_KEY, basename, clampPercent, dom, el, firstSelection, providerLabel, pruneThreadState, readStored, relativeTime, state, svgIcon, toast, truthyStatus, writeStored } from './state.js';
+import { api, closeThreadStream, normalizeProjects, normalizeThread, normalizeThreads, openThreadStream, pick, preferCasedPath, projectsFromThreads, quotaMeterEntries, quotaMeterTitle, shortQuotaLabel } from './api.js';
 import { runningSubagentsFor } from './timeline.js';
 import { refreshAttention } from './notify.js';
 import { clearThread, isThreadRunning, loadModels, modelsWantedByHealth, renderEmptyState, renderThreadMeta, resetModelsRetry, selectThread, setRunningUI } from './main.js';
@@ -701,36 +701,6 @@ export async function createThread(event) {
 }
 
 /* ------------------------------------------------------------------- diff */
-
-export function renderUsageBadge() {
-  const button = dom.usageBtn;
-  const text = dom.usageBadgeText;
-  if (!button || !text) return;
-
-  const summary = state.usageSummary;
-  if (!summary) {
-    text.textContent = 'Usage';
-    button.classList.remove('is-warn', 'is-danger');
-    button.title = 'Usage';
-    return;
-  }
-
-  const today = combinedUsage('today') || sumUsageBuckets([]);
-  const tokens = today.totalTokens;
-
-  if (tokens > 0) text.textContent = `${formatCompact(tokens)} today`;
-  else text.textContent = 'Usage';
-
-  button.classList.remove('is-warn', 'is-danger');
-
-  const parts = [
-    `${tokens.toLocaleString()} tokens today`,
-    `${formatCost(today.costUsd)} today`,
-  ];
-  if (today.turns) parts.push(`${today.turns} turn${today.turns === 1 ? '' : 's'}`);
-  parts.push('Click for usage');
-  button.title = parts.join(' · ');
-}
 
 export function quotaProviderLabel(entry) {
   const provider = String(entry?.provider || '').toLowerCase();

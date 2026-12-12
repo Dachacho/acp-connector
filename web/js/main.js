@@ -1,6 +1,6 @@
 /* acp-connector web UI — main module. Native ES module, zero build step. */
 import { FALLBACK_MODELS, HEALTH_MS, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, dom, el, firstSelection, loadingNote, modelLabel, modelPick, persistedSubCards, providerLabel, providerOk, scrollToBottom, slashPick, state, svgIcon, threadIdFromHash, toast, writeStored, runtime } from './state.js';
-import { api, closeAllStreams, closeEvents, closeThreadStream, connectEvents, isStaleTurnEvent, liveTurnFromSnapshot, mergeLiveTurn, normalizeModels, normalizeThreadDetail, persistToken, resolveModels } from './api.js';
+import { api, closeAllStreams, closeEvents, closeThreadStream, connectEvents, isStaleTurnEvent, liveTurnFromSnapshot, mergeLiveTurn, normalizeModels, normalizeThreadDetail, resolveModels } from './api.js';
 import { copyText, openExternalTarget } from './markdown.js';
 import { appendTurnText, appendTurnThought, closeLightbox, closeSubagentStreams, ensureTurn, finishTurn, handleSubagentUpdate, handleToolEnd, handleToolStart, registerChildren, renderMessages, renderSubagentBar, seedLiveTurn, updateJumpButton } from './timeline.js';
 import { applySidebarState, applyThreadTitle, closeNewThread, closeSidebar, closeThreadMenu, createThread, fillModalModels, fillProviderSelect, loadHealth, loadProjects, loadThreads, openNewThread, openThreadMenu, pickFolder, projectCard, quickCreate, renameThread, renderThreads, setConn, startSidebarRename, syncProjectSelection, toggleBranchField, toggleResolveThread, toggleSidebar } from './sidebar.js';
@@ -594,7 +594,7 @@ export function cacheDom() {
     'messages', 'messagesInner', 'subagentBar', 'childBanner', 'composer', 'queueBar', 'promptInput', 'sendBtn',
     'composerShell', 'attachmentTray', 'attachBtn', 'attachInput',
     'lightbox', 'lightboxImg', 'lightboxClose',
-    'tokenBtn', 'notifyBtn', 'newThreadDialog', 'newThreadForm', 'ntProjects',
+    'notifyBtn', 'newThreadDialog', 'newThreadForm', 'ntProjects',
     'ntProjectsField', 'ntCwd', 'browseCwdBtn', 'ntProvider', 'ntModel', 'ntWorktree',
     'ntBranch', 'ntBranchField', 'ntError', 'createThreadBtn', 'closeNewThreadBtn',
     'cancelNewThreadBtn', 'drawerBackdrop',
@@ -603,7 +603,7 @@ export function cacheDom() {
     'questionOverlay', 'questionModal', 'questionTitle',
     'questionBody', 'submitQuestionBtn', 'cancelQuestionBtn', 'closeQuestionBtn',
     'slashPop', 'ctxMeter', 'ctxFill', 'ctxText',
-    'usageBtn', 'usageBadgeText', 'usageDrawer', 'usageBody',
+    'usageDrawer', 'usageBody',
     'refreshUsageBtn', 'closeUsageBtn', 'quotaMeters', 'quotaMeterList',
   ];
   for (const key of Object.keys(dom)) delete dom[key];
@@ -625,7 +625,6 @@ export function isEditableTarget(target) {
 export function wireEvents() {
   dom.newThreadBtn.addEventListener('click', openNewThread);
   dom.refreshThreadsBtn.addEventListener('click', loadThreads);
-  dom.tokenBtn.addEventListener('click', changeToken);
   dom.notifyBtn?.addEventListener('click', toggleNotifications);
 
   dom.menuBtn.addEventListener('click', toggleSidebar);
@@ -815,7 +814,6 @@ export function wireEvents() {
   dom.messages?.addEventListener('scroll', updateJumpButton, { passive: true });
 
   dom.ctxMeter?.addEventListener('click', openUsageDrawer);
-  dom.usageBtn?.addEventListener('click', openUsageDrawer);
   dom.topUsageBtn?.addEventListener('click', openUsageDrawer);
   dom.quotaMeters?.addEventListener('click', openUsageDrawer);
   dom.refreshUsageBtn?.addEventListener('click', loadUsage);
@@ -956,18 +954,6 @@ export async function patchThread(threadId, body) {
     if (!Object.keys(alternate).length) throw err;
     return api(path, { method: 'PATCH', body: alternate });
   }
-}
-
-export async function changeToken() {
-  const entered = window.prompt('Bearer token (leave empty to clear):', '');
-  if (entered === null) return;
-  persistToken(entered.trim());
-  state.tokenPrompted = false;
-  toast(state.token ? 'Token saved.' : 'Token cleared.');
-  await loadHealth();
-  await loadModels();
-  await loadThreads();
-  if (state.currentThreadId) connectEvents(state.currentThreadId);
 }
 
 export function startHealthTimer() {

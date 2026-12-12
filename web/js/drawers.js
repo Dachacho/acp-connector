@@ -2,7 +2,7 @@
 import { PROVIDER_ORDER, basename, bucketTotal, clampPercent, dom, el, formatCompact, formatCost, loadingNote, safeHttpUrl, state, toast, runtime } from './state.js';
 import { api, combinedUsage, formatResetCountdown, normalizeUsageBucket, normalizeUsageSummary, quotaMeterState, sumUsageBuckets } from './api.js';
 import { highlightCode } from './markdown.js';
-import { closeSidebar, renderQuotaMeters, renderUsageBadge } from './sidebar.js';
+import { closeSidebar, renderQuotaMeters } from './sidebar.js';
 import { closeModelPicker, closeSlashPop } from './composer.js';
 
 /* ----------------------------------------------------------- code viewer */
@@ -515,7 +515,6 @@ export async function loadUsage() {
     const raw = await api('/api/usage');
     state.usageSummary = normalizeUsageSummary(raw);
     renderUsageDrawer();
-    renderUsageBadge();
     renderQuotaMeters();
   } catch (err) {
     if (!open) return;
