@@ -24,7 +24,30 @@ const (
 	EventQuestion EventType = "question"
 	// EventQuestionResolved clears an answered or cancelled question prompt.
 	EventQuestionResolved EventType = "question_resolved"
+	// EventQueueUpdated announces the per-thread prompt queue changed.
+	EventQueueUpdated EventType = "queue_updated"
+	// EventUserMessage announces a user prompt that was dispatched server-side
+	// (a queued item or a send-now turn), so every open tab can append the
+	// bubble without a reload. Text carries the prompt, ToolID the message id.
+	EventUserMessage EventType = "user_message"
 )
+
+// QueuedPrompt is one follow-up prompt waiting behind an active turn.
+type QueuedPrompt struct {
+	ID        string `json:"id"`
+	Content   string `json:"content"`
+	Provider  string `json:"provider,omitempty"`
+	Model     string `json:"model,omitempty"`
+	CreatedAt int64  `json:"createdAt"`
+}
+
+// QueueState is the full queue snapshot published on queue_updated. The
+// pointer field on StreamEvent guarantees Items serializes as [] on a clear,
+// so a client can distinguish "empty" from "field omitted".
+type QueueState struct {
+	Items  []QueuedPrompt `json:"items"`
+	Paused bool           `json:"paused"`
+}
 
 // UsageInfo carries context window and token/cost telemetry emitted by a
 // provider during or at the end of a turn.
@@ -122,6 +145,9 @@ type StreamEvent struct {
 	Usage *UsageInfo `json:"usage,omitempty"`
 	// Question carries the interactive prompt payload on question events.
 	Question *PendingQuestion `json:"question,omitempty"`
+	// Queue carries the full queue snapshot on queue_updated events. It is a
+	// pointer so an empty cleared queue still serializes `items: []`.
+	Queue *QueueState `json:"queue,omitempty"`
 }
 
 type ModelInfo struct {

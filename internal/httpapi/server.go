@@ -41,8 +41,9 @@ const (
 )
 
 var (
-	errServerClosed = errors.New("server is shutting down")
-	errTurnRunning  = errors.New("a turn is already running in this thread")
+	errServerClosed     = errors.New("server is shutting down")
+	errTurnRunning      = errors.New("a turn is already running in this thread")
+	errRequestCancelled = errors.New("request cancelled")
 )
 
 // Config wires the HTTP API to its store and providers.
@@ -89,6 +90,7 @@ type Server struct {
 	mu          sync.Mutex
 	hubs        map[string]*hub
 	turns       map[string]*turnState
+	queues      map[string]*promptQueue
 	tasks       map[string]*delegateTask
 	questions   map[string]*pendingQuestionState
 	threadUsage map[string]*usageRecord
@@ -131,6 +133,7 @@ func New(cfg Config) *Server {
 		mux:         http.NewServeMux(),
 		hubs:        make(map[string]*hub),
 		turns:       make(map[string]*turnState),
+		queues:      make(map[string]*promptQueue),
 		tasks:       make(map[string]*delegateTask),
 		questions:   make(map[string]*pendingQuestionState),
 		threadUsage: make(map[string]*usageRecord),
@@ -201,6 +204,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /api/threads/{id}", s.handleDeleteThread)
 	s.mux.HandleFunc("POST /api/threads/{id}/messages", s.handleSendMessage)
 	s.mux.HandleFunc("POST /api/threads/{id}/cancel", s.handleCancelTurn)
+	s.mux.HandleFunc("GET /api/threads/{id}/queue", s.handleGetQueue)
+	s.mux.HandleFunc("PATCH /api/threads/{id}/queue/{qid}", s.handlePatchQueueItem)
+	s.mux.HandleFunc("DELETE /api/threads/{id}/queue/{qid}", s.handleDeleteQueueItem)
+	s.mux.HandleFunc("DELETE /api/threads/{id}/queue", s.handleClearQueue)
+	s.mux.HandleFunc("POST /api/threads/{id}/queue/resume", s.handleResumeQueue)
+	s.mux.HandleFunc("POST /api/threads/{id}/queue/{qid}/send-now", s.handleSendNow)
 	s.mux.HandleFunc("GET /api/threads/{id}/events", s.handleEvents)
 	s.mux.HandleFunc("GET /api/threads/{id}/diff", s.handleDiff)
 	s.mux.HandleFunc("POST /api/threads/{id}/questions/{qid}", s.handleAnswerQuestion)
@@ -298,6 +307,8 @@ func (s *Server) Close() {
 	for _, question := range s.questions {
 		questions = append(questions, question)
 	}
+	// Queued follow-ups die with the process: they are in-memory only.
+	s.queues = make(map[string]*promptQueue)
 	s.mu.Unlock()
 
 	close(s.stop)
@@ -738,6 +749,10 @@ func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {
 	if question := s.pendingQuestion(id); question != nil {
 		response["pendingQuestion"] = question
 	}
+	if queue := s.queueSnapshot(id); queue != nil {
+		response["queue"] = queue.Items
+		response["queuePaused"] = queue.Paused
+	}
 	if usage := s.threadUsageFor(id); usage != nil {
 		response["usage"] = usage
 	}
@@ -863,6 +878,7 @@ func (s *Server) handleDeleteThread(w http.ResponseWriter, r *http.Request) {
 			hubs = append(hubs, h)
 		}
 		delete(s.threadUsage, threadID)
+		delete(s.queues, threadID)
 	}
 	for taskID, task := range s.tasks {
 		_, parentGone := deleted[task.parentID]

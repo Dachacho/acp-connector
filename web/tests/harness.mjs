@@ -263,7 +263,8 @@ export function loadApp() {
     'prettifyModelId', 'modelGroups', 'newLiveTurn', 'liveTurnFromSnapshot',
     'mergeLiveTurn', 'upsertLiveTool', 'upsertLiveSub', 'applyLiveEvent',
     'alignTextDelta', 'isFinalToolStatus', 'isStaleTurnEvent', 'liveHasContent',
-    'pruneThreadState', 'state',
+    'pruneThreadState', 'state', 'normalizeQueueState', 'normalizeQueuedItems',
+    'normalizeThreadDetail', 'renderQueueBar',
   ];
   const trailer = `\n;globalThis.__testApp = { ${exposure.join(', ')} };\n`;
 

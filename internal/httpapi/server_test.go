@@ -830,17 +830,17 @@ func TestConcurrentThreadsRunTurnsInParallel(t *testing.T) {
 	}
 }
 
-func TestSameThreadRejectsSecondTurn(t *testing.T) {
+func TestSameThreadQueuesSecondTurn(t *testing.T) {
 	env := newTestEnv(t, "")
 
-	started := make(chan struct{})
+	started := make(chan struct{}, 2)
 	release := make(chan struct{})
 	var releaseOn sync.Once
 	releaseAll := func() { releaseOn.Do(func() { close(release) }) }
 	t.Cleanup(releaseAll)
 
 	env.opencode.setSend(func(ctx context.Context, p provider.SendParams, emit func(provider.StreamEvent)) (string, string, []string, error) {
-		close(started)
+		started <- struct{}{}
 		select {
 		case <-release:
 		case <-ctx.Done():
@@ -874,13 +874,21 @@ func TestSameThreadRejectsSecondTurn(t *testing.T) {
 	resp = env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{
 		"content": "second",
 	}, "")
-	status := resp.StatusCode
-	resp.Body.Close()
-	if status != http.StatusConflict {
-		t.Fatalf("second send status = %d, want 409", status)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("second send status = %d, want 202", resp.StatusCode)
+	}
+	queued := decodeResponse[struct {
+		Queued bool `json:"queued"`
+		Item   struct {
+			Content string `json:"content"`
+		} `json:"item"`
+	}](t, resp)
+	if !queued.Queued || queued.Item.Content != "second" {
+		t.Fatalf("second send payload = %+v, want queued second", queued)
 	}
 
 	releaseAll()
+	// Both turns run; read past the first terminal event to the second.
 	readUntil(t, scanner, isDone)
 }
 

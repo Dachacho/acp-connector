@@ -476,24 +476,84 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 			model = defaultModel(providerName)
 		}
 	}
-	p := s.providers[providerName]
-	if p == nil {
+	if s.providers[providerName] == nil {
 		writeError(w, http.StatusServiceUnavailable, "provider unavailable: "+providerName)
 		return
 	}
 
-	ctx, turn, err := s.beginTurn(id, providerName, model)
-	if err != nil {
-		status := http.StatusConflict
-		if errors.Is(err, errServerClosed) {
-			status = http.StatusServiceUnavailable
+	// A running turn turns this POST into an enqueue. If the slot frees in the
+	// race window, retry the start instead of stranding the prompt in a queue.
+	for attempt := 0; attempt < 3; attempt++ {
+		userMsg, newTitle, err := s.launchTurn(r.Context(), thread, providerName, model, content)
+		if err == nil {
+			response := map[string]any{
+				"message": userMsg,
+				"status":  "running",
+			}
+			if newTitle != "" {
+				response["title"] = newTitle
+			}
+			writeJSON(w, http.StatusAccepted, response)
+			return
 		}
-		writeError(w, status, err.Error())
+		if errors.Is(err, errRequestCancelled) {
+			return
+		}
+		if !errors.Is(err, errTurnRunning) || s.isClosed() {
+			status := http.StatusConflict
+			if errors.Is(err, errServerClosed) {
+				status = http.StatusServiceUnavailable
+			}
+			writeError(w, status, err.Error())
+			return
+		}
+
+		item := queuedPrompt(content, providerName, model)
+		queued, full := s.enqueueIfBusy(id, item)
+		if full {
+			writeError(w, http.StatusBadRequest, "queue is full (max 20 prompts)")
+			return
+		}
+		if !queued {
+			// The turn slot freed before we could enqueue: reload and retry.
+			latest, getErr := s.store.GetThread(id)
+			if getErr != nil {
+				writeStoreError(w, getErr, "thread not found")
+				return
+			}
+			thread = latest
+			continue
+		}
+		state := s.queueState(id)
+		s.publishQueueState(id, state)
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"queued":      true,
+			"item":        item,
+			"queue":       state.Items,
+			"queuePaused": state.Paused,
+		})
 		return
 	}
-	if r.Context().Err() != nil {
-		s.endTurn(id, turn)
-		return
+	writeError(w, http.StatusConflict, errTurnRunning.Error())
+}
+
+// launchTurn reserves a turn slot and starts the shared send path: auto-title,
+// reopen, provider/model persistence, handoff, user-message append, slash
+// expansion, and the runTurn goroutine. Immediate sends, queued dispatches, and
+// send-now all flow through here so they behave identically.
+func (s *Server) launchTurn(reqCtx context.Context, thread *store.Thread, providerName, model, content string) (store.Message, string, error) {
+	threadID := thread.ID
+	ctx, turn, err := s.beginTurn(threadID, providerName, model)
+	if err != nil {
+		return store.Message{}, "", err
+	}
+	if reqCtx != nil {
+		select {
+		case <-reqCtx.Done():
+			s.endTurn(threadID, turn)
+			return store.Message{}, "", errRequestCancelled
+		default:
+		}
 	}
 
 	// The first user message names a placeholder thread (and the sidebar hears
@@ -501,15 +561,15 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	newTitle := ""
 	if isPlaceholderTitle(thread.Title) {
 		if derived := deriveTitle(content); derived != "" {
-			updated, updateErr := s.store.UpdateThread(id, store.UpdateThreadParams{Title: &derived})
+			updated, updateErr := s.store.UpdateThread(threadID, store.UpdateThreadParams{Title: &derived})
 			if updateErr != nil {
 				s.logger.Printf("auto title: %v", updateErr)
 			} else {
 				thread = updated
 				newTitle = derived
-				s.hubFor(id).publish(provider.StreamEvent{
+				s.hubFor(threadID).publish(provider.StreamEvent{
 					Type:     provider.EventThreadUpdated,
-					ThreadID: id,
+					ThreadID: threadID,
 					Summary:  derived,
 				})
 			}
@@ -519,7 +579,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	// Sending a message to a resolved thread automatically reopens it.
 	if thread.Resolved {
 		reopen := false
-		if updated, updateErr := s.store.UpdateThread(id, store.UpdateThreadParams{Resolved: &reopen}); updateErr != nil {
+		if updated, updateErr := s.store.UpdateThread(threadID, store.UpdateThreadParams{Resolved: &reopen}); updateErr != nil {
 			s.logger.Printf("reopen thread: %v", updateErr)
 		} else {
 			thread = updated
@@ -528,39 +588,45 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 
 	// Mid-thread provider/model switches persist before the handoff is built.
 	if providerName != thread.ActiveProvider || model != thread.ActiveModel {
-		updated, updateErr := s.store.UpdateThread(id, store.UpdateThreadParams{
+		updated, updateErr := s.store.UpdateThread(threadID, store.UpdateThreadParams{
 			ActiveProvider: &providerName,
 			ActiveModel:    &model,
 		})
 		if updateErr != nil {
-			s.endTurn(id, turn)
-			writeStoreError(w, updateErr, "thread not found")
-			return
+			s.endTurn(threadID, turn)
+			return store.Message{}, "", updateErr
 		}
 		thread = updated
 	}
 
 	// The handoff must be built before appending the new prompt so the prompt
 	// itself is not repeated inside <context_handoff>.
-	handoff, err := s.store.BuildDeltaHandoff(id, providerName, 0)
+	handoff, err := s.store.BuildDeltaHandoff(threadID, providerName, 0)
 	if err != nil {
-		s.endTurn(id, turn)
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+		s.endTurn(threadID, turn)
+		return store.Message{}, "", err
 	}
 
 	userMsg, err := s.store.AppendMessage(store.AppendMessageParams{
-		ThreadID: id,
+		ThreadID: threadID,
 		Role:     store.RoleUser,
 		Provider: providerName,
 		Model:    model,
 		Content:  content,
 	})
 	if err != nil {
-		s.endTurn(id, turn)
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+		s.endTurn(threadID, turn)
+		return store.Message{}, "", err
 	}
+
+	// Tell every open tab about the prompt that just entered the transcript.
+	// The initiating tab dedupes its optimistic bubble by text/message id.
+	s.hubFor(threadID).publish(provider.StreamEvent{
+		Type:     provider.EventUserMessage,
+		ThreadID: threadID,
+		Text:     content,
+		ToolID:   userMsg.ID,
+	})
 
 	// The transcript keeps exactly what the user typed; slash commands and
 	// skills are expanded only for the provider prompt.
@@ -572,19 +638,10 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	if !s.spawn(func() {
 		s.runTurn(ctx, turn, thread, providerName, model, prompt, userMsg.Seq)
 	}) {
-		s.endTurn(id, turn)
-		writeError(w, http.StatusServiceUnavailable, errServerClosed.Error())
-		return
+		s.endTurn(threadID, turn)
+		return store.Message{}, "", errServerClosed
 	}
-
-	response := map[string]any{
-		"message": userMsg,
-		"status":  "running",
-	}
-	if newTitle != "" {
-		response["title"] = newTitle
-	}
-	writeJSON(w, http.StatusAccepted, response)
+	return *userMsg, newTitle, nil
 }
 
 // beginTurn reserves a turn slot for exactly one thread. The shared mutex only
@@ -684,9 +741,16 @@ func (s *Server) runTurn(
 	providerName, model, prompt string,
 	userSeq int,
 ) {
+	// clean drives auto-dispatch: only a completed turn (err == nil) may start
+	// the next queued prompt. Cancel and error park the queue instead.
+	clean := false
+	// Registered first so it runs last (defers are LIFO): endTurn releases the
+	// slot before the next queued turn tries to reserve it.
+	defer func() { s.dispatchAfterTurn(thread.ID, clean) }()
 	defer s.endTurn(thread.ID, turn)
 	defer func() {
 		if r := recover(); r != nil {
+			clean = false
 			s.logger.Printf("turn %s panic: %v\n%s", thread.ID, r, debug.Stack())
 			_ = s.store.SetThreadStatus(thread.ID, store.StatusError)
 			s.finishTurn(s.hubFor(thread.ID), turn, thread.ID, provider.StreamEvent{
@@ -772,6 +836,7 @@ func (s *Server) runTurn(
 		_ = s.store.SetSyncedSeq(thread.ID, providerName, lastSeq)
 	}
 	_ = s.store.SetThreadStatus(thread.ID, store.StatusIdle)
+	clean = true
 	s.finishTurn(h, turn, thread.ID, provider.StreamEvent{Type: provider.EventDone, ThreadID: thread.ID, Status: "done"})
 }
 

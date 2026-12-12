@@ -170,18 +170,25 @@ Exposes 4 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1
 - `GET /api/models` — unified model list across `opencode` + `acp`.
 - `GET /api/threads` — list top-level threads (with child task counts).
 - `POST /api/threads` — `{ title?, cwd, provider, model, createWorktree?, branch? }` → creates thread (and optional `git worktree add`).
-- `GET /api/threads/{id}` — thread details + messages + child subagent summaries; includes the live `activeTurn` snapshot while a turn runs.
+- `GET /api/threads/{id}` — thread details + messages + child subagent summaries; includes the live `activeTurn` snapshot while a turn runs and, when non-empty or paused, the in-memory `queue` + `queuePaused`.
 - `PATCH /api/threads/{id}` — update `title`, `active_provider`, `active_model`, `resolved`; rejects blank/invalid values, client-forced `status: "running"`, and provider switches while a turn runs (`409`).
-- `DELETE /api/threads/{id}` — deletes the thread tree recursively, cancels its turns, pending questions, delegated tasks, and git worktrees it created.
-- `POST /api/threads/{id}/messages` — `{ content, provider?, model? }` (camelCase `activeProvider`/`activeModel` accepted) → starts turn (triggers delta handoff if provider changed).
+- `DELETE /api/threads/{id}` — deletes the thread tree recursively, cancels its turns, pending questions, delegated tasks, queued prompts, and git worktrees it created.
+- `POST /api/threads/{id}/messages` — `{ content, provider?, model? }` (camelCase `activeProvider`/`activeModel` accepted) → starts turn (triggers delta handoff if provider changed). While a turn is running it enqueues instead, returning `202 { queued: true, item, queue, queuePaused }`; a full queue (20 items) returns `400`.
 - `POST /api/threads/{id}/cancel` — cancels active turn.
-- `GET /api/threads/{id}/events` — SSE stream (`text_delta`, `thought_delta`, `tool_start`, `tool_end`, `subagent_update`, `done`, `error`). Each thread keeps a bounded replay ring; a slow client is disconnected and resumes from its `Last-Event-ID` (or `?after=`) cursor, receiving `snapshot_required` when the gap is no longer retained.
+- `GET /api/threads/{id}/queue` — `{ items, paused }` for the in-memory FIFO.
+- `PATCH /api/threads/{id}/queue/{qid}` — edits a queued prompt's `content` (required) and optional `provider`/`model`.
+- `DELETE /api/threads/{id}/queue/{qid}` — removes one queued prompt (clearing `paused` when it empties the queue).
+- `DELETE /api/threads/{id}/queue` — clears every prompt and `paused`.
+- `POST /api/threads/{id}/queue/{qid}/send-now` — arms the chosen prompt for the next turn, cancels an active turn if needed, and dispatches immediately when idle.
+- `POST /api/threads/{id}/queue/resume` — clears `paused` and dispatches the head when idle.
+- `GET /api/threads/{id}/events` — SSE stream (`text_delta`, `thought_delta`, `tool_start`, `tool_end`, `subagent_update`, `queue_updated`, `user_message`, `done`, `error`). Each thread keeps a bounded replay ring; a slow client is disconnected and resumes from its `Last-Event-ID` (or `?after=`) cursor, receiving `snapshot_required` when the gap is no longer retained.
 - `GET /api/threads/{id}/diff` — runs `git status --short` + `git diff` in thread `cwd`.
 - `POST /mcp` — MCP JSON-RPC endpoint for delegation (requires the per-process key).
 
 Turn lifecycle invariants:
 - A turn publishes exactly one terminal `done`/`error` event, before its slot is released, so a follow-up turn can never receive the previous turn's terminal event.
-- While shutting down, new turns, SSE streams, questions, and delegations are rejected with `503`; background turn goroutines get a bounded drain before the store is closed.
+- The turn slot is released before a queued prompt dispatches. A clean `done` pops the head of an unpaused queue and starts it; a cancel/error sets `paused` so queued prompts stay intact and editable. An armed `send-now` item bypasses the pause once.
+- While shutting down, new turns, SSE streams, questions, and delegations are rejected with `503`; background turn goroutines get a bounded drain before the store is closed. Queues are in-memory only and cleared with the thread or the process.
 - Idle replay rings, finished delegated tasks, and stale live-usage readings are pruned after a grace window to keep the daemon within its memory budget.
 
 Security invariants:
@@ -202,6 +209,7 @@ Vanilla HTML + CSS + ES modules (`web/index.html`, `web/style.css`, `web/app.js`
   - Streaming markdown renderer (lightweight inline parser for code blocks, inline code, bold, lists, links—zero heavy CDN deps)
   - Collapsible tool-call pills + live subagent status cards
   - Stop/Cancel button + quick Git Diff drawer + live server RSS badge in the sidebar footer!
+  - Prompt queue while a turn streams: compact queue bar with pause badge, resume/clear, per-item send-now/edit/remove, and live hydration across tabs.
 
 ---
 
@@ -209,5 +217,4 @@ Vanilla HTML + CSS + ES modules (`web/index.html`, `web/style.css`, `web/app.js`
 
 - **Subscription Quotas:** Live Antigravity (Gemini 4 Neon) + OpenCode Go quota/remaining-limit meters in the sidebar footer.
 - **Image Paste Attachments:** Paste screenshots/images directly into the composer.
-- **Prompt Queueing:** Queue follow-up messages while a turn is actively streaming.
 

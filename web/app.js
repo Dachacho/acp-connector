@@ -17,7 +17,7 @@ const STREAM_RETRY_MAX_MS = 8000;
 const RESYNC_MIN_MS = 800;
 /* Give up on offsets for a thread after this many consecutive snapshots. */
 const OFFSET_GAP_RESYNCS = 3;
-const STREAM_TYPES = ['text_delta', 'thought_delta', 'tool_start', 'tool_end', 'subagent_update', 'thread_updated', 'usage_update', 'snapshot_required', 'done', 'error', 'question', 'question_resolved'];
+const STREAM_TYPES = ['text_delta', 'thought_delta', 'tool_start', 'tool_end', 'subagent_update', 'thread_updated', 'usage_update', 'snapshot_required', 'done', 'error', 'question', 'question_resolved', 'queue_updated', 'user_message'];
 const PROVIDER_ORDER = ['acp', 'opencode'];
 const PROVIDER_LABELS = { acp: 'Gemini', opencode: 'DeepSeek' };
 const PROVIDER_SECTIONS = { acp: 'Antigravity (ACP)', opencode: 'OpenCode' };
@@ -77,6 +77,10 @@ const state = {
   liveTurns: new Map(), // threadId -> live turn record
   messages: [], // normalized messages for the current thread
   pendingQuestions: new Map(), // threadId -> pending ask_question prompt
+  /* Per-thread prompt queues, hydrated from GET thread and kept live by SSE. */
+  queues: new Map(), // threadId -> { items, paused }
+  /* Optimistically rendered user bubbles awaiting their user_message echo. */
+  pendingUserEchoes: [], // { threadId, text, node }
   turn: null,
   drafts: new Map(),
   esOpen: false,
@@ -112,6 +116,7 @@ let modelsRetryCount = 0;
    by task id and child thread id so live updates never duplicate them. */
 let persistedSubCards = new Map();
 let collectingPersistedSubs = false;
+let queueEditId = '';
 
 /* -------------------------------------------------------------- dom utils */
 
@@ -434,6 +439,46 @@ function normalizePendingQuestion(raw) {
   return { id, threadId, questions };
 }
 
+function normalizeQueuedPrompt(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const id = String(pick(raw, 'id', 'queueId', 'queue_id') || '');
+  const content = contentText(pick(raw, 'content', 'text', 'prompt') || '').trim();
+  if (!id || !content) return null;
+  return {
+    id,
+    content,
+    provider: String(pick(raw, 'provider') || ''),
+    model: String(pick(raw, 'model') || ''),
+    createdAt: toMs(pick(raw, 'createdAt', 'created_at')),
+  };
+}
+
+function normalizeQueuedItems(raw) {
+  if (!raw) return [];
+  const arr = Array.isArray(raw)
+    ? raw
+    : (Array.isArray(raw.items) ? raw.items : (Array.isArray(raw.queue) ? raw.queue : []));
+  return arr.map(normalizeQueuedPrompt).filter(Boolean);
+}
+
+/* Accept the three shapes the API can emit: {items,paused}, a bare array, or
+   GET-thread's {queue:[...], queuePaused}. */
+function normalizeQueueState(raw) {
+  if (Array.isArray(raw)) return { items: normalizeQueuedItems(raw), paused: false };
+  if (raw && typeof raw === 'object') {
+    if (raw.items !== undefined || raw.paused !== undefined) {
+      return { items: normalizeQueuedItems(raw.items), paused: Boolean(raw.paused) };
+    }
+    if (raw.queue !== undefined || raw.queuePaused !== undefined || raw.queue_paused !== undefined) {
+      return {
+        items: normalizeQueuedItems(pick(raw, 'queue', 'queueItems', 'queued')),
+        paused: Boolean(pick(raw, 'queuePaused', 'queue_paused', 'paused')),
+      };
+    }
+  }
+  return { items: [], paused: false };
+}
+
 function normalizeThreadDetail(raw, fallbackId) {
   const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const data = obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data) ? obj.data : null;
@@ -462,6 +507,16 @@ function normalizeThreadDetail(raw, fallbackId) {
     ?? pick(threadRaw, 'pendingQuestion', 'pending_question')
     ?? pick(data, 'pendingQuestion', 'pending_question')
     ?? null;
+  const queueRaw = pick(obj, 'queue', 'queueItems', 'queued')
+    ?? pick(threadRaw, 'queue', 'queueItems')
+    ?? pick(data, 'queue', 'queueItems')
+    ?? [];
+  const queuePaused = Boolean(
+    pick(obj, 'queuePaused', 'queue_paused')
+    ?? pick(threadRaw, 'queuePaused', 'queue_paused')
+    ?? pick(data, 'queuePaused', 'queue_paused')
+    ?? false,
+  );
 
   const messages = (Array.isArray(messagesRaw) ? messagesRaw : [])
     .map(normalizeMessage)
@@ -475,6 +530,8 @@ function normalizeThreadDetail(raw, fallbackId) {
     activeTurn: normalizeActiveTurn(activeTurnRaw),
     usage: normalizeUsage(usageRaw),
     pendingQuestion: normalizePendingQuestion(pendingQuestionRaw),
+    queue: normalizeQueuedItems(queueRaw),
+    queuePaused,
   };
 }
 
@@ -2572,6 +2629,8 @@ function pruneThreadState(id) {
   state.resyncAt.delete(id);
   state.offsetGaps.delete(id);
   state.threadUsage.delete(id);
+  state.queues.delete(id);
+  clearPendingUserEchoes(id);
   /* Remove id both as a parent key and as a child value of any other parent. */
   state.subagentChildren.delete(id);
   for (const children of state.subagentChildren.values()) {
@@ -2895,6 +2954,7 @@ function renderMessage(message, fallbackProvider = '') {
 
   if (message.role === 'user') {
     const article = el('article', 'msg msg-user');
+    if (message.id) article.dataset.messageId = message.id;
     renderMarkdownInto(article, message.content);
     return article;
   }
@@ -3786,16 +3846,29 @@ function setRunningUI() {
   const cancelling = hasThread && state.cancelling.has(threadId);
   dom.cancelBtn.hidden = !running;
   dom.cancelBtn.disabled = cancelling;
-  dom.sendBtn.disabled = !hasThread || running || !dom.prompt.value.trim();
+  /* The composer stays usable while a turn streams: Enter queues a follow-up. */
+  dom.sendBtn.disabled = !hasThread || !dom.prompt.value.trim();
   dom.prompt.disabled = !hasThread;
   if (dom.composerDiffBtn) dom.composerDiffBtn.disabled = !hasThread;
   if (dom.cancelBtnText) dom.cancelBtnText.textContent = cancelling ? 'Stopping…' : 'Stop';
+  if (hasThread) {
+    dom.prompt.placeholder = running ? 'Queue a follow-up…' : 'Message…';
+    dom.sendBtn.title = running ? 'Queue follow-up' : 'Send message';
+    dom.sendBtn.setAttribute('aria-label', running ? 'Queue follow-up' : 'Send message');
+  } else {
+    dom.prompt.placeholder = 'Select or create a thread to start…';
+    dom.sendBtn.title = 'Send message';
+    dom.sendBtn.setAttribute('aria-label', 'Send message');
+  }
 }
 
 function clearThread() {
   closeEvents();
   closeSubagentStreams();
-  if (state.currentThreadId) state.drafts.delete(state.currentThreadId);
+  if (state.currentThreadId) {
+    state.drafts.delete(state.currentThreadId);
+    clearPendingUserEchoes(state.currentThreadId);
+  }
   state.currentThreadId = null;
   state.currentThread = null;
   state.currentChildren = [];
@@ -3818,6 +3891,8 @@ function clearThread() {
   dom.prompt.value = '';
   dom.prompt.placeholder = 'Select or create a thread to start…';
   autosize();
+  queueEditId = '';
+  renderQueueBar();
   setRunningUI();
   renderContextMeter();
   dom.subagentBar.hidden = true;
@@ -3883,6 +3958,8 @@ async function selectThread(id) {
   dom.prompt.disabled = false;
   dom.prompt.placeholder = 'Message…';
   dom.subagentBar.hidden = true;
+  queueEditId = '';
+  renderQueueBar();
   /* The composer unlocks immediately even if another thread is still streaming. */
   setRunningUI();
   renderThreads();
@@ -3923,7 +4000,7 @@ async function fetchThreadDetail(id) {
 }
 
 async function loadThreadDetail(id) {
-  const { thread, messages, children, activeTurn, usage, pendingQuestion } = await fetchThreadDetail(id);
+  const { thread, messages, children, activeTurn, usage, pendingQuestion, queue, queuePaused } = await fetchThreadDetail(id);
   if (state.currentThreadId !== id) return;
   if (!thread) throw new Error('Thread not found.');
 
@@ -3932,6 +4009,8 @@ async function loadThreadDetail(id) {
   state.detailLoaded = true;
   if (pendingQuestion) state.pendingQuestions.set(id, pendingQuestion);
   else state.pendingQuestions.delete(id);
+  if (queue?.length || queuePaused) state.queues.set(id, { items: queue || [], paused: Boolean(queuePaused) });
+  else state.queues.delete(id);
   if (state.currentThreadId === id) renderQuestionModal();
   if (usage) state.threadUsage.set(id, usage);
   syncCommandsForThread(thread);
@@ -3973,6 +4052,7 @@ async function loadThreadDetail(id) {
   renderThreadMeta();
   renderChildBanner();
   renderSubagentBar(children);
+  renderQueueBar();
   setRunningUI();
   autosize();
 
@@ -4661,6 +4741,13 @@ function handleStreamEvent(event) {
     return;
   }
 
+  if (type === 'user_message') {
+    const threadId = event.threadId || state.currentThreadId;
+    applyUserMessageEvent(threadId, event);
+    markThreadRunning(threadId);
+    return;
+  }
+
   if (type !== 'done' && type !== 'error' && !isThreadRunning(state.currentThreadId)) {
     markThreadRunning(state.currentThreadId);
   }
@@ -4911,6 +4998,12 @@ function routeStreamEvent(streamId, event) {
     return;
   }
 
+  /* Queue state is thread metadata: update the bar and never seed a turn. */
+  if (type === 'queue_updated') {
+    setQueueState(threadId, event.queue);
+    return;
+  }
+
   /* Usage is thread telemetry, not turn content: merge it (providers emit
      partial readings) and never let it seed a fake live turn. */
   if (type === 'usage_update') {
@@ -4927,7 +5020,8 @@ function routeStreamEvent(streamId, event) {
   /* Keep the per-thread cache hot for every event, including threads that are
      not on screen. Terminal events clear it (the transcript is persisted). */
   if (type !== 'thread_updated' && type !== 'done' && type !== 'error'
-    && type !== 'question' && type !== 'question_resolved') {
+    && type !== 'question' && type !== 'question_resolved'
+    && type !== 'queue_updated' && type !== 'user_message') {
     let live = liveTurnFor(threadId);
     const eventTurn = String(event.turnId || '');
     if (eventTurn && live.turnId && live.turnId !== eventTurn) {
@@ -5055,6 +5149,11 @@ function handleBackgroundStreamEvent(threadId, event) {
     return;
   }
 
+  if (type === 'user_message') {
+    markThreadRunning(threadId);
+    return;
+  }
+
   markThreadRunning(threadId);
   if (type === 'subagent_update') renderThreads();
 }
@@ -5069,17 +5168,216 @@ function autosize() {
   input.style.height = `${next}px`;
 }
 
-function appendUserMessage(content) {
+function appendUserMessage(content, optimistic = false) {
   const article = el('article', 'msg msg-user');
   renderMarkdownInto(article, content);
   dom.messagesInner.appendChild(article);
+  if (optimistic && state.currentThreadId) {
+    state.pendingUserEchoes.push({ threadId: state.currentThreadId, text: content, node: article });
+  }
   scrollToBottom();
+  return article;
+}
+
+function clearPendingUserEchoes(threadId) {
+  state.pendingUserEchoes = state.pendingUserEchoes.filter((entry) => entry.threadId !== threadId);
+}
+
+/* Drop the optimistic bubble a queued POST will not persist yet. Matches the
+   most recent pending echo so two identical prompts stay in order. */
+function dropPendingUserEcho(threadId, content) {
+  for (let i = state.pendingUserEchoes.length - 1; i >= 0; i--) {
+    const entry = state.pendingUserEchoes[i];
+    if (entry.threadId !== threadId) continue;
+    if (entry.text.trim() !== String(content || '').trim()) continue;
+    state.pendingUserEchoes.splice(i, 1);
+    entry.node?.remove();
+    return true;
+  }
+  return false;
+}
+
+/* ---------------------------------------------------------------- queue */
+
+function setQueueState(threadId, raw) {
+  if (!threadId) return;
+  const next = normalizeQueueState(raw);
+  if (next.items.length || next.paused) state.queues.set(threadId, next);
+  else state.queues.delete(threadId);
+  if (threadId === state.currentThreadId) {
+    renderQueueBar();
+    setRunningUI();
+  }
+}
+
+function updateQueueFromResponse(threadId, raw) {
+  if (!raw || typeof raw !== 'object') return;
+  const items = normalizeQueuedItems(raw.queue ?? raw.items);
+  const paused = Boolean(raw.queuePaused ?? raw.paused);
+  setQueueState(threadId, { items, paused });
+}
+
+function applyUserMessageEvent(threadId, event) {
+  const text = String(event.text || '');
+  if (!text) return;
+  const messageId = String(event.toolId || '');
+  if (messageId) {
+    for (const child of dom.messagesInner.children) {
+      if (child.classList?.contains('msg-user') && child.dataset?.messageId === messageId) return;
+    }
+  }
+  for (let i = state.pendingUserEchoes.length - 1; i >= 0; i--) {
+    const entry = state.pendingUserEchoes[i];
+    if (entry.threadId !== threadId || entry.text.trim() !== text.trim()) continue;
+    state.pendingUserEchoes.splice(i, 1);
+    if (messageId && entry.node?.dataset) entry.node.dataset.messageId = messageId;
+    return;
+  }
+  if (threadId !== state.currentThreadId) return;
+  const node = appendUserMessage(text);
+  if (messageId && node?.dataset) node.dataset.messageId = messageId;
+}
+
+function queueButton(label, kind, handler) {
+  const button = el('button', `queue-btn queue-btn-${kind}`, label);
+  button.type = 'button';
+  button.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    handler();
+  });
+  return button;
+}
+
+function queueRow(threadId, item) {
+  const row = el('div', 'queue-item');
+  if (queueEditId === item.id) {
+    const input = el('input', 'queue-edit-input');
+    input.type = 'text';
+    input.value = item.content;
+    input.setAttribute('aria-label', 'Edit queued prompt');
+    const save = () => saveQueueEdit(threadId, item, input.value);
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        save();
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        queueEditId = '';
+        renderQueueBar();
+        dom.prompt?.focus();
+      }
+    });
+    const actions = el('div', 'queue-actions');
+    actions.append(
+      queueButton('Save', 'save', save),
+      queueButton('Cancel', 'cancel', () => { queueEditId = ''; renderQueueBar(); }),
+    );
+    row.append(input, actions);
+    requestAnimationFrame(() => { input.focus(); input.select?.(); });
+    return row;
+  }
+
+  const text = el('span', 'queue-text', item.content);
+  text.title = item.content;
+  const actions = el('div', 'queue-actions');
+  actions.append(
+    queueButton('Send now', 'send', () => queueRequest(threadId, 'send-now', item.id)),
+    queueButton('Edit', 'edit', () => { queueEditId = item.id; renderQueueBar(); }),
+    queueButton('Remove', 'remove', () => queueRequest(threadId, 'remove', item.id)),
+  );
+  row.append(text, actions);
+  return row;
+}
+
+function renderQueueBar() {
+  const bar = dom.queueBar;
+  if (!bar) return;
+  const threadId = state.currentThreadId;
+  const queue = threadId ? state.queues.get(threadId) : null;
+  if (!threadId || !queue || (!queue.items.length && !queue.paused)) {
+    bar.hidden = true;
+    bar.replaceChildren();
+    queueEditId = '';
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  const head = el('div', 'queue-head');
+  head.appendChild(el('span', 'queue-title', `Queued (${queue.items.length})`));
+  if (queue.paused) head.appendChild(el('span', 'queue-badge', 'Paused'));
+  head.appendChild(el('span', 'queue-spacer'));
+  if (queue.paused) {
+    head.appendChild(queueButton('Resume', 'resume', () => queueRequest(threadId, 'resume')));
+  }
+  const clear = queueButton('Clear', 'clear', () => queueRequest(threadId, 'clear'));
+  clear.disabled = queue.items.length === 0;
+  head.appendChild(clear);
+  frag.appendChild(head);
+
+  if (queue.items.length) {
+    const list = el('div', 'queue-list');
+    for (const item of queue.items) list.appendChild(queueRow(threadId, item));
+    frag.appendChild(list);
+  } else {
+    frag.appendChild(el('p', 'queue-empty', 'Queue paused — no prompts waiting.'));
+  }
+
+  bar.replaceChildren(frag);
+  bar.hidden = false;
+}
+
+async function queueRequest(threadId, action, qid) {
+  const base = `/api/threads/${encodeURIComponent(threadId)}/queue`;
+  try {
+    let raw = null;
+    if (action === 'resume') raw = await api(`${base}/resume`, { method: 'POST' });
+    else if (action === 'clear') raw = await api(base, { method: 'DELETE' });
+    else if (action === 'remove') raw = await api(`${base}/${encodeURIComponent(qid)}`, { method: 'DELETE' });
+    else if (action === 'send-now') raw = await api(`${base}/${encodeURIComponent(qid)}/send-now`, { method: 'POST' });
+    if (raw && (raw.items !== undefined || raw.paused !== undefined)) {
+      setQueueState(threadId, raw);
+    }
+    if (action === 'send-now') {
+      markThreadRunning(threadId);
+      refreshQueue(threadId);
+    }
+    if (action === 'clear') toast('Queue cleared', 'info', 1800);
+  } catch (err) {
+    toast(err.message || 'Queue update failed.', 'error');
+  }
+}
+
+async function refreshQueue(threadId) {
+  try {
+    const raw = await api(`/api/threads/${encodeURIComponent(threadId)}/queue`);
+    setQueueState(threadId, raw);
+  } catch { /* the stream will reconcile */ }
+}
+
+async function saveQueueEdit(threadId, item, value) {
+  const content = String(value || '').trim();
+  if (!content) {
+    toast('Queued prompt cannot be empty.', 'error', 2000);
+    return;
+  }
+  try {
+    const raw = await api(`/api/threads/${encodeURIComponent(threadId)}/queue/${encodeURIComponent(item.id)}`, {
+      method: 'PATCH',
+      body: { content, provider: item.provider || '', model: item.model || '' },
+    });
+    queueEditId = '';
+    setQueueState(threadId, raw);
+  } catch (err) {
+    toast(err.message || 'Could not edit queued prompt.', 'error');
+  }
 }
 
 async function sendMessage() {
   const threadId = state.currentThreadId;
   /* Guard per thread, not globally: another thread streaming must not block us. */
-  if (!threadId || isThreadRunning(threadId)) return;
+  if (!threadId) return;
 
   /* If the thread is still hydrating, wait for it so the first message is not wiped. */
   if (state.loadingId === threadId && state.loadPromise) {
@@ -5101,30 +5399,36 @@ async function sendMessage() {
   const usedGroup = groupForSelection(selection, modelGroups());
   if (usedGroup) rememberRecent(usedGroup);
 
+  /* A running turn turns this send into a queued follow-up: do not start a
+     second local turn or append a bubble the server has not persisted yet. */
+  const wasRunning = isThreadRunning(threadId);
+
   dom.prompt.value = '';
   autosize();
-  removeEmptyNote();
-  appendUserMessage(content);
-  /* A new turn starts from a clean cache; the server snapshot takes over once
-     the first delta/reload happens. */
-  state.liveTurns.delete(threadId);
-  state.offsetGaps.delete(threadId);
-  const turn = beginTurn(selection);
   state.drafts.delete(threadId);
-
-  markThreadRunning(threadId);
-  if (state.currentThread?.id === threadId && state.currentThread.resolved) {
-    state.currentThread.resolved = false;
-    state.currentThread.resolvedAt = 0;
-    const row = state.threads.find((item) => item.id === threadId);
-    if (row) {
-      row.resolved = false;
-      row.resolvedAt = 0;
+  let turn = null;
+  if (!wasRunning) {
+    removeEmptyNote();
+    appendUserMessage(content, true);
+    /* A new turn starts from a clean cache; the server snapshot takes over once
+       the first delta/reload happens. */
+    state.liveTurns.delete(threadId);
+    state.offsetGaps.delete(threadId);
+    turn = beginTurn(selection);
+    markThreadRunning(threadId);
+    if (state.currentThread?.id === threadId && state.currentThread.resolved) {
+      state.currentThread.resolved = false;
+      state.currentThread.resolvedAt = 0;
+      const row = state.threads.find((item) => item.id === threadId);
+      if (row) {
+        row.resolved = false;
+        row.resolvedAt = 0;
+      }
+      renderThreadMeta();
+      renderThreads();
     }
-    renderThreadMeta();
-    renderThreads();
+    state.cancelling.delete(threadId);
   }
-  state.cancelling.delete(threadId);
   setRunningUI();
 
   try {
@@ -5132,13 +5436,22 @@ async function sendMessage() {
       method: 'POST',
       body: { content, provider: selection.provider, model: selection.model },
     });
+    if (raw && typeof raw === 'object' && raw.queued) {
+      /* The turn ended in the race window and the server queued it instead. */
+      if (!wasRunning) dropPendingUserEcho(threadId, content);
+      updateQueueFromResponse(threadId, raw);
+      toast('Added to queue', 'info', 1800);
+      return;
+    }
     const updatedTitle = titleFromResponse(raw);
     if (updatedTitle) applyThreadTitle(threadId, updatedTitle);
   } catch (err) {
     const stillHere = state.currentThreadId === threadId;
-    turn.flow.appendChild(el('div', 'error-note', err.message || 'Could not send message.'));
-    finishTurn(turn);
-    endRunning(threadId, 'error');
+    if (turn) {
+      turn.flow.appendChild(el('div', 'error-note', err.message || 'Could not send message.'));
+      finishTurn(turn);
+      endRunning(threadId, 'error');
+    }
     if (stillHere && !dom.prompt.value) {
       dom.prompt.value = content;
       state.drafts.set(threadId, content);
@@ -6049,7 +6362,7 @@ function cacheDom() {
     'connState', 'threadTitle', 'threadMeta', 'resolveBtn', 'resolveBtnIcon', 'resolveBtnLabel', 'diffBtn', 'cancelBtn',
     'modelPicker', 'modelPillBtn', 'modelPillDot', 'modelPillLabel', 'modelPillEffort',
     'modelPop', 'modelSearch', 'modelList', 'modelCount',
-    'messages', 'messagesInner', 'subagentBar', 'childBanner', 'composer', 'promptInput', 'sendBtn',
+    'messages', 'messagesInner', 'subagentBar', 'childBanner', 'composer', 'queueBar', 'promptInput', 'sendBtn',
     'composerDiffBtn', 'tokenBtn', 'newThreadDialog', 'newThreadForm', 'ntProjects',
     'ntProjectsField', 'ntCwd', 'browseCwdBtn', 'ntProvider', 'ntModel', 'ntWorktree',
     'ntBranch', 'ntBranchField', 'ntError', 'createThreadBtn', 'closeNewThreadBtn',
