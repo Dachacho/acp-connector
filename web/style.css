@@ -1226,6 +1226,46 @@ kbd {
   scrollbar-width: thin;
 }
 .subagent-summary:empty { display: none; }
+
+/* Native ACP subagents have no child thread: hide every "Open chat" affordance
+   and show a compact read-only tool activity list instead. */
+.subagent-card.is-native .subagent-actions,
+.subagent-card.is-native .subagent-open-btn,
+.subagent-card.is-native .subagent-open-inline { display: none; }
+.subagent-tools { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.subagent-tools:empty { display: none; }
+.subagent-tools-hint {
+  font-size: 11px;
+  color: var(--faint);
+  border-top: 1px solid var(--line);
+  padding-top: 7px;
+}
+.subagent-tools-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border-top: 1px solid var(--line);
+  padding-top: 7px;
+  min-width: 0;
+}
+.subagent-tool {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--dim);
+}
+.subagent-tool .status-dot { flex: none; }
+.subagent-tool-name { color: var(--text); font-weight: 550; white-space: nowrap; }
+.subagent-tool-summary {
+  color: var(--faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
 .subagent-detail { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .subagent-detail:empty { display: none; }
 .subagent-hint {

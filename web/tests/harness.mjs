@@ -265,7 +265,9 @@ export function loadApp() {
     'alignTextDelta', 'isFinalToolStatus', 'isStaleTurnEvent', 'liveHasContent',
     'pruneThreadState', 'state', 'normalizeQueueState', 'normalizeQueuedItems',
     'normalizeThreadDetail', 'renderQueueBar', 'normalizeAttachment', 'normalizeAttachments',
-    'normalizeMessage',
+    'normalizeMessage', 'normalizeActiveTool', 'normalizeActiveSubagent', 'normalizeActiveTurn',
+    'mergeActiveTools', 'mergedSubagentsFor', 'runningSubagentsFor', 'createSubagentCard',
+    'applySubagentCardState', 'renderSubagentToolList',
   ];
   const trailer = `\n;globalThis.__testApp = { ${exposure.join(', ')} };\n`;
 

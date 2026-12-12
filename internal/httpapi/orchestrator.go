@@ -30,6 +30,9 @@ const (
 	cancelReleaseWait  = 5 * time.Second
 	cancelProviderWait = 3 * time.Second
 	subagentThrottle   = 200 * time.Millisecond
+	// A native subagent's live tool list is bounded so a long-lived ACP
+	// subagent cannot grow the turn snapshot without limit.
+	maxActiveSubagentTools = 50
 
 	// Idle runtime state is pruned so a long-lived daemon cannot accumulate
 	// replay rings, finished tasks, or usage readings without bound.
@@ -207,6 +210,11 @@ type ActiveSubagent struct {
 	Title         string `json:"title,omitempty"`
 	Status        string `json:"status"`
 	Summary       string `json:"summary,omitempty"`
+	// Native marks an ACP-native (invoke_subagent) subagent, which has no child
+	// thread of its own.
+	Native bool `json:"native,omitempty"`
+	// Tools is the bounded read-only activity list for a native subagent.
+	Tools []ActiveTool `json:"tools,omitempty"`
 }
 
 // ActiveTurnSnapshot is the in-memory state of a running turn. GET
@@ -253,7 +261,13 @@ func (t *turnState) snapshot() *ActiveTurnSnapshot {
 	}
 	out := t.snap
 	out.Tools = append([]ActiveTool(nil), t.snap.Tools...)
-	out.Subagents = append([]ActiveSubagent(nil), t.snap.Subagents...)
+	out.Subagents = make([]ActiveSubagent, len(t.snap.Subagents))
+	for i, sub := range t.snap.Subagents {
+		out.Subagents[i] = sub
+		if len(sub.Tools) > 0 {
+			out.Subagents[i].Tools = append([]ActiveTool(nil), sub.Tools...)
+		}
+	}
 	return &out
 }
 
@@ -335,13 +349,27 @@ func (t *turnState) observe(event *provider.StreamEvent) {
 			Summary: firstNonEmpty(event.Summary, event.Error, event.Text),
 		})
 	case provider.EventSubagent:
-		updateActiveSubagent(&t.snap.Subagents, ActiveSubagent{
+		next := ActiveSubagent{
 			TaskID:        firstNonEmpty(event.ToolID, event.ChildThreadID),
 			ChildThreadID: event.ChildThreadID,
 			Title:         event.ToolName,
 			Status:        firstNonEmpty(event.Status, "running"),
 			Summary:       truncateText(firstNonEmpty(event.Summary, event.Text, event.Error), subagentLimit),
-		})
+			Native:        event.Native,
+		}
+		if event.SubagentTool != nil {
+			status := event.SubagentTool.Status
+			if status == "" {
+				status = "running"
+			}
+			next.Tools = []ActiveTool{{
+				ID:      event.SubagentTool.ID,
+				Name:    event.SubagentTool.Name,
+				Status:  status,
+				Summary: event.SubagentTool.Summary,
+			}}
+		}
+		updateActiveSubagent(&t.snap.Subagents, next)
 	}
 }
 
@@ -418,10 +446,31 @@ func updateActiveSubagent(subs *[]ActiveSubagent, next ActiveSubagent) {
 			if next.Summary != "" {
 				current.Summary = next.Summary
 			}
+			if next.Native {
+				current.Native = true
+			}
+			mergeActiveSubagentTools(&current.Tools, next.Tools)
 			return
 		}
 	}
+	if next.Summary != "" {
+		next.Summary = truncateText(next.Summary, summaryLimit)
+	}
+	incoming := next.Tools
+	next.Tools = nil
+	mergeActiveSubagentTools(&next.Tools, incoming)
 	*subs = append(*subs, next)
+}
+
+// mergeActiveSubagentTools upserts a native subagent's tool rows and keeps the
+// list bounded to the newest maxActiveSubagentTools entries.
+func mergeActiveSubagentTools(tools *[]ActiveTool, incoming []ActiveTool) {
+	for _, tool := range incoming {
+		updateActiveTool(tools, tool)
+	}
+	if len(*tools) > maxActiveSubagentTools {
+		*tools = append([]ActiveTool(nil), (*tools)[len(*tools)-maxActiveSubagentTools:]...)
+	}
 }
 
 // activeTurn returns the snapshot of a running turn, or nil when idle.

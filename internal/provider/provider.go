@@ -77,6 +77,17 @@ const (
 	EventUserMessage EventType = "user_message"
 )
 
+// SubagentToolUpdate is one native ACP subagent tool call surfaced inside its
+// parent turn. The ACP wire prefixes these ids with the subagent UUID, so the
+// UI needs the call-local id to group and update them without leaking the
+// prefixed call into the parent's flat tool list.
+type SubagentToolUpdate struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Status  string `json:"status"`
+	Summary string `json:"summary,omitempty"`
+}
+
 // QueuedPrompt is one follow-up prompt waiting behind an active turn.
 type QueuedPrompt struct {
 	ID          string           `json:"id"`
@@ -187,6 +198,11 @@ type StreamEvent struct {
 	// ChildThreadID names the delegated thread a subagent_update describes.
 	// ToolID stays populated (with the task id) so older clients keep working.
 	ChildThreadID string `json:"childThreadId,omitempty"`
+	// Native marks a subagent_update that describes an ACP-native subagent
+	// (invoke_subagent) rather than an MCP-delegated child thread.
+	Native bool `json:"native,omitempty"`
+	// SubagentTool carries one native subagent tool call on subagent_update.
+	SubagentTool *SubagentToolUpdate `json:"subagentTool,omitempty"`
 	// Usage carries live context and token telemetry on usage_update events.
 	Usage *UsageInfo `json:"usage,omitempty"`
 	// Question carries the interactive prompt payload on question events.

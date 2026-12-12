@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -269,7 +270,7 @@ func (o *ACPProvider) cachedModels() ([]ModelInfo, bool) {
 }
 
 // Send runs one prompt turn, streaming session/update notifications.
-func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEvent)) (string, string, []string, error) {
+func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEvent)) (sessionID string, finalText string, summaries []string, err error) {
 	if err := o.beginTurn(); err != nil {
 		return p.SessionID, "", nil, err
 	}
@@ -279,7 +280,7 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 		return p.SessionID, "", nil, err
 	}
 
-	sessionID := p.SessionID
+	sessionID = p.SessionID
 	o.mu.Lock()
 	sess := o.sessions[sessionID]
 	o.mu.Unlock()
@@ -344,6 +345,19 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 	turn := newACPTurn(p.ThreadID, p.Model, emit)
 	ctxDone := ctx.Done()
 	cancelled := false
+	// Close out every running native subagent on every exit path, including
+	// cancel and provider errors, so no card is left stuck on running.
+	defer func() {
+		finalStatus := "done"
+		if err != nil {
+			if cancelled || errors.Is(err, context.Canceled) {
+				finalStatus = "cancelled"
+			} else {
+				finalStatus = "error"
+			}
+		}
+		turn.finalizeSubagents(finalStatus)
+	}()
 
 	idle := time.NewTimer(o.cfg.TurnIdleTimeout)
 	defer idle.Stop()
@@ -1139,16 +1153,40 @@ type acpTurn struct {
 	toolStarted map[string]bool
 	contextUsed int64
 	contextSize int64
+	// nativeSubagents tracks invoke_subagent children so their prefixed tool
+	// calls can be grouped and every one is finalized when the turn ends.
+	nativeSubagents map[string]*nativeSubagent
+	// invokes keeps the invoke_subagent arguments by parent tool-call id: the
+	// completion update may omit the args that carried Role/TypeName/Prompt.
+	invokes map[string]*nativeSubagentInvoke
+}
+
+// nativeSubagent is one ACP-native subagent observed on the parent session.
+type nativeSubagent struct {
+	id      string
+	title   string
+	status  string
+	summary string
+	prompt  string
+}
+
+// nativeSubagentInvoke is the start payload of one invoke_subagent tool call.
+type nativeSubagentInvoke struct {
+	role     string
+	typeName string
+	prompt   string
 }
 
 func newACPTurn(threadID, model string, emit func(StreamEvent)) *acpTurn {
 	return &acpTurn{
-		threadID:    threadID,
-		model:       model,
-		emit:        emit,
-		toolNames:   make(map[string]string),
-		toolSummary: make(map[string]string),
-		toolStarted: make(map[string]bool),
+		threadID:        threadID,
+		model:           model,
+		emit:            emit,
+		toolNames:       make(map[string]string),
+		toolSummary:     make(map[string]string),
+		toolStarted:     make(map[string]bool),
+		nativeSubagents: make(map[string]*nativeSubagent),
+		invokes:         make(map[string]*nativeSubagentInvoke),
 	}
 }
 
@@ -1157,6 +1195,7 @@ func (t *acpTurn) text() string { return t.builder.String() }
 type acpUpdatePayload struct {
 	SessionUpdate string          `json:"sessionUpdate"`
 	Content       json.RawMessage `json:"content"`
+	RawOutput     json.RawMessage `json:"rawOutput"`
 	ToolCallID    string          `json:"toolCallId"`
 	Name          string          `json:"name"`
 	Title         string          `json:"title"`
@@ -1201,13 +1240,52 @@ func (t *acpTurn) apply(raw json.RawMessage) {
 			})
 		}
 	case "tool_call":
-		t.startTool(u)
+		t.handleToolUpdate(u, true)
 	case "tool_call_update":
-		if u.Status == "completed" || u.Status == "failed" {
+		t.handleToolUpdate(u, false)
+	}
+}
+
+// handleToolUpdate routes one tool_call/tool_call_update. ACP-native
+// subagents report their child tools on the parent session with a
+// `<subagent-uuid>:<call-id>` id: those never enter the parent's flat tool
+// list. invoke_subagent itself is represented by the subagent card instead of
+// a parent tool row.
+func (t *acpTurn) handleToolUpdate(u acpUpdatePayload, initial bool) {
+	id := strings.TrimSpace(u.ToolCallID)
+	name := strings.TrimSpace(u.Name)
+	if id != "" && name != "" {
+		t.toolNames[id] = name
+	}
+	if name == "" {
+		name = t.toolNames[id]
+	}
+	if name == "" {
+		name = "tool"
+	}
+
+	if subID, callID, ok := t.splitNativeSubagentToolID(id); ok {
+		t.handleNativeSubagentTool(u, subID, callID, name)
+		return
+	}
+	if isInvokeSubagentTool(name) {
+		t.handleInvokeSubagent(u)
+		return
+	}
+
+	terminal := u.Status == "completed" || u.Status == "failed"
+	if initial {
+		t.startTool(u)
+		if terminal {
 			t.finishTool(u)
-		} else if !t.toolStarted[u.ToolCallID] {
-			t.startTool(u)
 		}
+	} else if terminal {
+		t.finishTool(u)
+	} else if !t.toolStarted[id] {
+		t.startTool(u)
+	}
+	if terminal && isManageSubagentsTool(name) {
+		t.handleManageSubagents(u)
 	}
 }
 
@@ -1267,6 +1345,358 @@ func (t *acpTurn) finishTool(u acpUpdatePayload) {
 	t.summaries = append(t.summaries, truncate(name+": "+line, 200))
 }
 
+// splitNativeSubagentToolID splits a `<subagent-uuid>:<call-id>` tool id. The
+// left side must be a UUID or a subagent already registered on this turn, so a
+// normal tool id that happens to contain a colon is never swallowed.
+func (t *acpTurn) splitNativeSubagentToolID(toolCallID string) (subID, callID string, ok bool) {
+	id := strings.TrimSpace(toolCallID)
+	idx := strings.IndexByte(id, ':')
+	if idx <= 0 || idx >= len(id)-1 {
+		return "", "", false
+	}
+	left, right := id[:idx], id[idx+1:]
+	if isUUID(left) {
+		return left, right, true
+	}
+	if t != nil {
+		if _, tracked := t.nativeSubagents[left]; tracked {
+			return left, right, true
+		}
+	}
+	return "", "", false
+}
+
+// ensureNativeSubagent lazily registers a native subagent. Prefixed tool calls
+// can arrive before invoke_subagent completes (and reports the UUID), so the
+// fallback title is upgraded when the real Role/TypeName arrives.
+func (t *acpTurn) ensureNativeSubagent(subID string) *nativeSubagent {
+	if t.nativeSubagents == nil {
+		t.nativeSubagents = make(map[string]*nativeSubagent)
+	}
+	sub := t.nativeSubagents[subID]
+	if sub == nil {
+		sub = &nativeSubagent{id: subID, title: "Subagent", status: "running"}
+		t.nativeSubagents[subID] = sub
+	}
+	return sub
+}
+
+func (t *acpTurn) handleInvokeSubagent(u acpUpdatePayload) {
+	id := strings.TrimSpace(u.ToolCallID)
+	invoke := t.invokes[id]
+	if invoke == nil {
+		invoke = &nativeSubagentInvoke{}
+		t.invokes[id] = invoke
+	}
+	if role := argString(u.Args, "Role", "role"); role != "" {
+		invoke.role = role
+	}
+	if typeName := argString(u.Args, "TypeName", "typeName", "type_name"); typeName != "" {
+		invoke.typeName = typeName
+	}
+	if prompt := argString(u.Args, "Prompt", "prompt"); prompt != "" {
+		invoke.prompt = prompt
+	}
+
+	terminal := u.Status == "completed" || u.Status == "failed"
+	if !terminal {
+		// The invocation itself is represented by the subagent card once it
+		// completes; never emit a flat parent tool row for it.
+		return
+	}
+
+	if u.Status == "failed" {
+		// A failed invocation has no subagent to group; keep a normal failed
+		// tool row so the parent turn still shows what happened.
+		if !t.toolStarted[id] {
+			t.startTool(u)
+		}
+		t.finishTool(u)
+		return
+	}
+
+	subID := extractSubagentUUID(acpToolOutput(u))
+	if subID == "" {
+		// Without a conversation id there is nothing to group under; fall back
+		// to a normal tool row rather than dropping the invocation.
+		if !t.toolStarted[id] {
+			t.startTool(u)
+		}
+		t.finishTool(u)
+		return
+	}
+
+	sub := t.ensureNativeSubagent(subID)
+	title := firstNonEmpty(invoke.role, invoke.typeName, "Subagent")
+	if title != "Subagent" || strings.TrimSpace(sub.title) == "" {
+		sub.title = title
+	}
+	sub.prompt = invoke.prompt
+	if sub.status == "" {
+		sub.status = "running"
+	}
+	t.emit(StreamEvent{
+		Type:     EventSubagent,
+		ThreadID: t.threadID,
+		ToolID:   subID,
+		ToolName: sub.title,
+		Status:   sub.status,
+		Summary:  truncate(oneLine(invoke.prompt), 160),
+		Native:   true,
+	})
+}
+
+// handleNativeSubagentTool surfaces one prefixed child tool call as a
+// subagent_update. It deliberately never emits EventToolStart/EventToolEnd:
+// those belong only to the parent's own flat tool list.
+func (t *acpTurn) handleNativeSubagentTool(u acpUpdatePayload, subID, callID, name string) {
+	sub := t.ensureNativeSubagent(subID)
+	fullID := strings.TrimSpace(u.ToolCallID)
+	terminal := u.Status == "completed" || u.Status == "failed"
+
+	summary := acpArgsSummary(u.Args)
+	if summary == "" {
+		summary = truncate(oneLine(u.Title), 160)
+	}
+	output := ""
+	if terminal {
+		output = acpToolOutput(u)
+		finishSummary := truncate(oneLine(output), 200)
+		if finishSummary == "" {
+			finishSummary = truncate(oneLine(u.Title), 200)
+		}
+		if finishSummary != "" {
+			summary = finishSummary
+		}
+	}
+
+	if !t.toolStarted[fullID] {
+		t.toolStarted[fullID] = true
+	}
+	t.toolNames[fullID] = name
+	if summary != "" {
+		t.toolSummary[fullID] = summary
+	}
+
+	status := strings.TrimSpace(u.Status)
+	if status == "" {
+		if terminal {
+			status = "completed"
+		} else {
+			status = "running"
+		}
+	}
+
+	eventSummary := name
+	if summary != "" {
+		eventSummary = truncate(name+": "+summary, 200)
+	}
+	if eventSummary != "" {
+		sub.summary = eventSummary
+	}
+	subStatus := sub.status
+	if subStatus == "" {
+		sub.status = "running"
+		subStatus = "running"
+	}
+
+	t.emit(StreamEvent{
+		Type:     EventSubagent,
+		ThreadID: t.threadID,
+		ToolID:   subID,
+		ToolName: sub.title,
+		Status:   subStatus,
+		Summary:  eventSummary,
+		Native:   true,
+		SubagentTool: &SubagentToolUpdate{
+			ID:      callID,
+			Name:    name,
+			Status:  status,
+			Summary: summary,
+		},
+	})
+
+	if terminal {
+		line := oneLine(output)
+		if line == "" {
+			line = t.toolSummary[fullID]
+		}
+		if line == "" {
+			line = summary
+		}
+		if line == "" {
+			line = "no output"
+		}
+		t.summaries = append(t.summaries, truncate(sub.title+" · "+name+": "+line, 200))
+	}
+}
+
+// handleManageSubagents applies kill/kill_all once the management call
+// completes, so a killed native subagent never stays running in the UI.
+func (t *acpTurn) handleManageSubagents(u acpUpdatePayload) {
+	action := strings.ToLower(strings.TrimSpace(argString(u.Args, "Action", "action")))
+	if action != "kill" && action != "kill_all" {
+		return
+	}
+	target := argString(u.Args,
+		"SubagentId", "subagentId", "subagent_id",
+		"ConversationId", "conversationId", "conversation_id",
+		"Target", "target", "Id", "id",
+	)
+	for _, id := range t.nativeSubagentIDs() {
+		sub := t.nativeSubagents[id]
+		if sub.status != "running" {
+			continue
+		}
+		if action == "kill" && target != "" &&
+			!strings.EqualFold(target, id) && !strings.EqualFold(target, sub.title) {
+			continue
+		}
+		sub.status = "cancelled"
+		t.emit(StreamEvent{
+			Type:     EventSubagent,
+			ThreadID: t.threadID,
+			ToolID:   id,
+			ToolName: sub.title,
+			Status:   "cancelled",
+			Native:   true,
+		})
+	}
+}
+
+// finalizeSubagents closes out every still-running native subagent so a clean,
+// cancelled, or failed turn never leaves a subagent card stuck on running.
+func (t *acpTurn) finalizeSubagents(finalStatus string) {
+	if len(t.nativeSubagents) == 0 {
+		return
+	}
+	for _, id := range t.nativeSubagentIDs() {
+		sub := t.nativeSubagents[id]
+		if sub.status != "running" {
+			continue
+		}
+		sub.status = finalStatus
+		t.emit(StreamEvent{
+			Type:     EventSubagent,
+			ThreadID: t.threadID,
+			ToolID:   id,
+			ToolName: sub.title,
+			Status:   finalStatus,
+			Summary:  sub.summary,
+			Native:   true,
+		})
+	}
+}
+
+// nativeSubagentIDs returns the registered UUIDs in deterministic order.
+func (t *acpTurn) nativeSubagentIDs() []string {
+	ids := make([]string, 0, len(t.nativeSubagents))
+	for id := range t.nativeSubagents {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func isInvokeSubagentTool(name string) bool {
+	return strings.Contains(strings.ToLower(name), "invoke_subagent")
+}
+
+func isManageSubagentsTool(name string) bool {
+	return strings.Contains(strings.ToLower(name), "manage_subagents")
+}
+
+// argString returns the first non-empty string argument among keys.
+func argString(args map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if value, ok := args[key].(string); ok && strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+// isUUID reports whether s is exactly a 36-character 8-4-4-4-12 hex UUID.
+func isUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		switch i {
+		case 8, 13, 18, 23:
+			if s[i] != '-' {
+				return false
+			}
+		default:
+			c := s[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isHexOrDash(c byte) bool {
+	return c == '-' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// extractSubagentUUID finds the subagent conversation id in tool output. ACP
+// agents return JSON with conversationId/conversation_id; some builds only
+// mention the UUID in prose, so fall back to a boundary-checked scan.
+func extractSubagentUUID(output string) string {
+	text := strings.TrimSpace(output)
+	if text == "" {
+		return ""
+	}
+	if strings.HasPrefix(text, "{") || strings.HasPrefix(text, "[") {
+		var parsed any
+		if err := json.Unmarshal([]byte(text), &parsed); err == nil {
+			if id := findConversationID(parsed); id != "" {
+				return id
+			}
+		}
+	}
+	for i := 0; i+36 <= len(text); i++ {
+		if !isUUID(text[i : i+36]) {
+			continue
+		}
+		beforeOK := i == 0 || !isHexOrDash(text[i-1])
+		afterOK := i+36 == len(text) || !isHexOrDash(text[i+36])
+		if beforeOK && afterOK {
+			return text[i : i+36]
+		}
+	}
+	return ""
+}
+
+// findConversationID walks decoded JSON looking for a conversationId value.
+func findConversationID(value any) string {
+	switch typed := value.(type) {
+	case map[string]any:
+		for key, child := range typed {
+			switch strings.ToLower(key) {
+			case "conversationid", "conversation_id":
+				if id, ok := child.(string); ok && isUUID(strings.TrimSpace(id)) {
+					return strings.TrimSpace(id)
+				}
+			}
+		}
+		for _, child := range typed {
+			if id := findConversationID(child); id != "" {
+				return id
+			}
+		}
+	case []any:
+		for _, child := range typed {
+			if id := findConversationID(child); id != "" {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
 func acpContentText(raw json.RawMessage) string {
 	if len(raw) == 0 {
 		return ""
@@ -1301,6 +1731,22 @@ func acpToolOutputText(raw json.RawMessage) string {
 		}
 	}
 	return ""
+}
+
+// acpToolOutput prefers the normalized content block and falls back to
+// rawOutput, which some tools use for their structured result.
+func acpToolOutput(u acpUpdatePayload) string {
+	if text := acpToolOutputText(u.Content); text != "" {
+		return text
+	}
+	if len(u.RawOutput) == 0 {
+		return ""
+	}
+	var text string
+	if err := json.Unmarshal(u.RawOutput, &text); err == nil {
+		return text
+	}
+	return string(u.RawOutput)
 }
 
 func acpArgsSummary(args map[string]any) string {

@@ -694,6 +694,47 @@ Tool-call gotchas:
 - Text deltas are incremental chunks; concatenate `agent_message_chunk.content.text`
   per turn. Thought chunks are separate (`agent_thought_chunk`).
 
+#### Native subagent tool updates
+
+Antigravity can fan work out to its own subagents. The parent session sees the
+whole lifecycle:
+
+1. The parent calls `invoke_subagent`. `args` carries `Role`, `TypeName`,
+   `Prompt`, and `Model` (PascalCase, like other ACP tool args):
+
+   ```json
+   {"sessionUpdate":"tool_call","toolCallId":"toolu_vrtx_invoke",
+    "name":"invoke_subagent","status":"in_progress",
+    "args":{"Role":"Explorer","TypeName":"explore","Prompt":"Map the repo","Model":"gemini-4-neon-high"}}
+   ```
+
+   Its completion output contains the subagent's conversation id (a UUID),
+   commonly as `conversationId` / `conversation_id` JSON:
+
+   ```json
+   {"sessionUpdate":"tool_call_update","toolCallId":"toolu_vrtx_invoke",
+    "name":"invoke_subagent","status":"completed",
+    "content":[{"type":"content","content":{"type":"text",
+      "text":"{\"conversationId\":\"123e4567-e89b-12d3-a456-426614174000\"}"}}]}
+   ```
+
+2. Every tool the subagent runs arrives on the **parent** session as a normal
+   `tool_call` / `tool_call_update`, but `toolCallId` is prefixed with the
+   subagent's UUID:
+
+   ```json
+   {"sessionUpdate":"tool_call","toolCallId":"123e4567-e89b-12d3-a456-426614174000:call_1",
+    "name":"read_file","status":"in_progress","args":{"Path":"README.md"}}
+   ```
+
+   Split on the **first** `:`; the left side is the subagent UUID, the right
+   side is the call-local id. These prefixed calls belong to the subagent, not
+   to the parent's flat tool list.
+
+3. `manage_subagents` uses the same prefixed convention for its own calls;
+   its completion `args.Action` is `kill` (with a target conversation id) or
+   `kill_all`, after which those subagents are cancelled.
+
 ### 2.7 Permissions (server → client request)
 
 With `default`/`plan` mode (no `--dangerously-skip-permissions`), the agent sends

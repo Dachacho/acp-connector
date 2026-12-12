@@ -124,6 +124,14 @@ func (f *fakeACPConn) reply(id json.RawMessage, result any) {
 	f.send(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
 }
 
+func (f *fakeACPConn) replyError(id json.RawMessage, code int, message string) {
+	f.send(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"error":   map[string]any{"code": code, "message": message},
+	})
+}
+
 func (f *fakeACPConn) notify(method string, params any) {
 	f.send(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
 }
@@ -1194,4 +1202,347 @@ func TestACPTurnIdleTimeoutAborts(t *testing.T) {
 	if msg := conn.next(t); msg.Method != "session/cancel" {
 		t.Fatalf("request method = %q, want session/cancel", msg.Method)
 	}
+}
+
+const testSubagentUUID = "123e4567-e89b-12d3-a456-426614174000"
+
+func applyTurnUpdate(t *testing.T, turn *acpTurn, kind string, fields map[string]any) {
+	t.Helper()
+	update := map[string]any{"sessionUpdate": kind}
+	for key, value := range fields {
+		update[key] = value
+	}
+	raw, err := json.Marshal(update)
+	if err != nil {
+		t.Fatalf("marshal %s update: %v", kind, err)
+	}
+	turn.apply(raw)
+}
+
+func acpContentBlock(text string) []map[string]any {
+	return []map[string]any{{
+		"type":    "content",
+		"content": map[string]any{"type": "text", "text": text},
+	}}
+}
+
+func subagentEvents(events []StreamEvent) []StreamEvent {
+	out := make([]StreamEvent, 0, 2)
+	for _, event := range events {
+		if event.Type == EventSubagent {
+			out = append(out, event)
+		}
+	}
+	return out
+}
+
+func TestACPTurnInvokeSubagentBecomesNativeSubagent(t *testing.T) {
+	collector := &eventCollector{}
+	turn := newACPTurn("thr_native", "model", collector.add)
+
+	applyTurnUpdate(t, turn, "tool_call", map[string]any{
+		"toolCallId": "toolu_invoke",
+		"name":       "invoke_subagent",
+		"status":     "in_progress",
+		"args": map[string]any{
+			"Role":     "Explorer",
+			"TypeName": "explore",
+			"Prompt":   "Map the repo\ncarefully",
+			"Model":    "gemini-4-neon-high",
+		},
+	})
+	applyTurnUpdate(t, turn, "tool_call_update", map[string]any{
+		"toolCallId": "toolu_invoke",
+		"name":       "invoke_subagent",
+		"status":     "completed",
+		"content":    acpContentBlock(`{"conversationId":"` + testSubagentUUID + `"}`),
+	})
+
+	events := collector.snapshot()
+	for _, event := range events {
+		if event.Type == EventToolStart || event.Type == EventToolEnd {
+			t.Fatalf("invoke_subagent leaked a flat parent tool event: %+v", event)
+		}
+	}
+	subs := subagentEvents(events)
+	if len(subs) != 1 {
+		t.Fatalf("subagent events = %d, want 1 (%#v)", len(subs), events)
+	}
+	event := subs[0]
+	if !event.Native {
+		t.Error("subagent event is not marked native")
+	}
+	if event.ToolID != testSubagentUUID {
+		t.Errorf("subagent ToolID = %q, want %q", event.ToolID, testSubagentUUID)
+	}
+	if event.ToolName != "Explorer" {
+		t.Errorf("subagent title = %q, want Explorer", event.ToolName)
+	}
+	if event.Status != "running" {
+		t.Errorf("subagent status = %q, want running", event.Status)
+	}
+	if !strings.Contains(event.Summary, "Map the repo carefully") {
+		t.Errorf("subagent summary = %q, want the one-line prompt", event.Summary)
+	}
+}
+
+func TestACPTurnGroupsNativeSubagentToolUpdates(t *testing.T) {
+	collector := &eventCollector{}
+	turn := newACPTurn("thr_group", "model", collector.add)
+	otherUUID := "223e4567-e89b-12d3-a456-426614174111"
+
+	applyTurnUpdate(t, turn, "tool_call", map[string]any{
+		"toolCallId": testSubagentUUID + ":call_1",
+		"name":       "read_file",
+		"status":     "in_progress",
+		"args":       map[string]any{"Path": "README.md"},
+	})
+	applyTurnUpdate(t, turn, "tool_call", map[string]any{
+		"toolCallId": otherUUID + ":call_9",
+		"name":       "grep",
+		"status":     "in_progress",
+		"args":       map[string]any{"pattern": "delegate"},
+	})
+	applyTurnUpdate(t, turn, "tool_call_update", map[string]any{
+		"toolCallId": testSubagentUUID + ":call_1",
+		"name":       "read_file",
+		"status":     "completed",
+		"content":    acpContentBlock("README contents"),
+	})
+
+	events := collector.snapshot()
+	for _, event := range events {
+		if event.Type == EventToolStart || event.Type == EventToolEnd {
+			t.Fatalf("prefixed subagent tool leaked a flat parent event: %+v", event)
+		}
+	}
+	subs := subagentEvents(events)
+	if len(subs) != 3 {
+		t.Fatalf("subagent events = %d, want 3 (%#v)", len(subs), events)
+	}
+	if subs[0].ToolID != testSubagentUUID || subs[0].SubagentTool == nil {
+		t.Fatalf("first subagent event = %+v", subs[0])
+	}
+	if got := subs[0].SubagentTool; got.ID != "call_1" || got.Name != "read_file" || got.Summary != "README.md" {
+		t.Errorf("first tool update = %+v", got)
+	}
+	if subs[1].ToolID != otherUUID || subs[1].SubagentTool == nil || subs[1].SubagentTool.ID != "call_9" {
+		t.Errorf("second subagent event = %+v", subs[1])
+	}
+	last := subs[2]
+	if last.SubagentTool == nil || last.SubagentTool.Status != "completed" || last.SubagentTool.Summary != "README contents" {
+		t.Errorf("terminal tool update = %+v", last.SubagentTool)
+	}
+	if !strings.Contains(last.Summary, "read_file") {
+		t.Errorf("subagent summary = %q, want the tool name", last.Summary)
+	}
+
+	found := false
+	for _, summary := range turn.summaries {
+		if strings.Contains(summary, "read_file") && strings.Contains(summary, "README contents") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("turn summaries = %#v, want a read_file line", turn.summaries)
+	}
+}
+
+func TestACPTurnNativeToolBeforeInvokeUpgradesTitle(t *testing.T) {
+	collector := &eventCollector{}
+	turn := newACPTurn("thr_order", "model", collector.add)
+
+	applyTurnUpdate(t, turn, "tool_call", map[string]any{
+		"toolCallId": testSubagentUUID + ":call_1",
+		"name":       "grep",
+		"status":     "in_progress",
+		"args":       map[string]any{"pattern": "todo"},
+	})
+	first := subagentEvents(collector.snapshot())
+	if len(first) != 1 || first[0].ToolName != "Subagent" {
+		t.Fatalf("fallback subagent = %+v, want title Subagent", first)
+	}
+
+	applyTurnUpdate(t, turn, "tool_call", map[string]any{
+		"toolCallId": "toolu_invoke",
+		"name":       "invoke_subagent",
+		"status":     "in_progress",
+		"args": map[string]any{
+			"Role":     "Reviewer",
+			"TypeName": "review",
+			"Prompt":   "Review the change",
+		},
+	})
+	applyTurnUpdate(t, turn, "tool_call_update", map[string]any{
+		"toolCallId": "toolu_invoke",
+		"name":       "invoke_subagent",
+		"status":     "completed",
+		"content":    acpContentBlock(`{"conversation_id":"` + testSubagentUUID + `"}`),
+	})
+
+	subs := subagentEvents(collector.snapshot())
+	if len(subs) != 2 {
+		t.Fatalf("subagent events = %d, want 2 (%#v)", len(subs), subs)
+	}
+	if subs[1].ToolName != "Reviewer" || subs[1].Status != "running" {
+		t.Errorf("upgraded subagent = %+v, want Reviewer/running", subs[1])
+	}
+	if got := turn.ensureNativeSubagent(testSubagentUUID).title; got != "Reviewer" {
+		t.Errorf("tracked title = %q, want Reviewer", got)
+	}
+}
+
+func TestACPTurnManageSubagentsKillCancelsNativeSubagent(t *testing.T) {
+	collector := &eventCollector{}
+	turn := newACPTurn("thr_kill", "model", collector.add)
+
+	applyTurnUpdate(t, turn, "tool_call", map[string]any{
+		"toolCallId": testSubagentUUID + ":call_1",
+		"name":       "grep",
+		"status":     "in_progress",
+	})
+	applyTurnUpdate(t, turn, "tool_call", map[string]any{
+		"toolCallId": "toolu_manage",
+		"name":       "manage_subagents",
+		"status":     "in_progress",
+		"args":       map[string]any{"Action": "kill", "SubagentId": testSubagentUUID},
+	})
+	applyTurnUpdate(t, turn, "tool_call_update", map[string]any{
+		"toolCallId": "toolu_manage",
+		"name":       "manage_subagents",
+		"status":     "completed",
+		"args":       map[string]any{"Action": "kill", "SubagentId": testSubagentUUID},
+	})
+
+	subs := subagentEvents(collector.snapshot())
+	if len(subs) == 0 {
+		t.Fatal("no subagent events")
+	}
+	last := subs[len(subs)-1]
+	if last.ToolID != testSubagentUUID || last.Status != "cancelled" || !last.Native {
+		t.Errorf("kill event = %+v, want cancelled native subagent", last)
+	}
+}
+
+func TestACPTurnFinalizeSubagents(t *testing.T) {
+	for _, status := range []string{"done", "cancelled", "error"} {
+		t.Run(status, func(t *testing.T) {
+			collector := &eventCollector{}
+			turn := newACPTurn("thr_finalize", "model", collector.add)
+			applyTurnUpdate(t, turn, "tool_call", map[string]any{
+				"toolCallId": testSubagentUUID + ":call_1",
+				"name":       "grep",
+				"status":     "in_progress",
+			})
+
+			turn.finalizeSubagents(status)
+
+			subs := subagentEvents(collector.snapshot())
+			if len(subs) != 2 {
+				t.Fatalf("subagent events = %d, want running + terminal (%#v)", len(subs), subs)
+			}
+			last := subs[len(subs)-1]
+			if last.ToolID != testSubagentUUID || last.Status != status || !last.Native {
+				t.Errorf("terminal event = %+v, want %s native", last, status)
+			}
+
+			// A second finalize must not emit again.
+			turn.finalizeSubagents(status)
+			if got := len(subagentEvents(collector.snapshot())); got != 2 {
+				t.Errorf("second finalize emitted %d events, want 2 total", got)
+			}
+		})
+	}
+}
+
+// startFinalizeTurn starts one ACP turn and registers a native subagent through
+// an invoke_subagent completion, returning everything the caller needs to drive
+// the prompt response deterministically.
+func startFinalizeTurn(t *testing.T) (*fakeACPConn, *eventCollector, <-chan acpSendResult, context.CancelFunc, json.RawMessage) {
+	t.Helper()
+	conn := newFakeACPConn(t)
+	prov := NewACP(ACPConfig{
+		CommandFactory: func() (*ACPTransport, error) { return conn.transport(), nil },
+		IdleTimeout:    time.Hour,
+	})
+	t.Cleanup(func() { _ = prov.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	collector := &eventCollector{}
+	resultCh := make(chan acpSendResult, 1)
+	go func() {
+		sid, text, summaries, err := prov.Send(ctx, SendParams{
+			ThreadID: "thr_send_finalize",
+			CWD:      "/tmp/finalize",
+			Prompt:   "spawn a subagent",
+		}, collector.add)
+		resultCh <- acpSendResult{sessionID: sid, text: text, summaries: summaries, err: err}
+	}()
+
+	conn.handleInitialize(t)
+	conn.handleSessionNew(t, "/tmp/finalize", "")
+	prompt := conn.next(t)
+	if prompt.Method != "session/prompt" {
+		t.Fatalf("request method = %q, want session/prompt", prompt.Method)
+	}
+	conn.notify("session/update", acpUpdate("tool_call_update", map[string]any{
+		"toolCallId": "toolu_invoke",
+		"name":       "invoke_subagent",
+		"status":     "completed",
+		"args": map[string]any{
+			"Role":   "Explorer",
+			"Prompt": "Map the repo",
+		},
+		"content": acpContentBlock(`{"conversationId":"` + testSubagentUUID + `"}`),
+	}))
+	return conn, collector, resultCh, cancel, prompt.ID
+}
+
+func assertFinalSubagentStatus(t *testing.T, collector *eventCollector, want string) {
+	t.Helper()
+	subs := subagentEvents(collector.snapshot())
+	if len(subs) == 0 {
+		t.Fatal("no subagent events")
+	}
+	last := subs[len(subs)-1]
+	if last.ToolID != testSubagentUUID || last.Status != want || !last.Native {
+		t.Errorf("terminal subagent event = %+v, want %s native", last, want)
+	}
+}
+
+func TestACPSendFinalizesRunningSubagents(t *testing.T) {
+	t.Run("clean turn", func(t *testing.T) {
+		conn, collector, resultCh, _, promptID := startFinalizeTurn(t)
+		conn.reply(promptID, map[string]any{"stopReason": "end_turn"})
+		res := waitACPResult(t, resultCh)
+		if res.err != nil {
+			t.Fatalf("Send: %v", res.err)
+		}
+		assertFinalSubagentStatus(t, collector, "done")
+	})
+
+	t.Run("cancelled turn", func(t *testing.T) {
+		conn, collector, resultCh, cancel, promptID := startFinalizeTurn(t)
+		cancel()
+		if msg := conn.next(t); msg.Method != "session/cancel" {
+			t.Fatalf("request method = %q, want session/cancel", msg.Method)
+		}
+		conn.reply(promptID, map[string]any{"stopReason": "cancelled"})
+		res := waitACPResult(t, resultCh)
+		if !errors.Is(res.err, context.Canceled) {
+			t.Fatalf("Send error = %v, want context.Canceled", res.err)
+		}
+		assertFinalSubagentStatus(t, collector, "cancelled")
+	})
+
+	t.Run("failed turn", func(t *testing.T) {
+		conn, collector, resultCh, _, promptID := startFinalizeTurn(t)
+		conn.replyError(promptID, -32000, "boom")
+		res := waitACPResult(t, resultCh)
+		if res.err == nil || !strings.Contains(res.err.Error(), "boom") {
+			t.Fatalf("Send error = %v, want boom", res.err)
+		}
+		assertFinalSubagentStatus(t, collector, "error")
+	})
 }

@@ -220,6 +220,111 @@ func TestSetSeqIsMonotonic(t *testing.T) {
 	}
 }
 
+func TestActiveTurnSnapshotCollectsNativeSubagents(t *testing.T) {
+	env := newTestEnv(t, "")
+	const uuid = "123e4567-e89b-12d3-a456-426614174000"
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce, releaseOnce sync.Once
+	releaseTurn := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseTurn)
+
+	env.opencode.setSend(func(ctx context.Context, p provider.SendParams, emit func(provider.StreamEvent)) (string, string, []string, error) {
+		emit(provider.StreamEvent{
+			Type:     provider.EventSubagent,
+			ThreadID: p.ThreadID,
+			ToolID:   uuid,
+			ToolName: "Explorer",
+			Status:   "running",
+			Summary:  "mapping the repo",
+			Native:   true,
+		})
+		emit(provider.StreamEvent{
+			Type:     provider.EventSubagent,
+			ThreadID: p.ThreadID,
+			ToolID:   uuid,
+			ToolName: "Explorer",
+			Status:   "running",
+			Native:   true,
+			SubagentTool: &provider.SubagentToolUpdate{
+				ID:      "call_1",
+				Name:    "read_file",
+				Status:  "in_progress",
+				Summary: "README.md",
+			},
+		})
+		emit(provider.StreamEvent{
+			Type:     provider.EventSubagent,
+			ThreadID: p.ThreadID,
+			ToolID:   uuid,
+			ToolName: "Explorer",
+			Status:   "running",
+			Native:   true,
+			SubagentTool: &provider.SubagentToolUpdate{
+				ID:      "call_2",
+				Name:    "grep",
+				Status:  "completed",
+				Summary: "found 2 matches",
+			},
+		})
+		startOnce.Do(func() { close(started) })
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return p.ThreadID, "", nil, ctx.Err()
+		}
+		return p.ThreadID, "done", nil, nil
+	})
+
+	thread := env.createThread(t, map[string]any{
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{
+		"content": "spawn a native subagent",
+	}, "")
+	if resp.StatusCode != http.StatusAccepted {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("send status = %d: %s", resp.StatusCode, payload)
+	}
+	resp.Body.Close()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("provider never started streaming")
+	}
+
+	detail := decodeResponse[struct {
+		ActiveTurn *ActiveTurnSnapshot `json:"activeTurn"`
+	}](t, env.do(t, http.MethodGet, "/api/threads/"+thread.ID, nil, ""))
+	if detail.ActiveTurn == nil {
+		t.Fatal("activeTurn missing while the turn is mid-stream")
+	}
+	subs := detail.ActiveTurn.Subagents
+	if len(subs) != 1 {
+		t.Fatalf("subagents = %+v, want one native subagent", subs)
+	}
+	sub := subs[0]
+	if !sub.Native || sub.TaskID != uuid || sub.Title != "Explorer" {
+		t.Errorf("subagent = %+v, want native Explorer", sub)
+	}
+	if len(sub.Tools) != 2 {
+		t.Fatalf("subagent tools = %+v, want 2", sub.Tools)
+	}
+	if sub.Tools[0].ID != "call_1" || sub.Tools[0].Status != "in_progress" || sub.Tools[0].Summary != "README.md" {
+		t.Errorf("tools[0] = %+v", sub.Tools[0])
+	}
+	if sub.Tools[1].ID != "call_2" || sub.Tools[1].Status != "completed" || sub.Tools[1].Summary != "found 2 matches" {
+		t.Errorf("tools[1] = %+v", sub.Tools[1])
+	}
+
+	releaseTurn()
+}
+
 func TestUpdateActiveToolIgnoresFinishedNameMatch(t *testing.T) {
 	tools := []ActiveTool{{ID: "t1", Name: "grep", Status: "done", Summary: "old"}}
 	updateActiveTool(&tools, ActiveTool{Name: "grep", Status: "running"})

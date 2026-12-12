@@ -415,13 +415,45 @@ function normalizeActiveSubagent(raw) {
   const taskId = pick(raw, 'taskId', 'task_id', 'toolId', 'tool_id', 'id');
   const childThreadId = pick(raw, 'childThreadId', 'child_thread_id', 'threadId', 'thread_id');
   if (!taskId && !childThreadId) return null;
+  const toolsRaw = pick(raw, 'tools');
   return {
     taskId: String(taskId || childThreadId),
     childThreadId: String(childThreadId || ''),
     title: String(pick(raw, 'title', 'toolName', 'tool_name', 'name') || ''),
     status: String(pick(raw, 'status', 'state') || 'running'),
     summary: String(pick(raw, 'summary', 'text') || ''),
+    native: Boolean(pick(raw, 'native')),
+    tools: (Array.isArray(toolsRaw) ? toolsRaw : []).map(normalizeActiveTool).filter(Boolean),
   };
+}
+
+/* Upsert native subagent tool rows by call id (falling back to name) and keep
+   only the newest 50, matching the server's low-RAM snapshot cap. */
+function mergeActiveTools(previous, ...sources) {
+  const list = (Array.isArray(previous) ? previous : []).map(normalizeActiveTool).filter(Boolean);
+  const indexOf = (tool) => list.findIndex((item) => (
+    tool.id && item.id ? item.id === tool.id : (!tool.id && !item.id && item.name === tool.name)
+  ));
+  for (const source of sources) {
+    const items = Array.isArray(source) ? source : (source ? [source] : []);
+    for (const raw of items) {
+      const next = normalizeActiveTool(raw);
+      if (!next) continue;
+      const at = indexOf(next);
+      if (at === -1) {
+        list.push(next);
+        continue;
+      }
+      const prev = list[at];
+      list[at] = {
+        id: next.id || prev.id,
+        name: next.name || prev.name,
+        status: next.status || prev.status,
+        summary: next.summary || prev.summary,
+      };
+    }
+  }
+  return list.slice(-50);
 }
 
 function normalizeActiveTurn(raw) {
@@ -3489,6 +3521,8 @@ function upsertLiveSub(live, raw) {
     summary: raw.summary !== undefined && raw.summary !== null && raw.summary !== ''
       ? String(raw.summary)
       : (previous?.summary || ''),
+    native: Boolean(raw.native) || Boolean(previous?.native),
+    tools: mergeActiveTools(previous?.tools, raw.tools, raw.subagentTool),
   };
   if (at === undefined) {
     live.subIndex.set(key, live.subs.length);
@@ -3532,6 +3566,8 @@ function applyLiveEvent(live, event) {
         title: event.toolName,
         status: event.status || 'running',
         summary: event.summary || event.text || '',
+        native: event.native,
+        subagentTool: event.subagentTool,
       });
       break;
     default:
@@ -3615,6 +3651,8 @@ function mergeLiveTurn(remote, local) {
       remoteSub.status = sub.status;
     }
     if (!remoteSub.summary && sub.summary) remoteSub.summary = sub.summary;
+    if (sub.native) remoteSub.native = true;
+    remoteSub.tools = mergeActiveTools(remoteSub.tools, sub.tools);
   }
   return remote;
 }
@@ -3649,6 +3687,8 @@ function seedLiveTurn(live, stickThread = true) {
       status: sub.status,
       summary: sub.summary,
       childThreadId: sub.childThreadId,
+      native: sub.native,
+      tools: sub.tools,
     });
   }
 
@@ -3823,6 +3863,13 @@ function openThreadRow(childId, title) {
 
 async function ensureSubagentDetail(card) {
   if (!card || card.loading) return;
+
+  /* Native ACP subagents live entirely on the parent session: there is no
+     child thread to resolve, fetch, or stream. */
+  if (card.native) {
+    renderSubagentToolList(card);
+    return;
+  }
 
   if (!card.childId) {
     card.loading = true;
@@ -4403,7 +4450,8 @@ const SUB_BADGES = { running: 'running', done: 'done', error: 'failed', cancelle
    transcript. `seed.childThreadId` wires Open → without an extra lookup. */
 function createSubagentCard(seed = {}) {
   const taskId = String(seed.taskId || seed.childThreadId || seed.title || 'subagent');
-  const root = el('details', 'subagent-card is-running');
+  const native = Boolean(seed.native);
+  const root = el('details', `subagent-card is-running${native ? ' is-native' : ''}`);
   root.dataset.task = taskId;
 
   const head = el('summary', 'subagent-head');
@@ -4415,19 +4463,23 @@ function createSubagentCard(seed = {}) {
   inlineOpen.setAttribute('role', 'button');
   inlineOpen.tabIndex = 0;
   inlineOpen.title = 'Open this child chat';
+  inlineOpen.hidden = native;
   head.appendChild(inlineOpen);
   const badge = el('span', 'subagent-badge', 'running');
   head.appendChild(badge);
 
   const body = el('div', 'subagent-body');
   const actions = el('div', 'subagent-actions');
+  actions.hidden = native;
   const openBtn = el('button', 'subagent-open-btn', 'Open chat →');
   openBtn.type = 'button';
+  openBtn.hidden = native;
   actions.appendChild(openBtn);
   const summary = el('div', 'subagent-summary');
+  const toolsWrap = el('div', 'subagent-tools');
   const liveWrap = el('div', 'subagent-live');
   const detail = el('div', 'subagent-detail');
-  body.append(actions, summary, liveWrap, detail);
+  body.append(actions, summary, toolsWrap, liveWrap, detail);
   root.append(head, body);
 
   const card = {
@@ -4435,13 +4487,18 @@ function createSubagentCard(seed = {}) {
     root,
     badge,
     body,
+    actions,
     summary,
+    toolsWrap,
     detail,
     liveWrap,
     openBtn,
+    inlineOpen,
     childId: String(seed.childThreadId || ''),
     lastText: '',
     title: String(seed.title || ''),
+    native,
+    tools: mergeActiveTools([], seed.tools, seed.subagentTool),
     loading: false,
     loaded: false,
     loadedFor: '',
@@ -4471,18 +4528,40 @@ function createSubagentCard(seed = {}) {
     status: seed.status,
     summary: seed.summary,
     childThreadId: seed.childThreadId,
+    native,
+    tools: seed.tools,
+    subagentTool: seed.subagentTool,
   });
   return card;
 }
 
+/* Native subagents have no child thread, so the delegated-chat affordances are
+   meaningless for them. Toggling the class hides them without touching the DOM
+   shape (see .subagent-card.is-native in style.css). */
+function setCardNative(card, native) {
+  if (!card) return;
+  if (native) card.native = true;
+  card.root.classList.toggle('is-native', Boolean(card.native));
+  if (card.openBtn) card.openBtn.hidden = Boolean(card.native);
+  if (card.inlineOpen) card.inlineOpen.hidden = Boolean(card.native);
+  if (card.actions) card.actions.hidden = Boolean(card.native);
+}
+
 function applySubagentCardState(card, event = {}) {
   if (!card?.root) return;
+  if (event.native) setCardNative(card, true);
+
   const childId = String(event.childThreadId || '');
   if (childId && card.childId !== childId) {
     card.childId = childId;
     card.loaded = false;
     card.loadedFor = '';
   }
+
+  if (Array.isArray(event.tools) || event.subagentTool) {
+    card.tools = mergeActiveTools(card.tools, event.tools, event.subagentTool);
+  }
+  renderSubagentToolList(card);
 
   const statusClass = subStatusFromEvent(event.status);
   card.root.classList.remove('is-running', 'is-done', 'is-error', 'is-cancelled');
@@ -4493,7 +4572,9 @@ function applySubagentCardState(card, event = {}) {
     const nameEl = card.root.querySelector('.subagent-name');
     if (nameEl) nameEl.textContent = card.title;
   }
-  card.root.title = 'Click to inspect the delegated thread';
+  card.root.title = card.native
+    ? 'Click to inspect this subagent and its tool activity'
+    : 'Click to inspect the delegated thread';
 
   const text = String(event.summary || event.text || event.error || '');
   if (text && text !== card.lastText) {
@@ -4501,7 +4582,7 @@ function applySubagentCardState(card, event = {}) {
     card.lastText = text;
   }
   if (card.root.open) {
-    ensureSubagentStream(card);
+    if (!card.native) ensureSubagentStream(card);
     refreshSubagentLive(card);
   }
   if (statusClass !== 'running') {
@@ -4509,8 +4590,32 @@ function applySubagentCardState(card, event = {}) {
        inline instead of relying on the (now-cleared) live cache. */
     card.loaded = false;
     card.loadedFor = '';
-    if (card.root.open) ensureSubagentDetail(card);
+    if (card.root.open && !card.native) ensureSubagentDetail(card);
   }
+}
+
+/* Compact read-only activity list for a native ACP subagent. Bounded by the
+   server snapshot and merged by call id, so repeated updates replace rows. */
+function renderSubagentToolList(card) {
+  if (!card?.toolsWrap) return;
+  card.toolsWrap.replaceChildren();
+  if (!card.native) return;
+
+  const tools = Array.isArray(card.tools) ? card.tools : [];
+  if (!tools.length) {
+    card.toolsWrap.appendChild(el('div', 'subagent-tools-hint', 'Waiting for subagent activity…'));
+    return;
+  }
+  const list = el('div', 'subagent-tools-list');
+  for (const tool of tools) {
+    const row = el('div', 'subagent-tool');
+    const cls = subStatusFromEvent(tool.status);
+    row.appendChild(el('span', `status-dot is-${cls}`));
+    row.appendChild(el('span', 'subagent-tool-name', tool.name || 'tool'));
+    if (tool.summary) row.appendChild(el('span', 'subagent-tool-summary', tool.summary));
+    list.appendChild(row);
+  }
+  card.toolsWrap.appendChild(list);
 }
 
 /* Persisted card payloads: role "system" messages whose content is JSON. */
@@ -4562,6 +4667,9 @@ function syncPersistedSubagent(event) {
       status: event.status || 'running',
       summary: event.summary || event.text || event.error || '',
       childThreadId: childId,
+      native: event.native,
+      tools: event.tools,
+      subagentTool: event.subagentTool,
     });
     touched = true;
   }
@@ -4571,8 +4679,9 @@ function syncPersistedSubagent(event) {
 function handleSubagentUpdate(turn, event) {
   const id = String(event.toolId || event.childThreadId || event.threadId || event.toolName || 'subagent');
   const childId = String(event.childThreadId || event.childThreadID || '');
+  const native = Boolean(event.native);
   const stick = isNearBottom();
-  syncCurrentChildStatus(event);
+  if (!native) syncCurrentChildStatus(event);
 
   /* Dedupe against persisted cards: the transcript already owns this task. */
   if (syncPersistedSubagent(event)) {
@@ -4590,7 +4699,14 @@ function handleSubagentUpdate(turn, event) {
       turn.subsWrap = el('div', 'subs-list');
       turn.flow.appendChild(turn.subsWrap);
     }
-    card = createSubagentCard({ taskId: id, childThreadId: childId, title: event.toolName });
+    card = createSubagentCard({
+      taskId: id,
+      childThreadId: childId,
+      title: event.toolName,
+      native,
+      tools: event.tools,
+      subagentTool: event.subagentTool,
+    });
     turn.subsWrap.appendChild(card.root);
     turn.subs.set(id, card);
   }
@@ -4600,6 +4716,9 @@ function handleSubagentUpdate(turn, event) {
     status: event.status || 'running',
     summary: event.summary || event.text || event.error || '',
     childThreadId: childId,
+    native,
+    tools: event.tools,
+    subagentTool: event.subagentTool,
   });
   syncTurnWaitingBanner(turn);
   renderSubagentBar();
@@ -4610,7 +4729,7 @@ function handleSubagentUpdate(turn, event) {
 /* Open a delegated thread in the main chat pane, subscribing to its live
    stream so thoughts/tools/output continue to render in real time. */
 function openSubagentChat(card) {
-  if (!card) return;
+  if (!card || card.native) return;
   const run = async () => {
     let childId = card.childId;
     if (!childId) childId = await resolveChildThreadId(card.title);
