@@ -651,10 +651,10 @@ kbd {
 /* Expand + usage only live in the topbar while the sidebar is hidden; when
    it is open, the sidebar head and footer carry those affordances. The
    compound selectors outrank .icon-btn's display so the buttons stay hidden. */
-.topbar-controls .topbar-collapse,
+.topbar .topbar-collapse,
 .topbar-controls .topbar-usage { display: none; }
 @media (min-width: 769px) {
-  .app.is-sidebar-collapsed .topbar-controls .topbar-collapse,
+  .app.is-sidebar-collapsed .topbar .topbar-collapse,
   .app.is-sidebar-collapsed .topbar-controls .topbar-usage {
     display: inline-flex;
     align-items: center;
@@ -3534,7 +3534,7 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
     height: auto;
     min-height: 44px;
   }
-  .topbar-controls .topbar-collapse { display: none; }
+  .topbar .topbar-collapse { display: none; }
   .topbar-controls .topbar-usage {
     display: inline-flex;
     align-items: center;
