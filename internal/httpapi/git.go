@@ -1,7 +1,9 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -9,35 +11,81 @@ import (
 	"strings"
 )
 
-// gitChanges returns `git status --short` and `git diff` for cwd.
-func gitChanges(ctx context.Context, cwd string) (status, diff string, err error) {
-	status, err = runGit(ctx, cwd, "status", "--short", "--untracked-files=all")
+const (
+	// maxGitStatusBytes bounds `git status --short` output. A status listing
+	// this large is not useful to the diff drawer anyway.
+	maxGitStatusBytes = 256 << 10
+	// maxGitDiffBytes bounds `git diff` output so a huge change set cannot
+	// exhaust the daemon's memory budget.
+	maxGitDiffBytes = 1 << 20
+	// maxGitStderrBytes bounds stderr, which is only used for error messages.
+	maxGitStderrBytes = 64 << 10
+	// gitTruncationMarker tells the UI that output was clipped.
+	gitTruncationMarker = "\n[...output truncated]"
+)
+
+// gitChanges returns `git status --short` and `git diff` for cwd. truncated is
+// true when either command exceeded its byte budget; a marker line is then
+// appended to the affected output.
+func gitChanges(ctx context.Context, cwd string) (status, diff string, truncated bool, err error) {
+	status, statusTruncated, err := runGitBounded(ctx, cwd, maxGitStatusBytes, "status", "--short", "--untracked-files=all")
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
-	diff, err = runGit(ctx, cwd, "diff", "--no-color", "--no-ext-diff")
+	diff, diffTruncated, err := runGitBounded(ctx, cwd, maxGitDiffBytes, "diff", "--no-color", "--no-ext-diff")
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
-	return status, diff, nil
+	truncated = statusTruncated || diffTruncated
+	if statusTruncated {
+		status += gitTruncationMarker
+	}
+	if diffTruncated {
+		diff += gitTruncationMarker
+	}
+	return status, diff, truncated, nil
 }
 
 // gitWorktreeAdd creates a worktree for branch at dest inside repo. When the
 // branch already exists it is checked out instead of re-created.
 func gitWorktreeAdd(ctx context.Context, repo, branch, dest string) error {
+	// Validate before touching the filesystem: a branch such as "-f" or
+	// "--orphan" would otherwise be parsed by git as an option.
+	if err := validateWorktreeBranch(ctx, repo, branch); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return fmt.Errorf("worktree: create parent dir: %w", err)
 	}
 
-	_, err := runGit(ctx, repo, "worktree", "add", "-b", branch, dest)
+	_, err := runGit(ctx, repo, "worktree", "add", "-b", branch, "--", dest)
 	if err == nil {
 		return nil
 	}
 	if !strings.Contains(strings.ToLower(err.Error()), "already exists") {
 		return err
 	}
-	if _, retryErr := runGit(ctx, repo, "worktree", "add", dest, branch); retryErr != nil {
+	if _, retryErr := runGit(ctx, repo, "worktree", "add", "--", dest, branch); retryErr != nil {
 		return retryErr
+	}
+	return nil
+}
+
+// validateWorktreeBranch rejects branch names that could be interpreted as git
+// options or that are not valid refs. check-ref-format is the authority on the
+// latter (it rejects "..", spaces, trailing dots, and so on).
+func validateWorktreeBranch(ctx context.Context, repo, branch string) error {
+	if strings.TrimSpace(branch) == "" {
+		return errors.New("worktree: branch name is empty")
+	}
+	if strings.HasPrefix(branch, "-") {
+		return fmt.Errorf("worktree: invalid branch %q: must not start with '-'", branch)
+	}
+	if strings.ContainsAny(branch, "\x00\n\r") {
+		return fmt.Errorf("worktree: invalid branch %q: contains control characters", branch)
+	}
+	if _, err := runGit(ctx, repo, "check-ref-format", "--branch", branch); err != nil {
+		return fmt.Errorf("worktree: invalid branch %q: %w", branch, err)
 	}
 	return nil
 }
@@ -55,6 +103,57 @@ func runGit(ctx context.Context, cwd string, args ...string) (string, error) {
 		return "", fmt.Errorf("git %s: %s", strings.Join(args, " "), message)
 	}
 	return text, nil
+}
+
+// runGitBounded runs git with stdout capped at maxBytes. Bytes past the limit
+// are discarded instead of failing the command; the boolean reports whether
+// that happened. stderr is capped separately for error messages.
+func runGitBounded(ctx context.Context, cwd string, maxBytes int, args ...string) (string, bool, error) {
+	full := append([]string{"-C", cwd}, args...)
+	cmd := exec.CommandContext(ctx, "git", full...)
+	stdout := &boundedBuffer{max: maxBytes}
+	stderr := &boundedBuffer{max: maxGitStderrBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	if err := cmd.Run(); err != nil {
+		message := strings.TrimSpace(stderr.String())
+		if message == "" {
+			message = err.Error()
+		}
+		return "", stdout.truncated, fmt.Errorf("git %s: %s", strings.Join(args, " "), message)
+	}
+	return strings.TrimRight(stdout.String(), "\n"), stdout.truncated, nil
+}
+
+// boundedBuffer is an io.Writer that keeps at most max bytes and records when
+// it had to drop the rest. It always reports a full write so the child process
+// is never blocked or failed by the limit.
+type boundedBuffer struct {
+	buf       bytes.Buffer
+	max       int
+	truncated bool
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	remaining := b.max - b.buf.Len()
+	if remaining <= 0 {
+		b.truncated = true
+		return len(p), nil
+	}
+	if len(p) > remaining {
+		_, _ = b.buf.Write(p[:remaining])
+		b.truncated = true
+		return len(p), nil
+	}
+	_, _ = b.buf.Write(p)
+	return len(p), nil
+}
+
+func (b *boundedBuffer) String() string {
+	return b.buf.String()
 }
 
 // sanitizeBranch makes a branch name safe to use as one path component.

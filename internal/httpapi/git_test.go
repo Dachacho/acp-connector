@@ -1,0 +1,161 @@
+package httpapi
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// newTestGitRepo creates an initialized repository with one commit and returns
+// its path. It keeps tests hermetic by ignoring the developer's global and
+// system git config.
+func newTestGitRepo(t *testing.T) string {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	repo := t.TempDir()
+	gitInDir(t, repo, "init", "-b", "main")
+	gitInDir(t, repo, "config", "user.email", "test@example.com")
+	gitInDir(t, repo, "config", "user.name", "Test")
+	gitInDir(t, repo, "config", "commit.gpgsign", "false")
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("# test\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	gitInDir(t, repo, "add", "README.md")
+	gitInDir(t, repo, "commit", "-m", "initial")
+	return repo
+}
+
+// gitInDir runs git with dir as the working directory and fails the test on
+// error.
+func gitInDir(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestGitWorktreeAddRejectsUnsafeBranches(t *testing.T) {
+	repo := newTestGitRepo(t)
+	parent := t.TempDir()
+	branches := []string{"-f", "--orphan", "bad..name", "a b"}
+	for i, branch := range branches {
+		dest := filepath.Join(parent, fmt.Sprintf("wt-%d", i))
+		if err := gitWorktreeAdd(context.Background(), repo, branch, dest); err == nil {
+			t.Errorf("gitWorktreeAdd(branch=%q) = nil, want validation error", branch)
+		}
+		if _, err := os.Stat(dest); !os.IsNotExist(err) {
+			t.Errorf("gitWorktreeAdd(branch=%q) created destination %s", branch, dest)
+		}
+	}
+}
+
+func TestGitWorktreeAddCreatesAndReusesBranches(t *testing.T) {
+	repo := newTestGitRepo(t)
+
+	t.Run("new branch", func(t *testing.T) {
+		dest := filepath.Join(t.TempDir(), "wt-feature")
+		if err := gitWorktreeAdd(context.Background(), repo, "feature/demo", dest); err != nil {
+			t.Fatalf("gitWorktreeAdd: %v", err)
+		}
+		if got := gitInDir(t, dest, "rev-parse", "--abbrev-ref", "HEAD"); got != "feature/demo" {
+			t.Errorf("worktree HEAD = %q, want feature/demo", got)
+		}
+	})
+
+	t.Run("existing branch fallback", func(t *testing.T) {
+		gitInDir(t, repo, "branch", "existing")
+		dest := filepath.Join(t.TempDir(), "wt-existing")
+		if err := gitWorktreeAdd(context.Background(), repo, "existing", dest); err != nil {
+			t.Fatalf("gitWorktreeAdd(existing branch): %v", err)
+		}
+		if got := gitInDir(t, dest, "rev-parse", "--abbrev-ref", "HEAD"); got != "existing" {
+			t.Errorf("worktree HEAD = %q, want existing", got)
+		}
+	})
+}
+
+func TestGitChangesCleanRepo(t *testing.T) {
+	repo := newTestGitRepo(t)
+	status, diff, truncated, err := gitChanges(context.Background(), repo)
+	if err != nil {
+		t.Fatalf("gitChanges: %v", err)
+	}
+	if status != "" || diff != "" {
+		t.Errorf("clean repo status=%q diff=%q, want both empty", status, diff)
+	}
+	if truncated {
+		t.Errorf("truncated = true for clean repo, want false")
+	}
+}
+
+func TestGitChangesTruncatesLargeDiff(t *testing.T) {
+	repo := newTestGitRepo(t)
+	path := filepath.Join(repo, "big.txt")
+
+	// Two versions of the same multi-megabyte file guarantee a diff well over
+	// the 1 MiB budget.
+	content := func(ch byte) string {
+		line := strings.Repeat(string(ch), 512)
+		var builder strings.Builder
+		for i := 0; i < 4000; i++ {
+			builder.WriteString(line)
+			builder.WriteByte('\n')
+		}
+		return builder.String()
+	}
+	if err := os.WriteFile(path, []byte(content('a')), 0o644); err != nil {
+		t.Fatalf("write big.txt: %v", err)
+	}
+	gitInDir(t, repo, "add", "big.txt")
+	if err := os.WriteFile(path, []byte(content('b')), 0o644); err != nil {
+		t.Fatalf("rewrite big.txt: %v", err)
+	}
+
+	status, diff, truncated, err := gitChanges(context.Background(), repo)
+	if err != nil {
+		t.Fatalf("gitChanges: %v", err)
+	}
+	if !truncated {
+		t.Fatalf("truncated = false, want true for oversized diff")
+	}
+	if len(diff) > maxGitDiffBytes+len(gitTruncationMarker) {
+		t.Errorf("diff length = %d, want <= %d", len(diff), maxGitDiffBytes+len(gitTruncationMarker))
+	}
+	if !strings.HasSuffix(diff, gitTruncationMarker) {
+		t.Errorf("diff is missing truncation marker")
+	}
+	if !strings.Contains(status, "big.txt") {
+		t.Errorf("status %q does not mention big.txt", status)
+	}
+}
+
+func TestBoundedBufferTruncatesAndDrains(t *testing.T) {
+	buffer := &boundedBuffer{max: 4}
+	written, err := buffer.Write([]byte("abcdef"))
+	if err != nil || written != 6 {
+		t.Fatalf("Write = (%d, %v), want (6, nil)", written, err)
+	}
+	if got := buffer.String(); got != "abcd" {
+		t.Errorf("buffer = %q, want %q", got, "abcd")
+	}
+	if !buffer.truncated {
+		t.Errorf("truncated = false, want true")
+	}
+
+	_, _ = buffer.Write([]byte("more"))
+	if got := buffer.String(); got != "abcd" {
+		t.Errorf("buffer after extra write = %q, want %q", got, "abcd")
+	}
+}

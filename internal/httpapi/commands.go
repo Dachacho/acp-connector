@@ -1,10 +1,13 @@
 package httpapi
 
 import (
+	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"unicode"
 	"unicode/utf8"
 
@@ -12,9 +15,14 @@ import (
 	"github.com/Dachacho/acp-connector/internal/store"
 )
 
-// slashInstructionsMaxBytes bounds the instructions expanded into a prompt so
-// a large SKILL.md cannot blow the provider's context window.
-const slashInstructionsMaxBytes = 12 * 1024
+const (
+	// slashInstructionsMaxBytes bounds the instructions expanded into a prompt
+	// so a large SKILL.md cannot blow the provider's context window.
+	slashInstructionsMaxBytes = 12 * 1024
+	// commandReadMaxBytes bounds how much of a command or skill markdown file
+	// is read during discovery. Only the frontmatter and nearby body matter.
+	commandReadMaxBytes = 64 * 1024
+)
 
 // nativeUICommands are handled entirely by the web UI and never reach a
 // provider.
@@ -178,7 +186,7 @@ func scanCommandDir(dir, source string) []provider.CommandInfo {
 			continue
 		}
 		path := filepath.Join(dir, filename)
-		data, err := os.ReadFile(path)
+		data, err := readRegularFileLimited(path, commandReadMaxBytes)
 		if err != nil {
 			continue
 		}
@@ -206,7 +214,7 @@ func scanSkillRoot(root, source string) []provider.CommandInfo {
 		}
 		dirName := entry.Name()
 		path := filepath.Join(root, dirName, "SKILL.md")
-		data, err := os.ReadFile(path)
+		data, err := readRegularFileLimited(path, commandReadMaxBytes)
 		if err != nil {
 			continue
 		}
@@ -227,6 +235,43 @@ func scanSkillRoot(root, source string) []provider.CommandInfo {
 		})
 	}
 	return skills
+}
+
+// readRegularFileLimited reads at most limit bytes from path. It rejects
+// anything that is not a regular file: a FIFO, device, or socket would block
+// the read (or produce endless data) and must never stall discovery. The open
+// uses O_NONBLOCK so even a FIFO swapped in after a stat cannot hang the
+// daemon; non-regular files are rejected from the stat on the open fd.
+func readRegularFileLimited(path string, limit int64) ([]byte, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("read %s: invalid limit %d", path, limit)
+	}
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	file := os.NewFile(uintptr(fd), path)
+	if file == nil {
+		_ = syscall.Close(fd)
+		return nil, fmt.Errorf("read %s: could not wrap file descriptor", path)
+	}
+	defer file.Close()
+
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("read %s: not a regular file", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		data = data[:limit]
+	}
+	return data, nil
 }
 
 // --- markdown frontmatter ------------------------------------------------
@@ -336,7 +381,7 @@ func expandSlashPrompt(cwd, content string) string {
 		// Native and ACP commands are interpreted by the UI or the provider.
 		return content
 	}
-	data, err := os.ReadFile(command.Path)
+	data, err := readRegularFileLimited(command.Path, slashInstructionsMaxBytes)
 	if err != nil {
 		return content
 	}

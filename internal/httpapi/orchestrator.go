@@ -821,15 +821,16 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), defaultGitTimeout)
 	defer cancel()
-	status, diff, err := gitChanges(ctx, thread.CWD)
+	status, diff, truncated, err := gitChanges(ctx, thread.CWD)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"cwd":    thread.CWD,
-		"status": status,
-		"diff":   diff,
+		"cwd":       thread.CWD,
+		"status":    status,
+		"diff":      diff,
+		"truncated": truncated,
 	})
 }
 
