@@ -3,6 +3,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -10,8 +11,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -70,12 +74,19 @@ type Server struct {
 	pickFolder   FolderPicker
 	openTarget   TargetOpener
 
+	// mcpKey authenticates the loopback MCP endpoint. It is generated per
+	// process and handed to ACP sessions inside their mcpServers URL.
+	mcpKey string
+
 	mu          sync.Mutex
 	hubs        map[string]*hub
 	turns       map[string]*turnState
 	tasks       map[string]*delegateTask
 	questions   map[string]*pendingQuestionState
 	threadUsage map[string]*provider.UsageInfo
+	// deleted remembers thread ids whose rows are gone, so a late ask_question
+	// defer (or a finishing turn) cannot resurrect a zombie hub.
+	deleted map[string]struct{}
 }
 
 // New returns a Server. The provider map keys are "opencode" and "acp".
@@ -98,6 +109,7 @@ func New(cfg Config) *Server {
 		providers:   cfg.Providers,
 		token:       strings.TrimSpace(cfg.Token),
 		mcpBase:     strings.TrimRight(strings.TrimSpace(cfg.MCPBaseURL), "/"),
+		mcpKey:      newMCPKey(),
 		worktrees:   worktreeRoot,
 		logger:      logger,
 		mux:         http.NewServeMux(),
@@ -106,6 +118,7 @@ func New(cfg Config) *Server {
 		tasks:       make(map[string]*delegateTask),
 		questions:   make(map[string]*pendingQuestionState),
 		threadUsage: make(map[string]*provider.UsageInfo),
+		deleted:     make(map[string]struct{}),
 	}
 	s.projectRoots = projectRoots(cfg.ProjectRoots)
 	switch {
@@ -122,6 +135,16 @@ func New(cfg Config) *Server {
 	}
 	s.routes()
 	return s
+}
+
+// newMCPKey returns a per-process 256-bit hex secret. crypto/rand failure means
+// the host has no working entropy source, so there is no safe way to serve.
+func newMCPKey() string {
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		panic("httpapi: crypto/rand unavailable: " + err.Error())
+	}
+	return fmt.Sprintf("%x", raw)
 }
 
 // projectRoots returns the explicit roots or the home-relative defaults.
@@ -164,15 +187,66 @@ func (s *Server) routes() {
 	s.mux.Handle("POST /mcp", mcp.NewServer(s))
 }
 
-// ServeHTTP applies the optional bearer token to /api/*. Static assets and the
-// local delegation MCP endpoint stay open so ACP agents can reach /mcp.
+// ServeHTTP applies cross-site protection, the internal MCP secret, and the
+// optional bearer token to /api/*. Static assets stay public.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Browsers always send Origin (or Sec-Fetch-Site) on cross-origin writes.
+	// curl and local ACP agents send neither, and pass through.
+	if !sameSiteRequest(r) {
+		writeError(w, http.StatusForbidden, "cross-site request rejected")
+		return
+	}
+	if r.URL.Path == "/mcp" && !s.mcpAuthorized(r) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	// The legacy local file opener has always accepted an untyped JSON body.
+	// Keep that contract while strict JSON applies to every other handler.
+	if r.Method == http.MethodPost && r.URL.Path == "/api/open" && r.Header.Get("Content-Type") == "" {
+		r.Header.Set("Content-Type", "application/json")
+	}
 	if s.token != "" && strings.HasPrefix(r.URL.Path, "/api/") && !s.authorized(r) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="acp-connector"`)
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 	s.mux.ServeHTTP(w, r)
+}
+
+// sameSiteRequest rejects state-changing requests that a browser marks as
+// cross-origin. It deliberately accepts requests with neither header so
+// non-browser clients (curl, ACP, tests) keep working.
+func sameSiteRequest(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+	default:
+		return true
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		parsed, err := url.Parse(origin)
+		if err != nil || parsed.Host == "" || !strings.EqualFold(parsed.Host, r.Host) {
+			return false
+		}
+	}
+	if site := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); site != "" {
+		if !strings.EqualFold(site, "same-origin") && !strings.EqualFold(site, "none") {
+			return false
+		}
+	}
+	return true
+}
+
+// mcpAuthorized constant-time matches the per-process MCP secret. ACP sessions
+// receive it in the mcpServers URL built by mcpURL.
+func (s *Server) mcpAuthorized(r *http.Request) bool {
+	key := strings.TrimSpace(r.URL.Query().Get("key"))
+	if key == "" {
+		key = strings.TrimSpace(r.Header.Get("X-MCP-Key"))
+	}
+	if key == "" || s.mcpKey == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(key), []byte(s.mcpKey)) == 1
 }
 
 // Close cancels active turns and disconnects SSE clients so shutdown is prompt.
@@ -423,6 +497,16 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "cwd is required")
 		return
 	}
+	if !filepath.IsAbs(cwd) {
+		writeError(w, http.StatusBadRequest, "cwd must be an absolute path: "+cwd)
+		return
+	}
+	abs, err := filepath.Abs(cwd)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "cwd is invalid: "+cwd)
+		return
+	}
+	cwd = filepath.Clean(abs)
 	if info, err := os.Stat(cwd); err != nil || !info.IsDir() {
 		writeError(w, http.StatusBadRequest, "cwd is not a directory: "+cwd)
 		return
@@ -436,6 +520,16 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 	model := firstNonEmpty(req.Model, req.ActiveModel, defaultModel(providerName))
 	parent := firstNonEmpty(req.ParentThreadID, req.ParentThreadIDSnk)
 
+	// Validate the parent before touching git: a bad request must never leave a
+	// fresh worktree behind on disk.
+	if parent != "" {
+		if _, err := s.store.GetThread(parent); err != nil {
+			writeError(w, http.StatusBadRequest, "parent thread not found: "+parent)
+			return
+		}
+	}
+
+	repoCWD := cwd
 	worktreeBranch := ""
 	if req.CreateWorktree {
 		branch := strings.TrimSpace(req.Branch)
@@ -463,6 +557,9 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 		ActiveModel:    model,
 	})
 	if err != nil {
+		if worktreeBranch != "" {
+			removeWorktree(repoCWD, cwd)
+		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -535,15 +632,60 @@ func (s *Server) handlePatchThread(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	thread, err := s.store.GetThread(id)
+	if err != nil {
+		writeStoreError(w, err, "thread not found")
+		return
+	}
+
 	params := store.UpdateThreadParams{
-		Title:          req.Title,
-		ActiveProvider: firstStringPtr(req.ActiveProvider, req.ActiveProviderCamel),
-		ActiveModel:    firstStringPtr(req.ActiveModel, req.ActiveModelCamel),
 		WorktreeBranch: firstStringPtr(req.WorktreeBranch, req.WorktreeBranchCamel),
-		Status:         req.Status,
 		Resolved:       req.Resolved,
 	}
-	thread, err := s.store.UpdateThread(id, params)
+
+	if req.Title != nil {
+		title := strings.TrimSpace(*req.Title)
+		if title == "" {
+			writeError(w, http.StatusBadRequest, "title must not be blank")
+			return
+		}
+		params.Title = &title
+	}
+
+	if provider := firstStringPtr(req.ActiveProvider, req.ActiveProviderCamel); provider != nil {
+		name := strings.TrimSpace(*provider)
+		if !knownProvider(name) {
+			writeError(w, http.StatusBadRequest, "unknown provider: "+name)
+			return
+		}
+		if name != thread.ActiveProvider && s.turnActive(id) {
+			writeError(w, http.StatusConflict, "cannot switch provider while a turn is running")
+			return
+		}
+		params.ActiveProvider = &name
+	}
+
+	if model := firstStringPtr(req.ActiveModel, req.ActiveModelCamel); model != nil {
+		activeModel := strings.TrimSpace(*model)
+		if activeModel == "" {
+			writeError(w, http.StatusBadRequest, "activeModel must not be blank")
+			return
+		}
+		params.ActiveModel = &activeModel
+	}
+
+	if req.Status != nil {
+		status := strings.TrimSpace(*req.Status)
+		switch status {
+		case store.StatusIdle, store.StatusError:
+			params.Status = &status
+		default:
+			writeError(w, http.StatusBadRequest, "status must be idle or error")
+			return
+		}
+	}
+
+	thread, err = s.store.UpdateThread(id, params)
 	if err != nil {
 		writeStoreError(w, err, "thread not found")
 		return
@@ -553,22 +695,91 @@ func (s *Server) handlePatchThread(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteThread(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if _, err := s.store.GetThread(id); err != nil {
+
+	// One transaction removes the thread and every delegated descendant.
+	threads, err := s.store.DeleteThreadTree(id)
+	if err != nil {
 		writeStoreError(w, err, "thread not found")
 		return
 	}
-	if err := s.store.DeleteThread(id); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+
+	deleted := make(map[string]struct{}, len(threads))
+	ids := make([]string, 0, len(threads))
+	for _, thread := range threads {
+		deleted[thread.ID] = struct{}{}
+		ids = append(ids, thread.ID)
 	}
+
+	// Collect runtime state under the map lock, then tear it down outside so a
+	// provider goroutine can never deadlock against a gated cancellation.
 	s.mu.Lock()
-	if h := s.hubs[id]; h != nil {
-		delete(s.hubs, id)
+	turns := make(map[string]*turnState, len(ids))
+	hubs := make([]*hub, 0, len(ids))
+	taskCancels := make([]context.CancelFunc, 0, len(s.tasks))
+	for _, threadID := range ids {
+		s.deleted[threadID] = struct{}{}
+		if turn := s.turns[threadID]; turn != nil {
+			turns[threadID] = turn
+		}
+		if h := s.hubs[threadID]; h != nil {
+			delete(s.hubs, threadID)
+			hubs = append(hubs, h)
+		}
+		delete(s.threadUsage, threadID)
+	}
+	for taskID, task := range s.tasks {
+		if _, parentGone := deleted[task.parentID]; !parentGone {
+			if _, childGone := deleted[task.childThreadID]; !childGone {
+				continue
+			}
+		}
+		if task.cancel != nil {
+			taskCancels = append(taskCancels, task.cancel)
+		}
+		delete(s.tasks, taskID)
+	}
+	s.mu.Unlock()
+
+	for threadID, turn := range turns {
+		s.endTurn(threadID, turn)
+	}
+	// Unblock any ask_question tool waiting on a deleted thread. Its defer now
+	// publishes into the throwaway hub returned by hubFor, not a live one.
+	for _, threadID := range ids {
+		s.cancelPendingQuestion(threadID)
+	}
+	for _, cancel := range taskCancels {
+		cancel()
+	}
+	for _, h := range hubs {
 		h.close()
 	}
-	delete(s.threadUsage, id)
-	s.mu.Unlock()
+	for _, thread := range threads {
+		s.removeThreadWorktree(thread)
+	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// removeThreadWorktree deletes a worktree created by POST /api/threads, but only
+// for paths under the server's own worktree root. User directories are never
+// touched.
+func (s *Server) removeThreadWorktree(thread store.Thread) {
+	if thread.WorktreeBranch == nil {
+		return
+	}
+	cwd := filepath.Clean(thread.CWD)
+	root := filepath.Clean(s.worktrees)
+	if cwd == root || !strings.HasPrefix(cwd, root+string(os.PathSeparator)) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultGitTimeout)
+	defer cancel()
+	// git refuses nothing here because the worktree is not the main checkout;
+	// running from inside it resolves the shared repository metadata. On any
+	// failure (already removed, not a repo) fall back to the filesystem.
+	if _, err := runGit(ctx, cwd, "worktree", "remove", "--force", cwd); err != nil {
+		_ = os.RemoveAll(cwd)
+	}
 }
 
 // --- shared helpers -----------------------------------------------------
@@ -576,6 +787,13 @@ func (s *Server) handleDeleteThread(w http.ResponseWriter, r *http.Request) {
 func (s *Server) hubFor(threadID string) *hub {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, gone := s.deleted[threadID]; gone {
+		// A deleted thread gets a throwaway closed hub: late publishers no-op
+		// and no map entry can resurrect a zombie stream.
+		h := newHub()
+		h.close()
+		return h
+	}
 	h := s.hubs[threadID]
 	if h == nil {
 		h = newHub()
@@ -584,11 +802,28 @@ func (s *Server) hubFor(threadID string) *hub {
 	return h
 }
 
+func (s *Server) turnActive(threadID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.turns[threadID] != nil
+}
+
 func (s *Server) mcpURL(threadID string) string {
 	if s.mcpBase == "" {
 		return ""
 	}
-	return s.mcpBase + "/mcp?thread_id=" + threadID
+	return s.mcpBase + "/mcp?thread_id=" + url.QueryEscape(threadID) + "&key=" + url.QueryEscape(s.mcpKey)
+}
+
+// removeWorktree removes a worktree created moments ago by handleCreateThread.
+// It runs from the original repository checkout and falls back to a plain
+// filesystem delete when git cannot clean its own metadata.
+func removeWorktree(repo, dest string) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultGitTimeout)
+	defer cancel()
+	if _, err := runGit(ctx, repo, "worktree", "remove", "--force", dest); err != nil {
+		_ = os.RemoveAll(dest)
+	}
 }
 
 func knownProvider(name string) bool {
@@ -650,11 +885,39 @@ func shortID() string {
 	return string(out)
 }
 
+// decodeJSON parses exactly one non-null JSON value with a JSON content type.
+// Rejecting other media types blocks preflight-free cross-site form posts; the
+// strict trailing check keeps a valid object from smuggling a second payload.
 func decodeJSON(w http.ResponseWriter, r *http.Request, out any) error {
+	contentType := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if contentType == "" {
+		return errors.New("content-type must be application/json")
+	}
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil || mediaType != "application/json" {
+		return errors.New("content-type must be application/json")
+	}
+
 	body := http.MaxBytesReader(w, r.Body, maxRequestBody)
 	defer body.Close()
+
 	decoder := json.NewDecoder(body)
-	if err := decoder.Decode(out); err != nil {
+	var raw json.RawMessage
+	if err := decoder.Decode(&raw); err != nil {
+		return fmt.Errorf("invalid JSON body: %w", err)
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return errors.New("invalid JSON body: null is not allowed")
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		return fmt.Errorf("invalid JSON body: %w", err)
+	}
+	var trailing json.RawMessage
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return errors.New("invalid JSON body: trailing data after the first value")
+		}
 		return fmt.Errorf("invalid JSON body: %w", err)
 	}
 	return nil

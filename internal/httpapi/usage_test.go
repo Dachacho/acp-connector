@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"io"
 	"net/http"
 	"testing"
 
@@ -164,6 +165,13 @@ func TestUsageAggregatesProvidersAndLimits(t *testing.T) {
 func TestUsageLimitsValidationAndPersistence(t *testing.T) {
 	env := newTestEnv(t, "")
 
+	// An empty object names no limit and must be rejected.
+	resp := env.do(t, http.MethodPut, "/api/usage/limits", map[string]any{}, "")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("empty limits status = %d, want 400", resp.StatusCode)
+	}
+	resp.Body.Close()
+
 	for _, body := range []map[string]any{
 		{"dailyTokens": -1},
 		{"dailyCostUsd": -0.5},
@@ -186,7 +194,28 @@ func TestUsageLimitsValidationAndPersistence(t *testing.T) {
 		}
 	}
 
-	resp := env.do(t, http.MethodPut, "/api/usage/limits", map[string]any{
+	// Negative zero is zero: persist "0", never "-0".
+	resp = env.doRaw(t, http.MethodPut, "/api/usage/limits", "application/json", `{"dailyCostUsd":-0.0}`)
+	if resp.StatusCode != http.StatusOK {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("negative zero status = %d, want 200: %s", resp.StatusCode, payload)
+	}
+	zero := decodeResponse[struct {
+		Limits usageLimits `json:"limits"`
+	}](t, resp)
+	if zero.Limits.DailyCostUSD != 0 || zero.Limits.DailyTokens != 0 {
+		t.Errorf("negative-zero limits = %+v, want 0/0", zero.Limits)
+	}
+	storedCost, err := env.store.GetSetting(settingDailyCostUSD)
+	if err != nil {
+		t.Fatalf("get cost setting: %v", err)
+	}
+	if storedCost != "0" {
+		t.Errorf("persisted dailyCostUsd = %q, want %q", storedCost, "0")
+	}
+
+	resp = env.do(t, http.MethodPut, "/api/usage/limits", map[string]any{
 		"dailyTokens":  500000,
 		"dailyCostUsd": 5.0,
 	}, "")
