@@ -61,3 +61,18 @@ test('table render keeps a backtick pipe inside one cell', () => {
   const node = app.renderMarkdown('| a | b |\n| --- | --- |\n| `x|y` | z |');
   assert.match(textOf(node), /x\|y/);
 });
+
+test('unmatched backtick runs stay literal without pairing across text', () => {
+  assert.equal(textOf(app.renderMarkdown('``foo`bar')), '``foo`bar');
+  assert.equal(app.renderMarkdown('``foo`bar').querySelector('code'), null);
+});
+
+test('pathological inline delimiters stay bounded', () => {
+  const start = process.hrtime.bigint();
+  app.renderMarkdown('[a]('.repeat(20000));
+  app.renderMarkdown('['.repeat(50000));
+  app.renderMarkdown('`'.repeat(20000));
+  app.splitTableRow('`'.repeat(20000));
+  const elapsedMs = Number(process.hrtime.bigint() - start) / 1e6;
+  assert.ok(elapsedMs < 1500, `took ${elapsedMs.toFixed(1)}ms, expected < 1500ms`);
+});

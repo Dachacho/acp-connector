@@ -44,6 +44,12 @@ test('multi-line template literal stays one string token', () => {
   assert.equal(textOf(frag), code, 'text preserved');
 });
 
+test('renderCodeViewer highlight guard rejects large files and long lines', () => {
+  assert.equal(app.shouldHighlightLine(50000, 2000), true);
+  assert.equal(app.shouldHighlightLine(50001, 10), false);
+  assert.equal(app.shouldHighlightLine(10, 2001), false);
+});
+
 test('unterminated string does not drop text', () => {
   const code = 'const s = "abc';
   const frag = app.highlightCode(code, 'js');

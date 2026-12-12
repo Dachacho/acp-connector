@@ -32,6 +32,46 @@ test('modelGroups groups effort variants without Iterator.prototype.flatMap', ()
   }
 });
 
+test('stale done/error events are ignored only when both turn ids are known', () => {
+  const app = loadApp();
+  app.state.liveTurns.set('t1', { turnId: 'turn-b' });
+
+  assert.equal(app.isStaleTurnEvent('t1', { turnId: 'turn-a' }), true);
+  assert.equal(app.isStaleTurnEvent('t1', { turnId: 'turn-b' }), false);
+  assert.equal(app.isStaleTurnEvent('t1', {}), false);
+
+  app.state.liveTurns.delete('t1');
+  assert.equal(app.isStaleTurnEvent('t1', { turnId: 'turn-a' }), false);
+});
+
+test('pruneThreadState drops every per-thread map and child link', () => {
+  const app = loadApp();
+  const state = app.state;
+  const id = 'del-me';
+  state.runningThreads.add(id);
+  state.cancelling.add(id);
+  state.liveTurns.set(id, {});
+  state.lastSeq.set(id, 9);
+  state.drafts.set(id, 'draft');
+  state.pendingQuestions.set(id, {});
+  state.resyncAt.set(id, 1);
+  state.offsetGaps.set(id, 1);
+  state.threadUsage.set(id, {});
+  state.subagentStreams.add(id);
+  state.subagentChildren.set(id, new Map([['child', 'c1']]));
+  state.subagentChildren.set('parent', new Map([['child-id', id], ['keep', 'c2']]));
+
+  app.pruneThreadState(id);
+
+  for (const map of ['liveTurns', 'lastSeq', 'drafts', 'pendingQuestions', 'resyncAt', 'offsetGaps', 'threadUsage', 'subagentChildren']) {
+    assert.equal(state[map].has(id), false, `${map} still has the deleted id`);
+  }
+  for (const set of ['runningThreads', 'cancelling', 'subagentStreams']) {
+    assert.equal(state[set].has(id), false, `${set} still has the deleted id`);
+  }
+  assert.deepEqual([...state.subagentChildren.get('parent').values()], ['c2']);
+});
+
 test('isFinalToolStatus treats terminal states as final and running as in-flight', () => {
   const app = loadApp();
   assert.equal(app.isFinalToolStatus('done'), true);

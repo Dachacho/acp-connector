@@ -259,10 +259,11 @@ export function loadApp() {
 
   const exposure = [
     'renderMarkdown', 'renderMarkdownInto', 'renderInline', 'renderListBlock',
-    'splitTableRow', 'highlightCode', 'codeBlock', 'prettifyModelId',
-    'modelGroups', 'newLiveTurn', 'liveTurnFromSnapshot', 'mergeLiveTurn',
-    'upsertLiveTool', 'upsertLiveSub', 'applyLiveEvent', 'alignTextDelta',
-    'isFinalToolStatus', 'liveHasContent', 'state',
+    'splitTableRow', 'highlightCode', 'codeBlock', 'shouldHighlightLine',
+    'prettifyModelId', 'modelGroups', 'newLiveTurn', 'liveTurnFromSnapshot',
+    'mergeLiveTurn', 'upsertLiveTool', 'upsertLiveSub', 'applyLiveEvent',
+    'alignTextDelta', 'isFinalToolStatus', 'isStaleTurnEvent', 'liveHasContent',
+    'pruneThreadState', 'state',
   ];
   const trailer = `\n;globalThis.__testApp = { ${exposure.join(', ')} };\n`;
 

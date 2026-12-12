@@ -766,6 +766,10 @@ function splitTableRow(line) {
         i = close + run - 1;
         continue;
       }
+      /* Unclosed run: copy it verbatim and skip ahead in one step. */
+      current += trimmed.slice(i, i + run);
+      i += run - 1;
+      continue;
     }
     if (trimmed[i] === '|') {
       cells.push(current.trim());
@@ -1061,11 +1065,15 @@ function findInlineClose(text, marker, from) {
 /* Parse `[label](dest "title")` starting at `start`, balancing parentheses in
    the destination so Wikipedia-style `Foo_(bar)` URLs survive intact. Returns
    null when the text at `start` is not a well-formed link. */
+const MAX_LINK_LABEL = 512;
+const MAX_LINK_DEST = 1024;
+const MAX_LINK_TITLE = 256;
+
 function parseLink(text, start) {
   if (text[start] !== '[') return null;
   let i = start + 1;
   let label = '';
-  while (i < text.length && text[i] !== ']' && text[i] !== '\n') {
+  while (i < text.length && text[i] !== ']' && text[i] !== '\n' && label.length < MAX_LINK_LABEL) {
     label += text[i];
     i++;
   }
@@ -1077,13 +1085,16 @@ function parseLink(text, start) {
   while (i < text.length && /\s/.test(text[i])) i++;
   let href = '';
   if (text[i] === '<') {
-    const close = text.indexOf('>', i + 1);
-    if (close < 0) return null;
-    href = text.slice(i + 1, close);
-    i = close + 1;
+    let end = i + 1;
+    const limit = Math.min(text.length, end + MAX_LINK_DEST);
+    while (end < limit && text[end] !== '>') end++;
+    if (text[end] !== '>') return null;
+    href = text.slice(i + 1, end);
+    i = end + 1;
   } else {
     let depth = 0;
-    while (i < text.length) {
+    let length = 0;
+    while (i < text.length && length < MAX_LINK_DEST) {
       const c = text[i];
       if (c === ')') {
         if (depth === 0) break;
@@ -1094,18 +1105,22 @@ function parseLink(text, start) {
         break;
       }
       href += c;
+      length++;
       i++;
     }
+    if (length >= MAX_LINK_DEST) return null;
   }
 
   while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i++;
   let title = '';
   if (text[i] === '"' || text[i] === "'") {
     const q = text[i];
-    const close = text.indexOf(q, i + 1);
-    if (close > i) {
-      title = text.slice(i + 1, close);
-      i = close + 1;
+    let end = i + 1;
+    const limit = Math.min(text.length, end + MAX_LINK_TITLE);
+    while (end < limit && text[end] !== q) end++;
+    if (text[end] === q) {
+      title = text.slice(i + 1, end);
+      i = end + 1;
     }
   }
   while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i++;
@@ -1143,8 +1158,10 @@ function renderInline(parent, text) {
         index = close + run;
         continue;
       }
-      buffer += '`';
-      index++;
+      /* No matching run: the whole opener is literal. Advancing by the run
+         (not one char) keeps runs of unmatched backticks linear. */
+      buffer += text.slice(index, index + run);
+      index += run;
       continue;
     }
 
@@ -4016,7 +4033,7 @@ function createAssistantTurn(selection) {
     fullText: '',
     tools: new Map(),
     subs: new Map(),
-    raf: 0,
+    renderTimer: 0,
     finished: false,
     autoOpenedThought: false,
     collapsedThought: false,
@@ -4049,9 +4066,9 @@ function ensureTurn() {
 const RENDER_THROTTLE_MS = 75;
 
 function scheduleTurnRender(turn) {
-  if (turn.raf) return;
-  turn.raf = setTimeout(() => {
-    turn.raf = 0;
+  if (turn.renderTimer) return;
+  turn.renderTimer = setTimeout(() => {
+    turn.renderTimer = 0;
     if (!turn.textEl) return;
     const stick = isNearBottom();
     renderMarkdownInto(turn.textEl, turn.textRaw);
@@ -4079,9 +4096,9 @@ function appendTurnText(turn, text) {
 /* Finalize the current text block so later tool cards / text keep true order. */
 function flushTextBoundary(turn) {
   if (!turn.textEl) return;
-  if (turn.raf) {
-    clearTimeout(turn.raf);
-    turn.raf = 0;
+  if (turn.renderTimer) {
+    clearTimeout(turn.renderTimer);
+    turn.renderTimer = 0;
   }
   renderMarkdownInto(turn.textEl, turn.textRaw);
   if (!turn.textRaw.trim()) turn.textEl.remove();
@@ -4546,9 +4563,9 @@ function finishTurn(turn) {
   if (!turn || turn.finished) return;
   turn.finished = true;
 
-  if (turn.raf) {
-    clearTimeout(turn.raf);
-    turn.raf = 0;
+  if (turn.renderTimer) {
+    clearTimeout(turn.renderTimer);
+    turn.renderTimer = 0;
   }
   if (turn.textEl) {
     renderMarkdownInto(turn.textEl, turn.textRaw);
