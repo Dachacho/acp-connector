@@ -55,7 +55,7 @@ func cancelDelegations(env *testEnv) {
 	env.server.mu.Unlock()
 
 	for _, task := range tasks {
-		_ = env.server.CancelTask(context.Background(), task.id)
+		_, _ = env.server.CancelTask(context.Background(), task.id)
 	}
 	deadline := time.NewTimer(5 * time.Second)
 	defer deadline.Stop()
@@ -115,6 +115,275 @@ func childCount(t *testing.T, env *testEnv, parentID string) int {
 		t.Fatalf("ListChildThreads(%s): %v", parentID, err)
 	}
 	return len(children)
+}
+
+func TestCancelEmitsSingleTerminalEvent(t *testing.T) {
+	env := newTestEnv(t, "")
+	started := make(chan struct{}, 1)
+	env.opencode.setSend(func(ctx context.Context, p provider.SendParams, _ func(provider.StreamEvent)) (string, string, []string, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		return p.ThreadID, "", nil, ctx.Err()
+	})
+
+	thread := env.createThread(t, map[string]any{
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+	sub := env.server.hubFor(thread.ID).subscribeFrom(0)
+
+	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{
+		"content": "cancel me",
+	}, "")
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("send status = %d, want 202", resp.StatusCode)
+	}
+	resp.Body.Close()
+	<-started
+
+	cancelResp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/cancel", nil, "")
+	if cancelResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("cancel status = %d, want 202", cancelResp.StatusCode)
+	}
+	cancelResp.Body.Close()
+
+	// The cancel response only returns after the turn slot is released, so any
+	// terminal event has already been published at this point.
+	sub.cancel()
+	dones, turnID := 0, ""
+	for event := range sub.events {
+		if event.Type == provider.EventDone {
+			dones++
+			turnID = event.TurnID
+		}
+	}
+	if dones != 1 {
+		t.Fatalf("terminal done events = %d, want exactly 1", dones)
+	}
+	if turnID == "" {
+		t.Error("terminal event carried no turn id")
+	}
+}
+
+func TestSubscribeFromCursorEdges(t *testing.T) {
+	h := newHub()
+	defer h.close()
+	for i := 0; i < 3; i++ {
+		h.publish(provider.StreamEvent{Type: provider.EventTextDelta, ThreadID: "thr_1", Text: "x"})
+	}
+
+	// A cursor far in the future (for example MaxInt64) must not overflow into
+	// a false replay; it asks for a snapshot instead.
+	future := h.subscribeFrom(1<<63 - 1)
+	if !future.evicted || len(future.replay) != 0 || future.seq != 3 {
+		t.Errorf("future cursor = evicted %v replay %d seq %d, want evicted/0/3", future.evicted, len(future.replay), future.seq)
+	}
+	future.cancel()
+
+	// A cursor from before a restart is newer than this hub's seq.
+	restarted := newHub()
+	defer restarted.close()
+	stale := restarted.subscribeFrom(999)
+	if !stale.evicted {
+		t.Error("stale post-restart cursor did not request a snapshot")
+	}
+	stale.cancel()
+
+	// A cursor sitting exactly on the newest seq needs nothing.
+	current := h.subscribeFrom(3)
+	if current.evicted || len(current.replay) != 0 {
+		t.Errorf("current cursor = evicted %v replay %d, want clean resume", current.evicted, len(current.replay))
+	}
+	current.cancel()
+
+	// A cursor inside the ring replays only the frames after it.
+	inside := h.subscribeFrom(1)
+	defer inside.cancel()
+	if inside.evicted {
+		t.Fatal("cursor inside the ring was evicted")
+	}
+	if len(inside.replay) != 2 || inside.replay[0].seq != 2 || inside.replay[1].seq != 3 {
+		t.Errorf("replay seqs = %+v, want 2,3", inside.replay)
+	}
+}
+
+func TestSetSeqIsMonotonic(t *testing.T) {
+	turn := &turnState{}
+	turn.setSeq(5)
+	turn.setSeq(3)
+	turn.mu.Lock()
+	seq := turn.snap.Seq
+	turn.mu.Unlock()
+	if seq != 5 {
+		t.Errorf("snapshot seq = %d after out-of-order setSeq, want 5", seq)
+	}
+}
+
+func TestUpdateActiveToolIgnoresFinishedNameMatch(t *testing.T) {
+	tools := []ActiveTool{{ID: "t1", Name: "grep", Status: "done", Summary: "old"}}
+	updateActiveTool(&tools, ActiveTool{Name: "grep", Status: "running"})
+	if len(tools) != 2 || tools[1].Status != "running" {
+		t.Fatalf("tools after anonymous start = %+v, want a second running call", tools)
+	}
+
+	finished := []ActiveTool{{ID: "t1", Name: "grep", Status: "done", Summary: "old"}}
+	updateActiveTool(&finished, ActiveTool{Name: "grep", Status: "done", Summary: "new"})
+	if len(finished) != 1 || finished[0].Summary != "old" {
+		t.Errorf("finished tool was overwritten by an anonymous completion: %+v", finished)
+	}
+}
+
+func TestTurnPanicIsRecovered(t *testing.T) {
+	env := newTestEnv(t, "")
+	env.opencode.setSend(func(context.Context, provider.SendParams, func(provider.StreamEvent)) (string, string, []string, error) {
+		panic("boom")
+	})
+
+	thread := env.createThread(t, map[string]any{
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+	scanner, closeSSE := env.openSSE(t, thread.ID)
+	defer closeSSE()
+
+	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{
+		"content": "explode",
+	}, "")
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("send status = %d, want 202", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	events := readUntil(t, scanner, isDone)
+	last := events[len(events)-1]
+	if last.Type != provider.EventError || !strings.Contains(last.Error, "boom") {
+		t.Fatalf("terminal event = %+v, want an error mentioning boom", last)
+	}
+
+	stored, err := env.store.GetThread(thread.ID)
+	if err != nil {
+		t.Fatalf("get thread: %v", err)
+	}
+	if stored.Status != store.StatusError {
+		t.Errorf("thread status = %q, want error", stored.Status)
+	}
+}
+
+func TestDelegatedPanicIsRecovered(t *testing.T) {
+	env := newTestEnv(t, "")
+	parent := env.createThread(t, map[string]any{
+		"title":    "Panic parent",
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+	env.opencode.setSend(func(context.Context, provider.SendParams, func(provider.StreamEvent)) (string, string, []string, error) {
+		panic("child boom")
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	status, err := env.server.DelegateTask(ctx, mcp.DelegateRequest{
+		ParentThreadID: parent.ID,
+		Task:           "explode",
+		Wait:           true,
+	})
+	if err != nil {
+		t.Fatalf("DelegateTask error = %v", err)
+	}
+	if status.Status != "error" || !strings.Contains(status.Error, "child boom") {
+		t.Fatalf("delegate status = %+v, want error mentioning child boom", status)
+	}
+
+	child, err := env.store.GetThread(status.ChildThreadID)
+	if err != nil {
+		t.Fatalf("get child: %v", err)
+	}
+	if child.Status != store.StatusError {
+		t.Errorf("child thread status = %q, want error", child.Status)
+	}
+	if env.server.turnActive(status.ChildThreadID) {
+		t.Error("panicking delegated turn still occupies its slot")
+	}
+}
+
+func TestPruneIdleRuntimeState(t *testing.T) {
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+	env.server.hubFor(thread.ID).publish(provider.StreamEvent{
+		Type:     provider.EventTextDelta,
+		ThreadID: thread.ID,
+		Text:     "old",
+	})
+
+	task := newDelegateTask(thread.ID, "finished")
+	task.finish("done", "ok", "")
+	env.server.mu.Lock()
+	env.server.tasks[task.id] = task
+	env.server.mu.Unlock()
+
+	env.server.trackUsage(thread.ID, store.ProviderOpenCode, store.DefaultOpenCodeModel, &provider.UsageInfo{InputTokens: 7})
+
+	env.server.prune(time.Now().Add(usageIdleTTL + time.Minute))
+
+	env.server.mu.Lock()
+	_, hubExists := env.server.hubs[thread.ID]
+	_, taskExists := env.server.tasks[task.id]
+	_, usageExists := env.server.threadUsage[thread.ID]
+	env.server.mu.Unlock()
+	if hubExists {
+		t.Error("idle hub was not pruned")
+	}
+	if taskExists {
+		t.Error("finished task was not pruned")
+	}
+	if usageExists {
+		t.Error("stale thread usage was not pruned")
+	}
+}
+
+func TestCloseRejectsNewWork(t *testing.T) {
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+	env.server.Close()
+
+	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{
+		"content": "too late",
+	}, "")
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("send after close status = %d, want 503", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = env.do(t, http.MethodGet, "/api/threads/"+thread.ID+"/events", nil, "")
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("events after close status = %d, want 503", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	if _, err := env.server.DelegateTask(context.Background(), mcp.DelegateRequest{
+		ParentThreadID: thread.ID,
+		Task:           "too late",
+	}); !errors.Is(err, errServerClosed) {
+		t.Errorf("DelegateTask after close error = %v, want %v", err, errServerClosed)
+	}
+
+	if _, err := env.server.AskQuestion(context.Background(), mcp.AskQuestionRequest{
+		ParentThreadID: thread.ID,
+		Questions:      []mcp.QuestionItem{{Question: "late?", Options: []string{"yes"}}},
+	}); !errors.Is(err, errServerClosed) {
+		t.Errorf("AskQuestion after close error = %v, want %v", err, errServerClosed)
+	}
 }
 
 func TestDelegateTaskPerParentLimit(t *testing.T) {
@@ -315,7 +584,7 @@ func TestCancelTaskDuringReservationWindow(t *testing.T) {
 		"model":    store.DefaultOpenCodeModel,
 	})
 
-	if err := env.server.CancelTask(context.Background(), "task_missing"); err == nil {
+	if _, err := env.server.CancelTask(context.Background(), "task_missing"); err == nil {
 		t.Fatal("CancelTask(unknown) error = nil, want an unknown-task error")
 	}
 
@@ -327,8 +596,12 @@ func TestCancelTaskDuringReservationWindow(t *testing.T) {
 	env.server.mu.Unlock()
 	t.Cleanup(func() { env.server.releaseDelegation(task) })
 
-	if err := env.server.CancelTask(context.Background(), task.id); err != nil {
+	status, err := env.server.CancelTask(context.Background(), task.id)
+	if err != nil {
 		t.Fatalf("CancelTask(reserved) error = %v", err)
+	}
+	if status.Status != "cancelled" {
+		t.Errorf("CancelTask(reserved) status = %q, want cancelled", status.Status)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

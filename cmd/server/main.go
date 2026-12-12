@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -53,6 +54,12 @@ func main() {
 
 func run() error {
 	cfg := parseConfig()
+
+	// Install the signal handler before the (possibly 12s) OpenCode boot wait
+	// so SIGINT still reaches cleanup and stops a child `opencode serve`.
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(signals)
 
 	if err := os.MkdirAll(filepath.Dir(cfg.DB), 0o755); err != nil {
 		return fmt.Errorf("create database directory: %w", err)
@@ -100,7 +107,7 @@ func run() error {
 			store.ProviderACP:      acp,
 		},
 		Token:      cfg.Token,
-		MCPBaseURL: "http://" + cfg.Addr,
+		MCPBaseURL: mcpBaseURL(cfg.Addr),
 		Logger:     logger,
 	})
 	defer api.Close()
@@ -122,10 +129,6 @@ func run() error {
 		logger.Printf("listening on http://%s (db %s)", cfg.Addr, cfg.DB)
 		serveErr <- server.ListenAndServe()
 	}()
-
-	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(signals)
 
 	select {
 	case sig := <-signals:
@@ -272,6 +275,19 @@ func openCodeReachable(baseURL, password string, logger *log.Logger) bool {
 		logger.Printf("opencode reachable at %s but rejected credentials", baseURL)
 	}
 	return true
+}
+
+// mcpBaseURL turns the listen address into a URL an ACP child can dial. A
+// wildcard or empty host is not dialable, so it maps to loopback.
+func mcpBaseURL(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "http://" + addr
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port)
 }
 
 func portOf(baseURL string) int {

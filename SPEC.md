@@ -144,7 +144,7 @@ Exposes 4 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1
    - Runs the child turn asynchronously in a goroutine, emits `subagent_update` events to the parent thread's SSE stream, and returns `{ taskId, childThreadId, status: "running" }` immediately (or supports `wait: true` to block and return the child's final summary directly!).
    - At most 4 active tasks per parent thread and 8 globally; extra calls return a tool error instead of forking more provider turns.
 2. `cancel_task({ taskId })`:
-   - Cancels the running child turn via `provider.Cancel`.
+   - Cancels the running child turn via `provider.Cancel` and returns the task's actual status; the first terminal transition (done/error/cancelled) wins.
 3. `task_result({ taskId })`:
    - Returns `{ status, summary }` for a delegated child task.
 4. `ask_question({ questions: [{ question, options, is_multi_select? }] })`:
@@ -166,9 +166,14 @@ Exposes 4 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1
 - `DELETE /api/threads/{id}` — deletes the thread tree recursively, cancels its turns, pending questions, delegated tasks, and git worktrees it created.
 - `POST /api/threads/{id}/messages` — `{ content, provider?, model? }` (camelCase `activeProvider`/`activeModel` accepted) → starts turn (triggers delta handoff if provider changed).
 - `POST /api/threads/{id}/cancel` — cancels active turn.
-- `GET /api/threads/{id}/events` — SSE stream (`text_delta`, `thought_delta`, `tool_start`, `tool_end`, `subagent_update`, `done`, `error`).
+- `GET /api/threads/{id}/events` — SSE stream (`text_delta`, `thought_delta`, `tool_start`, `tool_end`, `subagent_update`, `done`, `error`). Each thread keeps a bounded replay ring; a slow client is disconnected and resumes from its `Last-Event-ID` (or `?after=`) cursor, receiving `snapshot_required` when the gap is no longer retained.
 - `GET /api/threads/{id}/diff` — runs `git status --short` + `git diff` in thread `cwd`.
 - `POST /mcp` — MCP JSON-RPC endpoint for delegation (requires the per-process key).
+
+Turn lifecycle invariants:
+- A turn publishes exactly one terminal `done`/`error` event, before its slot is released, so a follow-up turn can never receive the previous turn's terminal event.
+- While shutting down, new turns, SSE streams, questions, and delegations are rejected with `503`; background turn goroutines get a bounded drain before the store is closed.
+- Idle replay rings, finished delegated tasks, and stale live-usage readings are pruned after a grace window to keep the daemon within its memory budget.
 
 Security invariants:
 - `GET /api/file` and `POST /api/open` resolve symlinks and confine the result to canonical project roots plus registered thread working directories; devices, FIFOs, sockets, non-local `file://` hosts, and escapes return `403`/`400`.

@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -35,6 +36,13 @@ const (
 	defaultGitTimeout      = 10 * time.Second
 	defaultWorktreeDirName = "acp-connector"
 	maxRequestBody         = 2 << 20 // 2 MiB
+	closeDrainWait         = 5 * time.Second
+	janitorInterval        = time.Minute
+)
+
+var (
+	errServerClosed = errors.New("server is shutting down")
+	errTurnRunning  = errors.New("a turn is already running in this thread")
 )
 
 // Config wires the HTTP API to its store and providers.
@@ -83,10 +91,18 @@ type Server struct {
 	turns       map[string]*turnState
 	tasks       map[string]*delegateTask
 	questions   map[string]*pendingQuestionState
-	threadUsage map[string]*provider.UsageInfo
+	threadUsage map[string]*usageRecord
 	// deleted remembers thread ids whose rows are gone, so a late ask_question
 	// defer (or a finishing turn) cannot resurrect a zombie hub.
 	deleted map[string]struct{}
+
+	// closed rejects new turns, streams, questions, and delegations while the
+	// daemon drains. wg tracks the turn goroutines that must exit before the
+	// store and providers are closed.
+	closed    bool
+	wg        sync.WaitGroup
+	stop      chan struct{}
+	closeDone chan struct{}
 }
 
 // New returns a Server. The provider map keys are "opencode" and "acp".
@@ -117,8 +133,10 @@ func New(cfg Config) *Server {
 		turns:       make(map[string]*turnState),
 		tasks:       make(map[string]*delegateTask),
 		questions:   make(map[string]*pendingQuestionState),
-		threadUsage: make(map[string]*provider.UsageInfo),
+		threadUsage: make(map[string]*usageRecord),
 		deleted:     make(map[string]struct{}),
+		stop:        make(chan struct{}),
+		closeDone:   make(chan struct{}),
 	}
 	s.projectRoots = projectRoots(cfg.ProjectRoots)
 	switch {
@@ -133,6 +151,11 @@ func New(cfg Config) *Server {
 	case runtime.GOOS == "darwin" || runtime.GOOS == "linux":
 		s.openTarget = defaultTargetOpener
 	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.janitor()
+	}()
 	s.routes()
 	return s
 }
@@ -244,9 +267,19 @@ func (s *Server) mcpAuthorized(r *http.Request) bool {
 	return subtle.ConstantTimeCompare([]byte(key), []byte(s.mcpKey)) == 1
 }
 
-// Close cancels active turns and disconnects SSE clients so shutdown is prompt.
+// Close shuts the API down: it rejects new work, cancels active turns, tasks,
+// and questions, closes SSE clients, and waits (bounded) for background turn
+// goroutines to exit before returning. Callers may then close the store.
+// Close is idempotent; a second caller waits for the first to finish draining.
 func (s *Server) Close() {
 	s.mu.Lock()
+	if s.closed {
+		done := s.closeDone
+		s.mu.Unlock()
+		<-done
+		return
+	}
+	s.closed = true
 	turns := make([]*turnState, 0, len(s.turns))
 	for _, turn := range s.turns {
 		turns = append(turns, turn)
@@ -267,6 +300,7 @@ func (s *Server) Close() {
 	}
 	s.mu.Unlock()
 
+	close(s.stop)
 	for _, turn := range turns {
 		turn.cancel()
 	}
@@ -280,6 +314,104 @@ func (s *Server) Close() {
 	for _, h := range hubs {
 		h.close()
 	}
+
+	// Turn goroutines may still persist a terminal status; bound the wait so a
+	// wedged provider cannot hang shutdown forever.
+	drained := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(drained)
+	}()
+	select {
+	case <-drained:
+	case <-time.After(closeDrainWait):
+		s.logger.Printf("shutdown: background goroutines still running after %s", closeDrainWait)
+	}
+	close(s.closeDone)
+}
+
+// spawn runs fn as a tracked goroutine, or reports false when the server is
+// already shutting down so the caller can unwind without starting new work.
+func (s *Server) spawn(fn func()) bool {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return false
+	}
+	s.wg.Add(1)
+	s.mu.Unlock()
+	go func() {
+		defer s.wg.Done()
+		fn()
+	}()
+	return true
+}
+
+func (s *Server) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+// janitor periodically drops idle runtime state so a long-lived daemon stays
+// within its memory budget.
+func (s *Server) janitor() {
+	ticker := time.NewTicker(janitorInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.stop:
+			return
+		case now := <-ticker.C:
+			s.prune(now)
+		}
+	}
+}
+
+// prune removes replay rings for threads with no active turn or subscriber,
+// finished tasks past the retention window, and stale usage readings.
+func (s *Server) prune(now time.Time) {
+	s.mu.Lock()
+	for id, h := range s.hubs {
+		if s.turns[id] != nil {
+			continue
+		}
+		if h.evictIdle(now, hubIdleTTL) {
+			delete(s.hubs, id)
+		}
+	}
+
+	cutoff := now.Add(-taskRetainTTL)
+	type retainedTask struct {
+		id      string
+		created time.Time
+	}
+	finished := make([]retainedTask, 0, len(s.tasks))
+	for id, task := range s.tasks {
+		if task.terminalBefore(cutoff) {
+			delete(s.tasks, id)
+			continue
+		}
+		if !task.active() {
+			finished = append(finished, retainedTask{id: id, created: task.createdAt})
+		}
+	}
+	if len(s.tasks) > maxRetainedTasks {
+		sort.Slice(finished, func(i, j int) bool { return finished[i].created.Before(finished[j].created) })
+		for _, old := range finished {
+			if len(s.tasks) <= maxRetainedTasks {
+				break
+			}
+			delete(s.tasks, old.id)
+		}
+	}
+
+	for id, record := range s.threadUsage {
+		if now.Sub(record.updated) > usageIdleTTL {
+			delete(s.threadUsage, id)
+		}
+	}
+	s.mu.Unlock()
 }
 
 func (s *Server) authorized(r *http.Request) bool {
@@ -382,6 +514,12 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		wg.Add(1)
 		go func(i int, name string, p provider.Provider) {
 			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					s.logger.Printf("models: %s: panic: %v", name, r)
+					results[i] = providerModels{name: name, models: fallbackModels(name), fellBack: true}
+				}
+			}()
 			ctx, cancel := context.WithTimeout(r.Context(), defaultModelsTimeout)
 			defer cancel()
 
@@ -790,6 +928,11 @@ func (s *Server) removeThreadWorktree(thread store.Thread) {
 func (s *Server) hubFor(threadID string) *hub {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		h := newHub()
+		h.close()
+		return h
+	}
 	if _, gone := s.deleted[threadID]; gone {
 		// A deleted thread gets a throwaway closed hub: late publishers no-op
 		// and no map entry can resurrect a zombie stream.
