@@ -8,18 +8,18 @@ Studio keeps the current project, branch and active model in view. Collapsing na
 
 ## 1. Palette
 
-Use layered graphite surfaces with restrained lavender highlights.
+Use layered graphite surfaces with soft white highlights.
 
 | Token | Value | Role |
 | --- | --- | --- |
-| `--bg` / `--canvas` | `#191a1d` | App background, timeline canvas |
-| `--sidebar` | `#111215` | Sidebar, drawer chrome |
-| `--surface` (alias `--raise`) | `#252527` | Cards, composer dock, popovers |
-| `--surface-2` (alias `--raise-2`) | `#29292c` | Raised rows, hover wells, inputs |
-| `--code-bg` | `#131417` | Code blocks and mono wells |
+| `--bg` / `--canvas` | `#1a1a1a` | App background, timeline canvas |
+| `--sidebar` | `#121212` | Sidebar, drawer chrome |
+| `--surface` (alias `--raise`) | `#252525` | Cards, composer dock, popovers |
+| `--surface-2` (alias `--raise-2`) | `#292929` | Raised rows, hover wells, inputs |
+| `--code-bg` | `#141414` | Code blocks and mono wells |
 | `--text` | `#efefed` | Primary text |
-| `--dim` | `#ababaf` | Secondary text, metadata |
-| `--faint` | `#92949d` | Timestamps, placeholders, disabled |
+| `--dim` | `#ababab` | Secondary text, metadata |
+| `--faint` | `#949494` | Timestamps, placeholders, disabled |
 | `--accent` | `#efefed` | Monochrome primary action, active/focus emphasis |
 | `--sage` / `--emerald` | `#6ec89b` | Success, connected, running |
 | `--warn` | `#d9a959` | Warning, queued, waiting, quota attention |
@@ -28,8 +28,8 @@ Use layered graphite surfaces with restrained lavender highlights.
 Supporting rules:
 
 - Borders are subtle translucent white (`--line: rgba(255, 255, 255, 0.07)`, `--line-strong: rgba(255, 255, 255, 0.13)`).
-- Text on accent fills is `--accent-ink` (`#191a1d`), not white.
-- Use `--highlight` (#c3c9f9) for project and model icons, focus and the send action. Reserve status colors for state.
+- Text on accent fills is `--accent-ink` (`#1a1a1a`), not white.
+- Use `--highlight` (#efefed) for project and model icons, focus and the send action. Reserve status colors for state.
 - Status dots use sage = running/connected, amber = queued/waiting, danger = failed/stopped, faint = idle.
 
 ---
