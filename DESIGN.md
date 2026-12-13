@@ -2,24 +2,24 @@
 
 **Status:** locked. This document is the single source of truth for the embedded web UI (`web/`). It describes the intended design, not the current implementation state. Keep it in sync when a deliberate visual decision changes.
 
-Dark monochrome tooling: crisp near-black charcoal surfaces, neutral white/grey ink, and a monochrome white primary accent (`#efefed`), with colour reserved strictly for semantic status signals (emerald/sage for running/connected, amber/warn for queued/waiting/quota attention, danger red for errors/failed). Still no AI glow, no glassmorphism, no decorative gradients, no purple/indigo/violet/blue accents.
+Studio keeps the current project, branch and active model in view. Collapsing navigation centers the conversation and removes the frame and timestamps. On phones the sidebar becomes a drawer.
 
 ---
 
 ## 1. Palette
 
-Dark monochrome only. Every surface is a layered near-black charcoal — never blue-gray, never pure black or white.
+Use layered graphite surfaces with restrained lavender highlights.
 
 | Token | Value | Role |
 | --- | --- | --- |
-| `--bg` / `--canvas` | `#19191a` | App background, timeline canvas |
-| `--sidebar` | `#121213` | Sidebar, drawer chrome |
+| `--bg` / `--canvas` | `#191a1d` | App background, timeline canvas |
+| `--sidebar` | `#111215` | Sidebar, drawer chrome |
 | `--surface` (alias `--raise`) | `#252527` | Cards, composer dock, popovers |
 | `--surface-2` (alias `--raise-2`) | `#29292c` | Raised rows, hover wells, inputs |
-| `--code-bg` | `#141415` | Code blocks and mono wells |
+| `--code-bg` | `#131417` | Code blocks and mono wells |
 | `--text` | `#efefed` | Primary text |
 | `--dim` | `#ababaf` | Secondary text, metadata |
-| `--faint` | `#939398` | Timestamps, placeholders, disabled |
+| `--faint` | `#92949d` | Timestamps, placeholders, disabled |
 | `--accent` | `#efefed` | Monochrome primary action, active/focus emphasis |
 | `--sage` / `--emerald` | `#6ec89b` | Success, connected, running |
 | `--warn` | `#d9a959` | Warning, queued, waiting, quota attention |
@@ -28,15 +28,15 @@ Dark monochrome only. Every surface is a layered near-black charcoal — never b
 Supporting rules:
 
 - Borders are subtle translucent white (`--line: rgba(255, 255, 255, 0.07)`, `--line-strong: rgba(255, 255, 255, 0.13)`).
-- Text on accent fills is `--accent-ink` (`#19191a`), not white.
-- **Forbidden:** purple, indigo, violet, blue accents; neon/glow shadows; rainbow gradients. Color is signal, not decoration.
+- Text on accent fills is `--accent-ink` (`#191a1d`), not white.
+- Use `--highlight` (#c3c9f9) for project and model icons, focus and the send action. Reserve status colors for state.
 - Status dots use sage = running/connected, amber = queued/waiting, danger = failed/stopped, faint = idle.
 
 ---
 
 ## 2. Typography
 
-- **Sans:** `-apple-system, "SF Pro Text", system-ui, sans-serif`. UI and prose. No serif anywhere.
+- Geist and Geist Mono Latin variable fonts ship in `web/fonts/` with their SIL Open Font licenses. System fonts cover other scripts.
 - UI labels use sentence case in sans-serif (no forced uppercase), with one exception: `10px` uppercase micro labels with wide tracking are allowed for the sidebar's section label only.
 - Monospace (`--mono`) is reserved for code, file paths, model IDs, and tabular numbers (`tabular-nums`).
 - Baseline UI text `12–13px`; timeline prose `15px / 1.65`; code `12.5px / 1.55`. Compact, not cramped.
@@ -47,7 +47,7 @@ Supporting rules:
 
 ## 3. Shape, Depth, Motion
 
-- Use 8px controls, 16px popovers, 18px prompt bubbles, a 22px composer and circular send controls.
+- Use 8px controls, 16px popovers, 18px prompt bubbles, a 17px composer and circular send controls.
 - Shadows: restrained, neutral-black, low spread. Depth comes from surface steps and 1px borders first; shadow is the last resort.
 - Motion: `120ms ease-out` for hover, press, open/close, and drawer slides. No bounce, no spring, no looping animation except a single live indicator pulse.
 - Respect `prefers-reduced-motion: reduce`: disable non-essential transitions, keep state changes instant.
@@ -59,8 +59,8 @@ Supporting rules:
 ```
 ┌──────────────┬──────────────────────────────────────────────┐
 │  sidebar     │  topbar 56px                                 │
-│  304px       ├──────────────────────────────────────────────┤
-│              │        reading column 756px                  │
+│  260px       ├──────────────────────────────────────────────┤
+│              │        reading column 738px                  │
 │  projects    │        messages, 22px gaps                   │
 │  threads     │                                              │
 │              │        ┌ composer dock ─────────────┐         │
@@ -69,11 +69,11 @@ Supporting rules:
                                        drawers slide from right
 ```
 
-### Sidebar — `304px`
+### Sidebar — `260px`
 
-- The header pairs an interlocking link mark with ACP Connector.
+- The header shows the current folder, with a code mark and ACP Connector as the fallback.
 - New thread and search use quiet 36px rows with right-aligned keyboard hints. Search matches titles, folders, repositories and branches. Use ⌘K or Ctrl+K to focus search and Escape to clear it.
-- Sidebar widths step from 304px to 288px, 268px and 246px at 1400px, 1180px and 980px. The sidebar becomes a drawer at 768px.
+- The sidebar shrinks from 260px to 246px at 980px. The sidebar becomes a drawer at 768px.
 - Collapsible via header toggle and `⌘B` / `Ctrl+B`; collapsed state persists.
 - One flat **Recents** list (micro uppercase label), most recently updated first — no repo/CWD headings between rows.
 - Thread rows: single line, full-width title, a conversation or worktree icon replaced by a status dot during activity (sage pulsing = running, amber = waiting on your answer, dim = subagent, danger red = failed, idle = outline icon — never text badges; the tooltip/aria-label carries the word), relative time always visible at the right edge, and the worktree branch pill only on hover/focus/active (always on touch).
@@ -92,8 +92,8 @@ Supporting rules:
 
 ### Timeline
 
-- Reading column + composer dock share the same aligned column width (`--maxw: 796px` outer / `756px` text column); `22px` gap between messages.
-- **Code blocks:** capped at `360px` height and scrollable; 1-line header (language + Copy). No line numbers by default.
+- Reading column + composer dock share the same aligned column width (`--maxw: 778px` outer / `738px` text column); `28px` gap between messages.
+- **Code blocks:** capped at `360px` height and scrollable; The header shows the language, Wrap and Copy. Unwrapped snippets up to 500 lines and 24,000 characters show a line gutter.
 - **Activity group:** collapsible, streaming live while running, then folding to a readable summary (e.g. "Read 12 files · edited 3 files · ran 8 commands", never an opaque "Used N tools"); inside, consecutive same-kind calls group into expandable run rows (e.g. "Read ×12") with small monochrome icons.
 - **Empty state:** centered brand mark, "What are we building?" heading, recent projects sorted by last activity with `~/` paths (no git pill), primary "New thread" button, and compact keyboard shortcut hints.
 - **Subagent chips:** compact, one line, expandable. MCP-delegated workers show `Open chat →`; native ACP tools are read-only chips.

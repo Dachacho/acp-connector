@@ -1,30 +1,42 @@
-/* acp-connector — dark monochrome UI. Zero dependencies, zero build step. */
+/* Latin variable fonts are embedded alongside their SIL Open Font licenses. */
+@font-face {
+  font-family: Geist;
+  src: url("/fonts/geist.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Geist Mono";
+  src: url("/fonts/geist-mono.woff2") format("woff2");
+  font-weight: 100 900;
+}
 
 :root {
   color-scheme: dark;
 
   /* Layered graphite-charcoal palette with restrained status accents. */
-  --bg: #19191a;
-  --canvas: #19191a;
-  --sidebar: #121213;
+  --bg: #191a1d;
+  --canvas: #191a1d;
+  --sidebar: #111215;
   --surface: #252527;
   --surface-2: #29292c;
   --raise: #252527;
   --raise-2: #29292c;
-  --code-bg: #141415;
+  --code-bg: #131417;
   --hover: rgba(255, 255, 255, 0.055);
   --line: rgba(255, 255, 255, 0.07);
   --line-strong: rgba(255, 255, 255, 0.13);
 
   --text: #efefed;
   --dim: #ababaf;
-  --faint: #939398;
+  --faint: #92949d;
 
   --accent: #efefed;
+  --highlight: #c3c9f9;
   --accent-strong: #ffffff;
   --accent-soft: rgba(255, 255, 255, 0.08);
   --accent-line: rgba(255, 255, 255, 0.22);
-  --accent-ink: #19191a;
+  --accent-ink: #191a1d;
 
   --emerald: #6ec89b;
   --sage: #6ec89b;
@@ -70,11 +82,11 @@
   --shadow-lg: 0 12px 32px rgba(0, 0, 0, 0.42);
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
 
-  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
-  --mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
+  --font: Geist, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+  --mono: "Geist Mono", "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
 
-  --sidebar-w: 304px;
-  --maxw: 796px;
+  --sidebar-w: 260px;
+  --maxw: 778px;
 }
 
 *,
@@ -178,7 +190,7 @@ a:hover { text-decoration: underline; text-underline-offset: 2px; }
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-3);
-  height: 56px;
+  height: 50px;
   padding: 0 6px 0 11px;
   flex: none;
 }
@@ -929,11 +941,11 @@ kbd {
   margin: 0 auto;
   /* Horizontal padding defines the text column (--maxw minus 2×20px); the
      composer shell's border box is sized to match it exactly (see .composer). */
-  padding: 26px 20px 30px;
+  padding: 32px 20px 30px;
   display: flex;
   flex-direction: column;
   /* Inside-turn rhythm; between turns .msg-user adds margin to reach 28px. */
-  gap: 22px;
+  gap: 28px;
 }
 
 .msg { min-width: 0; }
@@ -945,9 +957,9 @@ kbd {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  background: #2a2a2c;
+  background: #292a30;
   border: 0;
-  border-radius: 18px;
+  border-radius: 15px;
   padding: 12px 17px;
   color: var(--text);
   box-shadow: none;
@@ -1163,9 +1175,9 @@ kbd {
 }
 
 .code-block {
-  margin: 0 0 var(--sp-6);
-  border: 1px solid var(--line);
-  border-radius: var(--r-sm);
+  margin: 16px 0;
+  border: 1px solid #ffffff12;
+  border-radius: 14px;
   max-height: 360px;
   overflow: auto;
   background: var(--code-bg);
@@ -1177,49 +1189,61 @@ kbd {
   z-index: 1;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-4);
-  padding: 0 var(--sp-3) 0 var(--sp-5);
-  height: 26px;
-  background: var(--code-bg);
+  gap: 4px;
+  padding: 0 10px 0 16px;
+  height: 42px;
+  background: #1f2024;
   border-bottom: 1px solid var(--line);
 }
 .code-lang {
-  font-family: var(--font);
-  font-size: var(--fs-xs);
-  font-weight: 500;
-  color: var(--dim);
-}
-.code-copy {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--faint);
-  font-family: var(--font);
-  font-size: var(--fs-xs);
-  font-weight: 500;
-  line-height: var(--lh-none);
-  border-radius: var(--r-xs);
-  padding: var(--sp-2) var(--sp-4);
-  transition: color 120ms var(--ease-out), background 120ms var(--ease-out), border-color 120ms var(--ease-out);
+  gap: 9px;
+  min-width: 0;
+  overflow: hidden;
+  margin-right: auto;
+  font: 500 12px var(--font);
+  color: #d3d4dc;
 }
-.code-copy:hover { color: var(--text); background: var(--hover); border-color: var(--line); }
-.code-copy.is-copied { color: var(--emerald); }
+.code-lang::before { content: "</>"; font: 500 13px var(--mono); color: var(--highlight); letter-spacing: -.1em; }
+.code-copy, .code-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  border: 0;
+  background: transparent;
+  color: var(--dim);
+  font: 470 12px var(--font);
+  border-radius: 7px;
+  padding: 0 8px;
+  transition: color 120ms var(--ease-out), background 120ms var(--ease-out);
+}
+.code-head button:hover { color: var(--text); background: var(--hover); }
+.code-copy:has(.is-copied), .code-wrap[aria-pressed=true] { color: var(--highlight); background: var(--hover); }
 .code-block pre {
   margin: 0;
-  padding: var(--sp-5) var(--sp-6) var(--sp-6);
+  display: flex;
+  gap: 20px;
+  padding: 16px 18px 18px;
   overflow-x: auto;
-  -webkit-overflow-scrolling: touch;
   scrollbar-width: thin;
-  font-family: var(--mono);
-  font-size: var(--fs-base);
-  line-height: var(--lh-base);
-  color: #ededed;
+  font: 13px/1.8 var(--mono);
+  color: #dedee4;
   tab-size: 2;
 }
+.code-block:not(.is-wrapped) pre[data-lines]::before {
+  content: attr(data-lines);
+  white-space: pre;
+  text-align: right;
+  user-select: none;
+  color: #797b85;
+}
 .code-block code { font-family: inherit; }
+.code-block.is-wrapped code { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+.code-block .tok-kw { color: #b9bef8; }
+.code-block .tok-num { color: #91cdc5; }
+.code-block .tok-str { color: #bccfa9; }
 
 /* ------------------------------------------------------------- thought */
 
@@ -2198,13 +2222,13 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   max-width: calc(var(--maxw) - 40px);
   margin: 0 auto;
   border: 1px solid #ffffff17;
-  background: var(--surface);
-  border-radius: 22px;
+  background: #222328;
+  border-radius: 17px;
   box-shadow: 0 6px 24px #0002, inset 0 1px #ffffff04;
   transition: border-color 120ms var(--ease-out), box-shadow 120ms var(--ease-out);
 }
 .composer-shell:focus-within {
-  border-color: #ffffff36;
+  border-color: #b5bcff4d;
   box-shadow: 0 8px 32px #0003, inset 0 1px #ffffff08;
 }
 
@@ -3978,8 +4002,12 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
 
 /* Between the 400px reference width and the mobile overlay, step the sidebar
    down so the reading column never drops below ~600px. */
-@media (min-width: 1181px) and (max-width: 1400px) { :root { --sidebar-w: 288px; } }
-@media (min-width: 981px) and (max-width: 1180px) { :root { --sidebar-w: 268px; } }
+@media (min-width: 769px) {
+  .app { background: var(--sidebar); padding: 8px 8px 8px 2px; }
+  .sidebar { border: 0; padding-right: 14px; }
+  .main { border-radius: 15px; border: 1px solid #ffffff10; }
+  .app:not(.is-sidebar-collapsed) :is(.crumb-repo, .crumb-repo-sep) { display: none; }
+}
 @media (min-width: 769px) and (max-width: 980px) { :root { --sidebar-w: 246px; } }
 
 @media (max-width: 768px) {
@@ -4198,10 +4226,10 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
 .model-check { color: var(--text); }
 .model-row { min-height: 40px; }
 .draft-state h2, .empty-state h2 {
-  font-size: clamp(24px, 3vw, 32px);
-  font-weight: 500;
+  font-size: clamp(24px, 3vw, 31px);
+  font-weight: 475;
   line-height: 1.2;
-  letter-spacing: -.035em;
+  letter-spacing: -.04em;
 }
 .main:has(.draft-state) .messages { display: flex; align-items: end; }
 .main:has(.draft-state) .messages-inner { padding-bottom: 20px; }
@@ -4245,12 +4273,13 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
 }
 
 /* Navigation */
-.sidebar .new-thread { background: #ffffff08; border-color: #ffffff0b; }
+.sidebar .new-thread { background: transparent; border-color: transparent; }
 .sidebar .new-thread:hover { background: var(--hover); border-color: var(--line-strong); }
 .thread-search { margin: 4px 0 11px; }
 .thread-list-wrap { border-top: 1px solid var(--line); padding-top: 6px; }
 .thread-open { padding-block: 8px; }
-.thread-row.is-active .thread-open { box-shadow: inset 0 1px #ffffff06; }
+.thread-row.is-active .thread-open { background: #bec7fc16; color: #e1e4ff; }
+.thread-row.is-active .thread-time { color: #b3b8d0; }
 .thread-top { gap: 10px; }
 @media (hover: hover) and (min-width: 769px) {
   .thread-row:not(:hover):not(:focus-within) .thread-open { padding-right: 10px; }
@@ -4328,4 +4357,42 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
 @media (hover: none), (max-width: 520px) {
   .model-keys { display: none; }
   .subagent-open-inline { padding-block: 10px; margin-block: -9px; }
+}
+
+/* Quiet reading surface. The model stays visible for handoffs. */
+.brand-mark, .draft-state .logo-mark, .empty-mark .logo-mark, .speaker-icon { color: var(--highlight); }
+.brand .ic { width: 17px; height: 17px; }
+.msg-meta .time { font-weight: 400; }
+.msg-assistant .who { font-weight: 500; }
+.md-p { letter-spacing: -.008em; }
+.md strong { font-weight: 620; }
+.thread-state-spacer { display: none; }
+.thread-title { font-weight: 440; }
+.btn-send:not(:disabled) { background: var(--highlight); }
+@media (max-width: 600px) {
+  .code-block pre { font-size: 12px; gap: 12px; padding: 12px; }
+  .code-head { padding-inline: 10px; }
+  .code-head button { height: 36px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .btn-send:active, .code-head button:active { transform: scale(.96); }
+  .btn-send:not(:disabled) .ic, .code-copy .is-copied, .draft-state,
+  .tool-group[open] > .tool-group-body, .subagent-card[open] > .subagent-body {
+    animation: reveal-content 200ms var(--ease-out);
+  }
+}
+@keyframes reveal-content {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* Collapsing navigation gives the conversation a centered reading layout. */
+@media (min-width: 769px) {
+  .app.is-sidebar-collapsed { padding: 0; }
+  .app.is-sidebar-collapsed .main { border: 0; border-radius: 0; }
+  .app.is-sidebar-collapsed .crumbs { justify-content: center; }
+  .app.is-sidebar-collapsed .messages-inner { padding-top: 48px; gap: 34px; }
+  .app.is-sidebar-collapsed .msg-meta .time { display: none; }
+  .app.is-sidebar-collapsed .composer { padding-bottom: 32px; }
+  .app.is-sidebar-collapsed .composer-shell { border-radius: 24px; }
 }

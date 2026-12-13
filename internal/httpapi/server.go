@@ -497,6 +497,12 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		}
 		name = "js/" + asset
 		contentType = "text/javascript; charset=utf-8"
+	case r.URL.Path == "/fonts/geist.woff2" || r.URL.Path == "/fonts/geist-mono.woff2":
+		name = strings.TrimPrefix(r.URL.Path, "/")
+		contentType = "font/woff2"
+	case r.URL.Path == "/fonts/geist-LICENSE.txt" || r.URL.Path == "/fonts/geist-mono-LICENSE.txt":
+		name = strings.TrimPrefix(r.URL.Path, "/")
+		contentType = "text/plain; charset=utf-8"
 	case r.URL.Path == "/style.css":
 		name = "style.css"
 		contentType = "text/css; charset=utf-8"

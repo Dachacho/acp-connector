@@ -1,5 +1,5 @@
 /* acp-connector web UI — markdown module. Native ES module, zero build step. */
-import { el, state, toast } from './state.js';
+import { el, state, toast, svgIcon } from './state.js';
 import { api } from './api.js';
 
 export const FENCE_RE = /^\s{0,3}(```+|~~~+)\s*(.*)$/;
@@ -261,11 +261,21 @@ export function codeBlock(code, lang) {
   const wrap = el('div', 'code-block');
   const head = el('div', 'code-head');
   const safeLang = String(lang || 'text').toLowerCase().replace(/[^a-z0-9+#._-]/g, '') || 'text';
-  const button = el('button', 'code-copy', 'Copy');
+  const toggle = el('button', 'code-wrap');
+  toggle.type = 'button';
+  toggle.setAttribute('aria-pressed', 'false');
+  toggle.setAttribute('aria-label', 'Wrap code');
+  toggle.append(svgIcon('wrap'), el('span', '', 'Wrap'));
+  toggle.addEventListener('click', () => {
+    toggle.setAttribute('aria-pressed', String(wrap.classList.toggle('is-wrapped')));
+  });
+  const button = el('button', 'code-copy');
+  const label = el('span', '', 'Copy');
+  button.append(svgIcon('copy'), label);
   button.type = 'button';
   button.setAttribute('aria-label', 'Copy code');
-  button.addEventListener('click', () => copyText(code, button));
-  head.append(el('span', 'code-lang', safeLang), button);
+  button.addEventListener('click', () => copyText(code, label));
+  head.append(el('span', 'code-lang', safeLang), toggle, button);
 
   const pre = el('pre');
   const codeEl = el('code', `language-${safeLang}`);
@@ -273,6 +283,13 @@ export function codeBlock(code, lang) {
     codeEl.appendChild(highlightCode(code, safeLang));
   } else {
     codeEl.textContent = code;
+  }
+  // Keep the decorative gutter out of the copied code and cap its size.
+  if (code.length <= 24000) {
+    const count = code.trimEnd().split('\n').length;
+    if (count > 1 && count <= 500) {
+      pre.dataset.lines = Array.from({ length: count }, (_, i) => i + 1).join('\n');
+    }
   }
   pre.appendChild(codeEl);
   wrap.append(head, pre);
@@ -297,7 +314,7 @@ export async function copyText(text, button) {
       area.remove();
     } catch { ok = false; }
   }
-  if (!ok) return;
+  if (!ok || button.classList.contains('is-copied')) return;
   const previous = button.textContent;
   button.textContent = 'Copied';
   button.classList.add('is-copied');

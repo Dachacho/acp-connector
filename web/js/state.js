@@ -186,6 +186,9 @@ export function el(tag, className, text) {
 }
 
 export const ICONS = {
+  folder: ['M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z'],
+  copy: ['M9 9h12v12H9zM5 15H3V3h12v2'],
+  wrap: ['M3 5h18M3 11h14a4 4 0 0 1 0 8h-6m3-3-3 3 3 3M3 18h3'],
   thread: ['M7 4h10a4 4 0 0 1 4 4v7a4 4 0 0 1-4 4h-6l-6 3v-4a4 4 0 0 1-2-3V8a4 4 0 0 1 4-4Z'],
   branch: ['M6 3v12a4 4 0 0 0 4 4h5M6 8h9', 'M15 5h6v6h-6zM15 16h6v6h-6z'],
   pulse: ['M2 12h5l3-8 4 16 3-8h5'],

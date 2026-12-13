@@ -76,3 +76,18 @@ test('pathological inline delimiters stay bounded', () => {
   const elapsedMs = Number(process.hrtime.bigint() - start) / 1e6;
   assert.ok(elapsedMs < 1500, `took ${elapsedMs.toFixed(1)}ms, expected < 1500ms`);
 });
+
+test('code wrap toggles per block without changing the source', () => {
+  const source = 'first\nsecond\n';
+  const block = app.codeBlock(source, 'text');
+  const toggle = block.querySelector('.code-wrap');
+  assert.equal(block.querySelector('pre').dataset.lines, '1\n2');
+  assert.equal(toggle.getAttribute('aria-pressed'), 'false');
+  toggle.dispatch('click');
+  assert.ok(block.classList.contains('is-wrapped'));
+  assert.equal(toggle.getAttribute('aria-pressed'), 'true');
+  assert.equal(textOf(block.querySelector('code')), source);
+  toggle.dispatch('click');
+  assert.equal(block.classList.contains('is-wrapped'), false);
+  assert.equal(app.codeBlock('line\n'.repeat(501), 'text').querySelector('pre').dataset.lines, undefined);
+});

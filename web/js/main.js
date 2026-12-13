@@ -1,5 +1,5 @@
 /* acp-connector web UI — main module. Native ES module, zero build step. */
-import { FALLBACK_MODELS, HEALTH_MS, LAST_MODEL_KEY, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, basename, dom, el, firstSelection, getDraft, loadingNote, modelLabel, modelPick, persistedSubCards, providerLabel, providerOk, scrollToBottom, setDraft, slashPick, state, threadIdFromHash, toast, writeStored, runtime } from './state.js';
+import { FALLBACK_MODELS, HEALTH_MS, LAST_MODEL_KEY, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, basename, dom, el, firstSelection, getDraft, loadingNote, modelLabel, modelPick, persistedSubCards, providerLabel, providerOk, scrollToBottom, setDraft, slashPick, state, threadIdFromHash, toast, writeStored, runtime, svgIcon } from './state.js';
 import { api } from './api.js';
 import { closeAllStreams, closeEvents, closeThreadStream, connectEvents } from './streams.js';
 import { isStaleTurnEvent, liveTurnFromSnapshot, mergeLiveTurn } from './live.js';
@@ -90,6 +90,12 @@ export function renderTopbarMeta() {
   const repo = repoPath ? basename(repoPath.replace(/\/+$/, '')) : '';
   const branch = thread ? String(thread.worktreeBranch || thread.gitBranch || '') : '';
 
+  if (dom.brandName) {
+    const project = state.drafting ? state.draft?.cwd : repoPath;
+    dom.brandName.textContent = project ? basename(project) : 'ACP Connector';
+    dom.brandName.title = project || 'ACP Connector';
+    dom.brandMark.replaceChildren(project ? svgIcon('folder') : logoMark(21));
+  }
   if (dom.crumbRepo) {
     dom.crumbRepo.textContent = repo;
     dom.crumbRepo.hidden = !repo;
@@ -614,7 +620,7 @@ export function handleStreamEvent(event) {
 
 export function cacheDom() {
   const ids = [
-    'app', 'sidebar', 'scrim', 'menuBtn', 'newThreadBtn', 'brandMark',
+    'app', 'sidebar', 'scrim', 'menuBtn', 'newThreadBtn', 'brandMark', 'brandName',
     'sidebarToggleBtn', 'sidebarCollapseBtn', 'jumpBtn',
     'threadList', 'threadEmpty', 'resolvedFoot', 'resolvedPop', 'resolvedList', 'rssBadge', 'rssText', 'providerChips',
     'threadSearch', 'threadSearchKbd', 'sidebarFoot',

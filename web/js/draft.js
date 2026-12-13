@@ -114,6 +114,7 @@ export function setDraftCwd(path) {
   if (!state.draft) return;
   const cwd = String(path || '').trim().replace(/\/+$/, '');
   state.draft.cwd = cwd;
+  renderTopbarMeta();
   if (dom.draftCwdInput) dom.draftCwdInput.value = cwd;
   renderDraftBar();
   renderDraftState();

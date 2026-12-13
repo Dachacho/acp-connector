@@ -1,4 +1,4 @@
-/* Two offset links, drawn on a 24-unit grid. */
+/* Code brackets, drawn on a 24-unit grid. */
 export function logoMark(size = 20) {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
@@ -9,13 +9,11 @@ export function logoMark(size = 20) {
   svg.setAttribute('class', 'logo-mark');
   svg.setAttribute('fill', 'none');
   svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', '2.6');
+  svg.setAttribute('stroke-width', '1.8');
   svg.setAttribute('stroke-linecap', 'round');
-  for (const rotation of [0, 180]) {
-    const path = document.createElementNS(ns, 'path');
-    path.setAttribute('d', 'M9 13.5a5 5 0 0 1 0-7l3-3a5 5 0 0 1 7 7l-1.5 1.5');
-    path.setAttribute('transform', 'rotate(' + rotation + ' 12 12)');
-    svg.appendChild(path);
-  }
+  svg.setAttribute('stroke-linejoin', 'round');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', 'M8 7 3 12l5 5M16 7l5 5-5 5M14 3l-4 18');
+  svg.appendChild(path);
   return svg;
 }
