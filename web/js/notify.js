@@ -57,12 +57,12 @@ export function playChime(kind = 'question') {
   } catch { /* audio is best effort */ }
 }
 
-function desktopNotification(title, body) {
+function desktopNotification(title, body, tag = 'acp-connector-question') {
   try {
     if (typeof Notification === 'undefined') return;
     if (Notification.permission !== 'granted') return;
     if (!document.hidden) return;
-    new Notification(title, { body, tag: 'acp-connector-question' });
+    new Notification(title, { body, tag });
   } catch { /* notifications are best effort */ }
 }
 
@@ -85,6 +85,33 @@ export function notifyQuestion(threadId, pending) {
   const thread = state.threads.find((item) => item.id === id);
   const prompt = pending?.questions?.[0]?.question || 'The agent is waiting for your answer.';
   desktopNotification(thread?.title || 'Thread needs your input', prompt);
+}
+
+/* A finished turn is only worth interrupting for when the user is not already
+   looking at that thread: the tab is hidden, or another thread is in front. */
+export function shouldNotifyTurn(threadId, opts) {
+  const id = String(threadId || '');
+  if (!id) return false;
+  const hidden = opts && opts.hidden !== undefined ? Boolean(opts.hidden) : Boolean(document.hidden);
+  const currentId = opts && opts.currentId !== undefined
+    ? String(opts.currentId || '')
+    : String(state.currentThreadId || '');
+  return hidden || id !== currentId;
+}
+
+export function notifyTurnFinished(threadId, status = 'done', detail = '') {
+  try {
+    if (!notificationsEnabled()) return false;
+    if (!shouldNotifyTurn(threadId)) return false;
+    const failed = status === 'error';
+    try { playChime(failed ? 'question' : 'done'); } catch { /* audio is best effort */ }
+    const id = String(threadId || '');
+    const thread = (state.threads || []).find((item) => item.id === id);
+    const body = String(detail || '').trim() || thread?.title
+      || (failed ? 'A turn failed.' : 'A turn finished.');
+    desktopNotification(failed ? 'Turn failed' : 'Turn finished', body, 'acp-connector-turn');
+    return true;
+  } catch { return false; }
 }
 
 export function pendingAttentionCount() {

@@ -4,6 +4,7 @@ import { finishTurn, refreshOpenSubagentLive, seedLiveTurn } from './timeline.js
 import { renderThreads, setConn } from './sidebar.js';
 import { handleQuestionEvent, renderContextMeter, setQueueState } from './composer.js';
 import { scheduleUsageRefresh } from './drawers.js';
+import { notifyTurnFinished } from './notify.js';
 import { endRunning, fetchThreadDetail, handleStreamEvent, isThreadRunning, loadThreadDetail, markThreadRunning, renderChildBanner } from './main.js';
 
 export class ApiError extends Error {
@@ -1465,6 +1466,8 @@ export function handleBackgroundStreamEvent(threadId, event) {
   if (type === 'done' || type === 'error') {
     if (isStaleTurnEvent(threadId, event)) return;
     endRunning(threadId, type === 'error' ? 'error' : 'idle');
+    if (type === 'error') notifyTurnFinished(threadId, 'error', event.error || event.text || '');
+    else notifyTurnFinished(threadId);
     return;
   }
 
