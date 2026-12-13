@@ -952,6 +952,49 @@ to inspect the installed protocol.
   Stream `item/agentMessage/delta`, handle tool items via `item/started`
   and `item/completed`, and read `thread/tokenUsage/updated`. The first
   total minus last is the pre-turn usage baseline.
-- `turn/completed` carries turn.status and optional turn.error.message.
-  Close stdin on completion. Cancellation stops that turn's process group.
-  Unsupported server requests receive error -32601.
+- **`idle` is a precursor, not a terminal signal.** `thread/status/changed`
+  with `status.type == "idle"` arrives *before* `turn/completed` on every
+  observed turn, so ending the turn there looks harmless — but a following
+  `turn/completed` can carry `status: "failed"` or `"interrupted"`, and
+  returning on `idle` reports that failure as success. Wait for
+  `turn/completed`, bounded by a watchdog (~3s, then close stdin) so a turn
+  that never sends one cannot block the reader forever.
+- `systemError` **is** terminal and has no `turn/completed` on the auth and
+  transport failure paths; fail with the last `error` message. Emit token
+  usage exactly once, on whichever terminal path actually ends the turn.
+- `error` notifications carry `{error:{message}, willRetry}` retry progress
+  (`Reconnecting... 2/5`). `willRetry == false` is fatal. Keep the last
+  message: it is the only explanation attached to a later `systemError`.
+  `warning` and `mcpServer/startupStatus/updated` are noise.
+- Item payloads are a union with polymorphic fields. `item.content` is an
+  array of strings on `reasoning` items but an array of objects on
+  `userMessage` items, so decoding every item into one struct fails the turn.
+  Decode those fields as raw JSON. Item types observed: userMessage,
+  agentMessage, reasoning, commandExecution, fileChange, mcpToolCall,
+  webSearch, plan, collabAgentToolCall, subAgentActivity.
+- Reasoning streams as `item/reasoning/summaryTextDelta` (human-readable) and
+  `item/reasoning/textDelta` (raw). Prefer the summary and use the text only
+  when no summary was seen for that item. Not every model emits summaries:
+  gpt-6.1-sol at effort=high emitted none.
+- Subagents appear as `collabAgentToolCall` (with `receiverThreadIds` and
+  `agentsStates`) and `subAgentActivity` (with `agentThreadId`). Key the card
+  on the agent thread id, not on the collab call id, or every follow-up call
+  duplicates the card. The agent thread id is a real Codex thread id.
+- `account/rateLimits/updated` streams during a turn and
+  `account/rateLimits/read` returns the same snapshot on demand:
+  `primary`/`secondary` windows with `usedPercent`, `windowDurationMins`
+  (300 and 10080 on a Plus plan) and `resetsAt` in **unix seconds**, while the
+  UI compares milliseconds. `planType` is the subscription name.
+- Attachments: `localImage` with an absolute `path` is accepted by
+  `turn/start` even though the generated schema only advertises `url` and
+  `fileId`. A `data:` URL also works.
+- Cancellation: write `turn/interrupt` with threadId and turnId, allow ~1s for
+  the server to persist the partial rollout, then kill the process group.
+  A thread interrupted this way resumes correctly on the next turn.
+- `thread/resume` failures are not interchangeable. Only a vanished thread
+  is safe to recover from by starting a new one: CLI 0.164.0 reports
+  `no rollout found for thread id <id>` (code -32600) for a deleted, archived,
+  or never-persisted thread. Every other resume error — `invalid session id`,
+  `-32603 internal error`, a thread busy in another client — must surface:
+  falling back silently starts a fresh thread and drops the conversation.
+- Close stdin on completion. Unsupported server requests receive error -32601.

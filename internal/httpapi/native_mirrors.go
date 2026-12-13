@@ -21,6 +21,9 @@ type nativeMirror struct {
 	cardID   string
 	parentID string
 	title    string
+	// provider is the parent's provider (acp or codex): the mirror belongs to
+	// whichever agent declared the subagent, not to ACP by default.
+	provider string
 	turn     *turnState
 	tools    map[string]struct{}
 }
@@ -37,7 +40,7 @@ func nativeMirrorTerminal(status string) bool {
 // mirrorNativeSubagent folds one native subagent update into its synthetic
 // thread and returns that thread's id (empty when the mirror could not be set
 // up). The caller still publishes the update to the parent card.
-func (s *Server) mirrorNativeSubagent(parent *store.Thread, event provider.StreamEvent) string {
+func (s *Server) mirrorNativeSubagent(parent *store.Thread, providerName string, event provider.StreamEvent) string {
 	if parent == nil {
 		return ""
 	}
@@ -59,7 +62,7 @@ func (s *Server) mirrorNativeSubagent(parent *store.Thread, event provider.Strea
 			Title:          title,
 			CWD:            parent.CWD,
 			ParentThreadID: parent.ID,
-			ActiveProvider: store.ProviderACP,
+			ActiveProvider: providerName,
 			ActiveModel:    parent.ActiveModel,
 			Status:         store.StatusRunning,
 		})
@@ -67,10 +70,10 @@ func (s *Server) mirrorNativeSubagent(parent *store.Thread, event provider.Strea
 			s.logger.Printf("mirror native subagent %s: create thread: %v", subID, err)
 			return ""
 		}
-		if err := s.store.SetProviderSession(child.ID, store.ProviderACP, subID); err != nil {
+		if err := s.store.SetProviderSession(child.ID, providerName, subID); err != nil {
 			s.logger.Printf("mirror native subagent %s: set session id: %v", subID, err)
 		}
-		_, turn, err := s.beginTurn(child.ID, store.ProviderACP, child.ActiveModel)
+		_, turn, err := s.beginTurn(child.ID, providerName, child.ActiveModel)
 		if err != nil {
 			s.logger.Printf("mirror native subagent %s: begin turn: %v", subID, err)
 			_ = s.store.SetThreadStatus(child.ID, store.StatusIdle)
@@ -81,6 +84,7 @@ func (s *Server) mirrorNativeSubagent(parent *store.Thread, event provider.Strea
 			cardID:   s.persistChildCard(parent.ID, subID, child.ID, title),
 			parentID: parent.ID,
 			title:    title,
+			provider: providerName,
 			turn:     turn,
 			tools:    make(map[string]struct{}),
 		}
@@ -117,7 +121,7 @@ func (s *Server) mirrorNativeSubagent(parent *store.Thread, event provider.Strea
 				if _, err := s.store.AppendMessage(store.AppendMessageParams{
 					ThreadID: m.threadID,
 					Role:     store.RoleToolSummary,
-					Provider: store.ProviderACP,
+					Provider: m.provider,
 					Model:    parent.ActiveModel,
 					Content:  line,
 				}); err != nil {
@@ -169,7 +173,7 @@ func (s *Server) finishNativeMirror(subID string, m *nativeMirror, status, summa
 		if _, err := s.store.AppendMessage(store.AppendMessageParams{
 			ThreadID: m.threadID,
 			Role:     store.RoleAssistant,
-			Provider: store.ProviderACP,
+			Provider: m.provider,
 			Content:  text,
 		}); err != nil {
 			s.logger.Printf("mirror native subagent %s: append summary: %v", subID, err)

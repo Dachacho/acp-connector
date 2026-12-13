@@ -320,8 +320,10 @@ func TestActiveTurnSnapshotCollectsNativeSubagents(t *testing.T) {
 	if mirror.ParentThreadID == nil || *mirror.ParentThreadID != thread.ID {
 		t.Errorf("mirror parent = %v, want %s", mirror.ParentThreadID, thread.ID)
 	}
-	if mirror.ACPSessionID == nil || *mirror.ACPSessionID != uuid {
-		t.Errorf("mirror acp session = %v, want %s", mirror.ACPSessionID, uuid)
+	// The mirror belongs to the provider that declared the subagent, so this
+	// fake (which emits through the opencode provider) stores an opencode id.
+	if mirror.OpenCodeSessionID == nil || *mirror.OpenCodeSessionID != uuid {
+		t.Errorf("mirror session = %v, want %s", mirror.OpenCodeSessionID, uuid)
 	}
 	if len(sub.Tools) != 2 {
 		t.Fatalf("subagent tools = %+v, want 2", sub.Tools)
