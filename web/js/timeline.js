@@ -77,11 +77,10 @@ export function renderMessage(message, fallbackProvider = '') {
   const article = el('article', 'msg msg-assistant');
   const meta = el('div', 'msg-meta');
   const provider = message.provider || fallbackProvider || state.currentThread?.provider || '';
-  meta.appendChild(el('span', `who prov-${provider}`, providerLabel(provider)));
-  if (message.model) {
-    meta.appendChild(el('span', 'sep', '·'));
-    meta.appendChild(el('span', 'model', modelLabel(provider, message.model)));
-  }
+  /* Speaker is the actual model when known (e.g. an OpenCode-hosted model is
+     not "DeepSeek"); the backend name is only the fallback. */
+  const speaker = message.model ? modelLabel(provider, message.model) : '';
+  meta.appendChild(el('span', `who prov-${provider}`, speaker || providerLabel(provider)));
   if (message.createdAt) meta.appendChild(el('span', 'time', formatClock(message.createdAt)));
   if (message.content) {
     const copyBtn = el('button', 'msg-copy-btn', 'Copy');
@@ -476,11 +475,8 @@ export function createAssistantTurn(selection) {
   const root = el('article', 'msg msg-assistant is-streaming');
   const meta = el('div', 'msg-meta');
   const provider = selection?.provider || '';
-  meta.appendChild(el('span', `who prov-${provider}`, providerLabel(provider)));
-  if (selection?.model) {
-    meta.appendChild(el('span', 'sep', '·'));
-    meta.appendChild(el('span', 'model', modelLabel(provider, selection.model)));
-  }
+  const speaker = selection?.model ? modelLabel(provider, selection.model) : '';
+  meta.appendChild(el('span', `who prov-${provider}`, speaker || providerLabel(provider)));
   meta.appendChild(el('span', 'time', formatClock(Date.now())));
   root.appendChild(meta);
 

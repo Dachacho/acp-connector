@@ -1,6 +1,6 @@
 /* acp-connector web UI — sidebar module. Native ES module, zero build step. */
 import { PROVIDER_ORDER, SIDEBAR_KEY, basename, clampPercent, dom, el, providerLabel, pruneThreadState, readStored, relativeTime, state, svgIcon, toast, truthyStatus, writeStored } from './state.js';
-import { api, closeThreadStream, normalizeProjects, normalizeThread, normalizeThreads, openThreadStream, pick, preferCasedPath, projectsFromThreads, quotaMeterEntries, quotaMeterTitle, shortQuotaLabel } from './api.js';
+import { api, closeThreadStream, normalizeProjects, normalizeThread, normalizeThreads, openThreadStream, pick, preferCasedPath, projectsFromThreads, quotaMeterEntries, quotaMeterTitle, quotaMeterValue, shortQuotaLabel } from './api.js';
 import { runningSubagentsFor } from './timeline.js';
 import { refreshAttention } from './notify.js';
 import { clearThread, isThreadRunning, loadModels, modelsWantedByHealth, renderEmptyState, renderThreadMeta, resetModelsRetry, setRunningUI } from './main.js';
@@ -653,7 +653,7 @@ export function renderQuotaMeters() {
       chip.appendChild(el('span', 'quota-chip-val', entry.plan || shortQuotaLabel(entry.label)));
     } else {
       const pct = Math.round(clampPercent(entry.remaining));
-      chip.appendChild(el('span', 'quota-chip-val', `${pct}%`));
+      chip.appendChild(el('span', 'quota-chip-val', quotaMeterValue(entry)));
       const bar = el('span', 'quota-chip-bar');
       const fill = el('span', 'quota-chip-fill');
       fill.style.width = `${pct}%`;

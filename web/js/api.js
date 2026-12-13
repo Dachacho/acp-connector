@@ -664,6 +664,15 @@ export function quotaMeterState(window) {
   return '';
 }
 
+/* Visible meter text must say the percent is what's left, not what's used:
+   a bare "4%" reads as easily as 4% used. Tier entries have no window
+   percent, so they keep showing the plan name. */
+export function quotaMeterValue(entry) {
+  if (!entry) return '';
+  if (entry.kind === 'tier') return entry.plan || shortQuotaLabel(entry.label);
+  return `${Math.round(clampPercent(entry.remaining))}% left`;
+}
+
 export function quotaMeterEntries(summary) {
   const out = [];
   for (const name of PROVIDER_ORDER) {
@@ -679,6 +688,7 @@ export function quotaMeterEntries(summary) {
           remaining: window.remainingPercent,
           resetsAt: window.resetsAt,
           state: quotaMeterState(window),
+          valueLabel: `${Math.round(clampPercent(window.remainingPercent))}% left`,
         });
       }
     } else if (quota.plan) {
@@ -690,6 +700,7 @@ export function quotaMeterEntries(summary) {
         remaining: 100,
         resetsAt: 0,
         state: '',
+        valueLabel: quota.plan,
       });
     }
   }
@@ -728,7 +739,12 @@ export function formatResetCountdown(resetsAt, nowMs = Date.now()) {
 export function quotaMeterTitle(entry) {
   const plan = entry.plan || providerLabel(entry.provider) || 'Subscription';
   if (entry.kind === 'tier') return `${plan} · click for usage`;
-  const parts = [`${plan} ${entry.label || 'quota'}`, `${Math.round(entry.remaining)}% remaining`];
+  const pct = Math.round(clampPercent(entry.remaining));
+  const label = String(entry.label || '').trim().toLowerCase();
+  const windowLabel = label && !label.includes('quota') ? `${label} quota` : 'quota';
+  /* Spell out that the percent is remaining (e.g. "Google AI Pro: 4% of
+     weekly quota remaining, resets in 3d"), never a bare ambiguous "4%". */
+  const parts = [`${plan}: ${pct}% of ${windowLabel} remaining`];
   const reset = formatResetCountdown(entry.resetsAt);
   if (reset) parts.push(reset);
   parts.push('click for usage');

@@ -40,7 +40,7 @@ export const STREAM_TYPES = ['text_delta', 'thought_delta', 'tool_start', 'tool_
 
 export const PROVIDER_ORDER = ['acp', 'opencode'];
 
-export const PROVIDER_LABELS = { acp: 'Gemini', opencode: 'DeepSeek' };
+export const PROVIDER_LABELS = { acp: 'Antigravity', opencode: 'OpenCode' };
 
 export const PROVIDER_SECTIONS = { acp: 'Antigravity (ACP)', opencode: 'OpenCode' };
 

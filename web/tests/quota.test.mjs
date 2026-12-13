@@ -129,8 +129,41 @@ test('quotaMeterEntries shows live windows and falls back to a tier pill', () =>
   assert.equal(app.shortQuotaLabel('Antigravity · 5-hour'), '5H');
   assert.equal(app.shortQuotaLabel('Antigravity · Weekly'), 'W');
   assert.equal(app.shortQuotaLabel('OpenCode Go'), 'OP');
-  assert.match(app.quotaMeterTitle(entries[1]), /75% remaining/);
+  assert.match(app.quotaMeterTitle(entries[1]), /OpenCode Go: 75% of rolling quota remaining/);
   assert.match(app.quotaMeterTitle(entries[1]), /resets in \d/);
+  assert.equal(entries[1].valueLabel, '75% left');
+  assert.equal(entries[0].valueLabel, 'Google AI Pro');
+});
+
+test('quotaMeterValue says "% left" (remaining), never a bare ambiguous percent', () => {
+  const app = loadApp();
+
+  assert.equal(app.quotaMeterValue({ kind: 'window', remaining: 4 }), '4% left');
+  assert.equal(app.quotaMeterValue({ kind: 'window', remaining: 75 }), '75% left');
+  assert.equal(app.quotaMeterValue({ kind: 'window', remaining: 0 }), '0% left');
+  assert.equal(app.quotaMeterValue({ kind: 'window', remaining: 140 }), '100% left');
+  assert.equal(app.quotaMeterValue({ kind: 'tier', plan: 'Google AI Pro' }), 'Google AI Pro');
+  assert.equal(app.quotaMeterValue(null), '');
+});
+
+test('quotaMeterTitle spells out remaining quota and the reset when known', () => {
+  const app = loadApp();
+  const entry = {
+    provider: 'acp',
+    plan: 'Google AI Pro',
+    kind: 'window',
+    label: 'Weekly',
+    remaining: 4,
+    resetsAt: Date.now() + 3 * 24 * 60 * 60 * 1000,
+  };
+
+  const title = app.quotaMeterTitle(entry);
+  assert.match(title, /Google AI Pro: 4% of weekly quota remaining/);
+  assert.match(title, /resets in 2d|resets in 3d/);
+  /* No reset info: no invented countdown. */
+  assert.doesNotMatch(app.quotaMeterTitle({ ...entry, resetsAt: 0 }), /resets/);
+  /* Without a plan the backend name (not a model vendor) is used. */
+  assert.match(app.quotaMeterTitle({ ...entry, plan: '', resetsAt: 0 }), /^Antigravity: 4% of weekly quota remaining/);
 });
 
 test('buildUsageQuotaBlock renders windows, budgets, and a safe link', () => {
@@ -197,7 +230,7 @@ test('renderQuotaMeters builds a hairline meter sized to the remaining window', 
   assert.equal(app.dom.quotaMeters.hidden, false);
   const chip = app.dom.quotaMeterList.querySelector('.quota-chip');
   assert.ok(chip);
-  assert.equal(chip.querySelector('.quota-chip-val').textContent, '75%');
+  assert.equal(chip.querySelector('.quota-chip-val').textContent, '75% left');
   assert.equal(chip.querySelector('.quota-chip-fill').style.width, '75%');
   assert.equal(chip.querySelector('.quota-chip-bar').parentNode, chip);
   delete app.dom.quotaMeters;
