@@ -141,9 +141,9 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The UI always renders both provider cards, even with no usage yet.
-	providers := make(map[string]usageProviderSummary, 2)
-	for _, name := range []string{store.ProviderACP, store.ProviderOpenCode} {
+	// The UI always renders provider cards, even with no usage yet.
+	providers := make(map[string]usageProviderSummary, 3)
+	for _, name := range []string{store.ProviderACP, store.ProviderOpenCode, store.ProviderCodex} {
 		entry := summary[name]
 		providers[name] = usageProviderSummary{
 			Today:   entry.Today,

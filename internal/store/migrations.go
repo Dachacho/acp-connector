@@ -102,6 +102,13 @@ var migrations = []migration{
 			`ALTER TABLE threads ADD COLUMN worktree_repo TEXT`,
 		},
 	},
+	{
+		version: 6,
+		statements: []string{
+			`ALTER TABLE threads ADD COLUMN codex_session_id TEXT`,
+			`ALTER TABLE threads ADD COLUMN codex_synced_seq INTEGER NOT NULL DEFAULT 0`,
+		},
+	},
 }
 
 func migrate(db *sql.DB) error {

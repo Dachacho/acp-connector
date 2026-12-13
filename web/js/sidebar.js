@@ -671,6 +671,7 @@ export async function pickFolder(input, button) {
 
 export function quotaProviderLabel(entry) {
   const provider = String(entry?.provider || '').toLowerCase();
+  if (provider === 'codex') return 'Codex';
   if (provider === 'acp') return 'ACP';
   if (provider === 'opencode') return 'OpenCode';
   return providerLabel(provider) || entry?.plan || 'Quota';
@@ -715,7 +716,7 @@ export function renderQuotaMeters() {
 
   /* OpenCode reads first, Antigravity second: the reference order, and it
      keeps the line stable when only one provider reports a window. */
-  const footerOrder = { opencode: 0, acp: 1 };
+  const footerOrder = { opencode: 0, acp: 1, codex: 2 };
   const visible = selectPrimaryQuotaMeters(entries)
     .sort((a, b) => (footerOrder[a.provider] ?? 9) - (footerOrder[b.provider] ?? 9));
 

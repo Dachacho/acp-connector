@@ -928,3 +928,30 @@ model + thinking level separately, use `set_config_option` on `model` and
 - To shut down cleanly, close stdin then SIGTERM, then SIGKILL; signal the whole
   process group (start with `Setpgid`) so `--process-per-session` workers die
   with the parent. Reap with `cmd.Wait` for the child's whole lifetime.
+
+## 3. Codex App Server (CLI 0.164.0)
+
+Verified using the local CLI's generated v2 schema and a live two-turn
+ChatGPT session. Run `codex app-server generate-json-schema --out <dir>`
+to inspect the installed protocol.
+
+- Spawn `codex app-server -c 'model_provider="openai"'` over stdio. Each
+  newline-delimited JSON request has an integer id, method and params.
+  Send `initialize` with clientInfo, then the `initialized` notification.
+- Require `account/read` to return `account.type == "chatgpt"` before listing
+  models or starting a conversation. Read `model/list` pages via nextCursor,
+  using the model and displayName fields from visible data entries.
+  CLI 0.177.4 advertises each model’s supportedReasoningEfforts[].reasoningEffort
+  and defaultReasoningEffort. Pass the selected value as effort in turn/start
+  on both new and resumed threads. Keep the model field free of picker suffixes.
+- Use `thread/start` or `thread/resume` with cwd, modelProvider=openai,
+  sandbox=workspace-write, approvalPolicy=never and optional model. Resume
+  takes threadId and excludeTurns=true. Save the returned thread.id.
+- `turn/start` takes threadId and input entries of type text (text) or
+  localImage (path). Match notifications to the returned turn.id.
+  Stream `item/agentMessage/delta`, handle tool items via `item/started`
+  and `item/completed`, and read `thread/tokenUsage/updated`. The first
+  total minus last is the pre-turn usage baseline.
+- `turn/completed` carries turn.status and optional turn.error.message.
+  Close stdin on completion. Cancellation stops that turn's process group.
+  Unsupported server requests receive error -32601.

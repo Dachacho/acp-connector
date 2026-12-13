@@ -55,12 +55,13 @@ export function modelRow(group, index) {
   const selectedGroup = Boolean(groupForSelection(state.selection, [group]));
   const currentEffort = selectedGroup ? activeGroupEffort(group) : '';
   const row = el('div', `model-row${selectedGroup ? ' is-selected' : ''}`);
+  if (group.efforts.length > 4) row.classList.add('many-efforts');
   row.dataset.index = String(index);
   row.setAttribute('role', 'option');
   row.setAttribute('tabindex', '-1');
   row.setAttribute('aria-selected', selectedGroup ? 'true' : 'false');
 
-  const glyph = svgIcon(group.provider === 'acp' ? 'acp' : 'opencode', 'ic model-glyph');
+  const glyph = svgIcon(group.provider, 'ic model-glyph');
   row.appendChild(glyph);
   const main = el('span', 'model-row-main');
   main.appendChild(el('span', 'model-row-name', group.name));
@@ -80,6 +81,7 @@ export function modelRow(group, index) {
       const pill = el('button', `effort-pill${currentEffort === key ? ' is-on' : ''}`, EFFORT_LABELS[key] || key);
       pill.type = 'button';
       pill.dataset.effort = key;
+      pill.setAttribute('aria-pressed', String(currentEffort === key));
       pill.title = `${group.name} · ${EFFORT_LABELS[key] || key}`;
       pill.addEventListener('click', (event) => {
         event.stopPropagation();

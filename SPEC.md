@@ -42,10 +42,12 @@ CREATE TABLE IF NOT EXISTS threads (
   worktree_branch     TEXT,                      -- nullable
   worktree_repo       TEXT,                      -- nullable; source repo of a worktree thread
   parent_thread_id    TEXT,                      -- non-null for delegated subagent threads
-  active_provider     TEXT NOT NULL,             -- 'opencode' | 'acp'
+  active_provider     TEXT NOT NULL,             -- 'opencode' | 'acp' | 'codex'
   active_model        TEXT NOT NULL,
   opencode_session_id TEXT,
   acp_session_id      TEXT,
+  codex_session_id    TEXT,
+  codex_synced_seq    INTEGER NOT NULL DEFAULT 0,
   opencode_synced_seq INTEGER NOT NULL DEFAULT 0,
   acp_synced_seq      INTEGER NOT NULL DEFAULT 0,
   status              TEXT NOT NULL DEFAULT 'idle', -- 'idle' | 'running' | 'error'
@@ -67,7 +69,7 @@ CREATE TABLE IF NOT EXISTS messages (
 ```
 
 ### Mid-thread Handoff Rule (`BuildDeltaHandoff`)
-When sending a user message to `targetProvider` (`opencode` or `acp`):
+When sending a user message to `targetProvider` (`opencode`, `acp` or `codex`):
 1. If `targetProvider`'s session ID is empty (first use or after idle-reap), treat `synced_seq = 0`.
 2. Query `messages WHERE thread_id = ? AND seq > synced_seq ORDER BY seq DESC`
    in a read transaction, stopping once the rune budget is reached (the
@@ -160,6 +162,16 @@ The `acp_*.go` files separate process lifecycle, RPC handling, turn updates, nat
 - **Idle reaper:** background timer kills the ACP process if no turns have been active for `idleTimeout`, clearing cached session IDs cleanly so the next turn re-initializes and triggers delta handoff.
 
 ---
+
+### Provider 3: `internal/provider/codex.go`
+
+Install Codex CLI on the daemon host, run `codex login` as the daemon user,
+and choose ChatGPT. At startup the daemon chooses the newer Codex CLI from PATH and the macOS ChatGPT app bundle. Set
+`CODEX_BIN` to override its location. Restart the daemon and choose a model
+under Codex in the picker. The connector uses the host account for all
+clients. No API-key fallback is allowed. Each request starts a short-lived
+app server. Threads resume from Codex's own local history. Tools run with
+workspace write access and cannot request elevated permissions in the UI.
 
 ## 4. Built-in Delegation MCP (`internal/mcp/server.go`)
 

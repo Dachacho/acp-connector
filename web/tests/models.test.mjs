@@ -29,3 +29,31 @@ test('first paint keeps the fallback when there is nothing to preserve', () => {
   const app = loadApp();
   assert.deepEqual(app.resolveModels([], fallback, true), fallback);
 });
+
+test('Codex and OpenCode can offer the same model independently', () => {
+  const app = loadApp();
+  app.state.models = ['codex', 'opencode'].map(provider => ({ provider, id: 'gpt-test', label: 'GPT Test' }));
+  const groups = app.modelGroups();
+  assert.equal(groups.length, 2);
+  assert.equal(app.providerLabel('codex'), 'Codex');
+  assert.equal(groups.find(group => group.provider === 'codex').variants.get('default').id, 'gpt-test');
+});
+
+test('Codex exposes the advertised levels in one row and preserves the selected effort', () => {
+  const app = loadApp();
+  const id = 'gpt-6.3-astra';
+  const reasoningEfforts = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
+  app.state.models = app.normalizeModels({ models: [
+    { provider: 'codex', id, label: 'GPT-6.3-Astra', reasoningEfforts, defaultEffort: 'low' },
+  ] });
+  const groups = app.modelGroups();
+  assert.equal(groups.length, 1);
+  const group = groups[0];
+  assert.equal(app.groupDefaultModel(group).id, id + '#effort=low');
+  app.state.selection = { provider: 'codex', model: id + '#effort=ultra' };
+  const row = app.modelRow(group, 0);
+  assert.deepEqual(Array.from(row.querySelectorAll('.effort-pill'), pill => pill.dataset.effort), reasoningEfforts);
+  assert.equal(row.querySelector('.effort-pill.is-on').textContent, 'Ultra');
+  assert.equal(app.modelEffortBadge('codex', id + '#effort=persistent'), 'Persistent');
+  assert.equal(group.variants.get('default').id, id);
+});

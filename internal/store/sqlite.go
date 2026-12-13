@@ -20,12 +20,14 @@ import (
 // Providers supported by the connector.
 const (
 	ProviderOpenCode = "opencode"
+	ProviderCodex    = "codex"
 	ProviderACP      = "acp"
 )
 
 // Default models used when a caller does not pin one.
 const (
 	DefaultOpenCodeModel = "opencode-go/deepseek-v4.1-flash"
+	DefaultCodexModel    = "default"
 	DefaultACPModel      = "gemini-4-neon-high"
 )
 
@@ -57,6 +59,8 @@ type Thread struct {
 	ParentThreadID    *string `json:"parentThreadId,omitempty"`
 	ActiveProvider    string  `json:"activeProvider"`
 	ActiveModel       string  `json:"activeModel"`
+	CodexSessionID    *string `json:"codexSessionId,omitempty"`
+	CodexSyncedSeq    int     `json:"codexSyncedSeq,omitempty"`
 	OpenCodeSessionID *string `json:"opencodeSessionId,omitempty"`
 	ACPSessionID      *string `json:"acpSessionId,omitempty"`
 	OpenCodeSyncedSeq int     `json:"opencodeSyncedSeq"`
@@ -332,7 +336,7 @@ func stringPtr(ns sql.NullString) *string {
 }
 
 func validProvider(provider string) bool {
-	return provider == ProviderOpenCode || provider == ProviderACP
+	return provider == ProviderOpenCode || provider == ProviderACP || provider == ProviderCodex
 }
 
 func validStatus(status string) bool {
@@ -354,6 +358,9 @@ func validRole(role string) bool {
 }
 
 func defaultModel(provider string) string {
+	if provider == ProviderCodex {
+		return DefaultCodexModel
+	}
 	if provider == ProviderACP {
 		return DefaultACPModel
 	}
@@ -364,6 +371,8 @@ func providerColumns(provider string) (sessionCol, seqCol string, err error) {
 	switch provider {
 	case ProviderOpenCode:
 		return "opencode_session_id", "opencode_synced_seq", nil
+	case ProviderCodex:
+		return "codex_session_id", "codex_synced_seq", nil
 	case ProviderACP:
 		return "acp_session_id", "acp_synced_seq", nil
 	default:

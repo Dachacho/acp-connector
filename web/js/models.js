@@ -47,8 +47,8 @@ export function modelGroups() {
   for (const model of state.models) {
     const idEffort = effortFor(model.id);
     const labelEffort = effortFor(model.label);
-    const effort = idEffort !== 'default' ? idEffort : labelEffort;
-    const baseId = idEffort !== 'default' ? stripEffort(model.id) : model.id;
+    const effort = model.effort || (idEffort !== 'default' ? idEffort : labelEffort);
+    const baseId = model.baseId || (idEffort !== 'default' ? stripEffort(model.id) : model.id);
     const key = `${model.provider}::${baseId}`;
     let group = groups.get(key);
     if (!group) {
@@ -61,6 +61,7 @@ export function modelGroups() {
       };
       groups.set(key, group);
     }
+    if (model.defaultEffort) group.defaultEffort = model.defaultEffort;
     if (!group.variants.has(effort)) group.variants.set(effort, model);
     let label = model.label === model.id ? prettifyModelId(baseId) : model.label;
     if (labelEffort !== 'default') label = stripEffort(model.label);
@@ -106,6 +107,7 @@ export function groupForSelection(selection, groups) {
 
 export function groupDefaultModel(group, current) {
   if (current && group.variants.has(current)) return group.variants.get(current);
+  if (group.defaultEffort && group.variants.has(group.defaultEffort)) return group.variants.get(group.defaultEffort);
   if (group.variants.has('default')) return group.variants.get('default');
   const ranked = [...group.efforts].reverse().filter((key) => key !== 'default');
   for (const key of ranked) {
@@ -120,5 +122,5 @@ export function modelEffortBadge(provider, id) {
   if (!group) return '';
   const entry = [...group.variants.entries()].find(([, model]) => model.id === id);
   if (!entry || entry[0] === 'default') return '';
-  return EFFORT_LABELS[entry[0]] || '';
+  return EFFORT_LABELS[entry[0]] || entry[0];
 }

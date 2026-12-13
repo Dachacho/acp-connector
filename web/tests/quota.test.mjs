@@ -267,13 +267,14 @@ test('normalizeProjects and threadGroups deduplicate paths case-insensitively', 
 test('usage table compares the supplied provider totals across periods', () => {
   const app = loadApp();
   const summary = app.normalizeUsageSummary({ providers: {
+    codex: { today: { totalTokens: 7, turns: 1 } },
     acp: { today: { totalTokens: 12, turns: 1 }, week: { totalTokens: 50 } },
     opencode: { today: { totalTokens: 8, turns: 2 }, allTime: { totalTokens: 990, costUsd: 2.5 } },
   } });
   const table = app.buildUsageOverviewSection(summary);
   const values = (part) => Array.from(table.querySelector(part).querySelectorAll('td'), cell => cell.textContent);
-  assert.deepEqual(values('tbody'), ['12', '50', '0', '8', '0', '990']);
-  assert.deepEqual(values('tfoot'), ['20', '50', '990', '3', '0', '0', '—', '—', '$2.50']);
+  assert.deepEqual(values('tbody'), ['12', '50', '0', '8', '0', '990', '7', '0', '0']);
+  assert.deepEqual(values('tfoot'), ['27', '50', '990', '4', '0', '0', '—', '—', '$2.50']);
 });
 
 test('usage sections name the provider once and preserve tier-only plans', () => {

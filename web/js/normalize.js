@@ -473,7 +473,16 @@ export function normalizeModels(raw) {
     const key = `${provider}::${id}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push({ provider, id, label: String(pick(rawModel, 'label', 'name', 'title') || id) });
+    const label = String(pick(rawModel, 'label', 'name', 'title') || id);
+    const model = { provider, id, label };
+    out.push(model);
+    if (provider === 'codex' && Array.isArray(rawModel.reasoningEfforts)) {
+      model.defaultEffort = rawModel.defaultEffort;
+      for (const effort of rawModel.reasoningEfforts) {
+        if (typeof effort !== 'string' || !effort) continue;
+        out.push({ provider, id: id + '#effort=' + effort, label, baseId: id, effort });
+      }
+    }
   }
 
   out.sort((a, b) => {

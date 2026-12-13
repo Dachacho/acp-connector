@@ -636,6 +636,8 @@ func fallbackModels(providerName string) []provider.ModelInfo {
 			{Provider: store.ProviderOpenCode, ID: store.DefaultOpenCodeModel, Label: "DeepSeek V4.1 Flash"},
 			{Provider: store.ProviderOpenCode, ID: "opencode-go/deepseek-v4-pro", Label: "DeepSeek V4 Pro"},
 		}
+	case store.ProviderCodex:
+		return []provider.ModelInfo{{Provider: store.ProviderCodex, ID: store.DefaultCodexModel, Label: "Codex (default)"}}
 	case store.ProviderACP:
 		return []provider.ModelInfo{
 			{Provider: store.ProviderACP, ID: store.DefaultACPModel, Label: "Gemini 4 Neon (High)"},
@@ -716,10 +718,13 @@ func removeWorktree(dest string) error {
 }
 
 func knownProvider(name string) bool {
-	return name == store.ProviderOpenCode || name == store.ProviderACP
+	return name == store.ProviderOpenCode || name == store.ProviderACP || name == store.ProviderCodex
 }
 
 func defaultModel(providerName string) string {
+	if providerName == store.ProviderCodex {
+		return store.DefaultCodexModel
+	}
 	if providerName == store.ProviderACP {
 		return store.DefaultACPModel
 	}
@@ -733,6 +738,12 @@ func sessionIDFor(thread *store.Thread, providerName string) string {
 	if providerName == store.ProviderACP {
 		if thread.ACPSessionID != nil {
 			return *thread.ACPSessionID
+		}
+		return ""
+	}
+	if providerName == store.ProviderCodex {
+		if thread.CodexSessionID != nil {
+			return *thread.CodexSessionID
 		}
 		return ""
 	}

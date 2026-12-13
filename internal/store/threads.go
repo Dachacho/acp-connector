@@ -11,7 +11,7 @@ import (
 
 const threadSelect = `SELECT t.id, t.title, t.cwd, t.worktree_branch, t.worktree_repo, t.parent_thread_id,
 	t.active_provider, t.active_model, t.opencode_session_id, t.acp_session_id,
-	t.opencode_synced_seq, t.acp_synced_seq, t.status, t.resolved_at, t.created_at, t.updated_at,
+	t.opencode_synced_seq, t.acp_synced_seq, t.codex_session_id, t.codex_synced_seq, t.status, t.resolved_at, t.created_at, t.updated_at,
 	(SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id)
 	FROM threads t`
 
@@ -32,7 +32,7 @@ func scanThread(sc rowScanner) (Thread, error) {
 	if err := sc.Scan(
 		&th.ID, &th.Title, &th.CWD, &branch, &worktreeRepo, &parent,
 		&th.ActiveProvider, &th.ActiveModel, &ocSess, &acpSess,
-		&th.OpenCodeSyncedSeq, &th.ACPSyncedSeq, &th.Status, &resolvedAt,
+		&th.OpenCodeSyncedSeq, &th.ACPSyncedSeq, &th.CodexSessionID, &th.CodexSyncedSeq, &th.Status, &resolvedAt,
 		&th.CreatedAt, &th.UpdatedAt, &th.ChildCount,
 	); err != nil {
 		return Thread{}, err

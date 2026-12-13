@@ -121,12 +121,19 @@ func run() error {
 	})
 	defer acp.Close()
 
+	providers := map[string]provider.Provider{
+		store.ProviderOpenCode: opencode,
+		store.ProviderACP:      acp,
+	}
+	if bin := codexBinary(); bin != "" {
+		logger.Printf("codex binary: %s", bin)
+		codex := provider.NewCodex(bin)
+		defer codex.Close()
+		providers[store.ProviderCodex] = codex
+	}
 	api := httpapi.New(httpapi.Config{
-		Store: st,
-		Providers: map[string]provider.Provider{
-			store.ProviderOpenCode: opencode,
-			store.ProviderACP:      acp,
-		},
+		Store:      st,
+		Providers:  providers,
 		Token:      cfg.Token,
 		MCPBaseURL: mcpBaseURL(cfg.Addr),
 		// Image bytes live next to the SQLite database so a single data

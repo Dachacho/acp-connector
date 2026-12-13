@@ -299,9 +299,11 @@ type StreamEvent struct {
 }
 
 type ModelInfo struct {
-	Provider string `json:"provider"` // "opencode" | "acp"
-	ID       string `json:"id"`
-	Label    string `json:"label"`
+	ReasoningEfforts []string `json:"reasoningEfforts,omitempty"`
+	DefaultEffort    string   `json:"defaultEffort,omitempty"`
+	Provider         string   `json:"provider"` // "opencode" | "acp" | "codex"
+	ID               string   `json:"id"`
+	Label            string   `json:"label"`
 }
 
 type SendParams struct {

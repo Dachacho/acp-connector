@@ -1523,3 +1523,30 @@ func TestGetThreadByProviderSession(t *testing.T) {
 		t.Error("unknown provider error = nil, want error")
 	}
 }
+
+func TestCodexHandoff(t *testing.T) {
+	s := newTestStore(t)
+	th := mustCreateThread(t, s, CreateThreadParams{CWD: "/work", ActiveProvider: ProviderCodex})
+	seedTranscript(t, s, th.ID)
+	if err := s.SetProviderSession(th.ID, ProviderCodex, "codex-thread"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetSyncedSeq(th.ID, ProviderCodex, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClearACPSessions(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetThread(th.ID)
+	if err != nil || got.CodexSessionID == nil || *got.CodexSessionID != "codex-thread" || got.CodexSyncedSeq != 2 {
+		t.Fatalf("thread %+v, error %v", got, err)
+	}
+	delta, err := s.BuildDeltaHandoff(th.ID, ProviderCodex, 0)
+	if err != nil || strings.Contains(delta, "first answer") || !strings.Contains(delta, "second question") {
+		t.Fatalf("delta %q, error %v", delta, err)
+	}
+	full, err := s.BuildDeltaHandoff(th.ID, ProviderOpenCode, 0)
+	if err != nil || !strings.Contains(full, "first answer") {
+		t.Fatalf("handoff %q, error %v", full, err)
+	}
+}

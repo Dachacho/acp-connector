@@ -2987,6 +2987,13 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   border-radius: var(--r-pill);
   background: rgba(255, 255, 255, 0.025);
 }
+.model-row.many-efforts { flex-wrap: wrap; }
+.model-row.many-efforts .model-efforts {
+  order: 1;
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  border-radius: var(--r-sm);
+}
 .effort-pill {
   display: inline-flex;
   align-items: center;

@@ -98,7 +98,7 @@ export function renderMessage(message, fallbackProvider = '') {
   /* Speaker is the actual model when known (e.g. an OpenCode-hosted model is
      not "DeepSeek"); the backend name is only the fallback. */
   const speaker = message.model ? modelLabel(provider, message.model) : '';
-  if (provider === 'acp' || provider === 'opencode') meta.appendChild(svgIcon(provider, 'ic speaker-icon'));
+  if (['acp', 'opencode', 'codex'].includes(provider)) meta.appendChild(svgIcon(provider, 'ic speaker-icon'));
   meta.appendChild(el('span', `who prov-${provider}`, speaker || providerLabel(provider)));
   if (message.createdAt) meta.appendChild(el('span', 'time', formatClock(message.createdAt)));
   if (message.content) {
@@ -229,7 +229,7 @@ export function createAssistantTurn(selection) {
   const meta = el('div', 'msg-meta');
   const provider = selection?.provider || '';
   const speaker = selection?.model ? modelLabel(provider, selection.model) : '';
-  if (provider === 'acp' || provider === 'opencode') meta.appendChild(svgIcon(provider, 'ic speaker-icon'));
+  if (['acp', 'opencode', 'codex'].includes(provider)) meta.appendChild(svgIcon(provider, 'ic speaker-icon'));
   meta.appendChild(el('span', `who prov-${provider}`, speaker || providerLabel(provider)));
   meta.appendChild(el('span', 'time', formatClock(Date.now())));
   root.appendChild(meta);
