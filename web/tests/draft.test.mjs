@@ -31,8 +31,12 @@ function setupDom() {
   for (const id of ids) app.dom[id] = node(tags[id] || 'div');
 }
 
+const DRAFT_TEST_IDS = ['alpha', 'beta', 'persisted', 'pruned', 'long-thread'];
+
 function reset() {
   setupDom();
+  for (const id of DRAFT_TEST_IDS) app.discardDraft(id);
+  app.state.drafts.clear();
   app.state.drafting = false;
   app.state.draft = null;
   app.state.draftReturnId = null;
@@ -157,4 +161,52 @@ test('draft selection reuses the current selection when no model was remembered'
   const picked = app.draftSelection();
   assert.equal(picked.provider, 'acp');
   assert.equal(picked.model, 'gemini-4-neon-high');
+});
+
+test('persisted draft round-trips after the in-memory map is cleared (reload)', () => {
+  reset();
+  app.setDraft('persisted', 'hello draft');
+  assert.equal(app.state.drafts.get('persisted'), 'hello draft');
+  assert.equal(app.localStorage.getItem(app.draftKey('persisted')), 'hello draft');
+  app.state.drafts.clear();
+  assert.equal(app.getDraft('persisted'), 'hello draft');
+});
+
+test('empty draft text removes the stored key', () => {
+  reset();
+  app.setDraft('persisted', 'to be cleared');
+  assert.equal(app.localStorage.getItem(app.draftKey('persisted')), 'to be cleared');
+  app.setDraft('persisted', '');
+  assert.equal(app.localStorage.getItem(app.draftKey('persisted')), null);
+  assert.equal(app.state.drafts.has('persisted'), false);
+  assert.equal(app.getDraft('persisted'), '');
+});
+
+test('over-long draft text is capped at MAX_DRAFT_CHARS', () => {
+  reset();
+  app.setDraft('long-thread', 'x'.repeat(app.MAX_DRAFT_CHARS + 5000));
+  assert.equal(app.localStorage.getItem(app.draftKey('long-thread')).length, app.MAX_DRAFT_CHARS);
+  assert.equal(app.state.drafts.get('long-thread').length, app.MAX_DRAFT_CHARS);
+  app.state.drafts.clear();
+  assert.equal(app.getDraft('long-thread').length, app.MAX_DRAFT_CHARS);
+});
+
+test('pruneThreadState removes the stored draft key', () => {
+  reset();
+  app.setDraft('pruned', 'delete me');
+  assert.equal(app.localStorage.getItem(app.draftKey('pruned')), 'delete me');
+  app.pruneThreadState('pruned');
+  assert.equal(app.localStorage.getItem(app.draftKey('pruned')), null);
+  assert.equal(app.state.drafts.has('pruned'), false);
+  assert.equal(app.getDraft('pruned'), '');
+});
+
+test('a draft of one thread never leaks into another', () => {
+  reset();
+  app.setDraft('alpha', 'for alpha');
+  app.setDraft('beta', 'for beta');
+  app.state.drafts.clear();
+  assert.equal(app.getDraft('alpha'), 'for alpha');
+  assert.equal(app.getDraft('beta'), 'for beta');
+  assert.equal(app.getDraft('persisted'), '');
 });

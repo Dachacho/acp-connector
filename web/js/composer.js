@@ -1,5 +1,5 @@
 /* acp-connector web UI — composer module. Native ES module, zero build step. */
-import { ATTACHMENT_TYPES, EFFORT_LABELS, LAST_CWD_KEY, LAST_MODEL_KEY, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, PINNED_KEY, PROVIDER_SECTIONS, RECENT_KEY, RECENT_LIMIT, basename, dom, el, firstSelection, formatCompact, formatCost, isNearBottom, modelLabel, modelPick, providerLabel, readStored, scrollToBottom, slashPick, state, toast, writeList, writeStored, runtime } from './state.js';
+import { ATTACHMENT_TYPES, EFFORT_LABELS, LAST_CWD_KEY, LAST_MODEL_KEY, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, PINNED_KEY, PROVIDER_SECTIONS, RECENT_KEY, RECENT_LIMIT, basename, discardDraft, dom, el, firstSelection, formatCompact, formatCost, isNearBottom, modelLabel, modelPick, providerLabel, readStored, scrollToBottom, setDraft, slashPick, state, toast, writeList, writeStored, runtime } from './state.js';
 import { api, groupDefaultModel, groupForSelection, modelEffortBadge, modelGroups, normalizeAttachments, normalizeCommand, normalizePendingQuestion, normalizeQueueState, normalizeQueuedItems, pick } from './api.js';
 import { appendUserMessage, attachmentSrc, beginTurn, finishTurn, renderUserAttachments } from './timeline.js';
 import { applyThreadTitle, closeSidebar, loadThreads, pickFolder, renderThreads, titleFromResponse, threadIdFromResponse, toggleResolveThread } from './sidebar.js';
@@ -522,7 +522,7 @@ export function selectSlashCommand(cmd) {
   if (cmd.kind === 'native') {
     dom.prompt.value = '';
     autosize();
-    if (state.currentThreadId) state.drafts.set(state.currentThreadId, '');
+    if (state.currentThreadId) setDraft(state.currentThreadId, '');
     setRunningUI();
     runNativeCommand(cmd.name);
     dom.prompt.focus();
@@ -534,7 +534,7 @@ export function selectSlashCommand(cmd) {
   const next = `/${cmd.name} `;
   dom.prompt.value = next;
   autosize();
-  if (state.currentThreadId) state.drafts.set(state.currentThreadId, next);
+  if (state.currentThreadId) setDraft(state.currentThreadId, next);
   setRunningUI();
   dom.prompt.focus();
   try { dom.prompt.setSelectionRange(next.length, next.length); } catch { /* ignore */ }
@@ -1233,7 +1233,7 @@ export async function sendMessage() {
 
   dom.prompt.value = '';
   autosize();
-  state.drafts.delete(threadId);
+  discardDraft(threadId);
   /* Keep the blob URLs alive for the optimistic bubble; they are revoked once
      the server returns the persisted URL (or the send fails and is restored). */
   state.pendingAttachments = [];
@@ -1302,7 +1302,7 @@ export async function sendMessage() {
     }
     if (stillHere && !dom.prompt.value) {
       dom.prompt.value = content;
-      state.drafts.set(threadId, content);
+      setDraft(threadId, content);
       autosize();
       state.pendingAttachments = pendingAttachments;
       renderAttachmentTray();
@@ -1396,7 +1396,7 @@ export function openDraftThread(prefill) {
     .replace(/\/+$/, '');
   /* Park the outgoing thread's unsent text so cancel restores it. */
   if (state.currentThreadId) {
-    state.drafts.set(state.currentThreadId, dom.prompt.value);
+    setDraft(state.currentThreadId, dom.prompt.value);
     state.draftReturnId = state.currentThreadId;
   } else {
     state.draftReturnId = null;
@@ -1559,9 +1559,10 @@ export async function browseDraftFolder() {
   }
 }
 
-/* Drop the draft without touching the rest of the view (used when navigating
-   to a real thread or clearing everything). */
-export function discardDraft() {
+/* Drop the unsaved new-thread draft without touching the rest of the view
+   (used when navigating to a real thread or clearing everything). Distinct
+   from state.js discardDraft(threadId), which removes a saved thread draft. */
+export function discardNewThreadDraft() {
   if (!state.drafting) return;
   state.drafting = false;
   state.draft = null;
@@ -1573,7 +1574,7 @@ export function discardDraft() {
 export function closeDraft() {
   if (!state.drafting) return;
   const returnId = state.draftReturnId;
-  discardDraft();
+  discardNewThreadDraft();
   dom.prompt.value = '';
   autosize();
   clearPendingAttachments();
@@ -1629,7 +1630,7 @@ async function sendDraftMessage() {
        so the first message keeps its images. */
     const attachments = state.pendingAttachments;
     state.pendingAttachments = [];
-    discardDraft();
+    discardNewThreadDraft();
     await loadThreads();
     await selectThread(id);
     if (state.currentThreadId !== id) {

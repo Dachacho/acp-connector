@@ -16,6 +16,10 @@ export const RESOLVED_OPEN_KEY = 'acp-connector.showResolved';
 export const SIDEBAR_KEY = 'acp-connector.sidebarCollapsed';
 export const NOTIFY_KEY = 'acp-connector.notifications';
 
+export const DRAFT_PREFIX = 'acp-connector.draft.';
+
+export const MAX_DRAFT_CHARS = 100000;
+
 export const HEALTH_MS = 15000;
 
 export const RECENT_LIMIT = 5;
@@ -225,6 +229,33 @@ export function writeList(key, list) {
   try { localStorage.setItem(key, JSON.stringify(list || [])); } catch { /* ignore */ }
 }
 
+/* Per-thread composer drafts persist as text only in localStorage so a reload
+   restores them; attachment bytes/blob URLs are never stored. The unsaved
+   new-thread draft has no id and stays memory-only. */
+export function draftKey(threadId) {
+  return `${DRAFT_PREFIX}${threadId || ''}`;
+}
+
+export function setDraft(threadId, text) {
+  if (!threadId) return;
+  const value = String(text || '').slice(0, MAX_DRAFT_CHARS);
+  if (value) state.drafts.set(threadId, value);
+  else state.drafts.delete(threadId);
+  writeStored(draftKey(threadId), value);
+}
+
+export function getDraft(threadId) {
+  if (!threadId) return '';
+  if (state.drafts.has(threadId)) return state.drafts.get(threadId) || '';
+  return readStored(draftKey(threadId));
+}
+
+export function discardDraft(threadId) {
+  if (!threadId) return;
+  state.drafts.delete(threadId);
+  writeStored(draftKey(threadId), '');
+}
+
 /* ------------------------------------------------------------------ api */
 
 export function providerLabel(provider) {
@@ -369,7 +400,7 @@ export function pruneThreadState(id) {
   state.cancelling.delete(id);
   state.liveTurns.delete(id);
   state.lastSeq.delete(id);
-  state.drafts.delete(id);
+  discardDraft(id);
   state.pendingQuestions.delete(id);
   state.resyncAt.delete(id);
   state.offsetGaps.delete(id);
