@@ -236,6 +236,8 @@ test('renderQuotaMeters builds one quiet footer line per provider', () => {
   assert.equal(items[0].querySelector('.usage-val').textContent, '75% left');
   assert.equal(items[1].querySelector('.usage-name').textContent, 'ACP');
   assert.equal(items[1].querySelector('.usage-val').textContent, 'Google AI Pro');
+  /* Crisp muted text only: the old leading status dots are gone. */
+  assert.equal(app.dom.sidebarFoot.querySelector('.usage-dot'), null);
   assert.equal(app.dom.sidebarFoot.querySelector('.usage-sep'), null);
   assert.equal(app.dom.sidebarFoot.querySelector('.quota-chip'), null);
   delete app.dom.sidebarFoot;

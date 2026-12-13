@@ -263,7 +263,6 @@ export function setRunningUI() {
   const canCompose = hasThread || state.drafting;
   dom.app?.classList.toggle('is-no-thread', !canCompose);
   const running = isThreadRunning(threadId);
-  renderTopbarMeta();
   const cancelling = hasThread && state.cancelling.has(threadId);
   dom.cancelBtn.hidden = !running;
   dom.cancelBtn.disabled = cancelling;

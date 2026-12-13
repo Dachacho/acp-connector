@@ -36,6 +36,21 @@ test('renderMessage heads an assistant message with its actual model, not a vend
   assert.equal(opus.querySelector('.who').textContent, 'Claude Opus');
 });
 
+test('user messages are flush cards with a quiet You · HH:MM header', () => {
+  const app = loadApp();
+  const msg = app.renderMessage({
+    role: 'user',
+    content: 'ship it',
+    createdAt: Date.UTC(2026, 0, 2, 15, 4),
+  });
+  assert.ok(msg.classList.contains('msg-user'));
+  const meta = msg.querySelector('.msg-user-meta');
+  assert.ok(meta);
+  assert.equal(meta.querySelector('.who').textContent, 'You');
+  assert.match(meta.querySelector('.time').textContent, /^\d{1,2}:\d{2}/);
+  assert.match(msg.textContent, /ship it/);
+});
+
 test('renderMessage falls back to the backend label when no model is recorded', () => {
   const app = loadApp();
   app.state.models = [];

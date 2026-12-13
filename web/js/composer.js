@@ -677,7 +677,6 @@ export async function answerQuestion(threadId, qid, payload) {
     state.pendingQuestions.delete(threadId);
     refreshAttention();
     renderThreads();
-    if (threadId === state.currentThreadId) renderTopbarMeta();
     renderQuestionModal();
     toast(payload.cancelled ? 'Question dismissed.' : 'Answer sent.', 'info', 2200);
   } catch (err) {
@@ -704,7 +703,6 @@ export function handleQuestionEvent(threadId, type, event) {
     if (id === state.currentThreadId) {
       removeQuickReplies();
       renderQuestionModal();
-      renderTopbarMeta();
     }
     return;
   }
@@ -717,7 +715,6 @@ export function handleQuestionEvent(threadId, type, event) {
   if (id === state.currentThreadId) {
     renderQuestionModal();
     renderQuickReplies();
-    renderTopbarMeta();
   }
 }
 

@@ -192,6 +192,17 @@ test('failed thread row shows a dot, not the word failed', () => {
   assert.equal(row.textContent.includes('failed'), false);
 });
 
+test('idle thread rows carry no status dot at all', () => {
+  reset();
+  const row = app.threadRow(thread({ status: 'idle' }));
+  assert.equal(row.querySelector('.thread-state'), null);
+  /* The dot's slot is still reserved so idle titles align with live rows. */
+  const spacer = row.querySelector('.thread-state-spacer');
+  assert.ok(spacer);
+  assert.equal(row.querySelector('.thread-top').children[0], spacer);
+  assert.equal(row.querySelector('.thread-top').children[1], row.querySelector('.thread-title'));
+});
+
 test('.thread-list stretches with flex: 1 so the Resolved toggle stays pinned', () => {
   const css = readFileSync(new URL('../style.css', import.meta.url), 'utf8');
   /* The rule may group selectors (`.thread-list, .thread-resolved-list { … }`),

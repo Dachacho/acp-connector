@@ -204,27 +204,32 @@ export function threadRow(thread) {
     doneMark.setAttribute('title', 'Resolved');
     top.appendChild(doneMark);
   } else {
-    /* One dot carries the state; the word lives in the tooltip/aria label so
-       rows stay as quiet as the reference. */
+    /* One dot carries live state only. Idle rows stay dotless so the list reads
+       as text; the word lives in the tooltip/aria label when a dot is shown. */
     const stateKind = needsInput ? 'attention'
-      : running ? 'running'
-        : subRunning ? 'subagent'
-          : isError ? 'error'
-            : 'idle';
-    const stateLabel = {
-      attention: 'Waiting for your answer',
-      running: 'Streaming',
-      subagent: 'Subagent running',
-      error: 'Last turn failed',
-      idle: 'Idle',
-    }[stateKind];
-    const state = el('span', `thread-state is-${stateKind}`);
-    state.title = stateLabel;
-    if (stateKind === 'error') {
-      state.setAttribute('aria-label', stateLabel);
-      state.setAttribute('role', 'img');
+      : (running || subRunning) ? 'running'
+        : isError ? 'error'
+          : '';
+    if (stateKind) {
+      const stateLabel = {
+        attention: 'Waiting for your answer',
+        running: subRunning ? 'Subagent running' : 'Streaming',
+        error: 'Last turn failed',
+      }[stateKind];
+      const state = el('span', `thread-state is-${stateKind}`);
+      state.title = stateLabel;
+      if (stateKind === 'error') {
+        state.setAttribute('aria-label', stateLabel);
+        state.setAttribute('role', 'img');
+      }
+      top.appendChild(state);
+    } else {
+      /* Reserve the dot slot so idle titles keep the same left edge as rows
+         that do show a live state marker. */
+      const spacer = el('span', 'thread-state-spacer');
+      spacer.setAttribute('aria-hidden', 'true');
+      top.appendChild(spacer);
     }
-    top.appendChild(state);
   }
   top.appendChild(el('span', 'thread-title', thread.title));
   /* Time + worktree badge share one tail overlaying the title's right edge
@@ -694,7 +699,7 @@ export function selectPrimaryQuotaMeters(entries) {
   return picked.slice(0, 2);
 }
 
-/* One quiet line pinned under the resolved toggle: a dot, provider name and
+/* One quiet line pinned under the resolved toggle: provider name and
    remaining quota per provider. Hidden unless a provider reported live
    quota windows or an observed tier. Clicking any item opens the Usage drawer. */
 export function renderQuotaMeters() {
@@ -719,7 +724,6 @@ export function renderQuotaMeters() {
     const item = el('button', 'usage-item');
     item.type = 'button';
     item.title = quotaMeterTitle(entry);
-    item.appendChild(el('span', 'usage-dot'));
     item.appendChild(el('span', 'usage-name', quotaProviderLabel(entry)));
     const value = entry.kind === 'tier' ? (entry.plan || shortQuotaLabel(entry.label)) : quotaMeterValue(entry);
     item.appendChild(el('span', 'usage-val', value));

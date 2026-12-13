@@ -48,6 +48,18 @@ export function renderUserAttachments(container, attachments) {
   return wrap;
 }
 
+/* Quiet speaker header shared by persisted and optimistic user messages. */
+export function createUserMeta(createdAt) {
+  const meta = el('div', 'msg-meta msg-user-meta');
+  meta.appendChild(el('span', 'who', 'You'));
+  const clock = formatClock(createdAt);
+  if (clock) {
+    meta.appendChild(el('span', 'sep', '·'));
+    meta.appendChild(el('span', 'time', clock));
+  }
+  return meta;
+}
+
 export function renderMessage(message, fallbackProvider = '') {
   if (message.role === 'system') {
     const sub = parseSubagentPayload(message.content);
@@ -65,7 +77,12 @@ export function renderMessage(message, fallbackProvider = '') {
   if (message.role === 'user') {
     const article = el('article', 'msg msg-user');
     if (message.id) article.dataset.messageId = message.id;
-    if (message.content) renderMarkdownInto(article, message.content);
+    article.appendChild(createUserMeta(message.createdAt));
+    if (message.content) {
+      const body = el('div', 'md user-body');
+      renderMarkdownInto(body, message.content);
+      article.appendChild(body);
+    }
     renderUserAttachments(article, message.attachments);
     return article;
   }
@@ -1471,7 +1488,12 @@ export function finishTurn(turn) {
 
 export function appendUserMessage(content, optimistic = false, attachments = []) {
   const article = el('article', 'msg msg-user');
-  if (content) renderMarkdownInto(article, content);
+  article.appendChild(createUserMeta(Date.now()));
+  if (content) {
+    const body = el('div', 'md user-body');
+    renderMarkdownInto(body, content);
+    article.appendChild(body);
+  }
   renderUserAttachments(article, attachments);
   dom.messagesInner.appendChild(article);
   if (optimistic && state.currentThreadId) {
