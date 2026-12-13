@@ -93,9 +93,11 @@ func (s *Server) persistAttachments(threadID string, inputs []attachmentInput) (
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create attachment directory: %w", err)
 	}
+	// A return of nil, err clears the named result before defers run.
+	var written []store.Attachment
 	defer func() {
 		if err != nil {
-			s.removeAttachmentFiles(atts)
+			s.removeAttachmentFiles(written)
 		}
 	}()
 
@@ -127,9 +129,10 @@ func (s *Server) persistAttachments(threadID string, inputs []attachmentInput) (
 			return nil, errors.New("invalid attachment path")
 		}
 		if err := os.WriteFile(fullPath, data, 0o600); err != nil {
+			_ = os.Remove(fullPath)
 			return nil, fmt.Errorf("write attachment: %w", err)
 		}
-		atts = append(atts, store.Attachment{
+		written = append(written, store.Attachment{
 			ID:        id,
 			ThreadID:  threadID,
 			Name:      attachmentName(in.Name),
@@ -139,7 +142,7 @@ func (s *Server) persistAttachments(threadID string, inputs []attachmentInput) (
 			CreatedAt: time.Now().UnixMilli(),
 		})
 	}
-	return atts, nil
+	return written, nil
 }
 
 func decodeAttachment(in attachmentInput) (string, []byte, error) {

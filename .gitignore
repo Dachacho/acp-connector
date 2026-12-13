@@ -18,6 +18,9 @@ go.work.sum
 
 # SQLite
 *.db
+*.db.lock
+*.sqlite.lock
+*.sqlite3.lock
 *.db-wal
 *.db-shm
 *.db-journal

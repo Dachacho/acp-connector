@@ -399,3 +399,18 @@ func releaseOnce(t *testing.T, ch chan struct{}) {
 		close(ch)
 	}
 }
+
+func TestPartialUploadCleanup(t *testing.T) {
+	s := &Server{attachmentsDir: t.TempDir()}
+	_, err := s.persistAttachments("thread1", []attachmentInput{{Name: "a.png", MimeType: "image/png", Data: base64.StdEncoding.EncodeToString(pngData(8))}, {Name: "bad.png"}})
+	if err == nil {
+		t.Fatal("expected rejection")
+	}
+	files, e := os.ReadDir(filepath.Join(s.attachmentsDir, "thread1"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(files) > 0 {
+		t.Fatalf("%d orphan files", len(files))
+	}
+}

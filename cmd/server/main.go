@@ -52,6 +52,22 @@ func main() {
 	}
 }
 
+// Keep the lock file in place so competing daemons always lock the same inode.
+func lockDatabase(path string) (*os.File, error) {
+	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("open daemon lock: %w", err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("another daemon is using %s: %w", path, err)
+		}
+		return nil, fmt.Errorf("lock daemon database: %w", err)
+	}
+	return f, nil
+}
+
 func run() error {
 	cfg := parseConfig()
 
@@ -64,6 +80,11 @@ func run() error {
 	if err := os.MkdirAll(filepath.Dir(cfg.DB), 0o755); err != nil {
 		return fmt.Errorf("create database directory: %w", err)
 	}
+	lock, err := lockDatabase(cfg.DB)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	st, err := store.Open(cfg.DB)
 	if err != nil {
 		return err

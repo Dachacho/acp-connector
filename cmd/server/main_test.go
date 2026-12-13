@@ -21,3 +21,24 @@ func TestMCPBaseURL(t *testing.T) {
 		}
 	}
 }
+
+func TestDatabaseLock(t *testing.T) {
+	path := t.TempDir() + "/state.db"
+	first, err := lockDatabase(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second, err := lockDatabase(path); err == nil {
+		second.Close()
+		first.Close()
+		t.Fatal("second daemon acquired lock")
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	next, err := lockDatabase(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.Close()
+}
