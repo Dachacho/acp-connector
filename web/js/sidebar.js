@@ -178,13 +178,19 @@ export function threadRow(thread) {
     top.appendChild(doneMark);
   }
   top.appendChild(el('span', 'thread-title', thread.title));
+  /* Time + worktree badge share one tail overlaying the title's right edge
+     (see .thread-tail in style.css): hidden at rest on hover-capable screens
+     so the title gets the full row width, shown on hover/focus/active, and
+     always in flow on touch. */
+  const tail = el('span', 'thread-tail');
   if (thread.worktreeBranch) {
     const badge = el('span', 'thread-worktree', thread.worktreeBranch);
     badge.title = `Git worktree · ${thread.worktreeBranch}${thread.worktreeRepo ? ` · ${thread.worktreeRepo}` : ''}`;
-    top.appendChild(badge);
+    tail.appendChild(badge);
   }
   const stamp = thread.resolved ? (thread.resolvedAt || thread.updatedAt) : thread.updatedAt;
-  if (stamp) top.appendChild(el('span', 'thread-time', relativeTime(stamp)));
+  if (stamp) tail.appendChild(el('span', 'thread-time', relativeTime(stamp)));
+  if (tail.childNodes.length) top.appendChild(tail);
   open.appendChild(top);
   row.appendChild(open);
 
@@ -305,9 +311,10 @@ export function renderThreads() {
   }
 
   /* Expanded resolved rows pop up in their own scroll area directly above
-     the pinned Resolved toggle, capped at half the sidebar height (see
-     .thread-resolved-list): the toggle stays at the bottom whether it is
-     collapsed or popped up, and the active list stays visible above. */
+     the Resolved toggle, capped at half the sidebar height (see
+     .thread-resolved-list). The toggle sits directly under Recents (the
+     active list sizes to its rows, no spacer gap), collapsed or popped up,
+     and the active list stays visible above. */
   const expanded = state.showResolved;
   if (expanded) {
     const resolvedTarget = dom.resolvedList || dom.threadList;
@@ -319,9 +326,9 @@ export function renderThreads() {
   }
 
   dom.threadEmpty.hidden = state.threads.length > 0;
-  /* The one resolved counter: plain text on the pinned toggle at the bottom
-     of the sidebar, outside the scroll area. No pill/badge, and no second
-     tally in the Recents label. */
+  /* The one resolved counter: plain text on the Resolved toggle directly
+     under Recents, outside the active scroll area. No pill/badge, and no
+     second tally in the Recents label. */
   if (dom.resolvedFoot || dom.resolvedPop) {
     const count = resolvedThreads.length;
     if (dom.resolvedPop) dom.resolvedPop.hidden = !(expanded && count > 0);

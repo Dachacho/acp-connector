@@ -52,7 +52,7 @@ test('resolved threads offer reopen instead of resolve', () => {
   assert.match(resolve.title, /Reopen/);
 });
 
-test('resolved count shows once, as plain text on the pinned Resolved toggle', () => {
+test('resolved count shows once, as plain text on the Resolved toggle under Recents', () => {
   reset();
   app.state.threads = [
     thread({ id: 'a' }),
@@ -60,8 +60,9 @@ test('resolved count shows once, as plain text on the pinned Resolved toggle', (
     thread({ id: 'c', resolved: true, resolvedAt: 3 }),
   ];
   app.renderThreads();
-  /* Pinned below the scroll list, not inside it, so it stays at the bottom
-     of the sidebar no matter how long the active list is. */
+  /* Below the scroll list, not inside it: the active list sizes to its rows
+     (see .thread-list flex in style.css), so the toggle sits directly under
+     Recents instead of at the bottom of the sidebar. */
   assert.equal(app.dom.resolvedFoot.hidden, false);
   assert.equal(app.dom.threadList.querySelector('.resolved-toggle'), null);
   const toggle = app.dom.resolvedFoot.querySelector('.resolved-toggle');
@@ -76,7 +77,7 @@ test('resolved count shows once, as plain text on the pinned Resolved toggle', (
   assert.equal(app.dom.resolvedList.querySelectorAll('.thread-row').length, 0);
 });
 
-test('popped-up resolved rows sit in their own list above the pinned toggle', () => {
+test('popped-up resolved rows sit in their own list above the Resolved toggle', () => {
   reset();
   app.state.threads = [
     thread({ id: 'a' }),
@@ -133,6 +134,27 @@ test('worktree rows show their branch', () => {
   assert.ok(badge);
   assert.equal(badge.textContent, 'feature/x');
   assert.match(badge.title, /feature\/x/);
+});
+
+test('time and worktree badge share an overlay tail clear of the title', () => {
+  reset();
+  const row = app.threadRow(thread({ worktreeBranch: 'feature/x', worktreeRepo: '/work/repo' }));
+  const top = row.querySelector('.thread-top');
+  const title = top.querySelector('.thread-title');
+  const tail = top.querySelector('.thread-tail');
+  assert.ok(tail);
+  /* Both live in the tail — not as flow siblings competing with the title
+     for row width — and the title stays a direct child of .thread-top. */
+  assert.equal(tail.querySelector('.thread-worktree')?.textContent, 'feature/x');
+  assert.ok(tail.querySelector('.thread-time'));
+  assert.equal(title.parentNode, top);
+  assert.equal(tail.parentNode, top);
+});
+
+test('rows with no stamp and no worktree have no tail', () => {
+  reset();
+  const row = app.threadRow(thread({ updatedAt: 0 }));
+  assert.equal(row.querySelector('.thread-tail'), null);
 });
 
 test('project group tooltip names the source repo for worktree threads', () => {

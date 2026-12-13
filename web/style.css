@@ -75,7 +75,7 @@
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
   --mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
 
-  --sidebar-w: 232px;
+  --sidebar-w: 260px;
   --maxw: 680px;
 }
 
@@ -122,7 +122,7 @@ a:hover { text-decoration: underline; text-underline-offset: 2px; }
 
 .noscript {
   padding: 24px;
-  font-family: var(--mono);
+  font-family: var(--font);
   color: var(--danger);
 }
 
@@ -248,13 +248,17 @@ kbd {
   display: flex;
   align-items: center;
   padding: var(--sp-4) var(--sp-4) var(--sp-1);
-  font-size: var(--fs-2xs);
-  font-weight: 600;
-  letter-spacing: var(--ls-caps);
-  text-transform: uppercase;
-  color: var(--faint);
+  font-family: var(--font);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--dim);
 }
 
+/* Recents sizes to its rows (flex: 0 1 auto) instead of stretching to fill
+   the sidebar, so Resolved sits directly under the last row with no empty
+   gap between sections; a long list shrinks and scrolls internally
+   (min-height: 0). The resolved list keeps flex: none + its max-height
+   cap further down. */
 .thread-list,
 .thread-resolved-list {
   list-style: none;
@@ -263,7 +267,7 @@ kbd {
   overflow-y: auto;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
-  flex: 1;
+  flex: 0 1 auto;
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -277,11 +281,10 @@ kbd {
   align-items: center;
   gap: var(--sp-3);
   padding: var(--sp-5) var(--sp-4) var(--sp-2);
-  font-family: var(--mono);
-  font-size: var(--fs-3xs);
-  letter-spacing: var(--ls-caps);
-  text-transform: uppercase;
-  color: var(--faint);
+  font-family: var(--font);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--dim);
   white-space: nowrap;
   overflow: hidden;
 }
@@ -315,7 +318,7 @@ kbd {
 .thread-open:hover { background: var(--hover); color: var(--text); }
 .thread-open:active { background: rgba(255, 255, 255, 0.07); }
 
-.thread-top { display: flex; align-items: center; gap: var(--sp-4); min-width: 0; width: 100%; line-height: var(--lh-base); }
+.thread-top { position: relative; display: flex; align-items: center; gap: var(--sp-4); min-width: 0; width: 100%; line-height: var(--lh-base); }
 .thread-title {
   flex: 1;
   min-width: 0;
@@ -330,14 +333,24 @@ kbd {
 
 .thread-state {
   flex: none;
-  font-family: var(--mono);
-  font-size: var(--fs-3xs);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
+  font-weight: 500;
   line-height: var(--lh-none);
-  letter-spacing: var(--ls-caps);
-  text-transform: uppercase;
   color: var(--faint);
 }
 .thread-state.is-running { color: var(--emerald); }
+.thread-state.is-running::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: var(--sp-3);
+  border-radius: 50%;
+  background: var(--emerald);
+  vertical-align: middle;
+  animation: pulse 1.6s ease-in-out infinite;
+}
 .thread-state.is-subagent { color: var(--dim); }
 .thread-state.is-error { color: var(--danger); }
 .thread-state.is-attention { color: var(--warn); }
@@ -356,13 +369,15 @@ kbd {
 }
 @media (prefers-reduced-motion: reduce) {
   .thread-row.is-attention .thread-state { animation: none; }
+  .thread-state.is-running::before,
+  .subagent-card.is-running .subagent-badge::before { animation: none; }
 }
 
 .thread-time {
   flex: none;
   margin-left: auto;
-  font-family: var(--mono);
-  font-size: var(--fs-2xs);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
   font-variant-numeric: tabular-nums;
   color: var(--faint);
   opacity: 0.8;
@@ -383,6 +398,52 @@ kbd {
   font-size: var(--fs-3xs);
   line-height: 1.5;
   color: var(--dim);
+}
+
+/* Time + worktree badge overlay the title's right edge instead of taking
+   flow width from it: hidden at rest, faded in on hover/focus/active over
+   a gradient matching the row background. .thread-top's right edge already
+   sits left of the reserved row-actions slot (.thread-open padding-right),
+   so the tail never collides with the resolve/⋯ actions. Touch keeps the
+   tail in flow — see @media (hover: none) at the end of the file. */
+.thread-tail {
+  position: absolute;
+  top: 50%;
+  right: 0;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  padding-left: 28px;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 120ms var(--ease-out), visibility 120ms var(--ease-out);
+  background: linear-gradient(to right, transparent, var(--sidebar) 22px);
+}
+.thread-row:hover .thread-tail,
+.thread-row:focus-within .thread-tail {
+  opacity: 1;
+  visibility: visible;
+}
+/* Row hover is translucent --hover over --sidebar; stack both so the
+   tail's fade matches the hovered row exactly. */
+.thread-row:hover .thread-tail {
+  background:
+    linear-gradient(to right, transparent, var(--hover) 22px),
+    linear-gradient(to right, transparent, var(--sidebar) 22px);
+}
+.thread-row.is-active .thread-tail {
+  opacity: 1;
+  visibility: visible;
+  background: linear-gradient(to right, transparent, var(--surface-2) 22px);
+}
+.thread-tail .thread-time { margin-left: 0; }
+.thread-tail .thread-worktree { pointer-events: auto; }
+/* While renaming, the input owns the row: don't overlay its right edge. */
+.thread-row:has(.thread-rename) .thread-tail {
+  opacity: 0;
+  visibility: hidden;
 }
 .thread-row.is-active .thread-open {
   background: var(--surface-2);
@@ -419,14 +480,15 @@ kbd {
   color: rgba(255, 255, 255, 0.45);
 }
 
-/* Pinned below the scrolling thread list: always at the bottom of the
-   sidebar, collapsed or popped up (expanded rows sit just above it). */
+/* Directly below the scrolling thread list: the list sizes to its rows
+   (see .thread-list), so no spacer gap pushes this to the sidebar bottom,
+   collapsed or popped up (expanded rows sit just above it). */
 .thread-resolved-foot {
   flex: none;
   border-top: 1px solid var(--line);
   padding-top: var(--sp-2);
 }
-/* Popped-up Resolved rows: own scroll area directly above the pinned
+/* Popped-up Resolved rows: own scroll area directly above the Resolved
    toggle, capped at half the sidebar height so the active list stays
    visible above it instead of the section running to the full top. */
 .thread-resolved-pop {
@@ -448,11 +510,10 @@ kbd {
   border: 0;
   border-radius: var(--r-sm);
   background: transparent;
-  font-family: var(--mono);
-  font-size: var(--fs-2xs);
-  letter-spacing: var(--ls-caps);
-  text-transform: uppercase;
-  color: var(--faint);
+  font-family: var(--font);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--dim);
   cursor: pointer;
   transition: background 120ms var(--ease-out), color 120ms var(--ease-out);
 }
@@ -497,8 +558,9 @@ kbd {
   border: 1px solid var(--line);
   background: rgba(255, 255, 255, 0.025);
   border-radius: var(--r-sm);
-  font-family: var(--mono);
-  font-size: var(--fs-2xs);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
+  font-weight: 500;
   line-height: var(--lh-none);
   color: var(--dim);
   white-space: nowrap;
@@ -507,7 +569,7 @@ kbd {
 .rss-badge.is-bad { border-color: rgba(223, 107, 107, 0.34); color: var(--danger); }
 .rss-badge.is-muted { color: var(--faint); }
 
-/* Topbar quota readout: the one quick-glance usage affordance. Quiet mono
+/* Topbar quota readout: the one quick-glance usage affordance. Quiet
    numbers over a hairline meter; only a low window earns color. */
 .quota-meters {
   display: inline-flex;
@@ -538,8 +600,9 @@ kbd {
   column-gap: var(--sp-3);
   row-gap: 3px;
   min-width: 0;
-  font-family: var(--mono);
-  font-size: var(--fs-2xs);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
+  font-weight: 500;
   line-height: var(--lh-none);
   white-space: nowrap;
 }
@@ -590,8 +653,9 @@ kbd {
   border-radius: var(--r-pill);
   background: rgba(255, 255, 255, 0.05);
   color: var(--dim);
-  font-family: var(--mono);
-  font-size: var(--fs-2xs);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
+  font-weight: 500;
   line-height: var(--lh-none);
   max-width: 100%;
 }
@@ -608,10 +672,11 @@ kbd {
   align-items: center;
   justify-content: center;
   gap: var(--sp-2);
-  font-size: var(--fs-2xs);
+  font-size: var(--fs-xs);
+  font-weight: 500;
   line-height: var(--lh-none);
-  font-family: var(--mono);
-  color: var(--faint);
+  font-family: var(--font);
+  color: var(--dim);
   border: 1px solid var(--line);
   background: transparent;
   border-radius: var(--r-pill);
@@ -722,8 +787,9 @@ kbd {
 .settings-status {
   display: inline-flex;
   align-items: center;
-  font-family: var(--mono);
-  font-size: var(--fs-2xs);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
+  font-weight: 500;
   color: var(--dim);
   white-space: nowrap;
   flex: none;
@@ -856,8 +922,9 @@ kbd {
   display: flex;
   align-items: center;
   gap: var(--sp-4);
-  font-family: var(--mono);
-  font-size: var(--fs-2xs);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
   color: var(--faint);
   min-height: 15px;
   flex-wrap: wrap;
@@ -876,8 +943,9 @@ kbd {
   border-radius: var(--r-xs);
   background: transparent;
   color: var(--faint);
-  font-family: var(--mono);
-  font-size: var(--fs-2xs);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
+  font-weight: 500;
   line-height: var(--lh-none);
   padding: var(--sp-1) var(--sp-3);
   cursor: pointer;
@@ -921,8 +989,9 @@ kbd {
   align-items: center;
   justify-content: center;
   max-width: 88%;
-  font-family: var(--mono);
+  font-family: var(--font);
   font-size: var(--fs-xs);
+  font-weight: 500;
   line-height: var(--lh-base);
   color: var(--faint);
   border: 1px dashed var(--line);
@@ -1061,11 +1130,10 @@ kbd {
   border-bottom: 1px solid var(--line);
 }
 .code-lang {
-  font-family: var(--mono);
-  font-size: var(--fs-2xs);
-  letter-spacing: var(--ls-caps);
-  text-transform: uppercase;
-  color: var(--faint);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  color: var(--dim);
 }
 .code-copy {
   display: inline-flex;
@@ -1074,8 +1142,9 @@ kbd {
   border: 1px solid transparent;
   background: transparent;
   color: var(--faint);
-  font-family: var(--mono);
-  font-size: var(--fs-2xs);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
+  font-weight: 500;
   line-height: var(--lh-none);
   border-radius: var(--r-xs);
   padding: var(--sp-2) var(--sp-4);
@@ -1245,7 +1314,7 @@ kbd {
   white-space: nowrap;
   min-width: 0;
 }
-.tool-status { font-family: var(--mono); font-size: var(--fs-2xs); line-height: var(--lh-none); color: var(--faint); text-transform: lowercase; margin-left: auto; flex: none; }
+.tool-status { font-family: var(--font); font-size: var(--fs-xs); font-weight: 500; line-height: var(--lh-none); color: var(--faint); margin-left: auto; flex: none; }
 .tool-pill.is-running { border-color: var(--line-strong); }
 .tool-pill.is-running .tool-status { color: var(--dim); }
 .tool-pill.is-failed { border-color: rgba(212, 106, 106, 0.3); }
@@ -1339,11 +1408,10 @@ kbd {
   align-items: center;
   justify-content: center;
   margin-left: auto;
-  font-family: var(--mono);
-  font-size: var(--fs-2xs);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
+  font-weight: 500;
   line-height: var(--lh-none);
-  letter-spacing: var(--ls-caps);
-  text-transform: uppercase;
   padding: var(--sp-2) var(--sp-4);
   border-radius: var(--r-pill);
   border: 1px solid var(--line);
@@ -1351,6 +1419,16 @@ kbd {
   white-space: nowrap;
 }
 .subagent-card.is-running .subagent-badge { color: var(--emerald); border-color: rgba(110, 200, 155, 0.3); }
+.subagent-card.is-running .subagent-badge::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-right: var(--sp-3);
+  border-radius: 50%;
+  background: var(--emerald);
+  animation: pulse 1.6s ease-in-out infinite;
+}
 .subagent-card.is-done .subagent-badge { color: var(--dim); border-color: var(--line-strong); }
 .subagent-card.is-error .subagent-badge { color: var(--danger); border-color: rgba(223, 107, 107, 0.34); }
 .subagent-card.is-cancelled .subagent-badge { color: var(--warn); border-color: rgba(217, 169, 89, 0.32); }
@@ -1398,7 +1476,7 @@ kbd {
   align-items: baseline;
   gap: var(--sp-4);
   min-width: 0;
-  font-family: var(--mono);
+  font-family: var(--font);
   font-size: var(--fs-xs);
   color: var(--dim);
 }
@@ -1431,7 +1509,7 @@ kbd {
 .subagent-messages .msg { font-size: var(--fs-sm); }
 .subagent-messages .msg-user { max-width: 100%; }
 .subagent-messages .md-p { font-size: var(--fs-sm); }
-.subagent-messages .msg-meta { font-size: var(--fs-2xs); }
+.subagent-messages .msg-meta { font-size: var(--fs-xs); }
 .subagent-open {
   align-self: flex-start;
   display: inline-flex;
@@ -1461,9 +1539,9 @@ kbd {
   border-radius: var(--r-pill);
   background: rgba(255, 255, 255, 0.09);
   color: var(--accent-strong);
-  font-family: var(--mono);
+  font-family: var(--font);
   font-size: var(--fs-xs);
-  font-weight: 550;
+  font-weight: 500;
   line-height: var(--lh-none);
   padding: var(--sp-2) var(--sp-5);
   cursor: pointer;
@@ -1594,7 +1672,7 @@ kbd {
   border-radius: var(--r-xs);
   background: rgba(255, 255, 255, 0.12);
   color: var(--accent-strong);
-  font-family: var(--mono);
+  font-family: var(--font);
   font-size: var(--fs-3xs);
   font-weight: 600;
   line-height: var(--lh-none);
@@ -1612,12 +1690,11 @@ kbd {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-family: var(--mono);
-  font-size: var(--fs-3xs);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
+  font-weight: 500;
   line-height: var(--lh-none);
-  letter-spacing: var(--ls-caps);
-  text-transform: uppercase;
-  color: var(--faint);
+  color: var(--dim);
   border: 1px solid var(--line);
   border-radius: var(--r-pill);
   padding: var(--sp-1) var(--sp-4);
@@ -1639,7 +1716,7 @@ kbd {
 .loading-note {
   align-self: center;
   margin: 12vh auto 0;
-  font-family: var(--mono);
+  font-family: var(--font);
   font-size: var(--fs-xs);
   color: var(--faint);
   display: flex;
@@ -1671,11 +1748,10 @@ kbd {
 }
 .subagent-bar::-webkit-scrollbar { display: none; }
 .subagent-bar .bar-label {
-  font-family: var(--mono);
-  font-size: var(--fs-2xs);
-  letter-spacing: var(--ls-caps);
-  text-transform: uppercase;
-  color: var(--faint);
+  font-family: var(--font);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--dim);
   white-space: nowrap;
   flex: none;
 }
@@ -1692,8 +1768,9 @@ kbd {
   border-radius: var(--r-pill);
   color: var(--dim);
   font-size: var(--fs-xs);
+  font-weight: 500;
   line-height: var(--lh-none);
-  font-family: var(--mono);
+  font-family: var(--font);
 }
 button.bar-card { cursor: pointer; }
 button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
@@ -1712,9 +1789,9 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   border: 1px solid rgba(163, 163, 163, 0.35);
   background: rgba(163, 163, 163, 0.1);
   color: #b8b8b8;
-  font-family: var(--mono);
+  font-family: var(--font);
   font-size: var(--fs-xs);
-  font-weight: 600;
+  font-weight: 500;
   line-height: var(--lh-none);
   white-space: nowrap;
 }
@@ -1752,8 +1829,9 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   border-radius: var(--r-pill);
   background: var(--surface);
   color: var(--dim);
-  font-family: var(--mono);
+  font-family: var(--font);
   font-size: var(--fs-xs);
+  font-weight: 500;
   line-height: var(--lh-none);
   cursor: pointer;
   transition: background 120ms var(--ease-out), border-color 120ms var(--ease-out), color 120ms var(--ease-out);
@@ -1766,12 +1844,11 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   align-items: center;
   justify-content: center;
   flex: none;
-  font-family: var(--mono);
-  font-size: var(--fs-3xs);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
+  font-weight: 500;
   line-height: var(--lh-none);
-  letter-spacing: var(--ls-caps);
-  text-transform: uppercase;
-  color: var(--faint);
+  color: var(--dim);
   border: 1px solid var(--line);
   border-radius: var(--r-pill);
   padding: var(--sp-1) var(--sp-4);
@@ -1867,11 +1944,10 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   gap: var(--sp-3);
   min-height: 22px;
   padding: 0 var(--sp-1);
-  font-family: var(--mono);
-  font-size: var(--fs-3xs);
-  letter-spacing: var(--ls-caps);
-  text-transform: uppercase;
-  color: var(--faint);
+  font-family: var(--font);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--dim);
 }
 .queue-title { font-weight: 600; color: var(--dim); }
 .queue-badge {
@@ -1883,9 +1959,9 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   border: 1px solid rgba(201, 162, 89, 0.38);
   background: rgba(201, 162, 89, 0.12);
   color: var(--warn);
-  font-size: var(--fs-2xs);
+  font-size: var(--fs-xs);
+  font-weight: 500;
   line-height: var(--lh-none);
-  letter-spacing: var(--ls-caps);
 }
 .queue-spacer { flex: 1; }
 .queue-btn {
@@ -1895,8 +1971,9 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   border: 1px solid var(--line);
   background: transparent;
   color: var(--dim);
-  font-family: var(--mono);
-  font-size: var(--fs-2xs);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
+  font-weight: 500;
   line-height: var(--lh-none);
   padding: var(--sp-2) var(--sp-4);
   border-radius: var(--r-pill);
@@ -2147,8 +2224,9 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   border-radius: var(--r-pill);
   background: transparent;
   color: var(--text);
-  font-family: var(--mono);
+  font-family: var(--font);
   font-size: var(--fs-xs);
+  font-weight: 500;
   line-height: var(--lh-none);
   min-width: 0;
   cursor: pointer;
@@ -2167,9 +2245,8 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: var(--fs-3xs);
-  letter-spacing: var(--ls-caps);
-  text-transform: uppercase;
+  font-size: var(--fs-xs);
+  font-weight: 500;
   color: var(--accent-strong);
   background: var(--accent-soft);
   border-radius: var(--r-pill);
@@ -2196,11 +2273,10 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
 }
 .draft-pop-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-4); }
 .draft-pop-title {
-  font-family: var(--mono);
-  font-size: var(--fs-3xs);
-  letter-spacing: var(--ls-caps);
-  text-transform: uppercase;
-  color: var(--faint);
+  font-family: var(--font);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--dim);
 }
 .draft-pop-hint { font-size: var(--fs-2xs); color: var(--faint); line-height: var(--lh-relaxed); }
 
@@ -2239,7 +2315,7 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   border-radius: var(--r-xs);
   background: rgba(255, 255, 255, 0.1);
   color: var(--accent-strong);
-  font-family: var(--mono);
+  font-family: var(--font);
   font-size: var(--fs-3xs);
   font-weight: 600;
   line-height: var(--lh-none);
@@ -2264,12 +2340,11 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
 }
 .folder-row-badge {
   flex: none;
-  font-family: var(--mono);
-  font-size: var(--fs-3xs);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
+  font-weight: 500;
   line-height: var(--lh-none);
-  letter-spacing: var(--ls-caps);
-  text-transform: uppercase;
-  color: var(--faint);
+  color: var(--dim);
   border: 1px solid var(--line);
   border-radius: var(--r-pill);
   padding: var(--sp-1) var(--sp-4);
@@ -2367,8 +2442,9 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   border-radius: var(--r-pill);
   background: var(--accent-soft);
   color: var(--text);
-  font-family: var(--mono);
-  font-size: var(--fs-2xs);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
+  font-weight: 500;
 }
 
 /* ---- slash command palette ---- */
@@ -2427,11 +2503,10 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   align-items: center;
   justify-content: center;
   flex: none;
-  font-family: var(--mono);
-  font-size: var(--fs-3xs);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
+  font-weight: 500;
   line-height: var(--lh-none);
-  letter-spacing: var(--ls-caps);
-  text-transform: uppercase;
   padding: var(--sp-1) var(--sp-3);
   border-radius: var(--r-pill);
   color: var(--faint);
@@ -2466,8 +2541,9 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   border-radius: var(--r-sm);
   background: transparent;
   color: var(--faint);
-  font-family: var(--mono);
+  font-family: var(--font);
   font-size: var(--fs-xs);
+  font-weight: 500;
   line-height: var(--lh-none);
   white-space: nowrap;
   transition: background 120ms var(--ease-out), border-color 120ms var(--ease-out), color 120ms var(--ease-out);
@@ -2532,11 +2608,10 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   align-items: center;
   justify-content: center;
   flex: none;
-  font-family: var(--mono);
-  font-size: var(--fs-3xs);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
+  font-weight: 500;
   line-height: var(--lh-none);
-  letter-spacing: var(--ls-caps);
-  text-transform: uppercase;
   padding: var(--sp-1) var(--sp-3);
   border-radius: var(--r-pill);
   color: var(--accent-strong);
@@ -2625,11 +2700,10 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
 .model-group { display: flex; flex-direction: column; gap: var(--sp-1); }
 .model-group-head {
   padding: var(--sp-5) var(--sp-4) var(--sp-2);
-  font-family: var(--mono);
-  font-size: var(--fs-3xs);
-  letter-spacing: var(--ls-caps);
-  text-transform: uppercase;
-  color: var(--faint);
+  font-family: var(--font);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--dim);
 }
 
 .model-row {
@@ -2671,8 +2745,8 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   white-space: nowrap;
 }
 .model-row-meta {
-  font-family: var(--mono);
-  font-size: var(--fs-2xs);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
   color: var(--faint);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2696,8 +2770,9 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   border: 0;
   background: transparent;
   color: #a1a1aa;
-  font-family: var(--mono);
-  font-size: var(--fs-2xs);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
+  font-weight: 500;
   line-height: var(--lh-none);
   padding: var(--sp-1) var(--sp-3);
   border-radius: var(--r-pill);
@@ -2716,8 +2791,9 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
 }
 .model-effort-static {
   flex: none;
-  font-family: var(--mono);
-  font-size: var(--fs-2xs);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
+  font-weight: 500;
   color: var(--faint);
   padding: 0 var(--sp-2);
 }
@@ -2754,8 +2830,8 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   display: flex;
   align-items: center;
   padding: var(--sp-3) var(--sp-6);
-  font-family: var(--mono);
-  font-size: var(--fs-2xs);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
   line-height: var(--lh-none);
   color: var(--faint);
   min-height: 26px;
@@ -2875,7 +2951,7 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
 .usage-head-status { order: 3; width: 100%; display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; }
 .drawer-title { min-width: 0; display: flex; flex-direction: column; gap: var(--sp-1); }
 .drawer-title h2 { font-size: var(--fs-base); font-weight: 600; letter-spacing: var(--ls-tight); }
-.drawer-sub { font-family: var(--mono); font-size: var(--fs-2xs); color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.drawer-sub { font-family: var(--font); font-size: var(--fs-xs); color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .drawer-actions { display: flex; gap: var(--sp-1); flex: none; }
 
 /* ---------------------------------------------------------- usage drawer */
@@ -2904,10 +2980,9 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   gap: var(--sp-5);
 }
 .usage-section-head h3 {
+  font-family: var(--font);
   font-size: var(--fs-sm);
-  font-weight: 600;
-  ;
-  text-transform: uppercase;
+  font-weight: 500;
   color: var(--dim);
 }
 
@@ -2948,8 +3023,8 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   text-overflow: ellipsis;
 }
 .usage-kpi-sub {
-  font-family: var(--mono);
-  font-size: var(--fs-2xs);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
   color: var(--dim);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -3113,8 +3188,9 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   flex: none;
   padding: var(--sp-1) var(--sp-4);
   border-radius: var(--r-pill);
-  font-family: var(--mono);
-  font-size: var(--fs-2xs);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
+  font-weight: 500;
   line-height: var(--lh-none);
   color: var(--dim);
   border: 1px solid var(--line-strong);
@@ -3141,8 +3217,9 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   white-space: nowrap;
 }
 .usage-quota-plan {
-  font-family: var(--mono);
+  font-family: var(--font);
   font-size: var(--fs-xs);
+  font-weight: 500;
   color: var(--dim);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3151,16 +3228,15 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
 .usage-quota-source {
   margin-left: auto;
   flex: none;
-  font-family: var(--mono);
-  font-size: var(--fs-2xs);
-  text-transform: uppercase;
-  letter-spacing: var(--ls-caps);
-  color: var(--faint);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  color: var(--dim);
 }
 .usage-quota-source.is-live { color: var(--emerald); }
 .usage-quota-windows { display: flex; flex-direction: column; gap: var(--sp-5); }
 .usage-quota-window { display: flex; flex-direction: column; gap: var(--sp-2); }
-.usage-quota-reset { font-family: var(--mono); font-size: var(--fs-2xs); color: var(--faint); }
+.usage-quota-reset { font-family: var(--font); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; color: var(--faint); }
 .usage-quota-budgets { display: flex; flex-direction: column; gap: var(--sp-3); }
 .usage-quota-budget {
   display: flex;
@@ -3314,11 +3390,10 @@ input.question-other:focus {
   background: rgba(255, 255, 255, 0.018);
 }
 .quick-reply-head {
-  font-family: var(--mono);
-  font-size: var(--fs-3xs);
-  letter-spacing: var(--ls-caps);
-  text-transform: uppercase;
-  color: var(--faint);
+  font-family: var(--font);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--dim);
 }
 .quick-reply-list { display: flex; flex-wrap: wrap; gap: var(--sp-3); }
 .quick-reply-btn {
@@ -3724,7 +3799,8 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
     padding-top: calc(12px + env(safe-area-inset-top));
   }
   .sidebar.is-open { transform: none; }
-  .thread-open { padding-right: 76px; }
+  /* 80px = right:4 + 36px button + 4px gap + 36px button (row actions). */
+  .thread-open { padding-right: 80px; }
   .icon-btn,
   .icon-btn.tiny,
   .topbar-controls .icon-btn,
@@ -3827,8 +3903,20 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
 }
 
 @media (hover: none) {
-  .thread-open { padding-right: 60px; }
+  /* No padding-right override here: ≤768px keeps the 80px above for its
+     36px touch targets, wider touch screens keep the 60px base rule. */
   .thread-actions { opacity: 0.6; pointer-events: auto; }
+  /* No hover on touch: time/badge stay visible in flow instead of
+     overlaying (and masking) the end of the title. */
+  .thread-tail,
+  .thread-row.is-active .thread-tail {
+    position: static;
+    transform: none;
+    padding-left: 0;
+    opacity: 1;
+    visibility: visible;
+    background: none;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
