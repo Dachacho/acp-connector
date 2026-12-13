@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { loadApp } from './harness.mjs';
 
@@ -177,4 +178,39 @@ test('project fallback marks a worktree repo as git', () => {
   assert.equal(projects.length, 1);
   assert.equal(projects[0].path, '/work/repo');
   assert.equal(projects[0].isGit, true);
+});
+
+test('failed thread row shows a dot, not the word failed', () => {
+  reset();
+  const row = app.threadRow(thread({ status: 'error' }));
+  const dot = row.querySelector('.thread-state.is-error');
+  assert.ok(dot);
+  assert.equal(dot.getAttribute('aria-label'), 'Last turn failed');
+  assert.equal(dot.getAttribute('role'), 'img');
+  assert.equal(dot.title, 'Last turn failed');
+  assert.equal(dot.textContent, '');
+  assert.equal(row.textContent.includes('failed'), false);
+});
+
+test('.thread-list stretches with flex: 1 so the Resolved toggle stays pinned', () => {
+  const css = readFileSync(new URL('../style.css', import.meta.url), 'utf8');
+  /* The rule may group selectors (`.thread-list, .thread-resolved-list { … }`),
+     so match from `.thread-list` up to the first block. The negative lookahead
+     keeps `.thread-list-wrap` (a different rule) from matching first. */
+  const match = css.match(/\.thread-list(?![\w-])[^{]*\{([^}]*)\}/);
+  assert.ok(match, '.thread-list rule not found in web/style.css');
+  assert.ok(match[1].includes('flex: 1'), '.thread-list must contain flex: 1 so the Recents list stretches and the Resolved toggle stays pinned to the bottom of the sidebar');
+});
+
+test('sidebar init fills the new-thread shortcut hint', () => {
+  reset();
+  const kbd = app.document.createElement('kbd');
+  kbd.setAttribute('id', 'newThreadKbd');
+  app.dom.newThreadKbd = kbd;
+  /* renderThreads drives the same sidebar sync used at init (applySidebarState
+     in boot). In the harness navigator is empty, so NEW_THREAD_HINT from
+     state.js evaluates to 'Ctrl+N'. */
+  app.renderThreads();
+  assert.equal(kbd.textContent, 'Ctrl+N');
+  delete app.dom.newThreadKbd;
 });

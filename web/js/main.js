@@ -7,6 +7,7 @@ import { applySidebarState, applyThreadTitle, closeSidebar, closeThreadMenu, loa
 import { addFilesToComposer, applyUserMessageEvent, autosize, browseDraftFolder, cancelQuestion, cancelTurn, clearPendingAttachments, clearPendingUserEchoes, closeDraft, closeDraftFolderPop, closeModelPicker, closeSlashPop, currentCommandCwd, discardDraft, draftFolderOpen, handleModelSearchKey, handleQuestionEvent, handleQuestionKey, handleSlashKey, loadCommands, openDraftThread, removeQuickReplies, renderContextMeter, renderModelList, renderModelPill, renderQuestionModal, renderQueueBar, renderQuickReplies, sendMessage, setDraftBranch, setDraftCwd, setDraftWorktree, submitQuestion, syncCommandsForThread, toggleDraftFolderPop, toggleModelPicker, updateSlashPop } from './composer.js';
 import { activeCodeTab, closeCodeViewer, closeUsageDrawer, loadUsage, openCodeTarget, openUsageDrawer, resetCodeViewer, scheduleUsageRefresh, toggleCodeWrap } from './drawers.js';
 import { closeSettingsPop, installAudioUnlock, refreshAttention, renderNotifyButton, toggleNotifications, toggleSettingsPop } from './notify.js';
+import { logoMark } from './logo.js';
 
 export async function loadModels() {
   let fallback = false;
@@ -171,37 +172,74 @@ export function startHeaderRename() {
   input.addEventListener('blur', () => finish(true));
 }
 
+/* Sort projects by their most recent thread activity (newest first);
+   projects with no threads keep their original order at the end. */
+export function sortProjectsByActivity(projects, threads) {
+  const latestByPath = new Map();
+  for (const thread of threads || []) {
+    const rawPath = String(thread?.worktreeRepo || thread?.cwd || '').replace(/\/+$/, '');
+    if (!rawPath) continue;
+    const key = rawPath.toLowerCase();
+    const stamp = Math.max(Number(thread.updatedAt) || 0, Number(thread.createdAt) || 0);
+    if (stamp > (latestByPath.get(key) || 0)) latestByPath.set(key, stamp);
+  }
+  return (projects || [])
+    .map((project, index) => {
+      const key = String(project?.path || '').replace(/\/+$/, '').toLowerCase();
+      return { project, index, stamp: latestByPath.get(key) || 0 };
+    })
+    .sort((a, b) => {
+      if (a.stamp && b.stamp) return b.stamp - a.stamp || a.index - b.index;
+      if (a.stamp) return -1;
+      if (b.stamp) return 1;
+      return a.index - b.index;
+    })
+    .map((entry) => entry.project);
+}
+
 export function renderEmptyState() {
   const wrap = el('div', 'empty-state');
-  wrap.appendChild(el('span', 'empty-mark'));
-  wrap.appendChild(el('h2', '', 'Start something.'));
 
-  const copy = el('p');
-  if (state.projects.length) {
-    copy.appendChild(document.createTextNode('Pick a project below to start a thread in it, or open one from the sidebar. '));
-    copy.appendChild(el('code', '', NEW_THREAD_HINT));
-    copy.appendChild(document.createTextNode(' starts a blank one.'));
-  } else {
-    copy.appendChild(document.createTextNode('Open a new thread and point it at any folder. '));
-    copy.appendChild(el('code', '', NEW_THREAD_HINT));
-    copy.appendChild(document.createTextNode(' works from anywhere.'));
-  }
-  wrap.appendChild(copy);
+  const head = el('div', 'empty-head');
+  const mark = el('span', 'empty-mark');
+  mark.appendChild(logoMark(36));
+  head.appendChild(mark);
+  head.appendChild(el('h2', '', 'What are we building?'));
+  head.appendChild(el('p', 'empty-sub', state.projects.length
+    ? 'Pick up a recent project or start fresh.'
+    : 'Point a new thread at any folder to start.'));
+  wrap.appendChild(head);
 
-  const projects = state.projects.slice(0, 4);
+  const projects = sortProjectsByActivity(state.projects, state.threads).slice(0, 5);
   if (projects.length) {
-    const grid = el('div', 'quick-grid');
-    for (const project of projects) grid.appendChild(projectCard(project, (path) => openDraftThread(path)));
-    wrap.appendChild(grid);
+    const list = el('div', 'empty-projects');
+    list.appendChild(el('div', 'empty-projects-label', 'Recent projects'));
+    for (const project of projects) list.appendChild(projectCard(project, (path) => openDraftThread(path)));
+    wrap.appendChild(list);
   }
 
   const actions = el('div', 'quick-actions');
   const button = el('button', 'btn btn-primary');
   button.type = 'button';
-  button.textContent = 'New thread';
+  button.appendChild(el('span', '', 'New thread'));
+  button.appendChild(el('kbd', 'empty-new-kbd', NEW_THREAD_HINT));
   button.addEventListener('click', () => openDraftThread());
   actions.appendChild(button);
   wrap.appendChild(actions);
+
+  const hints = el('div', 'empty-hints');
+  const hintItems = [
+    [NEW_THREAD_HINT, 'new thread'],
+    [NEW_THREAD_HINT.startsWith('Ctrl') ? 'Ctrl+B' : '⌘B', 'sidebar'],
+    ['/', 'commands'],
+  ];
+  for (const [key, label] of hintItems) {
+    const item = el('span', 'empty-hint');
+    item.appendChild(el('kbd', '', key));
+    item.appendChild(el('span', '', label));
+    hints.appendChild(item);
+  }
+  wrap.appendChild(hints);
 
   dom.messagesInner.replaceChildren(wrap);
 }
@@ -571,7 +609,7 @@ export function handleStreamEvent(event) {
 
 export function cacheDom() {
   const ids = [
-    'app', 'sidebar', 'scrim', 'menuBtn', 'newThreadBtn',
+    'app', 'sidebar', 'scrim', 'menuBtn', 'newThreadBtn', 'brandMark',
     'sidebarToggleBtn', 'sidebarCollapseBtn', 'jumpBtn',
     'threadList', 'threadEmpty', 'resolvedFoot', 'resolvedPop', 'resolvedList', 'rssBadge', 'rssText', 'providerChips',
     'threadTitle', 'cancelBtn',
@@ -596,6 +634,7 @@ export function cacheDom() {
   for (const id of ids) dom[id] = document.getElementById(id);
   dom.prompt = dom.promptInput;
   dom.cancelBtnText = dom.cancelBtn?.querySelector('span') || null;
+  if (dom.brandMark) dom.brandMark.replaceChildren(logoMark(18));
 }
 
 /* Global shortcuts must never fire while the user is typing in a rename field,

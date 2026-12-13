@@ -1,9 +1,20 @@
 /* acp-connector web UI — sidebar module. Native ES module, zero build step. */
-import { PROVIDER_ORDER, SIDEBAR_KEY, basename, clampPercent, dom, el, providerLabel, pruneThreadState, readStored, relativeTime, state, svgIcon, toast, truthyStatus, writeStored } from './state.js';
+import { NEW_THREAD_HINT, PROVIDER_ORDER, SIDEBAR_KEY, basename, clampPercent, dom, el, providerLabel, pruneThreadState, readStored, relativeTime, state, svgIcon, toast, truthyStatus, writeStored } from './state.js';
 import { api, closeThreadStream, normalizeProjects, normalizeThread, normalizeThreads, openThreadStream, pick, preferCasedPath, projectsFromThreads, quotaMeterEntries, quotaMeterTitle, quotaMeterValue, shortQuotaLabel } from './api.js';
 import { runningSubagentsFor } from './timeline.js';
 import { refreshAttention } from './notify.js';
 import { clearThread, isThreadRunning, loadModels, modelsWantedByHealth, renderEmptyState, renderThreadMeta, resetModelsRetry, setRunningUI } from './main.js';
+
+/* The shortcut hint lives next to the New button; fill it from the shared
+   hint constant so Mac and other platforms never drift apart. Cached by
+   cacheDom when available, otherwise looked up directly. */
+export function syncNewThreadHint() {
+  const kbd = dom.newThreadKbd || document.getElementById?.('newThreadKbd') || null;
+  if (!kbd) return null;
+  kbd.textContent = NEW_THREAD_HINT;
+  dom.newThreadKbd = kbd;
+  return kbd;
+}
 
 /* ---------------------------------------------------------------- health */
 
@@ -169,8 +180,10 @@ export function threadRow(thread) {
     state.title = running ? 'Streaming' : 'Subagent running';
     top.appendChild(state);
   } else if (isError) {
-    const state = el('span', 'thread-state is-error', 'failed');
+    const state = el('span', 'thread-state is-error');
     state.title = 'Last turn failed';
+    state.setAttribute('aria-label', 'Last turn failed');
+    state.setAttribute('role', 'img');
     top.appendChild(state);
   } else if (thread.resolved) {
     const doneMark = svgIcon('check', 'ic resolved-mark');
@@ -282,6 +295,7 @@ export function openThreadMenu(id, anchor) {
 }
 
 export function renderThreads() {
+  syncNewThreadHint();
   /* A background refresh (SSE, poll) must not clobber an in-progress inline
      rename; the rename's own finish path removes the input and re-renders. */
   closeThreadMenu();
@@ -561,16 +575,27 @@ export function startSidebarRename(id) {
   input.addEventListener('blur', () => finish(true));
 }
 
+export function tildePath(p) {
+  return String(p || '').replace(/^\/(?:Users|home)\/[^/]+/, '~');
+}
+
 export function projectCard(project, onPick) {
   const card = el('button', 'project-card');
   card.type = 'button';
   card.title = project.path;
-  const top = el('div', 'pc-top');
-  top.appendChild(el('span', 'pc-icon', (project.name || '?').slice(0, 1).toUpperCase()));
-  top.appendChild(el('span', 'pc-name', project.name || project.path));
-  if (project.isGit) top.appendChild(el('span', 'pc-badge', 'git'));
-  card.appendChild(top);
-  card.appendChild(el('span', 'pc-path', project.path));
+  const main = el('span', 'pc-main');
+  main.appendChild(el('span', 'pc-name', project.name || basename(project.path) || project.path));
+  main.appendChild(el('span', 'pc-path', tildePath(project.path)));
+  card.appendChild(main);
+  /* Most recent activity across this project's threads, when known. */
+  const key = String(project.path || '').replace(/\/+$/, '').toLowerCase();
+  let latest = 0;
+  for (const thread of state.threads || []) {
+    const threadPath = String(thread.worktreeRepo || thread.cwd || '').replace(/\/+$/, '').toLowerCase();
+    if (!key || threadPath !== key) continue;
+    latest = Math.max(latest, Number(thread.updatedAt) || 0, Number(thread.createdAt) || 0);
+  }
+  if (latest) card.appendChild(el('span', 'pc-time', relativeTime(latest)));
   card.addEventListener('click', () => onPick(project.path));
   return card;
 }
@@ -697,6 +722,7 @@ export function closeSidebar() {
 /* Desktop collapse: the sidebar leaves the grid and the reading column keeps
    its measure. Persisted so a reload lands in the same working shape. */
 export function applySidebarState() {
+  syncNewThreadHint();
   const collapsed = Boolean(state.sidebarCollapsed);
   dom.app?.classList.toggle('is-sidebar-collapsed', collapsed);
   if (dom.sidebar) {

@@ -19,7 +19,7 @@ import vm from 'node:vm';
 const here = dirname(fileURLToPath(import.meta.url));
 /* Topological order: dependencies first. Must stay in lockstep with the real
    /js/main.js import graph. */
-const MODULE_ORDER = ['state', 'notify', 'api', 'markdown', 'timeline', 'sidebar', 'composer', 'drawers', 'main'];
+const MODULE_ORDER = ['state', 'logo', 'notify', 'api', 'markdown', 'timeline', 'sidebar', 'composer', 'drawers', 'main'];
 
 function readModules() {
   const chunks = MODULE_ORDER.map((name) => (
@@ -313,6 +313,7 @@ export function loadApp() {
     'renderNotifyButton', 'toggleNotifications', 'toggleSettingsPop', 'closeSettingsPop', 'setConn',
     'normalizeThread', 'normalizeThreads',
     'handleQuestionEvent', 'playChime', 'notifyQuestion',
+    'logoMark', 'renderEmptyState', 'sortProjectsByActivity', 'tildePath', 'projectCard',
   ];
   const trailer = `\n;globalThis.__testApp = { ${exposure.join(', ')} };\n`;
 

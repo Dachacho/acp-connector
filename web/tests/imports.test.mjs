@@ -7,7 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-const MODULES = ['state', 'notify', 'api', 'markdown', 'timeline', 'sidebar', 'composer', 'drawers', 'main'];
+const MODULES = ['state', 'logo', 'notify', 'api', 'markdown', 'timeline', 'sidebar', 'composer', 'drawers', 'main'];
 const source = Object.fromEntries(MODULES.map((name) => [
   name,
   readFileSync(new URL(`../js/${name}.js`, import.meta.url), 'utf8'),
@@ -56,6 +56,26 @@ test('every cross-module reference is imported in the browser module graph', () 
       const constant = /^[A-Z][A-Z0-9_]+$/.test(symbol)
         && new RegExp(`(?<![.\\w$])${symbol}(?![\\w$])`).test(body);
       if (called || constant) problems.push(`${name}.js uses ${symbol} from ${homes.join('/')} without importing it`);
+    }
+  }
+  assert.deepEqual(problems, []);
+});
+
+/* Modules import each other in a cycle (sidebar ↔ main), so a bare call at a
+   non-entry module's top level can run before `dom`/`state` bindings exist
+   and throw "Cannot access 'dom' before initialization" in the browser. The
+   concatenating harness cannot see that, so forbid import-time calls here. */
+test('non-entry modules run no code at import time', () => {
+  const problems = [];
+  for (const name of MODULES) {
+    if (name === 'main') continue;
+    const body = source[name]
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/[^\n]*/g, '');
+    for (const line of body.split('\n')) {
+      if (/^(?:await\s+)?[A-Za-z_$][\w$.]*\s*\(.*\)\s*;?\s*$/.test(line)) {
+        problems.push(`${name}.js: ${line.trim()}`);
+      }
     }
   }
   assert.deepEqual(problems, []);
