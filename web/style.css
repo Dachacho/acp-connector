@@ -254,9 +254,8 @@ kbd {
   color: var(--dim);
 }
 
-/* Recents sizes to its rows (flex: 0 1 auto) instead of stretching to fill
-   the sidebar, so Resolved sits directly under the last row with no empty
-   gap between sections; a long list shrinks and scrolls internally
+/* Recents stretches to fill the sidebar (flex: 1) so the Resolved toggle
+   stays pinned at the bottom; a long list scrolls internally
    (min-height: 0). The resolved list keeps flex: none + its max-height
    cap further down. */
 .thread-list,
@@ -267,7 +266,7 @@ kbd {
   overflow-y: auto;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
-  flex: 0 1 auto;
+  flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -480,9 +479,9 @@ kbd {
   color: rgba(255, 255, 255, 0.45);
 }
 
-/* Directly below the scrolling thread list: the list sizes to its rows
-   (see .thread-list), so no spacer gap pushes this to the sidebar bottom,
-   collapsed or popped up (expanded rows sit just above it). */
+/* Pinned to the bottom of the sidebar: the thread list above stretches
+   (see .thread-list), so this stays at the bottom whether collapsed or
+   popped up (expanded rows sit just above it). */
 .thread-resolved-foot {
   flex: none;
   border-top: 1px solid var(--line);

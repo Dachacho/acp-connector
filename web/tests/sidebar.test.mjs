@@ -52,7 +52,7 @@ test('resolved threads offer reopen instead of resolve', () => {
   assert.match(resolve.title, /Reopen/);
 });
 
-test('resolved count shows once, as plain text on the Resolved toggle under Recents', () => {
+test('resolved count shows once, as plain text on the Resolved toggle pinned at the bottom', () => {
   reset();
   app.state.threads = [
     thread({ id: 'a' }),
@@ -60,9 +60,9 @@ test('resolved count shows once, as plain text on the Resolved toggle under Rece
     thread({ id: 'c', resolved: true, resolvedAt: 3 }),
   ];
   app.renderThreads();
-  /* Below the scroll list, not inside it: the active list sizes to its rows
-     (see .thread-list flex in style.css), so the toggle sits directly under
-     Recents instead of at the bottom of the sidebar. */
+  /* Pinned below the scroll list, not inside it: the active list stretches
+     (see .thread-list flex in style.css), so the toggle stays at the bottom
+     of the sidebar no matter how long the active list is. */
   assert.equal(app.dom.resolvedFoot.hidden, false);
   assert.equal(app.dom.threadList.querySelector('.resolved-toggle'), null);
   const toggle = app.dom.resolvedFoot.querySelector('.resolved-toggle');

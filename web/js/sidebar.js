@@ -312,9 +312,9 @@ export function renderThreads() {
 
   /* Expanded resolved rows pop up in their own scroll area directly above
      the Resolved toggle, capped at half the sidebar height (see
-     .thread-resolved-list). The toggle sits directly under Recents (the
-     active list sizes to its rows, no spacer gap), collapsed or popped up,
-     and the active list stays visible above. */
+     .thread-resolved-list): the toggle stays pinned at the bottom of the
+     sidebar whether it is collapsed or popped up, and the active list stays
+     visible above. */
   const expanded = state.showResolved;
   if (expanded) {
     const resolvedTarget = dom.resolvedList || dom.threadList;
@@ -326,8 +326,8 @@ export function renderThreads() {
   }
 
   dom.threadEmpty.hidden = state.threads.length > 0;
-  /* The one resolved counter: plain text on the Resolved toggle directly
-     under Recents, outside the active scroll area. No pill/badge, and no
+  /* The one resolved counter: plain text on the Resolved toggle pinned to
+     the bottom of the sidebar, outside the active scroll area. No pill/badge, and no
      second tally in the Recents label. */
   if (dom.resolvedFoot || dom.resolvedPop) {
     const count = resolvedThreads.length;
