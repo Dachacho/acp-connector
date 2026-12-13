@@ -4,27 +4,27 @@
   color-scheme: dark;
 
   /* Layered graphite-charcoal palette with restrained status accents. */
-  --bg: #111113;
-  --canvas: #111113;
-  --sidebar: #151517;
-  --surface: #1b1b1e;
-  --surface-2: #232327;
-  --raise: #1b1b1e;
-  --raise-2: #232327;
-  --code-bg: #0e0e10;
+  --bg: #19191a;
+  --canvas: #19191a;
+  --sidebar: #121213;
+  --surface: #252527;
+  --surface-2: #29292c;
+  --raise: #252527;
+  --raise-2: #29292c;
+  --code-bg: #141415;
   --hover: rgba(255, 255, 255, 0.055);
   --line: rgba(255, 255, 255, 0.07);
   --line-strong: rgba(255, 255, 255, 0.13);
 
-  --text: #ededef;
-  --dim: #98989f;
-  --faint: #82828c;
+  --text: #efefed;
+  --dim: #ababaf;
+  --faint: #939398;
 
-  --accent: #ededef;
+  --accent: #efefed;
   --accent-strong: #ffffff;
   --accent-soft: rgba(255, 255, 255, 0.08);
   --accent-line: rgba(255, 255, 255, 0.22);
-  --accent-ink: #111113;
+  --accent-ink: #19191a;
 
   --emerald: #6ec89b;
   --sage: #6ec89b;
@@ -73,8 +73,8 @@
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
   --mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
 
-  --sidebar-w: 400px;
-  --maxw: 680px;
+  --sidebar-w: 304px;
+  --maxw: 796px;
 }
 
 *,
@@ -164,8 +164,8 @@ a:hover { text-decoration: underline; text-underline-offset: 2px; }
   flex-direction: column;
   min-height: 0;
   background: var(--sidebar);
-  border-right: 1px solid var(--line);
-  padding: 0 var(--sp-8) var(--sp-4);
+  border-right: 1px solid #ffffff09;
+  padding: 0 10px 8px;
   gap: 0;
   z-index: 40;
   min-width: 0;
@@ -178,8 +178,8 @@ a:hover { text-decoration: underline; text-underline-offset: 2px; }
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-3);
-  height: 44px;
-  padding: 0 var(--sp-1);
+  height: 56px;
+  padding: 0 6px 0 11px;
   flex: none;
 }
 .sidebar-head-actions { display: flex; align-items: center; gap: var(--sp-1); }
@@ -193,9 +193,9 @@ a:hover { text-decoration: underline; text-underline-offset: 2px; }
 
 .brand-text { display: flex; flex-direction: column; min-width: 0; line-height: var(--lh-tight); }
 .brand-name {
-  font-size: var(--fs-base);
+  font-size: 14px;
   font-weight: 600;
-  letter-spacing: var(--ls-tight);
+  letter-spacing: -.025em;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -204,14 +204,14 @@ a:hover { text-decoration: underline; text-underline-offset: 2px; }
 .new-thread {
   display: flex;
   align-items: center;
-  gap: var(--sp-4);
+  gap: 10px;
   width: 100%;
   height: 36px;
-  margin: 0 0 var(--sp-5);
+  margin: 0 0 2px;
   padding: 0 var(--sp-5);
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: var(--surface);
+  background: transparent;
   color: var(--text);
   font-family: var(--font);
   font-size: var(--fs-md);
@@ -219,6 +219,7 @@ a:hover { text-decoration: underline; text-underline-offset: 2px; }
   line-height: var(--lh-none);
   letter-spacing: var(--ls-tight);
   transition: background 120ms ease-out, color 120ms ease-out, border-color 120ms ease-out;
+  border-color: transparent;
 }
 .new-thread:hover { background: var(--surface-2); color: var(--text); }
 .new-thread:focus-visible {
@@ -229,7 +230,7 @@ a:hover { text-decoration: underline; text-underline-offset: 2px; }
   background: var(--surface);
   transform: none;
 }
-.new-thread .ic { width: 14px; height: 14px; flex: none; color: currentColor; }
+.new-thread .ic { width: 16px; height: 16px; flex: none; color: currentColor; }
 .new-thread-label { white-space: nowrap; }
 .new-thread-kbd {
   margin-left: auto;
@@ -261,25 +262,25 @@ kbd {
   background: rgba(0, 0, 0, 0.18);
 }
 
-/* Compact thread search above the list. The shortcut hint sits between the
-   magnifier and the placeholder, mirroring the reference layout. */
+/* Thread search */
 .thread-search {
   display: flex;
   align-items: center;
-  gap: var(--sp-3);
+  gap: 10px;
   height: 36px;
-  margin: 0 0 var(--sp-3);
+  margin: 0 0 15px;
   padding: 0 var(--sp-5);
   border: 1px solid var(--line);
   border-radius: var(--r-sm);
-  background: var(--surface);
+  background: transparent;
   transition: border-color 120ms var(--ease-out), background 120ms var(--ease-out);
+  border-color: transparent;
 }
 .thread-search:focus-within {
   border-color: var(--accent-line);
   background: var(--surface-2);
 }
-.thread-search .ic { width: 14px; height: 14px; color: var(--faint); }
+.thread-search .ic { width: 16px; height: 16px; color: var(--faint); }
 .thread-search-kbd {
   flex: none;
   padding: 0;
@@ -289,6 +290,7 @@ kbd {
   font-size: var(--fs-sm);
   line-height: var(--lh-none);
   color: var(--faint);
+  order: 1;
 }
 .thread-search input {
   flex: 1;
@@ -299,7 +301,7 @@ kbd {
   background: transparent;
   color: var(--text);
   font-family: var(--font);
-  font-size: var(--fs-md);
+  font-size: 14px;
   outline: none;
 }
 .thread-search input::placeholder { color: var(--faint); }
@@ -315,12 +317,12 @@ kbd {
 .list-label {
   display: flex;
   align-items: center;
-  padding: var(--sp-5) var(--sp-4) var(--sp-2);
+  padding: 10px 12px 6px;
   font-family: var(--font);
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
   color: var(--faint);
 }
 
@@ -381,7 +383,7 @@ kbd {
   background: transparent;
   border: 1px solid transparent;
   border-radius: var(--r-sm);
-  padding: var(--sp-4);
+  padding: 7px 9px;
   color: var(--dim);
   transition: background 120ms var(--ease-out), color 120ms var(--ease-out);
   user-select: none;
@@ -394,8 +396,8 @@ kbd {
 .thread-title {
   flex: 1;
   min-width: 0;
-  font-size: var(--fs-md);
-  font-weight: 500;
+  font-size: 13px;
+  font-weight: 400;
   color: inherit;
   letter-spacing: var(--ls-tight);
   white-space: nowrap;
@@ -413,13 +415,14 @@ kbd {
   height: 7px;
   border-radius: 50%;
 }
-/* Idle rows render no dot, only its reserved width, so every title starts on
-   the same left edge as running/error rows. */
 .thread-state-spacer {
   flex: none;
-  width: 7px;
-  height: 7px;
+  width: 15px;
+  height: 15px;
+  color: var(--faint);
 }
+.thread-top > .thread-state { margin-inline: 4px; }
+.thread-row.is-active .thread-state-spacer { color: var(--text); }
 .thread-state.is-running {
   background: var(--emerald);
   animation: pulse 1.6s ease-in-out infinite;
@@ -704,9 +707,9 @@ kbd {
   display: flex;
   align-items: center;
   gap: var(--sp-4);
-  padding: 0 var(--sp-6);
-  height: 44px;
-  border-bottom: 1px solid var(--line);
+  padding: 0 20px;
+  height: 56px;
+  border-bottom: none;
   background: var(--bg);
   z-index: 20;
 }
@@ -926,38 +929,36 @@ kbd {
   margin: 0 auto;
   /* Horizontal padding defines the text column (--maxw minus 2×20px); the
      composer shell's border box is sized to match it exactly (see .composer). */
-  padding: 22px 20px 18px;
+  padding: 26px 20px 30px;
   display: flex;
   flex-direction: column;
   /* Inside-turn rhythm; between turns .msg-user adds margin to reach 28px. */
-  gap: var(--sp-6);
+  gap: 22px;
 }
 
 .msg { min-width: 0; }
 
-/* User prompts read as flush-left cards on the same measure as the answers:
-   no bubble, no right alignment, just a quiet speaker line and the text. */
+/* Keep prompts distinct from full-width responses. */
 .msg-user {
-  align-self: stretch;
-  max-width: none;
+  align-self: flex-end;
+  max-width: 88%;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  background: #18181b;
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  border-radius: 10px;
-  padding: 12px 16px;
+  background: #2a2a2c;
+  border: 0;
+  border-radius: 18px;
+  padding: 12px 17px;
   color: var(--text);
   box-shadow: none;
 }
-/* Between-turn gap: 12px flex gap + 16px here = 28px; inside-turn gaps
-   (user → assistant, meta → body) stay at the tighter rhythm. Scoped to the
+/* Add space between turns. Scoped to the
    main timeline so user cards inside subagent cards are unaffected. */
 .messages-inner > .msg-user { margin-top: var(--sp-8); }
 .messages-inner > .msg-user:first-child { margin-top: 0; }
 .msg-user .msg-user-meta { min-height: 0; }
 .msg-user .msg-user-meta .time { margin-left: 0; }
-.msg-user .md-p { margin: 0; font-size: var(--fs-md); line-height: var(--lh-relaxed); }
+.msg-user .md-p { margin: 0; font-size: 15px; line-height: var(--lh-relaxed); }
 .msg-user .md-p + .md-p { margin-top: var(--sp-4); }
 
 .msg-assistant {
@@ -981,11 +982,12 @@ kbd {
   min-height: 15px;
   flex-wrap: wrap;
 }
-.msg-meta .who { color: var(--faint); font-weight: 500; }
-.msg-meta .who.prov-acp { color: var(--faint); }
-.msg-meta .who.prov-opencode { color: var(--faint); }
+.msg-meta .who { color: var(--faint); font-weight: 550; }
+
 .msg-meta .model { color: var(--faint); }
-.msg-meta .time { margin-left: auto; opacity: 0.8; }
+.msg-meta .time { margin-left: 0; opacity: 0.8;
+  font-size: 11px;
+}
 .msg-meta .sep { opacity: 0.4; }
 .msg-copy-btn {
   display: inline-flex;
@@ -1003,6 +1005,7 @@ kbd {
   cursor: pointer;
   opacity: 0;
   transition: opacity 120ms var(--ease-out), background 120ms var(--ease-out), color 120ms var(--ease-out), border-color 120ms var(--ease-out);
+  margin-left: auto;
 }
 .msg:hover .msg-copy-btn,
 .msg-copy-btn:focus-visible,
@@ -1055,7 +1058,7 @@ kbd {
 /* ---------------------------------------------------------- markdown */
 
 .md { min-width: 0; overflow-wrap: anywhere; }
-.md-p { margin: 0 0 var(--sp-6); line-height: var(--lh-relaxed); color: var(--text); font-size: var(--fs-md); }
+.md-p { margin: 0 0 var(--sp-6); line-height: 1.65; color: var(--text); font-size: 15px; }
 .md > *:last-child, .md-p:last-child { margin-bottom: 0; }
 .md h1, .md h2, .md h3, .md h4 {
   margin: 22px 0 var(--sp-5);
@@ -1524,16 +1527,9 @@ kbd {
 }
 .subagent-head::-webkit-details-marker { display: none; }
 .subagent-head:hover .subagent-name { color: var(--accent-strong); }
-.subagent-head .chev {
-  width: 0;
-  height: 0;
-  flex: none;
-  border-left: 4px solid var(--faint);
-  border-top: 3.5px solid transparent;
-  border-bottom: 3.5px solid transparent;
-  transition: transform 120ms var(--ease-out);
-}
-.subagent-card[open] .subagent-head .chev { transform: rotate(90deg); }
+.agent-icon { width: 17px; height: 17px; color: var(--dim); }
+.agent-chevron { color: var(--faint); transition: transform 150ms var(--ease-out); }
+.subagent-card[open] > .subagent-head .agent-chevron { transform: rotate(90deg); }
 .subagent-name { color: var(--text); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .subagent-id { display: none; }
 .subagent-badge {
@@ -1735,7 +1731,7 @@ kbd {
   color: var(--text);
 }
 .logo-mark { display: block; }
-.logo-dot { fill: var(--accent); }
+
 
 .empty-state {
   display: flex;
@@ -2190,7 +2186,7 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   flex: none;
   /* Horizontal padding matches .messages-inner (20px) so the shell's border
      box lines up exactly with the message text column at every width. */
-  padding: var(--sp-3) 20px calc(12px + env(safe-area-inset-bottom));
+  padding: 8px 20px calc(22px + env(safe-area-inset-bottom));
   background: var(--bg);
   z-index: 10;
 }
@@ -2201,27 +2197,27 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   /* Text column width: --maxw minus the 20px .messages-inner padding a side. */
   max-width: calc(var(--maxw) - 40px);
   margin: 0 auto;
-  border: 1px solid var(--line);
+  border: 1px solid #ffffff17;
   background: var(--surface);
-  border-radius: 10px;
-  box-shadow: 0 1px 0 rgba(0, 0, 0, .25), 0 8px 24px -12px rgba(0, 0, 0, .55);
+  border-radius: 22px;
+  box-shadow: 0 6px 24px #0002, inset 0 1px #ffffff04;
   transition: border-color 120ms var(--ease-out), box-shadow 120ms var(--ease-out);
 }
 .composer-shell:focus-within {
-  border-color: rgba(255, 255, 255, 0.14);
-  box-shadow: 0 1px 0 rgba(0, 0, 0, .25), 0 8px 24px -12px rgba(0, 0, 0, .55), 0 0 0 3px rgba(255, 255, 255, 0.08);
+  border-color: #ffffff36;
+  box-shadow: 0 8px 32px #0003, inset 0 1px #ffffff08;
 }
 
 .composer textarea {
   display: block;
   width: 100%;
-  min-height: 42px;
+  min-height: 54px;
   max-height: 200px;
-  padding: var(--sp-5) var(--sp-6) var(--sp-1);
+  padding: 16px 19px 5px;
   border: 0;
   background: transparent;
   color: var(--text);
-  font-size: var(--fs-md);
+  font-size: 15px;
   line-height: var(--lh-relaxed);
   resize: none;
   outline: none;
@@ -2367,7 +2363,7 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-3);
-  padding: var(--sp-2) var(--sp-3) var(--sp-3);
+  padding: 4px 10px 10px 12px;
 }
 /* Left group claims the row's free space so the model picker can grow into
    it (and shrink, with ellipsis, only when truly out of room). */
@@ -2377,7 +2373,7 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
 /* ---- unsaved new thread ---- */
 
 .draft-bar {
-  position: relative;
+  position: static;
   display: flex;
   align-items: center;
   gap: var(--sp-2);
@@ -2441,6 +2437,7 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   box-shadow: var(--shadow-lg);
   z-index: 60;
   animation: model-pop-in 120ms var(--ease-out);
+  max-width: 100%;
 }
 .draft-pop-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-4); }
 .draft-pop-title {
@@ -2589,14 +2586,14 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
 .draft-branch-field input:disabled { opacity: 0.5; }
 
 .draft-state {
-  min-height: min(42vh, 380px);
+  min-height: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: var(--sp-4);
+  gap: 16px;
   text-align: center;
-  padding: 28px var(--sp-5);
+  padding: 0;
 }
 .draft-state .draft-hint {
   font-size: var(--fs-sm);
@@ -2744,11 +2741,12 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
 .ctx-text { font-variant-numeric: tabular-nums; }
 
 .model-picker {
-  position: relative;
+  position: static;
   display: flex;
   flex: 0 1 auto;
   min-width: 0;
   max-width: 100%;
+  margin-left: auto;
 }
 
 .model-pill {
@@ -2757,14 +2755,14 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   justify-content: center;
   flex: 0 1 auto;
   gap: var(--sp-3);
-  height: 28px;
+  height: 32px;
   max-width: 100%;
   padding: 0 var(--sp-4);
   border: 1px solid transparent;
   border-radius: var(--r-sm);
   background: transparent;
-  color: var(--text);
-  font-size: var(--fs-sm);
+  color: #d4d4d7;
+  font-size: 13px;
   font-weight: 500;
   font-family: var(--font);
   line-height: var(--lh-none);
@@ -2817,7 +2815,7 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
 
 .model-pop {
   position: absolute;
-  left: 0;
+  left: auto;
   bottom: calc(100% + 8px);
   width: min(460px, calc(100vw - 32px));
   max-height: min(420px, 62vh);
@@ -2825,11 +2823,14 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   flex-direction: column;
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 10px;
-  box-shadow: 0 12px 32px -12px rgba(0, 0, 0, .6);
+  border-radius: 16px;
+  box-shadow: var(--shadow-lg);
   overflow: hidden;
   z-index: 60;
   animation: model-pop-in 120ms var(--ease-out);
+  right: 0;
+  max-width: 100%;
+  border-color: var(--line-strong);
 }
 
 .model-pop-head {
@@ -3040,24 +3041,24 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
 /* Send and Queue share this button (Queue = enabled while a turn runs):
    the accent with the near-black canvas colour on the icon. */
 .btn-send {
-  width: 30px;
-  height: 30px;
+  width: 34px;
+  height: 34px;
   display: grid;
   place-items: center;
   border: 0;
-  border-radius: var(--r-sm);
+  border-radius: 50%;
   background: var(--accent);
   color: var(--accent-ink);
   line-height: var(--lh-none);
   transition: background 120ms var(--ease-out), color 120ms var(--ease-out), filter 120ms var(--ease-out);
 }
-.btn-send .ic { width: 15px; height: 15px; }
+.btn-send .ic { width: 18px; height: 18px; }
 .btn-send:hover:not(:disabled) { filter: brightness(1.08); }
 .btn-send:active:not(:disabled) { filter: brightness(.95); }
 .btn-send:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .btn-send:disabled {
-  background: var(--surface-2);
-  color: var(--faint);
+  background: #434346;
+  color: #bababf;
   cursor: default;
   filter: none;
 }
@@ -3245,7 +3246,7 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   min-width: 2px;
   transition: width 220ms var(--ease-out);
 }
-.usage-share-seg.is-acp { background: #ededef; }
+.usage-share-seg.is-acp { background: #efefed; }
 .usage-share-seg.is-opencode { background: #52525b; }
 .usage-share-legend {
   display: flex;
@@ -3941,7 +3942,7 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
   position: absolute;
   left: auto;
   right: max(18px, calc(50% - 340px));
-  bottom: 102px;
+  bottom: 142px;
   z-index: 15;
   display: grid;
   place-items: center;
@@ -3977,9 +3978,9 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
 
 /* Between the 400px reference width and the mobile overlay, step the sidebar
    down so the reading column never drops below ~600px. */
-@media (min-width: 1181px) and (max-width: 1400px) { :root { --sidebar-w: 360px; } }
-@media (min-width: 981px) and (max-width: 1180px) { :root { --sidebar-w: 320px; } }
-@media (min-width: 769px) and (max-width: 980px) { :root { --sidebar-w: 280px; } }
+@media (min-width: 1181px) and (max-width: 1400px) { :root { --sidebar-w: 288px; } }
+@media (min-width: 981px) and (max-width: 1180px) { :root { --sidebar-w: 268px; } }
+@media (min-width: 769px) and (max-width: 980px) { :root { --sidebar-w: 246px; } }
 
 @media (max-width: 768px) {
   /* The collapsed desktop template also has two columns; override both so a
@@ -4038,10 +4039,10 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
   .topbar-controls { gap: var(--sp-1); }
 
   .messages-inner { padding: var(--sp-8) var(--sp-7) var(--sp-8); gap: var(--sp-6); }
-  .jump-bottom { bottom: 96px; }
+  .jump-bottom { bottom: 118px; }
   .msg-meta .time { margin-left: 0; }
   .msg-meta { gap: var(--sp-3); }
-  .md-p { font-size: var(--fs-md); }
+  .md-p { font-size: 15px; }
 
   /* Horizontal padding matches .messages-inner (var(--sp-7)) so the shell's
      border edge aligns with the message text on narrow screens too. */
@@ -4053,8 +4054,7 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
   .composer-tools { padding: var(--sp-2) var(--sp-3) var(--sp-4) var(--sp-3); }
   .model-pill { max-width: 100%; font-size: var(--fs-xs); padding: 0 var(--sp-3); }
   .model-pop { width: calc(100vw - 24px); max-height: 60vh; }
-  .model-row-meta { display: none; }
-  .model-pin { opacity: 0.6; }
+  .model-pin { opacity: 0.8; }
   .chip-btn span { display: none; }
   .chip-btn { padding: 0 var(--sp-3); }
   .btn-stop span { display: none; }
@@ -4108,8 +4108,6 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
 }
 
 @media (hover: none) {
-  /* No padding-right override here: ≤768px keeps the 80px above for its
-     36px touch targets, wider touch screens keep the 60px base rule. */
   /* Touch has no hover to reveal resolve/⋯, but showing them at rest puts
      them on top of the always-visible time. Keep the resting row clean and
      surface the actions for the active/focused row instead. */
@@ -4187,3 +4185,147 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
 }
 .history-more:hover { opacity: 1; }
 .history-more:disabled { opacity: .5; cursor: progress; }
+
+/* Workspace navigation and the writing surface. */
+.thread-search:hover { background: var(--hover); }
+.thread-search:focus-within { background: var(--surface); border-color: var(--line-strong); }
+.thread-search input::placeholder { color: var(--dim); }
+.msg-user .msg-user-meta { display: none; }
+.msg-assistant .who { display: inline-flex; align-items: center; gap: 7px; color: #c4c4c7; }
+.speaker-icon { color: #c4c4c7; width: 16px; height: 16px; }
+.model-row-meta { display: none; }
+.model-row.is-selected { box-shadow: none; border-color: transparent; }
+.model-check { color: var(--text); }
+.model-row { min-height: 40px; }
+.draft-state h2, .empty-state h2 {
+  font-size: clamp(24px, 3vw, 32px);
+  font-weight: 500;
+  line-height: 1.2;
+  letter-spacing: -.035em;
+}
+.main:has(.draft-state) .messages { display: flex; align-items: end; }
+.main:has(.draft-state) .messages-inner { padding-bottom: 20px; }
+.main:has(.draft-state)::after { content: ""; flex: 1.2; }
+.main:has(.draft-state) .composer-shell { max-width: min(704px, 100%); }
+.main:has(.draft-state) :is(.model-pop, .draft-pop, .slash-pop) {
+  bottom: auto;
+  top: calc(100% + 8px);
+  max-height: 32dvh;
+}
+@media (max-height: 600px) {
+  .main:has(.draft-state)::after { display: none; }
+  .main:has(.draft-state) :is(.model-pop, .draft-pop, .slash-pop) {
+    top: auto;
+    bottom: calc(100% + 6px);
+    max-height: 52dvh;
+  }
+}
+@media (hover: none) {
+  .model-esc, .empty-new-kbd, .empty-hints { display: none; }
+  .chip-icon, .btn-send { width: 38px; height: 38px; }
+  .model-row { min-height: 44px; }
+  .msg-copy-btn { opacity: 1; min-height: 28px; }
+  .thread-row:not(.is-active):not(:focus-within) .thread-open { padding-right: 10px; }
+  .thread-row:is(.is-active,:focus-within) .thread-tail { display: none; }
+}
+
+
+@media (max-width: 520px) {
+  .composer-tools:has(.draft-bar:not([hidden])) {
+    flex-wrap: wrap;
+    gap: 4px;
+    padding-inline: 10px;
+  }
+  .composer-left:has(.draft-bar:not([hidden])) { display: contents; }
+  .draft-bar { order: -1; flex-basis: 100%; padding: 0 4px 5px; }
+  .draft-chip { max-width: 100%; min-height: 32px; }
+  .model-pill { font-size: 12px; }
+  .model-picker { min-width: 0; flex-shrink: 1; }
+  .model-search, .draft-cwd-row input, .thread-search input { font-size: 16px; }
+}
+
+/* Navigation */
+.sidebar .new-thread { background: #ffffff08; border-color: #ffffff0b; }
+.sidebar .new-thread:hover { background: var(--hover); border-color: var(--line-strong); }
+.thread-search { margin: 4px 0 11px; }
+.thread-list-wrap { border-top: 1px solid var(--line); padding-top: 6px; }
+.thread-open { padding-block: 8px; }
+.thread-row.is-active .thread-open { box-shadow: inset 0 1px #ffffff06; }
+.thread-top { gap: 10px; }
+@media (hover: hover) and (min-width: 769px) {
+  .thread-row:not(:hover):not(:focus-within) .thread-open { padding-right: 10px; }
+  .thread-row:not(:hover):not(:focus-within) .thread-tail {
+    position: static;
+    transform: none;
+    background: none;
+    padding: 0;
+  }
+  .thread-row:not(:hover):not(:focus-within) .thread-worktree { max-width: 72px; }
+}
+
+/* Model selection */
+.model-pop {
+  background: #222224;
+  box-shadow: 0 16px 48px #0006, 0 3px 10px #0003, inset 0 1px #ffffff06;
+}
+.model-pop-head { gap: 10px; padding: 14px 16px; }
+.model-search-ic { width: 17px; height: 17px; }
+.model-list { padding: 6px; }
+.model-group-head { padding: 10px 12px 5px; font-size: 11px; color: var(--faint); }
+.model-row { gap: 10px; padding: 7px 10px; min-height: 44px; border-radius: 10px; }
+.model-row.is-selected { background: #ffffff05; }
+.model-row.is-active, .model-row.is-active.is-selected {
+  background: #ffffff0f;
+  border-color: #ffffff09;
+}
+.model-glyph { color: #d0d0d3; width: 17px; height: 17px; }
+.model-row-name { font-size: 14px; }
+.model-pin { width: 28px; height: 28px; padding: 0; opacity: .65; }
+.model-pin.is-on .ic { fill: currentColor; }
+.model-pop-foot { background: #0001; padding: 10px 16px; }
+@media (max-width: 520px) {
+  .model-row { flex-wrap: wrap; gap: 7px; }
+  .model-row:has(.model-efforts) .model-efforts { order: 1; flex-basis: 100%; padding-left: 24px; flex-wrap: wrap; }
+  .model-pin { width: 32px; height: 32px; }
+}
+
+/* Tool and delegation activity */
+.activity-icon { color: var(--dim); width: 17px; height: 17px; }
+.tool-group.is-running .activity-icon, .subagent-card.is-running .agent-icon { color: var(--emerald); }
+.tool-group.is-failed .activity-icon, .subagent-card.is-error .agent-icon { color: var(--danger); }
+.tool-group-head, .activity-line {
+  min-height: 34px;
+  font-size: 13px;
+  color: var(--dim);
+  line-height: 1.45;
+}
+.tool-group-body { margin: 4px 0 0 19px; padding-left: 10px; border-color: var(--line-strong); }
+.tool-group-body .tool-run-head, .tool-group-body .tool-row-static { min-height: 32px; }
+.tool-group-body .tool-detail { font-family: var(--mono); font-size: 11px; }
+.tool-run-chev, .tool-group-chev, .activity-chev { width: 13px; height: 13px; }
+.subagent-card { border-radius: 13px; padding: 0; }
+.subagent-head { padding: 12px 14px; gap: 10px; border-radius: 12px; }
+.subagent-head:hover { background: #ffffff04; }
+.subagent-body { padding: 12px 16px; border-top: 1px solid var(--line); }
+.subagent-summary .md-p { font-size: 13px; color: var(--dim); }
+.subagent-head .subagent-badge { border: 0; padding: 0; text-transform: capitalize; font-size: 12px; }
+.subagent-card.is-done .subagent-badge::before {
+  content: ""; width: 9px; height: 5px; margin: -3px 6px 0 0;
+  transform: rotate(-45deg); border-left: 1.5px solid; border-bottom: 1.5px solid;
+}
+.messages-inner > .subs-list + .subs-list { margin-top: -18px; }
+@media (max-width: 520px) {
+  .subagent-head { padding: 12px 10px; gap: 7px; }
+  .tool-group-head { padding-inline: 4px; }
+  .tool-group-body { margin-left: 12px; }
+}
+
+.model-keys { margin-left: auto; display: flex; align-items: center; gap: 4px; }
+.model-keys kbd { font: 12px var(--font); border: 1px solid var(--line-strong); padding: 1px 4px; border-radius: 4px; }
+.model-keys span { margin: 0 6px 0 2px; }
+.subagent-open-inline { font-size: 12px; padding: 5px 7px; margin: -5px 0; border-radius: 6px; }
+.subagent-open-inline:is(:hover,:focus-visible) { background: var(--hover); text-decoration: none; }
+@media (hover: none), (max-width: 520px) {
+  .model-keys { display: none; }
+  .subagent-open-inline { padding-block: 10px; margin-block: -9px; }
+}

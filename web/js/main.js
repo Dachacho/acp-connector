@@ -286,7 +286,7 @@ export function setRunningUI() {
     dom.sendBtn.title = 'Create thread and send';
     dom.sendBtn.setAttribute('aria-label', 'Create thread and send');
   } else if (hasThread) {
-    dom.prompt.placeholder = running ? 'Queue a follow-up…' : 'Message…';
+    dom.prompt.placeholder = running ? 'Queue a follow-up…' : 'Ask a question or request changes…';
     dom.sendBtn.title = running ? 'Queue follow-up' : 'Send message';
     dom.sendBtn.setAttribute('aria-label', running ? 'Queue follow-up' : 'Send message');
   } else {
@@ -395,7 +395,7 @@ export async function selectThread(id) {
   renderTopbarMeta();
   renderModelPill();
   dom.prompt.disabled = false;
-  dom.prompt.placeholder = 'Message…';
+  dom.prompt.placeholder = 'Ask a question or request changes…';
   dom.subagentBar.hidden = true;
   runtime.queueEditId = '';
   renderQueueBar();
@@ -641,7 +641,7 @@ export function cacheDom() {
   for (const id of ids) dom[id] = document.getElementById(id);
   dom.prompt = dom.promptInput;
   dom.cancelBtnText = dom.cancelBtn?.querySelector('span') || null;
-  if (dom.brandMark) dom.brandMark.replaceChildren(logoMark(18));
+  if (dom.brandMark) dom.brandMark.replaceChildren(logoMark(21));
 }
 
 /* Global shortcuts must never fire while the user is typing in a rename field,

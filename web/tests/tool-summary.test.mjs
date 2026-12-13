@@ -146,7 +146,8 @@ test('live tool group merges consecutive runs and keeps pill references', () => 
   assert.equal(first.tagName, 'DETAILS');
   assert.ok(first.classList.contains('tool-run'));
   assert.equal(first.querySelector('.tool-run-label').textContent, 'Read ×2');
-  assert.equal(first.querySelectorAll('svg').length, 1);
+  assert.equal(first.querySelectorAll('svg.tool-run-icon').length, 1);
+  assert.equal(first.querySelectorAll('svg.tool-run-chev').length, 1);
   assert.equal(first.querySelectorAll('.tool-pill').length, 2);
   assert.equal(turn.tools.get('t1').output.textContent, 'output a');
   assert.ok(turn.tools.get('t1').details.parentNode.classList.contains('tool-run-body'));

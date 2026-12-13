@@ -227,14 +227,13 @@ export function threadRow(thread) {
       }
       top.appendChild(state);
     } else {
-      /* Reserve the dot slot so idle titles keep the same left edge as rows
-         that do show a live state marker. */
-      const spacer = el('span', 'thread-state-spacer');
-      spacer.setAttribute('aria-hidden', 'true');
-      top.appendChild(spacer);
+      const icon = thread.worktreeBranch ? 'branch' : 'thread';
+      top.appendChild(svgIcon(icon, 'thread-state-spacer'));
     }
   }
-  top.appendChild(el('span', 'thread-title', thread.title));
+  const titleLabel = el('span', 'thread-title', thread.title);
+  titleLabel.title = thread.title;
+  top.appendChild(titleLabel);
   /* Time + worktree badge share one tail overlaying the title's right edge
      (see .thread-tail in style.css): hidden at rest on hover-capable screens
      so the title gets the full row width, shown on hover/focus/active, and

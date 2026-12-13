@@ -25,3 +25,16 @@ test('earlier history uses the oldest cursor and preserves the live turn', async
   assert.match(dom.messagesInner.childNodes[0].textContent, /earlier/);
   assert.equal(dom.messagesInner.childNodes[2], live);
 });
+
+test('jump to latest stays available after the agent finishes', () => {
+  const { dom, state, updateJumpButton } = loadApp();
+  state.currentThreadId = 'example';
+  state.turn = { finished: true };
+  dom.jumpBtn = { hidden: true };
+  dom.messages = { scrollTop: 0, scrollHeight: 1600, clientHeight: 600 };
+  updateJumpButton();
+  assert.equal(dom.jumpBtn.hidden, false);
+  dom.messages.scrollTop = 1000;
+  updateJumpButton();
+  assert.equal(dom.jumpBtn.hidden, true);
+});

@@ -1,5 +1,5 @@
 /* acp-connector web UI — subagents module. Native ES module, zero build step. */
-import { dom, el, isNearBottom, loadingNote, persistedSubCards, scrollToBottom, state, toast } from './state.js';
+import { dom, el, isNearBottom, loadingNote, persistedSubCards, scrollToBottom, state, toast, svgIcon } from './state.js';
 import { closeThreadStream, openThreadStream } from './streams.js';
 import { isFinalToolStatus, liveHasContent, liveTurnFromSnapshot, mergeLiveTurn } from './live.js';
 import { mergeActiveTools, pick } from './normalize.js';
@@ -241,7 +241,7 @@ export function createSubagentCard(seed = {}) {
   root.dataset.task = taskId;
 
   const head = el('summary', 'subagent-head');
-  head.appendChild(el('span', 'chev'));
+  head.appendChild(svgIcon('branch', 'ic agent-icon'));
   head.appendChild(el('span', 'subagent-name', seed.title || 'subagent'));
   if (taskId) head.appendChild(el('span', 'subagent-id', taskId.length > 22 ? `${taskId.slice(0, 22)}…` : taskId));
   const inlineOpen = el('span', 'subagent-open-inline', 'Open →');
@@ -251,7 +251,7 @@ export function createSubagentCard(seed = {}) {
   inlineOpen.hidden = native;
   head.appendChild(inlineOpen);
   const badge = el('span', 'subagent-badge', 'running');
-  head.appendChild(badge);
+  head.append(badge, svgIcon('chevron', 'ic agent-chevron'));
 
   const body = el('div', 'subagent-body');
   const summary = el('div', 'subagent-summary md');

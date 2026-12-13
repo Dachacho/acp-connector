@@ -1,5 +1,5 @@
 /* acp-connector web UI — model-picker module. Native ES module, zero build step. */
-import { EFFORT_LABELS, PINNED_KEY, PROVIDER_SECTIONS, RECENT_KEY, RECENT_LIMIT, dom, el, modelLabel, modelPick, providerLabel, state, toast, writeList } from './state.js';
+import { EFFORT_LABELS, PINNED_KEY, PROVIDER_SECTIONS, RECENT_KEY, RECENT_LIMIT, dom, el, modelLabel, modelPick, providerLabel, state, toast, writeList, svgIcon } from './state.js';
 import { groupDefaultModel, groupForSelection, modelEffortBadge, modelGroups } from './models.js';
 import { pick } from './normalize.js';
 import { changeModel } from './main.js';
@@ -60,10 +60,14 @@ export function modelRow(group, index) {
   row.setAttribute('tabindex', '-1');
   row.setAttribute('aria-selected', selectedGroup ? 'true' : 'false');
 
+  const glyph = svgIcon(group.provider === 'acp' ? 'acp' : 'opencode', 'ic model-glyph');
+  row.appendChild(glyph);
   const main = el('span', 'model-row-main');
   main.appendChild(el('span', 'model-row-name', group.name));
+  main.title = group.baseId;
   main.appendChild(el('span', 'model-row-meta', `${providerLabel(group.provider)} · ${group.baseId}`));
   row.appendChild(main);
+  if (selectedGroup) row.appendChild(svgIcon('check', 'ic model-check'));
 
   if (group.efforts.filter((key) => key !== 'default').length > 1) {
     const strip = el('span', 'model-efforts');
@@ -93,7 +97,8 @@ export function modelRow(group, index) {
   pin.type = 'button';
   pin.title = state.pinnedModels.includes(group.key) ? 'Unpin model' : 'Pin to top';
   pin.setAttribute('aria-label', pin.title);
-  pin.textContent = state.pinnedModels.includes(group.key) ? '★' : '☆';
+  pin.appendChild(svgIcon('star'));
+  pin.setAttribute('aria-pressed', String(state.pinnedModels.includes(group.key)));
   pin.addEventListener('click', (event) => {
     event.stopPropagation();
     togglePin(group);
@@ -181,10 +186,12 @@ export function renderModelList() {
 
   if (dom.modelCount) {
     const total = all.length;
-    const hint = state.modelsFallback ? ' · loading more…' : '';
-    dom.modelCount.textContent = query
-      ? `${ordered.length} of ${total} models${hint}`
-      : `${total} model${total === 1 ? '' : 's'} · ↑↓ move · ⏎ pick${hint}`;
+    const count = query ? `${ordered.length} of ${total} models` : `${total} model${total === 1 ? '' : 's'}`;
+    dom.modelCount.textContent = state.modelsFallback ? `${count} · fallback list` : count;
+    const keys = el('span', 'model-keys');
+    keys.append(el('kbd', '', '↑'), el('kbd', '', '↓'), el('span', '', 'Navigate'),
+      el('kbd', '', '↵'), el('span', '', 'Select'));
+    dom.modelCount.appendChild(keys);
   }
 }
 

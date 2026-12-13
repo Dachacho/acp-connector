@@ -1,9 +1,9 @@
 /* acp-connector web UI — timeline module. Native ES module, zero build step. */
-import { dom, el, formatClock, isNearBottom, modelLabel, persistedSubCards, providerLabel, scrollToBottom, state, toast, runtime } from './state.js';
+import { dom, el, formatClock, isNearBottom, modelLabel, persistedSubCards, providerLabel, scrollToBottom, state, toast, runtime, svgIcon } from './state.js';
 import { isFinalToolStatus } from './live.js';
 import { copyText, renderMarkdownInto } from './markdown.js';
 import { renderQuickReplies } from './questions.js';
-import { fetchThreadDetail, isThreadRunning } from './main.js';
+import { fetchThreadDetail } from './main.js';
 import { shortenToolDetail, formatToolLabel, describeTool, toolBucketForName, isFailedTool, summarizeTools, createToolIcon, syncToolRun, appendToolToGroup, renderPersistedToolGroup } from './tools.js';
 import { syncTurnWaitingBanner, createSubagentCard, parseSubagentPayload, registerPersistedSubagent, isPersistedSubagent, handleSubagentUpdate } from './subagents.js';
 
@@ -98,6 +98,7 @@ export function renderMessage(message, fallbackProvider = '') {
   /* Speaker is the actual model when known (e.g. an OpenCode-hosted model is
      not "DeepSeek"); the backend name is only the fallback. */
   const speaker = message.model ? modelLabel(provider, message.model) : '';
+  if (provider === 'acp' || provider === 'opencode') meta.appendChild(svgIcon(provider, 'ic speaker-icon'));
   meta.appendChild(el('span', `who prov-${provider}`, speaker || providerLabel(provider)));
   if (message.createdAt) meta.appendChild(el('span', 'time', formatClock(message.createdAt)));
   if (message.content) {
@@ -228,6 +229,7 @@ export function createAssistantTurn(selection) {
   const meta = el('div', 'msg-meta');
   const provider = selection?.provider || '';
   const speaker = selection?.model ? modelLabel(provider, selection.model) : '';
+  if (provider === 'acp' || provider === 'opencode') meta.appendChild(svgIcon(provider, 'ic speaker-icon'));
   meta.appendChild(el('span', `who prov-${provider}`, speaker || providerLabel(provider)));
   meta.appendChild(el('span', 'time', formatClock(Date.now())));
   root.appendChild(meta);
@@ -352,7 +354,7 @@ export function toolsContainer(turn) {
     const group = el('details', 'tool-group is-running');
     const head = el('summary', 'tool-group-head');
     const label = el('span', 'tool-group-label', 'Working…');
-    head.append(label, el('span', 'tool-group-chev', '▸'));
+    head.append(svgIcon('pulse', 'ic activity-icon'), label, svgIcon('chevron', 'ic tool-group-chev'));
     const body = el('div', 'tool-group-body');
     group.append(head, body);
     turn.flow.appendChild(group);
@@ -490,7 +492,7 @@ export function foldActivity(turn, thoughtEl, toolEls, info) {
   ));
   const group = el('details', 'activity-group');
   const line = el('summary', 'activity-line');
-  line.append(el('span', 'activity-chev', '▸'), el('span', 'activity-label', activitySummary(info)));
+  line.append(svgIcon('pulse', 'ic activity-icon'), el('span', 'activity-label', activitySummary(info)), svgIcon('chevron', 'ic activity-chev'));
   const body = el('div', 'activity-body');
   turn.flow.insertBefore(group, anchor);
   if (thoughtEl) {
@@ -509,10 +511,8 @@ export function updateJumpButton() {
   const button = dom.jumpBtn;
   if (!button) return;
   const box = dom.messages;
-  const streaming = isThreadRunning(state.currentThreadId)
-    || Boolean(state.turn && !state.turn.finished);
   const away = box ? box.scrollHeight - box.scrollTop - box.clientHeight > 180 : false;
-  button.hidden = !(state.currentThreadId && streaming && away);
+  button.hidden = !(state.currentThreadId && away);
 }
 
 export function finishTurn(turn) {

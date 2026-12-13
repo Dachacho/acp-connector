@@ -1,5 +1,5 @@
 /* acp-connector web UI — tools module. Native ES module, zero build step. */
-import { el, state } from './state.js';
+import { el, state, svgIcon } from './state.js';
 
 export const TOOL_VERBS = {
   read_file: 'Read',
@@ -243,7 +243,7 @@ export function appendToolToGroup(wrap, tool) {
       const detailsEl = el('details', 'tool-run');
       const headEl = el('summary', 'tool-run-head');
       const labelEl = el('span', 'tool-run-label');
-      const chevEl = el('span', 'tool-run-chev', '▸');
+      const chevEl = svgIcon('chevron', 'ic tool-run-chev');
       headEl.append(createToolIcon(bucket), labelEl, chevEl);
       const bodyEl = el('div', 'tool-run-body');
       detailsEl.append(headEl, bodyEl);
@@ -329,8 +329,9 @@ export function renderPersistedToolGroup(items) {
     group.classList.add('is-failed');
   }
   head.append(
+    svgIcon('pulse', 'ic activity-icon'),
     el('span', 'tool-group-label', labelText),
-    el('span', 'tool-group-chev', '▸'),
+    svgIcon('chevron', 'ic tool-group-chev'),
   );
   const body = el('div', 'tool-group-body');
   for (const run of groupConsecutiveTools(parsed)) {
@@ -346,7 +347,7 @@ export function renderPersistedToolGroup(items) {
       runHead.append(
         createToolIcon(run.bucket),
         el('span', 'tool-run-label', `${run.label} ×${run.items.length}`),
-        el('span', 'tool-run-chev', '▸'),
+        svgIcon('chevron', 'ic tool-run-chev'),
       );
       const runBody = el('div', 'tool-run-body');
       for (const item of run.items) runBody.appendChild(createPersistedToolRow(item));
