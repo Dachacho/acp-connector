@@ -304,8 +304,12 @@ export function clearThread() {
   closeEvents();
   closeSubagentStreams();
   if (state.currentThreadId) {
-    /* Clearing the view must not erase the draft: returning restores it. */
-    setDraft(state.currentThreadId, dom.prompt.value);
+    /* Clearing the view must not erase the draft: returning restores it.
+       A deleted thread is already gone from the list, so never write its
+       draft back after pruneThreadState removed it. */
+    if (state.threads.some((thread) => thread.id === state.currentThreadId)) {
+      setDraft(state.currentThreadId, dom.prompt.value);
+    }
     clearPendingUserEchoes(state.currentThreadId);
   }
   state.currentThreadId = null;
