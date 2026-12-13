@@ -1,10 +1,10 @@
 /* acp-connector web UI — main module. Native ES module, zero build step. */
-import { FALLBACK_MODELS, HEALTH_MS, LAST_MODEL_KEY, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, dom, el, firstSelection, loadingNote, modelLabel, modelPick, persistedSubCards, providerLabel, providerOk, scrollToBottom, slashPick, state, threadIdFromHash, toast, writeStored, runtime } from './state.js';
+import { FALLBACK_MODELS, HEALTH_MS, LAST_MODEL_KEY, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, dom, el, firstSelection, getDraft, loadingNote, modelLabel, modelPick, persistedSubCards, providerLabel, providerOk, scrollToBottom, setDraft, slashPick, state, threadIdFromHash, toast, writeStored, runtime } from './state.js';
 import { api, closeAllStreams, closeEvents, closeThreadStream, connectEvents, isStaleTurnEvent, liveTurnFromSnapshot, mergeLiveTurn, normalizeModels, normalizeThreadDetail, resolveModels } from './api.js';
 import { copyText, openExternalTarget } from './markdown.js';
 import { appendTurnText, appendTurnThought, closeLightbox, closeSubagentStreams, ensureTurn, finishTurn, handleSubagentUpdate, handleToolEnd, handleToolStart, registerChildren, renderMessages, renderSubagentBar, seedLiveTurn, updateJumpButton } from './timeline.js';
 import { applySidebarState, applyThreadTitle, closeSidebar, closeThreadMenu, loadHealth, loadProjects, loadThreads, openThreadMenu, projectCard, renameThread, renderThreads, setConn, startSidebarRename, toggleResolveThread, toggleSidebar } from './sidebar.js';
-import { addFilesToComposer, applyUserMessageEvent, autosize, browseDraftFolder, cancelQuestion, cancelTurn, clearPendingAttachments, clearPendingUserEchoes, closeDraft, closeDraftFolderPop, closeModelPicker, closeSlashPop, currentCommandCwd, discardDraft, draftFolderOpen, handleModelSearchKey, handleQuestionEvent, handleQuestionKey, handleSlashKey, loadCommands, openDraftThread, removeQuickReplies, renderContextMeter, renderModelList, renderModelPill, renderQuestionModal, renderQueueBar, renderQuickReplies, sendMessage, setDraftBranch, setDraftCwd, setDraftWorktree, submitQuestion, syncCommandsForThread, toggleDraftFolderPop, toggleModelPicker, updateSlashPop } from './composer.js';
+import { addFilesToComposer, applyUserMessageEvent, autosize, browseDraftFolder, cancelQuestion, cancelTurn, clearPendingAttachments, clearPendingUserEchoes, closeDraft, closeDraftFolderPop, closeModelPicker, closeSlashPop, currentCommandCwd, discardNewThreadDraft, draftFolderOpen, handleModelSearchKey, handleQuestionEvent, handleQuestionKey, handleSlashKey, loadCommands, openDraftThread, removeQuickReplies, renderContextMeter, renderModelList, renderModelPill, renderQuestionModal, renderQueueBar, renderQuickReplies, sendMessage, setDraftBranch, setDraftCwd, setDraftWorktree, submitQuestion, syncCommandsForThread, toggleDraftFolderPop, toggleModelPicker, updateSlashPop } from './composer.js';
 import { activeCodeTab, closeCodeViewer, closeUsageDrawer, loadUsage, openCodeTarget, openUsageDrawer, resetCodeViewer, scheduleUsageRefresh, toggleCodeWrap } from './drawers.js';
 import { closeSettingsPop, installAudioUnlock, refreshAttention, renderNotifyButton, toggleNotifications, toggleSettingsPop } from './notify.js';
 import { logoMark } from './logo.js';
@@ -300,11 +300,12 @@ export function setRunningUI() {
 }
 
 export function clearThread() {
-  if (state.drafting) discardDraft();
+  if (state.drafting) discardNewThreadDraft();
   closeEvents();
   closeSubagentStreams();
   if (state.currentThreadId) {
-    state.drafts.delete(state.currentThreadId);
+    /* Clearing the view must not erase the draft: returning restores it. */
+    setDraft(state.currentThreadId, dom.prompt.value);
     clearPendingUserEchoes(state.currentThreadId);
   }
   state.currentThreadId = null;
@@ -348,7 +349,7 @@ export function clearThread() {
 export async function selectThread(id) {
   if (!id) return;
   /* Opening a real thread always abandons an unsaved draft. */
-  if (state.drafting) discardDraft();
+  if (state.drafting) discardNewThreadDraft();
   if (state.currentThreadId === id && (state.detailLoaded || state.loadingId === id)) {
     closeSidebar();
     return;
@@ -366,7 +367,7 @@ export async function selectThread(id) {
   /* Leaving this thread drops its expanded subagent cards; tear down idle ones. */
   closeSubagentStreams();
   /* Drafts are per thread so switching never carries text across conversations. */
-  if (state.currentThreadId) state.drafts.set(state.currentThreadId, dom.prompt.value);
+  if (state.currentThreadId) setDraft(state.currentThreadId, dom.prompt.value);
   if (id !== state.currentThreadId) clearPendingAttachments();
   state.currentThreadId = id;
   state.loadingId = id;
@@ -382,7 +383,7 @@ export async function selectThread(id) {
   closeModelPicker();
   closeSlashPop();
   syncCommandsForThread(listThread);
-  dom.prompt.value = state.drafts.get(id) || '';
+  dom.prompt.value = getDraft(id);
   autosize();
   renderContextMeter();
 
@@ -818,7 +819,7 @@ export function wireEvents() {
 
   dom.prompt.addEventListener('input', () => {
     autosize();
-    if (state.currentThreadId) state.drafts.set(state.currentThreadId, dom.prompt.value);
+    if (state.currentThreadId) setDraft(state.currentThreadId, dom.prompt.value);
     setRunningUI();
     updateSlashPop();
   });
