@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const (
@@ -69,6 +70,28 @@ func gitWorktreeAdd(ctx context.Context, repo, branch, dest string) error {
 		return retryErr
 	}
 	return nil
+}
+
+// gitCurrentBranchTimeout is deliberately shorter than defaultGitTimeout: the
+// branch only feeds a breadcrumb, and a stale network mount must not delay
+// opening a thread for ten seconds.
+const gitCurrentBranchTimeout = 2 * time.Second
+
+// gitCurrentBranch returns the checked-out branch of cwd. A detached HEAD and
+// a non-git directory both yield "", so the caller can simply hide the
+// breadcrumb segment.
+func gitCurrentBranch(ctx context.Context, cwd string) string {
+	ctx, cancel := context.WithTimeout(ctx, gitCurrentBranchTimeout)
+	defer cancel()
+	out, err := runGit(ctx, cwd, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		return ""
+	}
+	name := strings.TrimSpace(out)
+	if name == "" || name == "HEAD" {
+		return ""
+	}
+	return name
 }
 
 // worktreeSourceRepo returns the main checkout of the repository cwd belongs

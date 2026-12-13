@@ -37,7 +37,7 @@ Supporting rules:
 ## 2. Typography
 
 - **Sans:** `-apple-system, "SF Pro Text", system-ui, sans-serif`. UI and prose. No serif anywhere.
-- UI labels use sentence case in sans-serif (no forced uppercase).
+- UI labels use sentence case in sans-serif (no forced uppercase), with one exception: `10px` uppercase micro labels with wide tracking are allowed for the sidebar's section label only.
 - Monospace (`--mono`) is reserved for code, file paths, model IDs, and tabular numbers (`tabular-nums`).
 - Baseline UI text `12–13px`; timeline prose `14px / 1.6`; code `12.5px / 1.55`. Compact, not cramped.
 - Titles are single-line with ellipsis; never wrap sidebar or topbar titles.
@@ -58,8 +58,8 @@ Supporting rules:
 
 ```
 ┌──────────────┬──────────────────────────────────────────────┐
-│  sidebar     │  topbar 46px                                 │
-│  260px       ├──────────────────────────────────────────────┤
+│  sidebar     │  topbar 44px                                 │
+│  400px       ├──────────────────────────────────────────────┤
 │              │        reading column 640px                  │
 │  projects    │        messages, 16px gaps                   │
 │  threads     │                                              │
@@ -69,23 +69,28 @@ Supporting rules:
                                        drawers slide from right
 ```
 
-### Sidebar — `260px`
+### Sidebar — `400px`
 
-- Brand mark (geometric two-dot logo SVG) + `acp-connector` in the sidebar header, and the full-width "New thread" button with its platform shortcut hint (`⌘N` / `Ctrl+N`, hidden on touch/mobile).
+- Brand mark (geometric two-dot logo SVG) + `acp-connector` in the sidebar header.
+- `16px` horizontal inset, `36px` search and "New thread" controls, `14px` thread titles: the sidebar reads at the wider, roomier scale of the design reference rather than the dense `260px` version.
+- Responsive width steps: `400px` above `1400px`, then `360px` / `320px` / `280px` at `1400` / `1180` / `980px`, and the overlay drawer (`min(82vw, 300px)`) at `768px` and below. The reading column keeps at least ~600px on desktop.
+- Thread search field under the header: `36px`, inset charcoal, magnifier, the platform shortcut hint (`⌘K` / `Ctrl+K`) between the icon and the placeholder "Search threads…". Filtering is client-side over title, cwd, repo and worktree branch; `⌘K` focuses it (expanding a collapsed sidebar first), `Esc` clears and blurs, and a zero-result query shows one quiet note.
+- Full-width "New thread" button with its platform shortcut hint (`⌘N` / `Ctrl+N`, hidden on touch/mobile).
 - Collapsible via header toggle and `⌘B` / `Ctrl+B`; collapsed state persists.
-- Groups: project/CWD headings with thread rows underneath.
-- Thread rows: single line, full-width title, status dot before the title (sage pulsing dot for running, amber for waiting, static danger red dot for failed — never text badges), with relative time and worktree badge overlaying the right edge on hover/focus/active (always visible on touch).
-- Resolved threads collapse into a "Resolved" toggle pinned at the bottom of the sidebar below the stretching `flex: 1` thread list, so it never scrolls away; when popped up, the resolved rows appear in their own scroll area directly above the pinned toggle, capped at half the sidebar height so the active list stays visible above it. The toggle carries the only resolved count, as plain tabular text — no pill/badge and no duplicate tally in the Recents label.
+- One flat **Recents** list (micro uppercase label), most recently updated first — no repo/CWD headings between rows.
+- Thread rows: single line, full-width title, one status dot before the title (sage pulsing = running, amber = waiting on your answer, dim = subagent, danger red = failed, neutral = idle — never text badges; the tooltip/aria-label carries the word), relative time always visible at the right edge, and the worktree branch pill only on hover/focus/active (always on touch).
+- Resolved threads collapse into a `Resolved threads (24)` toggle pinned below the stretching `flex: 1` list, so it never scrolls away; when popped up, resolved rows appear in their own scroll area directly above the toggle, capped at half the sidebar height. The toggle carries the only resolved count, inline as plain tabular text — no pill/badge and no second tally in the Recents label.
 - No per-row action clutter; rename/delete live in a row context menu.
-- **No quota/connection footer** (the pinned Resolved toggle above is the only thing below the list). Quota lives in the topbar; connection state lives behind the topbar overflow trigger. RSS and provider chips belong in the Usage drawer header.
+- **Usage line:** the pinned toggle sits above one quiet footer line at the very bottom: a neutral dot, provider name and remaining quota per provider, with no separator glyph (`● OpenCode 5% left   ● ACP 0% left`). Quota is informational here and never colored amber/red; the dot stays faint. It is a click target for the Usage drawer, hidden when no provider reports quota. Quota no longer lives in the topbar; connection state lives behind the topbar overflow trigger. RSS and provider chips belong in the Usage drawer header.
 
-### Topbar — `46px`, single row
+### Topbar — `44px`, single row
 
-- Compact sans thread title on the left (ellipsis, no subtitle).
-- Right side, left to right: **quota readout** (quiet mono numbers over a hairline meter, one per provider; color only when a window runs low), then a single **overflow trigger** (`⋯`) that opens the settings/status popover.
+- Left: a **repo / branch / thread breadcrumb** — `acp-connector / ⎇ main / thread title`. Repo and branch are `12px` faint text (branch carries a small git glyph; worktree threads use their worktree branch, normal checkouts ask git once per thread detail), separators are dim, and the title stays `13px` and double-click renamable.
+- Right side: only the **overflow trigger** (`⋯`) that opens the settings/status popover. No running/model pills in the topbar — live-turn state stays in the sidebar dot and the composer's Stop button, and the active model stays only in the composer picker.
+- Responsive: below `900px` the repo segment drops; at `768px` and below only the title remains (branch hides — the composer's Stop still signals a live turn).
 - Connection state is never its own topbar element: the trigger tints amber while reconnecting and red while offline/auth, a toast announces a dropped live stream, and the popover spells the state out. No status dots in the topbar.
 - Sidebar-collapse stays in the sidebar head; when the sidebar is collapsed its expand affordance joins the topbar.
-- No breadcrumbs, no tabs, no second row.
+- No tabs, no second row.
 
 ### Timeline
 
@@ -122,7 +127,7 @@ Supporting rules:
   - `notify.js` — notifications, attention state, settings popover.
   - `api.js` — REST + SSE client, retries, `Last-Event-ID` resume.
   - `markdown.js` — streaming-safe markdown renderer (code, inline code, emphasis, lists, links).
-  - `sidebar.js` — groups, thread rows, collapse, quota readout, connection status.
+  - `sidebar.js` — thread search, flat Recents rows, collapse, resolved toggle, usage line, connection status.
   - `timeline.js` — messages, activity groups, subagent chips, attachments, lightbox, jump pill.
   - `composer.js` — dock, queue, model/effort picker, slash popover, send/queue/stop.
   - `drawers.js` — Diff, Code Viewer, Usage, `ask_question` modal.
@@ -139,3 +144,4 @@ Supporting rules:
 3. Every interactive element has visible hover, focus-visible, and pressed states within `120ms`.
 4. Keyboard access is not optional: sidebar toggle, drawers, picker, slash menu, and question modal all work without a mouse.
 5. When in doubt, remove chrome and widen whitespace before adding another surface.
+6. Status color is signal, never decoration: the sidebar quota line is informational, so its dot and values stay neutral even when a window runs low.

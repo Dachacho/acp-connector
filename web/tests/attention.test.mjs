@@ -27,23 +27,27 @@ function thread(overrides = {}) {
   };
 }
 
-test('a pending question replaces the running badge with an input badge', () => {
+test('a pending question turns the status dot amber', () => {
   reset();
   app.state.pendingQuestions.set('t1', { id: 'q1', questions: [{ question: 'Continue?' }] });
 
   const row = app.threadRow(thread());
   assert.ok(row.classList.contains('is-attention'));
   assert.ok(!row.classList.contains('is-running'));
-  const badge = row.querySelector('.thread-state');
-  assert.equal(badge.textContent, 'input');
-  assert.ok(badge.classList.contains('is-attention'));
+  const dot = row.querySelector('.thread-state');
+  assert.ok(dot.classList.contains('is-attention'));
+  assert.equal(dot.textContent, '');
+  assert.equal(dot.title, 'Waiting for your answer');
 });
 
-test('a thread without a pending question keeps the running badge', () => {
+test('a thread without a pending question keeps the running dot', () => {
   reset();
   const row = app.threadRow(thread());
   assert.ok(row.classList.contains('is-running'));
-  assert.equal(row.querySelector('.thread-state').textContent, 'running');
+  const dot = row.querySelector('.thread-state');
+  assert.ok(dot.classList.contains('is-running'));
+  assert.equal(dot.textContent, '');
+  assert.equal(dot.title, 'Streaming');
 });
 
 test('normalizeThread carries the pending question from the list payload', () => {

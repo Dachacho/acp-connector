@@ -178,7 +178,7 @@ Exposes 4 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1
 - `GET /api/models` — unified model list across `opencode` + `acp`.
 - `GET /api/threads` — list top-level threads (with child task counts and any live `pendingQuestion` blocking a thread).
 - `POST /api/threads` — `{ title?, cwd, provider, model, createWorktree?, branch? }` → creates thread (and optional `git worktree add`; a worktree thread records the source repo in `worktreeRepo`).
-- `GET /api/threads/{id}` — thread details + messages + child subagent summaries; includes the live `activeTurn` snapshot while a turn runs and, when non-empty or paused, the in-memory `queue` + `queuePaused`.
+- `GET /api/threads/{id}` — thread details + messages + child subagent summaries; includes the live `activeTurn` snapshot while a turn runs, the checked-out `gitBranch` (transient, empty for detached HEAD/non-git; taken from the worktree branch when set), and, when non-empty or paused, the in-memory `queue` + `queuePaused`.
 - `PATCH /api/threads/{id}` — update `title`, `active_provider`, `active_model`, `resolved`; rejects blank/invalid values, client-forced `status: "running"`, and provider switches while a turn runs (`409`).
 - `DELETE /api/threads/{id}` — deletes the thread tree recursively, cancels its turns, pending questions, delegated tasks, queued prompts, and git worktrees it created.
 - `POST /api/threads/{id}/messages` — `{ content, provider?, model? }` (camelCase `activeProvider`/`activeModel` accepted) → starts turn (triggers delta handoff if provider changed). While a turn is running it enqueues instead, returning `202 { queued: true, item, queue, queuePaused }`; a full queue (20 items) returns `400`.

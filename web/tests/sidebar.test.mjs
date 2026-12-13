@@ -69,8 +69,7 @@ test('resolved count shows once, as plain text on the Resolved toggle pinned at 
   const toggle = app.dom.resolvedFoot.querySelector('.resolved-toggle');
   assert.ok(toggle);
   assert.equal(toggle.getAttribute('aria-expanded'), 'false');
-  assert.match(toggle.textContent, /Resolved/);
-  assert.equal(toggle.querySelector('.resolved-toggle-count')?.textContent, '2');
+  assert.equal(toggle.querySelector('.resolved-label')?.textContent, 'Resolved threads (2)');
   /* No pill/badge copy of the count anywhere. */
   assert.equal(app.dom.resolvedFoot.querySelector('.resolved-count-badge'), null);
   assert.equal(app.dom.threadList.querySelectorAll('.thread-row').length, 1);
@@ -90,7 +89,7 @@ test('popped-up resolved rows sit in their own list above the Resolved toggle', 
   const toggle = app.dom.resolvedFoot.querySelector('.resolved-toggle');
   assert.ok(toggle);
   assert.equal(toggle.getAttribute('aria-expanded'), 'true');
-  assert.equal(toggle.querySelector('.resolved-toggle-count')?.textContent, '2');
+  assert.equal(toggle.querySelector('.resolved-label')?.textContent, 'Resolved threads (2)');
   assert.equal(app.dom.resolvedFoot.querySelector('.resolved-count-badge'), null);
   /* Resolved rows live in their own half-height-capped list, not in the
      active thread list: the active list keeps its single row on top. */
@@ -158,14 +157,15 @@ test('rows with no stamp and no worktree have no tail', () => {
   assert.equal(row.querySelector('.thread-tail'), null);
 });
 
-test('project group tooltip names the source repo for worktree threads', () => {
+test('the active list is flat: no repo headings between rows', () => {
   reset();
   app.state.threads = [
-    thread({ id: 'wt', cwd: '/cache/worktrees/repo-feature-ab12', worktreeRepo: '/work/repo', updatedAt: 5 }),
+    thread({ id: 'a', cwd: '/work/repo', updatedAt: 9 }),
+    thread({ id: 'b', cwd: '/work/other', updatedAt: 8 }),
   ];
   app.renderThreads();
-  const head = app.dom.threadList.querySelector('.thread-group-head');
-  assert.equal(head.querySelector('.folder').title, '/work/repo');
+  assert.equal(app.dom.threadList.querySelector('.thread-group-head'), null);
+  assert.equal(app.dom.threadList.querySelectorAll('.thread-row').length, 2);
 });
 
 test('project fallback marks a worktree repo as git', () => {

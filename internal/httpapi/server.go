@@ -806,6 +806,14 @@ func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err, "thread not found")
 		return
 	}
+	/* The topbar breadcrumb wants repo / branch / title. Worktree threads
+	   already record their branch; for a normal checkout ask git once here
+	   (list polling never pays this cost). */
+	if thread.WorktreeBranch != nil {
+		thread.GitBranch = *thread.WorktreeBranch
+	} else {
+		thread.GitBranch = gitCurrentBranch(r.Context(), thread.CWD)
+	}
 	// Read the in-flight snapshot BEFORE the transcript. A turn that completes
 	// between the two reads may then appear both in the snapshot and as its
 	// persisted answer, but it can never be missing from both.

@@ -1,5 +1,5 @@
 /* acp-connector web UI — sidebar module. Native ES module, zero build step. */
-import { NEW_THREAD_HINT, PROVIDER_ORDER, SIDEBAR_KEY, basename, clampPercent, dom, el, providerLabel, pruneThreadState, readStored, relativeTime, state, svgIcon, toast, truthyStatus, writeStored } from './state.js';
+import { NEW_THREAD_HINT, PROVIDER_ORDER, SIDEBAR_KEY, basename, dom, el, providerLabel, pruneThreadState, readStored, relativeTime, state, svgIcon, toast, truthyStatus, writeStored } from './state.js';
 import { api, closeThreadStream, normalizeProjects, normalizeThread, normalizeThreads, openThreadStream, pick, preferCasedPath, projectsFromThreads, quotaMeterEntries, quotaMeterTitle, quotaMeterValue, shortQuotaLabel } from './api.js';
 import { runningSubagentsFor } from './timeline.js';
 import { refreshAttention } from './notify.js';
@@ -14,6 +14,34 @@ export function syncNewThreadHint() {
   kbd.textContent = NEW_THREAD_HINT;
   dom.newThreadKbd = kbd;
   return kbd;
+}
+
+let threadQuery = '';
+
+export function syncSearchHint() {
+  const kbd = dom.threadSearchKbd || document.getElementById?.('threadSearchKbd') || null;
+  if (!kbd) return null;
+  kbd.textContent = NEW_THREAD_HINT.startsWith('⌘') ? '⌘K' : 'Ctrl+K';
+  dom.threadSearchKbd = kbd;
+  return kbd;
+}
+
+export function filterThreads(list, query) {
+  const needle = String(query ?? '').trim().toLowerCase();
+  if (!needle) return list;
+  if (!Array.isArray(list)) return [];
+  return list.filter((thread) => {
+    if (!thread) return false;
+    return [thread.title, thread.cwd, thread.worktreeRepo, thread.worktreeBranch, thread.repo]
+      .some((value) => String(value ?? '').toLowerCase().includes(needle));
+  });
+}
+
+export function setThreadQuery(value) {
+  threadQuery = String(value ?? '');
+  const input = dom.threadSearch || document.getElementById?.('threadSearch') || null;
+  if (input && input.value !== threadQuery) input.value = threadQuery;
+  renderThreads();
 }
 
 /* ---------------------------------------------------------------- health */
@@ -171,24 +199,32 @@ export function threadRow(thread) {
   open.title = thread.cwd ? `Double-click to rename · ${thread.cwd}` : 'Double-click to rename';
 
   const top = el('div', 'thread-top');
-  if (needsInput) {
-    const state = el('span', 'thread-state is-attention', 'input');
-    state.title = 'Waiting for your answer';
-    top.appendChild(state);
-  } else if (running || subRunning) {
-    const state = el('span', `thread-state${running ? ' is-running' : ' is-subagent'}`, running ? 'running' : 'agents');
-    state.title = running ? 'Streaming' : 'Subagent running';
-    top.appendChild(state);
-  } else if (isError) {
-    const state = el('span', 'thread-state is-error');
-    state.title = 'Last turn failed';
-    state.setAttribute('aria-label', 'Last turn failed');
-    state.setAttribute('role', 'img');
-    top.appendChild(state);
-  } else if (thread.resolved) {
+  if (thread.resolved && !needsInput && !running && !subRunning && !isError) {
     const doneMark = svgIcon('check', 'ic resolved-mark');
     doneMark.setAttribute('title', 'Resolved');
     top.appendChild(doneMark);
+  } else {
+    /* One dot carries the state; the word lives in the tooltip/aria label so
+       rows stay as quiet as the reference. */
+    const stateKind = needsInput ? 'attention'
+      : running ? 'running'
+        : subRunning ? 'subagent'
+          : isError ? 'error'
+            : 'idle';
+    const stateLabel = {
+      attention: 'Waiting for your answer',
+      running: 'Streaming',
+      subagent: 'Subagent running',
+      error: 'Last turn failed',
+      idle: 'Idle',
+    }[stateKind];
+    const state = el('span', `thread-state is-${stateKind}`);
+    state.title = stateLabel;
+    if (stateKind === 'error') {
+      state.setAttribute('aria-label', stateLabel);
+      state.setAttribute('role', 'img');
+    }
+    top.appendChild(state);
   }
   top.appendChild(el('span', 'thread-title', thread.title));
   /* Time + worktree badge share one tail overlaying the title's right edge
@@ -296,6 +332,7 @@ export function openThreadMenu(id, anchor) {
 
 export function renderThreads() {
   syncNewThreadHint();
+  syncSearchHint();
   /* A background refresh (SSE, poll) must not clobber an in-progress inline
      rename; the rename's own finish path removes the input and re-renders. */
   closeThreadMenu();
@@ -304,24 +341,17 @@ export function renderThreads() {
   dom.resolvedList?.replaceChildren();
   let activeRow = null;
 
-  const activeThreads = state.threads.filter((thread) => !thread.resolved);
-  const resolvedThreads = state.threads
+  /* One flat Recents list, as in the reference: the active threads in server
+     order (most recently updated first) with no repo headings between them. */
+  const activeThreads = filterThreads(state.threads.filter((thread) => !thread.resolved), threadQuery);
+  const resolvedThreads = filterThreads(state.threads
     .filter((thread) => thread.resolved)
-    .sort((a, b) => (b.resolvedAt || b.updatedAt) - (a.resolvedAt || a.updatedAt));
+    .sort((a, b) => (b.resolvedAt || b.updatedAt) - (a.resolvedAt || a.updatedAt)), threadQuery);
 
-  for (const [name, threads] of threadGroups(activeThreads)) {
-    const head = el('li', 'thread-group-head');
-    head.setAttribute('role', 'presentation');
-    const folder = el('span', 'folder', name);
-    folder.title = threads[0]?.worktreeRepo || threads[0]?.cwd || name;
-    head.appendChild(folder);
-    dom.threadList.appendChild(head);
-
-    for (const thread of threads) {
-      const row = threadRow(thread);
-      if (thread.id === state.currentThreadId) activeRow = row;
-      dom.threadList.appendChild(row);
-    }
+  for (const thread of activeThreads) {
+    const row = threadRow(thread);
+    if (thread.id === state.currentThreadId) activeRow = row;
+    dom.threadList.appendChild(row);
   }
 
   /* Expanded resolved rows pop up in their own scroll area directly above
@@ -339,10 +369,18 @@ export function renderThreads() {
     }
   }
 
-  dom.threadEmpty.hidden = state.threads.length > 0;
-  /* The one resolved counter: plain text on the Resolved toggle pinned to
-     the bottom of the sidebar, outside the active scroll area. No pill/badge, and no
-     second tally in the Recents label. */
+  const trimmedQuery = threadQuery.trim();
+  if (trimmedQuery) {
+    const matchCount = activeThreads.length + resolvedThreads.length;
+    dom.threadEmpty.hidden = matchCount > 0;
+    if (matchCount === 0) dom.threadEmpty.textContent = `No threads match "${trimmedQuery}".`;
+  } else {
+    dom.threadEmpty.hidden = state.threads.length > 0;
+    dom.threadEmpty.textContent = 'No threads yet. Create one to start.';
+  }
+  /* The one resolved counter: plain text inside the Resolved toggle pinned
+     to the bottom of the sidebar, outside the active scroll area. No
+     pill/badge, and no second tally in the Recents label. */
   if (dom.resolvedFoot || dom.resolvedPop) {
     const count = resolvedThreads.length;
     if (dom.resolvedPop) dom.resolvedPop.hidden = !(expanded && count > 0);
@@ -355,8 +393,7 @@ export function renderThreads() {
         toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
         toggle.title = `${count} resolved ${count === 1 ? 'thread' : 'threads'}`;
         toggle.appendChild(svgIcon('chevron', 'ic resolved-chev'));
-        toggle.appendChild(el('span', 'resolved-label', 'Resolved'));
-        toggle.appendChild(el('span', 'resolved-toggle-count', String(count)));
+        toggle.appendChild(el('span', 'resolved-label', `Resolved threads (${count})`));
         dom.resolvedFoot.appendChild(toggle);
       }
     }
@@ -629,7 +666,7 @@ export async function pickFolder(input, button) {
 
 export function quotaProviderLabel(entry) {
   const provider = String(entry?.provider || '').toLowerCase();
-  if (provider === 'acp') return 'Google';
+  if (provider === 'acp') return 'ACP';
   if (provider === 'opencode') return 'OpenCode';
   return providerLabel(provider) || entry?.plan || 'Quota';
 }
@@ -657,47 +694,41 @@ export function selectPrimaryQuotaMeters(entries) {
   return picked.slice(0, 2);
 }
 
-/* Compact provider-labeled quota chips in the topbar — the one quick-glance
-   usage affordance. Hidden unless a provider reported live quota windows or
-   an observed tier. Clicking opens the drawer. */
+/* One quiet line pinned under the resolved toggle: a dot, provider name and
+   remaining quota per provider. Hidden unless a provider reported live
+   quota windows or an observed tier. Clicking any item opens the Usage drawer. */
 export function renderQuotaMeters() {
-  const button = dom.quotaMeters;
-  const list = dom.quotaMeterList;
-  if (!button || !list) return;
+  const host = dom.sidebarFoot;
+  if (!host) return;
 
   const entries = quotaMeterEntries(state.usageSummary);
   if (!entries.length) {
-    button.hidden = true;
-    list.replaceChildren();
-    button.title = 'Subscription quota — click for usage';
+    host.hidden = true;
+    host.replaceChildren();
     return;
   }
 
-  const visible = selectPrimaryQuotaMeters(entries);
+  /* OpenCode reads first, Antigravity second: the reference order, and it
+     keeps the line stable when only one provider reports a window. */
+  const footerOrder = { opencode: 0, acp: 1 };
+  const visible = selectPrimaryQuotaMeters(entries)
+    .sort((a, b) => (footerOrder[a.provider] ?? 9) - (footerOrder[b.provider] ?? 9));
+
   const nodes = [];
   for (const entry of visible) {
-    const statusClass = entry.state === 'danger' ? 'is-crit' : (entry.state === 'warn' ? 'is-warn' : 'is-ok');
-    const chip = el('span', `quota-chip ${statusClass}`);
-    chip.title = quotaMeterTitle(entry);
-    chip.appendChild(el('span', 'quota-chip-name', quotaProviderLabel(entry)));
-    if (entry.kind === 'tier') {
-      chip.classList.add('is-tier');
-      chip.appendChild(el('span', 'quota-chip-val', entry.plan || shortQuotaLabel(entry.label)));
-    } else {
-      const pct = Math.round(clampPercent(entry.remaining));
-      chip.appendChild(el('span', 'quota-chip-val', quotaMeterValue(entry)));
-      const bar = el('span', 'quota-chip-bar');
-      const fill = el('span', 'quota-chip-fill');
-      fill.style.width = `${pct}%`;
-      bar.appendChild(fill);
-      chip.appendChild(bar);
-    }
-    nodes.push(chip);
+    const item = el('button', 'usage-item');
+    item.type = 'button';
+    item.title = quotaMeterTitle(entry);
+    item.appendChild(el('span', 'usage-dot'));
+    item.appendChild(el('span', 'usage-name', quotaProviderLabel(entry)));
+    const value = entry.kind === 'tier' ? (entry.plan || shortQuotaLabel(entry.label)) : quotaMeterValue(entry);
+    item.appendChild(el('span', 'usage-val', value));
+    nodes.push(item);
   }
 
-  list.replaceChildren(...nodes);
-  button.hidden = false;
-  button.title = entries.map(quotaMeterTitle).join(' · ');
+  host.replaceChildren(...nodes);
+  host.hidden = false;
+  host.title = entries.map(quotaMeterTitle).join(' · ');
 }
 
 export function openSidebar() {

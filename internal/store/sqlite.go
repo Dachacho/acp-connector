@@ -70,6 +70,9 @@ type Thread struct {
 	CreatedAt         int64   `json:"createdAt"`
 	UpdatedAt         int64   `json:"updatedAt"`
 	ChildCount        int     `json:"childCount"`
+	// GitBranch is transient: the checked-out branch of CWD, filled by the
+	// thread-detail handler for the topbar breadcrumb. It is never persisted.
+	GitBranch string `json:"gitBranch,omitempty"`
 }
 
 // Attachment is one image pasted into a user message. The bytes live on disk

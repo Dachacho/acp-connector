@@ -1,9 +1,9 @@
 /* acp-connector web UI — main module. Native ES module, zero build step. */
-import { FALLBACK_MODELS, HEALTH_MS, LAST_MODEL_KEY, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, dom, el, firstSelection, getDraft, loadingNote, modelLabel, modelPick, persistedSubCards, providerLabel, providerOk, scrollToBottom, setDraft, slashPick, state, threadIdFromHash, toast, writeStored, runtime } from './state.js';
+import { FALLBACK_MODELS, HEALTH_MS, LAST_MODEL_KEY, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, basename, dom, el, firstSelection, getDraft, loadingNote, modelLabel, modelPick, persistedSubCards, providerLabel, providerOk, scrollToBottom, setDraft, slashPick, state, threadIdFromHash, toast, writeStored, runtime } from './state.js';
 import { api, closeAllStreams, closeEvents, closeThreadStream, connectEvents, isStaleTurnEvent, liveTurnFromSnapshot, mergeLiveTurn, normalizeModels, normalizeThreadDetail, resolveModels } from './api.js';
 import { copyText, openExternalTarget } from './markdown.js';
 import { appendTurnText, appendTurnThought, closeLightbox, closeSubagentStreams, ensureTurn, finishTurn, handleSubagentUpdate, handleToolEnd, handleToolStart, registerChildren, renderMessages, renderSubagentBar, seedLiveTurn, updateJumpButton } from './timeline.js';
-import { applySidebarState, applyThreadTitle, closeSidebar, closeThreadMenu, loadHealth, loadProjects, loadThreads, openThreadMenu, projectCard, renameThread, renderThreads, setConn, startSidebarRename, toggleResolveThread, toggleSidebar } from './sidebar.js';
+import { applySidebarState, applyThreadTitle, closeSidebar, closeThreadMenu, loadHealth, loadProjects, loadThreads, openThreadMenu, projectCard, renameThread, renderThreads, setConn, setThreadQuery, startSidebarRename, toggleResolveThread, toggleSidebar, toggleSidebarCollapsed } from './sidebar.js';
 import { addFilesToComposer, applyUserMessageEvent, autosize, browseDraftFolder, cancelQuestion, cancelTurn, clearPendingAttachments, clearPendingUserEchoes, closeDraft, closeDraftFolderPop, closeModelPicker, closeSlashPop, currentCommandCwd, discardNewThreadDraft, draftFolderOpen, handleModelSearchKey, handleQuestionEvent, handleQuestionKey, handleSlashKey, loadCommands, openDraftThread, removeQuickReplies, renderContextMeter, renderModelList, renderModelPill, renderQuestionModal, renderQueueBar, renderQuickReplies, sendMessage, setDraftBranch, setDraftCwd, setDraftWorktree, submitQuestion, syncCommandsForThread, toggleDraftFolderPop, toggleModelPicker, updateSlashPop } from './composer.js';
 import { activeCodeTab, closeCodeViewer, closeUsageDrawer, loadUsage, openCodeTarget, openUsageDrawer, resetCodeViewer, scheduleUsageRefresh, toggleCodeWrap } from './drawers.js';
 import { closeSettingsPop, installAudioUnlock, notifyTurnFinished, refreshAttention, renderNotifyButton, toggleNotifications, toggleSettingsPop } from './notify.js';
@@ -58,7 +58,7 @@ export function renderThreadMeta() {
   if (!thread) {
     dom.threadTitle.textContent = state.drafting ? 'New thread' : 'Select a thread';
     dom.threadTitle.classList.remove('is-renamable');
-    dom.threadMeta?.replaceChildren();
+    renderTopbarMeta();
     refreshAttention();
     return;
   }
@@ -68,43 +68,31 @@ export function renderThreadMeta() {
     dom.threadTitle.classList.add('is-renamable');
     dom.threadTitle.title = 'Double-click to rename';
   }
+  renderTopbarMeta();
   refreshAttention();
+}
 
-  /* The OpenCode-style topbar is a single title row; skip meta work entirely
-     when the old subtext element is absent. */
-  if (!dom.threadMeta) return;
+/* Repo / branch trail on the left. Text only, so nothing here can execute
+   model output. Live-turn state stays in the sidebar dot and the composer's
+   Stop button — no pill in the topbar. */
+export function renderTopbarMeta() {
+  const thread = state.currentThread;
+  const repoPath = thread ? String(thread.worktreeRepo || thread.cwd || '') : '';
+  const repo = repoPath ? basename(repoPath.replace(/\/+$/, '')) : '';
+  const branch = thread ? String(thread.worktreeBranch || thread.gitBranch || '') : '';
 
-  const provider = state.selection.provider || thread.provider;
-  const model = state.selection.model || thread.model;
-  const parts = [];
-
-  const providerPill = el('span', `pill prov-${provider}`, providerLabel(provider));
-  parts.push(providerPill);
-
-  if (model) {
-    parts.push(el('span', 'sep', '·'));
-    parts.push(el('span', 'meta-item', modelLabel(provider, model)));
+  if (dom.crumbRepo) {
+    dom.crumbRepo.textContent = repo;
+    dom.crumbRepo.hidden = !repo;
+    dom.crumbRepo.title = repoPath;
   }
-
-  if (thread.status === 'running') {
-    parts.push(el('span', 'sep', '·'));
-    parts.push(el('span', 'pill is-running', 'streaming'));
-  } else if (thread.status === 'error') {
-    parts.push(el('span', 'sep', '·'));
-    parts.push(el('span', 'pill is-error', 'error'));
-  } else if (thread.resolved) {
-    parts.push(el('span', 'sep', '·'));
-    parts.push(el('span', 'pill is-resolved', 'resolved'));
+  if (dom.crumbRepoSep) dom.crumbRepoSep.hidden = !repo;
+  if (dom.crumbBranchName) dom.crumbBranchName.textContent = branch;
+  if (dom.crumbBranch) {
+    dom.crumbBranch.hidden = !branch;
+    dom.crumbBranch.title = branch ? `Git branch · ${branch}` : '';
   }
-
-  if (thread.worktreeBranch) {
-    parts.push(el('span', 'sep', '·'));
-    const branch = el('span', 'pill', `⎇ ${thread.worktreeBranch}`);
-    branch.title = 'Git worktree branch';
-    parts.push(branch);
-  }
-
-  dom.threadMeta.replaceChildren(...parts);
+  if (dom.crumbBranchSep) dom.crumbBranchSep.hidden = !branch;
 }
 
 /* When a delegated child thread is open, offer an explicit way back to the
@@ -275,6 +263,7 @@ export function setRunningUI() {
   const canCompose = hasThread || state.drafting;
   dom.app?.classList.toggle('is-no-thread', !canCompose);
   const running = isThreadRunning(threadId);
+  renderTopbarMeta();
   const cancelling = hasThread && state.cancelling.has(threadId);
   dom.cancelBtn.hidden = !running;
   dom.cancelBtn.disabled = cancelling;
@@ -326,7 +315,7 @@ export function clearThread() {
 
   dom.threadTitle.textContent = 'Select a thread';
   dom.threadTitle.classList.remove('is-renamable');
-  dom.threadMeta?.replaceChildren();
+  renderTopbarMeta();
   renderChildBanner();
   closeModelPicker();
   closeSlashPop();
@@ -395,7 +384,7 @@ export async function selectThread(id) {
   closeSidebar();
 
   dom.threadTitle.textContent = listThread?.title || 'Loading…';
-  dom.threadMeta?.replaceChildren();
+  renderTopbarMeta();
   renderModelPill();
   dom.prompt.disabled = false;
   dom.prompt.placeholder = 'Message…';
@@ -619,7 +608,9 @@ export function cacheDom() {
     'app', 'sidebar', 'scrim', 'menuBtn', 'newThreadBtn', 'brandMark',
     'sidebarToggleBtn', 'sidebarCollapseBtn', 'jumpBtn',
     'threadList', 'threadEmpty', 'resolvedFoot', 'resolvedPop', 'resolvedList', 'rssBadge', 'rssText', 'providerChips',
-    'threadTitle', 'cancelBtn',
+    'threadSearch', 'threadSearchKbd', 'sidebarFoot',
+    'threadTitle', 'crumbRepo', 'crumbRepoSep', 'crumbBranch', 'crumbBranchName', 'crumbBranchSep',
+    'cancelBtn',
     'modelPicker', 'modelPillBtn', 'modelPillLabel', 'modelPillEffort',
     'modelPop', 'modelSearch', 'modelList', 'modelCount',
     'messages', 'messagesInner', 'subagentBar', 'childBanner', 'composer', 'queueBar', 'promptInput', 'sendBtn',
@@ -635,7 +626,7 @@ export function cacheDom() {
     'questionBody', 'submitQuestionBtn', 'cancelQuestionBtn', 'closeQuestionBtn',
     'slashPop', 'ctxMeter', 'ctxFill', 'ctxText',
     'usageDrawer', 'usageBody',
-    'refreshUsageBtn', 'closeUsageBtn', 'quotaMeters', 'quotaMeterList',
+    'refreshUsageBtn', 'closeUsageBtn',
   ];
   for (const key of Object.keys(dom)) delete dom[key];
   for (const id of ids) dom[id] = document.getElementById(id);
@@ -656,6 +647,17 @@ export function isEditableTarget(target) {
 
 export function wireEvents() {
   dom.newThreadBtn.addEventListener('click', () => openDraftThread());
+  dom.threadSearch?.addEventListener('input', () => {
+    setThreadQuery(dom.threadSearch.value);
+  });
+  dom.threadSearch?.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    event.preventDefault?.();
+    event.stopPropagation?.();
+    setThreadQuery('');
+    if (dom.threadSearch) dom.threadSearch.value = '';
+    dom.threadSearch?.blur?.();
+  });
   dom.notifySwitch?.addEventListener('click', toggleNotifications);
   dom.settingsBtn?.addEventListener('click', (event) => { event.stopPropagation(); toggleSettingsPop(); });
   dom.settingsPop?.addEventListener('click', (event) => event.stopPropagation());
@@ -860,7 +862,7 @@ export function wireEvents() {
   dom.messages?.addEventListener('scroll', updateJumpButton, { passive: true });
 
   dom.ctxMeter?.addEventListener('click', openUsageDrawer);
-  dom.quotaMeters?.addEventListener('click', openUsageDrawer);
+  dom.sidebarFoot?.addEventListener('click', openUsageDrawer);
   dom.refreshUsageBtn?.addEventListener('click', loadUsage);
   dom.closeUsageBtn?.addEventListener('click', () => closeUsageDrawer());
   dom.closeCodeBtn.addEventListener('click', () => closeCodeViewer());
@@ -928,6 +930,17 @@ export function wireEvents() {
       if (isEditableTarget(event.target)) return;
       event.preventDefault();
       toggleSidebar();
+      return;
+    }
+    if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey
+      && String(event.key).toLowerCase() === 'k') {
+      if (isEditableTarget(event.target)) return;
+      event.preventDefault();
+      /* A collapsed sidebar is inert, so focusing the search input would be a
+         no-op: expand it first. */
+      toggleSidebarCollapsed(false);
+      dom.threadSearch?.focus?.();
+      dom.threadSearch?.select?.();
       return;
     }
     if (event.key !== 'Escape') return;

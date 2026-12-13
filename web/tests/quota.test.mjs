@@ -213,28 +213,32 @@ test('selectPrimaryQuotaMeters caps topbar meters to 2 distinct lowest-remaining
   assert.equal(picked[1].label, 'Claude · 5-hour');
 });
 
-test('renderQuotaMeters builds a hairline meter sized to the remaining window', () => {
+test('renderQuotaMeters builds one quiet footer line per provider', () => {
   const app = loadApp();
-  app.dom.quotaMeters = app.document.createElement('button');
-  app.dom.quotaMeterList = app.document.createElement('span');
+  app.dom.sidebarFoot = app.document.createElement('div');
   app.state.usageSummary = app.normalizeUsageSummary({
     providers: {
       opencode: {
         quota: { provider: 'opencode', source: 'live', windows: [{ label: 'Rolling', remainingPercent: 75 }] },
+      },
+      acp: {
+        quota: { provider: 'acp', plan: 'Google AI Pro', source: 'tier' },
       },
     },
   });
 
   app.renderQuotaMeters();
 
-  assert.equal(app.dom.quotaMeters.hidden, false);
-  const chip = app.dom.quotaMeterList.querySelector('.quota-chip');
-  assert.ok(chip);
-  assert.equal(chip.querySelector('.quota-chip-val').textContent, '75% left');
-  assert.equal(chip.querySelector('.quota-chip-fill').style.width, '75%');
-  assert.equal(chip.querySelector('.quota-chip-bar').parentNode, chip);
-  delete app.dom.quotaMeters;
-  delete app.dom.quotaMeterList;
+  assert.equal(app.dom.sidebarFoot.hidden, false);
+  const items = app.dom.sidebarFoot.querySelectorAll('.usage-item');
+  assert.equal(items.length, 2);
+  assert.equal(items[0].querySelector('.usage-name').textContent, 'OpenCode');
+  assert.equal(items[0].querySelector('.usage-val').textContent, '75% left');
+  assert.equal(items[1].querySelector('.usage-name').textContent, 'ACP');
+  assert.equal(items[1].querySelector('.usage-val').textContent, 'Google AI Pro');
+  assert.equal(app.dom.sidebarFoot.querySelector('.usage-sep'), null);
+  assert.equal(app.dom.sidebarFoot.querySelector('.quota-chip'), null);
+  delete app.dom.sidebarFoot;
 });
 
 test('normalizeProjects and threadGroups deduplicate paths case-insensitively', () => {

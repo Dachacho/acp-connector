@@ -29,6 +29,12 @@
         </div>
       </div>
 
+      <div class="thread-search">
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <kbd class="thread-search-kbd" id="threadSearchKbd" aria-hidden="true"></kbd>
+        <input id="threadSearch" type="text" placeholder="Search threads…" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Search threads">
+      </div>
+
       <button class="new-thread" id="newThreadBtn" type="button">
         <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
         <span class="new-thread-label">New thread</span>
@@ -44,6 +50,7 @@
         </div>
         <div class="thread-resolved-foot" id="resolvedFoot" hidden></div>
       </div>
+      <div class="sidebar-foot" id="sidebarFoot" hidden></div>
     </aside>
 
     <div class="scrim" id="scrim" hidden></div>
@@ -57,14 +64,18 @@
           <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/><path d="M4 5v14"/></svg>
         </button>
 
-        <div class="thread-heading">
+        <div class="crumbs">
+          <span class="crumb crumb-repo" id="crumbRepo" hidden></span>
+          <span class="crumb-sep crumb-repo-sep" id="crumbRepoSep" hidden>/</span>
+          <span class="crumb crumb-branch" id="crumbBranch" hidden>
+            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10"/><path d="M8 5h6a4 4 0 0 1 4 4v0"/></svg>
+            <span id="crumbBranchName"></span>
+          </span>
+          <span class="crumb-sep crumb-branch-sep" id="crumbBranchSep" hidden>/</span>
           <h1 id="threadTitle" title="acp-connector" spellcheck="false">Select a thread</h1>
         </div>
 
         <div class="topbar-controls">
-          <button class="quota-meters" id="quotaMeters" type="button" hidden aria-label="Subscription quota" title="Subscription quota — click for usage">
-            <span class="quota-meter-list" id="quotaMeterList"></span>
-          </button>
           <div class="settings-wrap">
             <button class="icon-btn settings-trigger" id="settingsBtn" type="button" title="Settings &amp; status" aria-label="Settings and status" aria-haspopup="dialog" aria-expanded="false" aria-controls="settingsPop">
               <svg class="ic" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>

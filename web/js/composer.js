@@ -4,7 +4,7 @@ import { api, groupDefaultModel, groupForSelection, modelEffortBadge, modelGroup
 import { appendUserMessage, attachmentSrc, beginTurn, finishTurn, renderUserAttachments } from './timeline.js';
 import { applyThreadTitle, closeSidebar, loadThreads, pickFolder, renderThreads, titleFromResponse, threadIdFromResponse, toggleResolveThread } from './sidebar.js';
 import { openUsageDrawer } from './drawers.js';
-import { changeModel, endRunning, isThreadRunning, markThreadRunning, renderEmptyState, renderThreadMeta, selectThread, setRunningUI } from './main.js';
+import { changeModel, endRunning, isThreadRunning, markThreadRunning, renderEmptyState, renderThreadMeta, renderTopbarMeta, selectThread, setRunningUI } from './main.js';
 import { notifyQuestion, refreshAttention } from './notify.js';
 
 export function renderModelPill() {
@@ -677,6 +677,7 @@ export async function answerQuestion(threadId, qid, payload) {
     state.pendingQuestions.delete(threadId);
     refreshAttention();
     renderThreads();
+    if (threadId === state.currentThreadId) renderTopbarMeta();
     renderQuestionModal();
     toast(payload.cancelled ? 'Question dismissed.' : 'Answer sent.', 'info', 2200);
   } catch (err) {
@@ -703,6 +704,7 @@ export function handleQuestionEvent(threadId, type, event) {
     if (id === state.currentThreadId) {
       removeQuickReplies();
       renderQuestionModal();
+      renderTopbarMeta();
     }
     return;
   }
@@ -715,6 +717,7 @@ export function handleQuestionEvent(threadId, type, event) {
   if (id === state.currentThreadId) {
     renderQuestionModal();
     renderQuickReplies();
+    renderTopbarMeta();
   }
 }
 
@@ -1419,7 +1422,7 @@ export function openDraftThread(prefill) {
   autosize();
   dom.threadTitle.textContent = 'New thread';
   dom.threadTitle.classList.remove('is-renamable');
-  dom.threadMeta?.replaceChildren();
+  renderTopbarMeta();
   renderDraftState();
   renderDraftBar();
   renderModelPill();
@@ -1586,7 +1589,7 @@ export function closeDraft() {
   state.selection = { provider: '', model: '' };
   dom.threadTitle.textContent = 'Select a thread';
   dom.threadTitle.classList.remove('is-renamable');
-  dom.threadMeta?.replaceChildren();
+  renderTopbarMeta();
   setRunningUI();
   renderEmptyState();
 }

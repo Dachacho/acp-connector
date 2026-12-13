@@ -73,7 +73,7 @@
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
   --mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
 
-  --sidebar-w: 260px;
+  --sidebar-w: 400px;
   --maxw: 680px;
 }
 
@@ -165,7 +165,7 @@ a:hover { text-decoration: underline; text-underline-offset: 2px; }
   min-height: 0;
   background: var(--sidebar);
   border-right: 1px solid var(--line);
-  padding: 0 var(--sp-4) var(--sp-4);
+  padding: 0 var(--sp-8) var(--sp-4);
   gap: 0;
   z-index: 40;
   min-width: 0;
@@ -206,15 +206,15 @@ a:hover { text-decoration: underline; text-underline-offset: 2px; }
   align-items: center;
   gap: var(--sp-4);
   width: 100%;
-  height: 32px;
+  height: 36px;
   margin: 0 0 var(--sp-5);
-  padding: 0 var(--sp-4);
+  padding: 0 var(--sp-5);
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--surface);
   color: var(--text);
   font-family: var(--font);
-  font-size: 13px;
+  font-size: var(--fs-md);
   font-weight: 500;
   line-height: var(--lh-none);
   letter-spacing: var(--ls-tight);
@@ -261,6 +261,49 @@ kbd {
   background: rgba(0, 0, 0, 0.18);
 }
 
+/* Compact thread search above the list. The shortcut hint sits between the
+   magnifier and the placeholder, mirroring the reference layout. */
+.thread-search {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  height: 36px;
+  margin: 0 0 var(--sp-3);
+  padding: 0 var(--sp-5);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  transition: border-color 120ms var(--ease-out), background 120ms var(--ease-out);
+}
+.thread-search:focus-within {
+  border-color: var(--accent-line);
+  background: var(--surface-2);
+}
+.thread-search .ic { width: 14px; height: 14px; color: var(--faint); }
+.thread-search-kbd {
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-family: var(--font);
+  font-size: var(--fs-sm);
+  line-height: var(--lh-none);
+  color: var(--faint);
+}
+.thread-search input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font);
+  font-size: var(--fs-md);
+  outline: none;
+}
+.thread-search input::placeholder { color: var(--faint); }
+
 .thread-list-wrap {
   display: flex;
   flex-direction: column;
@@ -272,11 +315,13 @@ kbd {
 .list-label {
   display: flex;
   align-items: center;
-  padding: var(--sp-4) var(--sp-4) var(--sp-1);
+  padding: var(--sp-5) var(--sp-4) var(--sp-2);
   font-family: var(--font);
-  font-size: var(--fs-sm);
-  font-weight: 500;
-  color: var(--dim);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--faint);
 }
 
 /* Recents stretches to fill the sidebar (flex: 1) so the Resolved toggle
@@ -336,7 +381,7 @@ kbd {
   background: transparent;
   border: 1px solid transparent;
   border-radius: var(--r-sm);
-  padding: var(--sp-3) var(--sp-4);
+  padding: var(--sp-4);
   color: var(--dim);
   transition: background 120ms var(--ease-out), color 120ms var(--ease-out);
   user-select: none;
@@ -349,7 +394,7 @@ kbd {
 .thread-title {
   flex: 1;
   min-width: 0;
-  font-size: var(--fs-base);
+  font-size: var(--fs-md);
   font-weight: 500;
   color: inherit;
   letter-spacing: var(--ls-tight);
@@ -358,36 +403,25 @@ kbd {
   text-overflow: ellipsis;
 }
 
+/* Status is one small dot, never a text badge. The tooltip and aria-label
+   carry the word for anyone who needs it. */
 .thread-state {
   flex: none;
-  font-family: var(--font);
-  font-size: var(--fs-xs);
-  font-weight: 500;
-  line-height: var(--lh-none);
-  color: var(--faint);
-}
-.thread-state.is-running { color: var(--emerald); }
-.thread-state.is-running::before {
-  content: "";
-  display: inline-block;
-  width: 6px;
-  height: 6px;
-  margin-right: var(--sp-3);
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
+  background: var(--faint);
+}
+.thread-state.is-running {
   background: var(--emerald);
-  vertical-align: middle;
   animation: pulse 1.6s ease-in-out infinite;
 }
-.thread-state.is-subagent { color: var(--dim); }
-.thread-state.is-error {
-  width: 6px;
-  height: 6px;
-  flex: none;
-  border-radius: 999px;
-  background: var(--danger);
-  color: var(--danger);
+.thread-state.is-subagent { background: var(--dim); }
+.thread-state.is-error { background: var(--danger); }
+.thread-state.is-attention {
+  background: var(--warn);
+  animation: attention-pulse 1.8s var(--ease-out) infinite;
 }
-.thread-state.is-attention { color: var(--warn); }
 
 /* A thread blocked on a question must read differently from one that is
    merely streaming: amber marker plus a lit title, never the running label. */
@@ -396,14 +430,13 @@ kbd {
   color: var(--text);
 }
 .thread-row.is-attention .thread-title { color: var(--text); }
-.thread-row.is-attention .thread-state { animation: attention-pulse 1.8s var(--ease-out) infinite; }
 @keyframes attention-pulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.45; }
 }
 @media (prefers-reduced-motion: reduce) {
   .thread-row.is-attention .thread-state { animation: none; }
-  .thread-state.is-running::before,
+  .thread-state.is-running,
   .subagent-card.is-running .subagent-badge::before { animation: none; }
 }
 
@@ -411,15 +444,17 @@ kbd {
   flex: none;
   margin-left: auto;
   font-family: var(--font);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   font-variant-numeric: tabular-nums;
   color: var(--faint);
   opacity: 0.8;
 }
 
 /* Worktree threads share a project group with their repo, so the branch badge
-   is what tells them apart. It truncates before the title does. */
+   is what tells them apart. It truncates before the title does, and appears
+   only on hover/focus/active so the resting row stays calm. */
 .thread-worktree {
+  display: none;
   flex: none;
   max-width: 8rem;
   overflow: hidden;
@@ -433,13 +468,16 @@ kbd {
   line-height: 1.5;
   color: var(--dim);
 }
+.thread-row:hover .thread-worktree,
+.thread-row:focus-within .thread-worktree,
+.thread-row.is-active .thread-worktree { display: inline-block; }
 
-/* Time + worktree badge overlay the title's right edge instead of taking
-   flow width from it: hidden at rest, faded in on hover/focus/active over
-   a gradient matching the row background. .thread-top's right edge already
-   sits left of the reserved row-actions slot (.thread-open padding-right),
-   so the tail never collides with the resolve/⋯ actions. Touch keeps the
-   tail in flow — see @media (hover: none) at the end of the file. */
+/* Time is always visible at the row's right edge; the worktree badge joins
+   it only on hover/focus/active. Both overlay the title over a gradient
+   matching the row background instead of taking flow width from it —
+   .thread-open reserves the row-actions slot (padding-right), so the tail
+   never collides with resolve/⋯. Touch keeps the tail in flow — see
+   @media (hover: none) at the end of the file. */
 .thread-tail {
   position: absolute;
   top: 50%;
@@ -449,27 +487,22 @@ kbd {
   align-items: center;
   gap: var(--sp-4);
   padding-left: 28px;
-  opacity: 0;
-  visibility: hidden;
+  opacity: 1;
+  visibility: visible;
   pointer-events: none;
   transition: opacity 120ms var(--ease-out), visibility 120ms var(--ease-out);
   background: linear-gradient(to right, transparent, var(--sidebar) 22px);
 }
+/* At rest the tail sits flush with the row's right edge, inside the 60px
+   slot reserved for hover actions (the constant is the reserve minus the
+   row's 8px inset). Hover/focus swaps it out for resolve/⋯. */
+.thread-tail { right: -52px; }
 .thread-row:hover .thread-tail,
 .thread-row:focus-within .thread-tail {
-  opacity: 1;
-  visibility: visible;
-}
-/* Row hover is translucent --hover over --sidebar; stack both so the
-   tail's fade matches the hovered row exactly. */
-.thread-row:hover .thread-tail {
-  background:
-    linear-gradient(to right, transparent, var(--hover) 22px),
-    linear-gradient(to right, transparent, var(--sidebar) 22px);
+  opacity: 0;
+  visibility: hidden;
 }
 .thread-row.is-active .thread-tail {
-  opacity: 1;
-  visibility: visible;
   background: linear-gradient(to right, transparent, var(--surface-2) 22px);
 }
 .thread-tail .thread-time { margin-left: 0; }
@@ -540,12 +573,12 @@ kbd {
   display: flex;
   align-items: center;
   gap: var(--sp-3);
-  padding: var(--sp-3) var(--sp-4);
+  padding: var(--sp-4);
   border: 0;
   border-radius: var(--r-sm);
   background: transparent;
   font-family: var(--font);
-  font-size: var(--fs-sm);
+  font-size: var(--fs-base);
   font-weight: 500;
   color: var(--dim);
   cursor: pointer;
@@ -564,16 +597,50 @@ kbd {
 .resolved-toggle.is-open .resolved-chev {
   transform: rotate(90deg);
 }
-/* The only resolved counter: plain tabular text, no pill or badge. */
-.resolved-toggle .resolved-toggle-count {
-  margin-left: auto;
-  color: var(--faint);
+/* The only resolved counter: the label carries it inline as plain text
+   ("Resolved threads (24)"), no pill, badge, or right-aligned tally. */
+.resolved-toggle .resolved-label {
+  color: var(--dim);
   font-variant-numeric: tabular-nums;
   line-height: var(--lh-none);
 }
-.resolved-toggle:hover .resolved-toggle-count {
-  color: var(--dim);
+.resolved-toggle:hover .resolved-label {
+  color: var(--text);
 }
+/* One quiet line pinned under the resolved toggle: a dot, provider name and
+   remaining quota per provider. Click opens Usage. */
+.sidebar-foot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2) var(--sp-3);
+  flex: none;
+  margin-top: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4) 0;
+  border-top: 1px solid var(--line);
+}
+.usage-item {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--faint);
+  font-family: var(--font);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  line-height: var(--lh-none);
+  white-space: nowrap;
+  transition: color 120ms var(--ease-out);
+}
+.usage-item:hover { color: var(--text); }
+.usage-item:focus-visible { outline: 2px solid var(--accent-line); outline-offset: 2px; }
+.usage-dot { width: 5px; height: 5px; flex: none; border-radius: 50%; background: var(--faint); }
+.usage-name { color: var(--faint); overflow: hidden; text-overflow: ellipsis; }
+.usage-val { color: var(--dim); font-variant-numeric: tabular-nums; }
+
 .empty-note {
   padding: var(--sp-7) var(--sp-5);
   font-size: var(--fs-sm);
@@ -602,103 +669,6 @@ kbd {
 .rss-badge.is-warn { border-color: rgba(217, 169, 89, 0.32); color: var(--warn); }
 .rss-badge.is-bad { border-color: rgba(223, 107, 107, 0.34); color: var(--danger); }
 .rss-badge.is-muted { color: var(--faint); }
-
-/* Topbar quota readout: the one quick-glance usage affordance. Quiet
-   numbers over a hairline meter; only a low window earns color. */
-.quota-meters {
-  display: inline-flex;
-  align-items: center;
-  height: 26px;
-  padding: 0 var(--sp-3);
-  border: 0;
-  border-radius: var(--r-sm);
-  background: transparent;
-  overflow: hidden;
-  line-height: var(--lh-none);
-  cursor: pointer;
-  transition: background 120ms var(--ease-out);
-}
-.quota-meters:hover { background: var(--hover); }
-.quota-meter-list {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-6);
-  min-width: 0;
-  overflow: hidden;
-}
-.quota-chip {
-  display: inline-grid;
-  grid-template-columns: auto auto;
-  grid-template-rows: auto 2px;
-  align-items: center;
-  column-gap: var(--sp-3);
-  row-gap: 3px;
-  min-width: 0;
-  font-family: var(--font);
-  font-size: var(--fs-xs);
-  font-weight: 500;
-  line-height: var(--lh-none);
-  white-space: nowrap;
-}
-.quota-chip.is-tier {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--sp-3);
-  color: var(--faint);
-  max-width: 16rem;
-}
-.quota-chip-name {
-  color: var(--faint);
-  font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.quota-chip-val {
-  flex: none;
-  font-variant-numeric: tabular-nums;
-  font-weight: 500;
-  color: var(--dim);
-}
-.quota-chip-bar {
-  grid-column: 1 / -1;
-  height: 2px;
-  border-radius: 1px;
-  background: var(--line);
-  overflow: hidden;
-}
-.quota-chip-fill {
-  display: block;
-  height: 100%;
-  border-radius: inherit;
-  background: var(--faint);
-}
-.quota-chip.is-ok .quota-chip-val { color: var(--dim); }
-.quota-chip.is-warn .quota-chip-val { color: var(--warn); }
-.quota-chip.is-warn .quota-chip-fill { background: var(--warn); }
-.quota-chip.is-crit .quota-chip-val { color: var(--danger); }
-.quota-chip.is-crit .quota-chip-fill { background: var(--danger); }
-.quota-meter.is-tier {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: 0 1 auto;
-  padding: var(--sp-1) var(--sp-4);
-  border: 1px solid var(--line-strong);
-  border-radius: var(--r-pill);
-  background: rgba(255, 255, 255, 0.05);
-  color: var(--dim);
-  font-family: var(--font);
-  font-size: var(--fs-xs);
-  font-weight: 500;
-  line-height: var(--lh-none);
-  max-width: 100%;
-}
-.quota-meter.is-tier .quota-meter-label {
-  color: inherit;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 
 .chips { display: inline-flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; min-width: 0; }
 .chip {
@@ -734,17 +704,41 @@ kbd {
   z-index: 20;
 }
 
-.thread-heading {
+/* Repo / branch / thread breadcrumb on the left; overflow trigger only on
+   the right. */
+.crumbs {
   min-width: 0;
   flex: 1;
   display: flex;
   align-items: center;
-  gap: var(--sp-5);
+  gap: var(--sp-3);
   overflow: hidden;
+  font-family: var(--font);
+  font-size: var(--fs-sm);
 }
-.thread-heading h1 {
-  flex: none;
-  max-width: 72%;
+.crumb {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--faint);
+  font-weight: 500;
+}
+.crumb-repo { max-width: 20ch; }
+.crumb-branch {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  max-width: 22ch;
+  color: var(--dim);
+}
+.crumb-branch .ic { width: 12px; height: 12px; flex: none; color: var(--faint); }
+.crumb-sep { flex: none; color: var(--faint); opacity: 0.45; }
+.crumbs h1 {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 64%;
   font-size: var(--fs-base);
   font-weight: 500;
   letter-spacing: var(--ls-tight);
@@ -754,9 +748,9 @@ kbd {
   cursor: default;
   border-radius: var(--r-xs);
 }
-.thread-heading h1.is-renamable { cursor: text; }
-.thread-heading h1:hover.is-renamable { background: var(--hover); }
-.thread-heading .header-rename {
+.crumbs h1.is-renamable { cursor: text; }
+.crumbs h1:hover.is-renamable { background: var(--hover); }
+.crumbs .header-rename {
   width: min(460px, 100%);
   height: 26px;
   padding: 0 var(--sp-3);
@@ -773,9 +767,9 @@ kbd {
 .topbar-controls { display: flex; align-items: center; gap: var(--sp-2); flex: none; }
 .topbar-controls .btn { height: 26px; padding: 0 var(--sp-4); font-size: var(--fs-xs); }
 .topbar-controls .icon-btn { width: 28px; height: 28px; }
-/* Expand lives in the topbar only while the sidebar is hidden; quota and
-   connection status moved here permanently so they survive collapsing. The
-   compound selectors outrank .icon-btn's display so the button stays hidden. */
+/* Expand lives in the topbar only while the sidebar is hidden; connection
+   status lives behind the overflow trigger. The compound selectors outrank
+   .icon-btn's display so the button stays hidden. */
 .topbar .topbar-collapse { display: none; }
 @media (min-width: 769px) {
   .app.is-sidebar-collapsed .topbar .topbar-collapse {
@@ -3963,10 +3957,21 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
 
 @media (max-width: 900px) {
   .thread-meta .meta-cwd { max-width: 20ch; }
+  .crumb-repo,
+  .crumb-repo-sep { display: none; }
 }
 
+/* Between the 400px reference width and the mobile overlay, step the sidebar
+   down so the reading column never drops below ~600px. */
+@media (min-width: 1181px) and (max-width: 1400px) { :root { --sidebar-w: 360px; } }
+@media (min-width: 981px) and (max-width: 1180px) { :root { --sidebar-w: 320px; } }
+@media (min-width: 769px) and (max-width: 980px) { :root { --sidebar-w: 280px; } }
+
 @media (max-width: 768px) {
-  .app { grid-template-columns: minmax(0, 1fr); }
+  /* The collapsed desktop template also has two columns; override both so a
+     persisted collapse can never leave the main pane at 0 width on mobile. */
+  .app,
+  .app.is-sidebar-collapsed { grid-template-columns: minmax(0, 1fr); }
 
   .sidebar {
     position: fixed;
@@ -3982,6 +3987,7 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
   }
   .sidebar.is-open { transform: none; }
   .new-thread-kbd { display: none; }
+  .thread-search-kbd { display: none; }
   /* 80px = right:4 + 36px button + 4px gap + 36px button (row actions). */
   .thread-open { padding-right: 80px; }
   .icon-btn,
@@ -3991,7 +3997,6 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
     width: 36px;
     height: 36px;
   }
-  .thread-actions { opacity: 0.6; pointer-events: auto; }
   .app.is-sidebar-collapsed .sidebar {
     opacity: 1;
     pointer-events: auto;
@@ -4010,11 +4015,13 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
     min-height: 44px;
   }
   .topbar .topbar-collapse { display: none; }
-  /* Keep just the percentages on narrow topbars; names live in the drawer. */
-  .quota-chip-name { display: none; }
-  .quota-meter-list { gap: var(--sp-4); }
-  .thread-heading { gap: var(--sp-3); }
-  .thread-heading h1 { max-width: 70%; font-size: var(--fs-base); }
+  .crumbs { gap: var(--sp-2); }
+  .crumbs h1 { max-width: none; flex: 1; font-size: var(--fs-base); }
+  /* Mobile keeps only the thread title: the repo/branch trail would squeeze
+     it below a readable width. */
+  .crumb-branch,
+  .crumb-sep { display: none; }
+  .topbar-controls { gap: var(--sp-1); }
 
   .messages-inner { padding: var(--sp-8) var(--sp-7) var(--sp-8); gap: var(--sp-6); }
   .jump-bottom { bottom: 96px; }
@@ -4090,7 +4097,12 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
 @media (hover: none) {
   /* No padding-right override here: ≤768px keeps the 80px above for its
      36px touch targets, wider touch screens keep the 60px base rule. */
-  .thread-actions { opacity: 0.6; pointer-events: auto; }
+  /* Touch has no hover to reveal resolve/⋯, but showing them at rest puts
+     them on top of the always-visible time. Keep the resting row clean and
+     surface the actions for the active/focused row instead. */
+  .thread-actions { opacity: 0; pointer-events: none; }
+  .thread-row.is-active .thread-actions,
+  .thread-row:focus-within .thread-actions { opacity: 1; pointer-events: auto; }
   /* No hover on touch: time/badge stay visible in flow instead of
      overlaying (and masking) the end of the title. */
   .thread-tail,
@@ -4102,6 +4114,7 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
     visibility: visible;
     background: none;
   }
+  .thread-worktree { display: inline-block; }
 }
 
 @media (prefers-reduced-motion: reduce) {

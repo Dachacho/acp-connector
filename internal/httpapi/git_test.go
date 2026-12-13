@@ -46,6 +46,26 @@ func gitInDir(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
+func TestGitCurrentBranch(t *testing.T) {
+	repo := newTestGitRepo(t)
+	if got := gitCurrentBranch(context.Background(), repo); got != "main" {
+		t.Fatalf("gitCurrentBranch(initial) = %q, want main", got)
+	}
+	gitInDir(t, repo, "checkout", "-b", "feature/topbar")
+	if got := gitCurrentBranch(context.Background(), repo); got != "feature/topbar" {
+		t.Fatalf("gitCurrentBranch(feature) = %q, want feature/topbar", got)
+	}
+	// Detached HEAD must be hidden rather than rendered as "HEAD".
+	sha := gitInDir(t, repo, "rev-parse", "HEAD")
+	gitInDir(t, repo, "checkout", "--detach", sha)
+	if got := gitCurrentBranch(context.Background(), repo); got != "" {
+		t.Fatalf("gitCurrentBranch(detached) = %q, want empty", got)
+	}
+	if got := gitCurrentBranch(context.Background(), t.TempDir()); got != "" {
+		t.Fatalf("gitCurrentBranch(non-git) = %q, want empty", got)
+	}
+}
+
 func TestGitWorktreeAddRejectsUnsafeBranches(t *testing.T) {
 	repo := newTestGitRepo(t)
 	parent := t.TempDir()
