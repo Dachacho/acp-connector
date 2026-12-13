@@ -2798,3 +2798,88 @@ func TestPatchThreadResolvedAndAutoReopen(t *testing.T) {
 		t.Fatalf("thread after follow-up message = %+v, want resolved=false", after.Thread)
 	}
 }
+
+func TestDeleteKeepsDirtyWorktree(t *testing.T) {
+	for _, name := range []string{"README.md", "draft.txt", "ignored.txt"} {
+		t.Run(name, func(t *testing.T) {
+			repo := newTestGitRepo(t)
+			if err := os.WriteFile(filepath.Join(repo, ".git", "info", "exclude"), []byte("ignored.txt\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			env := newTestEnv(t, "")
+			thread := env.createThread(t, map[string]any{"cwd": repo, "provider": store.ProviderOpenCode, "model": store.DefaultOpenCodeModel, "createWorktree": true, "branch": "keep"})
+			path := filepath.Join(thread.CWD, name)
+			if err := os.WriteFile(path, []byte("local"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			resp := env.do(t, http.MethodDelete, "/api/threads/"+thread.ID, nil, "")
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status %d", resp.StatusCode)
+			}
+			result := decodeResponse[struct {
+				Kept []string `json:"keptWorktrees"`
+			}](t, resp)
+			if len(result.Kept) != 1 || result.Kept[0] != thread.CWD {
+				t.Fatalf("kept %v", result.Kept)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != "local" {
+				t.Fatalf("local file %q %v", data, err)
+			}
+		})
+	}
+}
+
+func TestHistoryCursor(t *testing.T) {
+	env := newTestEnv(t, "")
+	th := env.createThread(t, map[string]any{"cwd": t.TempDir(), "provider": store.ProviderOpenCode})
+	for i := 0; i < store.MessagePageSize+2; i++ {
+		if _, err := env.store.AppendMessage(store.AppendMessageParams{ThreadID: th.ID, Role: store.RoleUser, Content: "test"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		suffix       string
+		first, count int
+		more         bool
+	}{
+		{"", 3, store.MessagePageSize, true}, {"?before=3", 1, 2, false}, {"?before=1", 0, 0, false},
+	} {
+		resp := env.do(t, http.MethodGet, "/api/threads/"+th.ID+tc.suffix, nil, "")
+		page := decodeResponse[struct {
+			Messages []store.Message
+			HasMore  bool
+		}](t, resp)
+		resp.Body.Close()
+		if len(page.Messages) != tc.count || page.HasMore != tc.more {
+			t.Fatalf("%s: count %d more %v", tc.suffix, len(page.Messages), page.HasMore)
+		}
+		for i, m := range page.Messages {
+			if m.Seq != tc.first+i {
+				t.Fatalf("seq %d", m.Seq)
+			}
+		}
+	}
+}
+
+func TestPruneDeletionAfterPublishersDrain(t *testing.T) {
+	s := newTestEnv(t, "").server
+	s.startPublisher()
+	s.mu.Lock()
+	s.deleted["gone"] = struct{}{}
+	s.mu.Unlock()
+	s.prune(time.Now())
+	s.mu.Lock()
+	_, kept := s.deleted["gone"]
+	s.mu.Unlock()
+	if !kept {
+		t.Fatal("lost deletion while publisher active")
+	}
+	s.finishPublisher()
+	s.prune(time.Now())
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.deleted) != 0 {
+		t.Fatal("retained deletion after drain")
+	}
+}

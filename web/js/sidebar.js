@@ -1,7 +1,10 @@
 /* acp-connector web UI — sidebar module. Native ES module, zero build step. */
 import { NEW_THREAD_HINT, PROVIDER_ORDER, SIDEBAR_KEY, basename, dom, el, providerLabel, pruneThreadState, readStored, relativeTime, state, svgIcon, toast, truthyStatus, writeStored } from './state.js';
-import { api, closeThreadStream, normalizeProjects, normalizeThread, normalizeThreads, openThreadStream, pick, preferCasedPath, projectsFromThreads, quotaMeterEntries, quotaMeterTitle, quotaMeterValue, shortQuotaLabel } from './api.js';
-import { runningSubagentsFor } from './timeline.js';
+import { api } from './api.js';
+import { closeThreadStream, openThreadStream } from './streams.js';
+import { normalizeProjects, normalizeThread, normalizeThreads, pick, preferCasedPath, projectsFromThreads } from './normalize.js';
+import { quotaMeterEntries, quotaMeterTitle, quotaMeterValue, shortQuotaLabel } from './usage.js';
+import { runningSubagentsFor } from './subagents.js';
 import { refreshAttention } from './notify.js';
 import { clearThread, isThreadRunning, loadModels, modelsWantedByHealth, renderEmptyState, renderThreadMeta, resetModelsRetry, setRunningUI } from './main.js';
 
@@ -522,15 +525,17 @@ export async function toggleResolveThread(id) {
 export async function deleteThread(id) {
   const thread = state.threads.find((item) => item.id === id);
   const title = thread?.title || 'this thread';
-  if (!window.confirm(`Delete "${title}"? This cannot be undone.`)) return;
+  const warning = thread?.worktreeBranch ? ' A clean worktree will also be removed. Worktrees with local files or changes will be kept.' : '';
+  if (!window.confirm(`Delete "${title}"?${warning} This cannot be undone.`)) return;
   try {
-    await api(`/api/threads/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    const result = await api(`/api/threads/${encodeURIComponent(id)}`, { method: 'DELETE' });
     state.threads = state.threads.filter((item) => item.id !== id);
     pruneThreadState(id);
     refreshAttention();
     renderThreads();
     if (state.currentThreadId === id) clearThread();
-    toast('Thread deleted');
+    if (result?.keptWorktrees?.length) window.alert('Thread deleted. Worktrees kept at\n' + result.keptWorktrees.join('\n'));
+    else toast('Thread deleted');
   } catch (err) {
     toast(err.message || 'Could not delete thread.', 'error');
   }

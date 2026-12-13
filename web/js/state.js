@@ -1,5 +1,6 @@
 /* acp-connector web UI — state module. Native ES module, zero build step. */
-import { api, closeThreadStream } from './api.js';
+import { api } from './api.js';
+import { closeThreadStream } from './streams.js';
 import { clearPendingUserEchoes } from './composer.js';
 
 export const TOKEN_KEY = 'acp-connector.token';

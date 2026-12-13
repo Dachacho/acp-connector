@@ -17,11 +17,15 @@ Flags / environment variables (with sensible defaults):
 - `--acp-idle-timeout` (default `10m`, kills idle ACP child process to reclaim RAM)
 - `--token` / `ACP_CONNECTOR_TOKEN` (optional bearer token for LAN / Tailscale mobile access)
 
+The daemon holds an exclusive advisory lock on `<db>.lock` before opening SQLite and recovering interrupted turns. The lock file remains after exit.
+
 Graceful shutdown on `SIGINT`/`SIGTERM`: cancel active turns, close ACP child processes, close SQLite.
 
 ---
 
 ## 2. SQLite Data Model (`internal/store/`)
+
+`sqlite.go` owns connection setup and shared types. Schema changes live in `migrations.go`. Thread, message, context handoff and usage queries live in `threads.go`, `messages.go`, `handoff.go` and `usage.go`.
 
 Pure Go `modernc.org/sqlite`. Connection pragmas are bound via the DSN
 (`busy_timeout(5000)`, `foreign_keys(1)`, `journal_mode(WAL)`) and transactions
@@ -129,6 +133,9 @@ type SessionWatcher interface {
 ```
 
 ### Provider 1: `internal/provider/opencode.go`
+
+The `opencode_*.go` files separate stream handling, turns, reconciliation, forms, models and quota reporting.
+
 - HTTP Basic Auth (`opencode:<password>`).
 - Single shared background SSE reader on `GET /api/event` dispatching events by `data.sessionID` to active turn subscribers (with reconnect backoff). Multi-line `data:` frames are joined per the SSE spec; a reconnect triggers reconciliation of active turns against `GET /api/session/{id}/message`, as does the idle timeout before a turn is failed.
 - **Subagent child sessions:** a `session.created` whose `data.parentID` is a subscribed session is also delivered to that parent's subscribers. The orchestrator mirrors each child as a delegated thread (`parent_thread_id` set, `opencode_session_id` = child id) and `WatchSession` streams the child's own events into it without prompting. Mirrored children are full threads: openable, persisted, and recursively mirrored when they spawn their own subagents.
@@ -138,6 +145,9 @@ type SessionWatcher interface {
 - `Models`: try `GET /api/provider` + `GET /api/model/default` with fallback list (`opencode-go/deepseek-v4.1-flash`, `opencode-go/deepseek-v4-pro`).
 
 ### Provider 2: `internal/provider/acp.go`
+
+The `acp_*.go` files separate process lifecycle, RPC handling, turn updates, native subagents and quota reporting.
+
 - Lazy-spawns `antigravity acp` (or `agy acp`) with **relative** `--app-data-dir` (e.g. `.acp-appdata` inside a stable per-user work directory, not the daemon CWD).
 - NDJSON records are read with `bufio.Reader` under a generous 16 MiB safety cap (never `bufio.Scanner`), and `cmd.Wait` runs in a process watcher for the child's lifetime. Leaving the reader kills the child's process group, so a failed read or a crash cannot orphan `antigravity acp` or its workers.
 - Single persistent NDJSON JSON-RPC 2.0 connection over stdin/stdout with request ID demuxing and mutex-guarded stdin writes.
@@ -173,14 +183,17 @@ Exposes 4 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1
 
 ## 5. HTTP & SSE API (`internal/httpapi/`)
 
+`server.go` registers routes and manages server lifetime. Start with `threads.go` for thread operations, `orchestrator.go` for turn execution, `turn_state.go` for live snapshots and `sse.go` for event delivery. Delegation lives in `delegation.go`. Provider child sessions and native ACP subagents use `mirrors.go` and `native_mirrors.go` respectively.
+
 - `GET /` — serves embedded `web/index.html` (+ `js/*.js` ES modules, `style.css`).
 - `GET /api/health` — `{ ok, rssMB, providers }`.
 - `GET /api/models` — unified model list across `opencode` + `acp`.
 - `GET /api/threads` — list top-level threads (with child task counts and any live `pendingQuestion` blocking a thread).
 - `POST /api/threads` — `{ title?, cwd, provider, model, createWorktree?, branch? }` → creates thread (and optional `git worktree add`; a worktree thread records the source repo in `worktreeRepo`).
-- `GET /api/threads/{id}` — thread details + messages + child subagent summaries; includes the live `activeTurn` snapshot while a turn runs, the checked-out `gitBranch` (transient, empty for detached HEAD/non-git; taken from the worktree branch when set), and, when non-empty or paused, the in-memory `queue` + `queuePaused`.
+- `GET /api/threads/{id}` — thread details + newest 75 messages in ascending sequence order + `hasMore` + child subagent summaries; includes the live `activeTurn` snapshot while a turn runs, the checked-out `gitBranch` (transient, empty for detached HEAD/non-git; taken from the worktree branch when set), and, when non-empty or paused, the in-memory `queue` + `queuePaused`.
+- `GET /api/threads/{id}?before=<seq>` — returns only `messages` and `hasMore` for the preceding 75 messages, excluding the cursor.
 - `PATCH /api/threads/{id}` — update `title`, `active_provider`, `active_model`, `resolved`; rejects blank/invalid values, client-forced `status: "running"`, and provider switches while a turn runs (`409`).
-- `DELETE /api/threads/{id}` — deletes the thread tree recursively, cancels its turns, pending questions, delegated tasks, queued prompts, and git worktrees it created.
+- `DELETE /api/threads/{id}` — deletes the thread tree recursively, cancels its turns, pending questions, delegated tasks, and queued prompts. Removes clean managed worktrees only. Returns 204 when cleanup succeeds or 200 with `keptWorktrees` paths when local changes, untracked or ignored files, or Git errors prevent removal.
 - `POST /api/threads/{id}/messages` — `{ content, provider?, model? }` (camelCase `activeProvider`/`activeModel` accepted) → starts turn (triggers delta handoff if provider changed). While a turn is running it enqueues instead, returning `202 { queued: true, item, queue, queuePaused }`; a full queue (20 items) returns `400`.
 - `POST /api/threads/{id}/cancel` — cancels active turn.
 - `GET /api/threads/{id}/queue` — `{ items, paused }` for the in-memory FIFO.
@@ -197,7 +210,7 @@ Turn lifecycle invariants:
 - A turn publishes exactly one terminal `done`/`error` event, before its slot is released, so a follow-up turn can never receive the previous turn's terminal event.
 - The turn slot is released before a queued prompt dispatches. A clean `done` pops the head of an unpaused queue and starts it; a cancel/error sets `paused` so queued prompts stay intact and editable. An armed `send-now` item bypasses the pause once.
 - While shutting down, new turns, SSE streams, questions, and delegations are rejected with `503`; background turn goroutines get a bounded drain before the store is closed. Queues are in-memory only and cleared with the thread or the process.
-- Idle replay rings, finished delegated tasks, and stale live-usage readings are pruned after a grace window to keep the daemon within its memory budget.
+- Deleted thread IDs are released on the next cleanup pass with no active writers, stream setup or background jobs. Idle replay rings, finished delegated tasks, and stale live-usage readings are pruned after a grace window to keep the daemon within its memory budget.
 
 Security invariants:
 - `GET /api/file` and `POST /api/open` resolve symlinks and confine the result to canonical project roots plus registered thread working directories; devices, FIFOs, sockets, non-local `file://` hosts, and escapes return `403`/`400`.
@@ -209,7 +222,7 @@ Security invariants:
 
 ## 6. Web UI (`web/`)
 
-Vanilla HTML + CSS + native ES modules (`web/index.html`, `web/style.css`, `web/js/*.js`), split into focused modules (`state`, `api`, `markdown`, `timeline`, `sidebar`, `composer`, `drawers`, `main`). Zero build step, zero frameworks.
+Vanilla HTML + CSS + native ES modules (`web/index.html`, `web/style.css`, `web/js/*.js`), organized by feature as described in [DESIGN.md](DESIGN.md). Zero build step, zero frameworks.
 - Dark, minimal, fast, mobile-responsive (collapsing sidebar for Android over Tailscale).
 - Features:
   - Thread sidebar + draft-first creation: "New" (or ⌘N) opens an unsaved thread in the composer with inline folder, model, and worktree chips; the thread is only created on the first send, so abandoned drafts leave nothing behind. Threads group by project, and worktree threads stay under the repo they branched from with a branch badge instead of becoming a project of their own.
@@ -221,3 +234,8 @@ Vanilla HTML + CSS + native ES modules (`web/index.html`, `web/style.css`, `web/
   - Image paste/drop attachments: up to 4 images per message, persisted on disk and rendered as thumbnails with a lightbox.
   - Live subscription quota meters (Antigravity tier, OpenCode Go windows/budgets) in the sidebar footer and usage drawer.
 
+
+
+## History benchmark
+
+Run `go test ./internal/store -run '^$' -bench History -benchmem` to compare full and paged SQLite reads of 10,000 messages with 1 KiB bodies. B/op measures cumulative Go allocations per read. Process RSS and browser memory require separate measurements.

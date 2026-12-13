@@ -4175,3 +4175,15 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
 .thread-list::-webkit-scrollbar-track,
 .code-body::-webkit-scrollbar-track,
 .usage-body::-webkit-scrollbar-track { background: transparent; }
+
+.history-more {
+  align-self: center;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  opacity: .75;
+  cursor: pointer;
+}
+.history-more:hover { opacity: 1; }
+.history-more:disabled { opacity: .5; cursor: progress; }

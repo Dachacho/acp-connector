@@ -1,0 +1,165 @@
+package store
+
+import (
+	"database/sql"
+	"fmt"
+)
+
+// --- migrations ---------------------------------------------------------
+
+type migration struct {
+	version    int
+	statements []string
+}
+
+// migrations is append-only. Never edit a released migration.
+var migrations = []migration{
+	{
+		version: 1,
+		statements: []string{
+			`CREATE TABLE IF NOT EXISTS threads (
+				id                  TEXT PRIMARY KEY,
+				title               TEXT NOT NULL,
+				cwd                 TEXT NOT NULL,
+				worktree_branch     TEXT,
+				parent_thread_id    TEXT,
+				active_provider     TEXT NOT NULL,
+				active_model        TEXT NOT NULL,
+				opencode_session_id TEXT,
+				acp_session_id      TEXT,
+				opencode_synced_seq INTEGER NOT NULL DEFAULT 0,
+				acp_synced_seq      INTEGER NOT NULL DEFAULT 0,
+				status              TEXT NOT NULL DEFAULT 'idle',
+				created_at          INTEGER NOT NULL,
+				updated_at          INTEGER NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS messages (
+				id         TEXT PRIMARY KEY,
+				thread_id  TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+				seq        INTEGER NOT NULL,
+				role       TEXT NOT NULL,
+				provider   TEXT,
+				model      TEXT,
+				content    TEXT NOT NULL,
+				created_at INTEGER NOT NULL,
+				UNIQUE(thread_id, seq)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_threads_parent ON threads(parent_thread_id)`,
+		},
+	},
+	{
+		version: 2,
+		statements: []string{
+			`ALTER TABLE threads ADD COLUMN resolved_at INTEGER`,
+		},
+	},
+	{
+		version: 3,
+		statements: []string{
+			`CREATE TABLE IF NOT EXISTS usage_events (
+				id                  TEXT PRIMARY KEY,
+				thread_id           TEXT NOT NULL,
+				provider            TEXT NOT NULL,
+				model               TEXT NOT NULL,
+				input_tokens        INTEGER NOT NULL DEFAULT 0,
+				output_tokens       INTEGER NOT NULL DEFAULT 0,
+				cached_read_tokens  INTEGER NOT NULL DEFAULT 0,
+				cached_write_tokens INTEGER NOT NULL DEFAULT 0,
+				thought_tokens      INTEGER NOT NULL DEFAULT 0,
+				total_tokens        INTEGER NOT NULL DEFAULT 0,
+				context_used        INTEGER NOT NULL DEFAULT 0,
+				context_size        INTEGER NOT NULL DEFAULT 0,
+				cost_usd            REAL NOT NULL DEFAULT 0,
+				created_at          INTEGER NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_usage_events_created ON usage_events(created_at)`,
+			`CREATE TABLE IF NOT EXISTS settings (
+				key        TEXT PRIMARY KEY,
+				value      TEXT NOT NULL,
+				updated_at INTEGER NOT NULL
+			)`,
+		},
+	},
+	{
+		version: 4,
+		statements: []string{
+			`CREATE TABLE IF NOT EXISTS message_attachments (
+				id         TEXT PRIMARY KEY,
+				thread_id  TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+				message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+				name       TEXT NOT NULL,
+				mime_type  TEXT NOT NULL,
+				size_bytes INTEGER NOT NULL,
+				rel_path   TEXT NOT NULL,
+				created_at INTEGER NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_message_attachments_thread ON message_attachments(thread_id, message_id)`,
+		},
+	},
+	{
+		version: 5,
+		statements: []string{
+			`ALTER TABLE threads ADD COLUMN worktree_repo TEXT`,
+		},
+	},
+}
+
+func migrate(db *sql.DB) error {
+	// Check and apply the migrations inside one immediate transaction. A
+	// concurrent opener blocks on the busy timeout and then observes the
+	// committed schema_migrations rows instead of re-running ALTER TABLE and
+	// failing with "duplicate column name".
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: begin migrations: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
+		version    INTEGER PRIMARY KEY,
+		applied_at INTEGER NOT NULL
+	)`); err != nil {
+		return fmt.Errorf("store: create schema_migrations: %w", err)
+	}
+
+	applied := make(map[int]bool)
+	rows, err := tx.Query(`SELECT version FROM schema_migrations`)
+	if err != nil {
+		return fmt.Errorf("store: read schema_migrations: %w", err)
+	}
+	for rows.Next() {
+		var version int
+		if err := rows.Scan(&version); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("store: scan schema_migrations: %w", err)
+		}
+		applied[version] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("store: iterate schema_migrations: %w", err)
+	}
+	// Close the rows before issuing more statements on the single connection.
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("store: close schema_migrations: %w", err)
+	}
+
+	for _, m := range migrations {
+		if applied[m.version] {
+			continue
+		}
+		for _, stmt := range m.statements {
+			if _, err := tx.Exec(stmt); err != nil {
+				return fmt.Errorf("store: migration %d: %w", m.version, err)
+			}
+		}
+		if _, err := tx.Exec(`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`, m.version, nowMillis()); err != nil {
+			return fmt.Errorf("store: record migration %d: %w", m.version, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit migrations: %w", err)
+	}
+	return nil
+}

@@ -1,9 +1,11 @@
 /* acp-connector web UI — drawers module. Native ES module, zero build step. */
 import { PROVIDER_ORDER, basename, bucketTotal, clampPercent, dom, el, formatCompact, formatCost, loadingNote, safeHttpUrl, state, toast, runtime } from './state.js';
-import { api, combinedUsage, formatResetCountdown, normalizeUsageBucket, normalizeUsageSummary, quotaMeterState, sumUsageBuckets } from './api.js';
+import { api } from './api.js';
+import { combinedUsage, formatResetCountdown, normalizeUsageBucket, normalizeUsageSummary, quotaMeterState, sumUsageBuckets } from './usage.js';
 import { highlightCode } from './markdown.js';
 import { closeSidebar, renderQuotaMeters } from './sidebar.js';
-import { closeModelPicker, closeSlashPop } from './composer.js';
+import { closeModelPicker } from './model-picker.js';
+import { closeSlashPop } from './commands.js';
 
 /* ----------------------------------------------------------- code viewer */
 

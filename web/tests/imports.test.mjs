@@ -5,13 +5,31 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 
-const MODULES = ['state', 'logo', 'notify', 'api', 'markdown', 'timeline', 'sidebar', 'composer', 'drawers', 'main'];
+import { MODULE_ORDER as MODULES } from './harness.mjs';
+
+test('test harness covers all embedded UI modules', () => {
+  const files = readdirSync(new URL('../js/', import.meta.url)).filter(file => file.endsWith('.js'));
+  assert.deepEqual(MODULES.map(name => name + '.js').sort(), files.sort());
+});
+
 const source = Object.fromEntries(MODULES.map((name) => [
   name,
   readFileSync(new URL(`../js/${name}.js`, import.meta.url), 'utf8'),
 ]));
+
+test('named imports resolve to exports in the referenced module', () => {
+  for (const [name, code] of Object.entries(source)) {
+    for (const [, names, target] of code.matchAll(/^import \{([^}]+)\} from '\.\/([^']+)\.js';/gm)) {
+      assert.ok(source[target], `${name}.js imports missing ${target}.js`);
+      for (const symbol of names.split(',').map(part => part.trim())) {
+        const declaration = new RegExp(`^export (?:async )?(?:function|const|let|class) ${symbol}\\b`, 'm');
+        assert.match(source[target], declaration, `${name}.js imports missing ${symbol} from ${target}.js`);
+      }
+    }
+  }
+});
 
 function topLevelNames(code) {
   const names = new Set();

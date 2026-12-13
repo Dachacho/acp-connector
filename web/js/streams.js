@@ -1,0 +1,374 @@
+/* acp-connector web UI — streams module. Native ES module, zero build step. */
+import { OFFSET_GAP_RESYNCS, RESYNC_MIN_MS, STREAM_RETRY_MAX_MS, STREAM_RETRY_MS, STREAM_TYPES, isNearBottom, state } from './state.js';
+import { finishTurn, seedLiveTurn } from './timeline.js';
+import { refreshOpenSubagentLive } from './subagents.js';
+import { renderThreads, setConn } from './sidebar.js';
+import { handleQuestionEvent } from './questions.js';
+import { renderContextMeter } from './composer.js';
+import { setQueueState } from './queue.js';
+import { scheduleUsageRefresh } from './drawers.js';
+import { notifyTurnFinished } from './notify.js';
+import { endRunning, fetchThreadDetail, handleStreamEvent, isThreadRunning, loadThreadDetail, markThreadRunning, renderChildBanner } from './main.js';
+import { api } from './api.js';
+import { normalizeUsage, mergeUsage } from './normalize.js';
+import { newLiveTurn, liveTurnFor, applyLiveEvent, alignTextDelta, liveTurnFromSnapshot, mergeLiveTurn, isStaleTurnEvent } from './live.js';
+
+/* One EventSource per streaming thread. Background streams keep the sidebar
+   status (and the persisted transcript) honest while you look elsewhere. */
+export function closeThreadStream(threadId) {
+  const rec = state.streams.get(threadId);
+  state.subagentStreams.delete(threadId);
+  if (!rec) return;
+  state.streams.delete(threadId);
+  rec.closed = true;
+  clearTimeout(rec.retry);
+  rec.retry = 0;
+  const es = rec.es;
+  rec.es = null;
+  if (es) {
+    es.onmessage = null;
+    es.onopen = null;
+    es.onerror = null;
+    try { es.close(); } catch { /* ignore */ }
+  }
+  if (state.activeStreamId === threadId) {
+    state.activeStreamId = null;
+    state.esOpen = false;
+  }
+}
+
+export function closeEvents() {
+  if (state.activeStreamId) closeThreadStream(state.activeStreamId);
+}
+
+export function closeAllStreams() {
+  for (const id of [...state.streams.keys()]) closeThreadStream(id);
+}
+
+/* Resume cursor: the server replays events after `after`, so a reconnect or a
+   thread switch never loses a delta (and never re-applies one either). */
+export function threadStreamUrl(threadId) {
+  const params = new URLSearchParams();
+  if (state.token) params.set('token', state.token);
+  const last = state.lastSeq.get(threadId) || 0;
+  if (last > 0) params.set('after', String(last));
+  const query = params.toString();
+  return `/api/threads/${encodeURIComponent(threadId)}/events${query ? `?${query}` : ''}`;
+}
+
+export function openThreadStream(threadId) {
+  const existing = state.streams.get(threadId);
+  if (existing) return existing;
+  if (!('EventSource' in window)) {
+    setConn('offline', 'no SSE');
+    return null;
+  }
+
+  const rec = {
+    id: threadId,
+    es: null,
+    open: false,
+    reconnected: false,
+    synced: false,
+    closed: false,
+    dropped: 0,
+    retry: 0,
+    attempt: 0,
+  };
+  state.streams.set(threadId, rec);
+  attachThreadStream(rec);
+  return rec;
+}
+
+/* Reconnect by hand instead of letting EventSource retry its original URL, so
+   every attempt carries a fresh ?after=<lastSeq> cursor. */
+export function attachThreadStream(rec) {
+  if (!rec || rec.closed || !state.streams.has(rec.id)) return;
+  const threadId = rec.id;
+
+  let source;
+  try {
+    source = new EventSource(threadStreamUrl(threadId));
+  } catch {
+    rec.open = false;
+    scheduleThreadReconnect(rec);
+    return;
+  }
+  rec.es = source;
+
+  const onEvent = (message) => {
+    if (!message || !message.data) return;
+    let parsed;
+    try { parsed = JSON.parse(message.data); } catch { return; }
+    if (!parsed || typeof parsed !== 'object') return;
+    if (!parsed.type && message.type) parsed.type = message.type;
+    routeStreamEvent(threadId, parsed);
+  };
+
+  source.onopen = () => {
+    rec.open = true;
+    rec.attempt = 0;
+    rec.dropped = 0;
+    const reconnected = rec.reconnected;
+    rec.reconnected = false;
+    if (threadId !== state.currentThreadId) {
+      /* Replay already refilled the gap; a snapshot is cheap insurance. */
+      if (reconnected && isThreadRunning(threadId)) refreshLiveFromDetail(threadId);
+      return;
+    }
+    state.esOpen = true;
+    setConn('live', 'stream live');
+    if (reconnected) {
+      if (isThreadRunning(threadId)) reconcileLiveTurn(threadId);
+      else loadThreadDetail(threadId).catch(() => { /* non-fatal */ });
+    } else if (!rec.synced && isThreadRunning(threadId)) {
+      /* First subscription to a running thread: close the snapshot/GET gap. */
+      rec.synced = true;
+      reconcileLiveTurn(threadId);
+    } else {
+      rec.synced = true;
+    }
+  };
+
+  source.onerror = () => {
+    rec.open = false;
+    if (threadId === state.currentThreadId) {
+      state.esOpen = false;
+      setConn('reconnecting', 'reconnecting');
+    }
+    if (rec.es === source) rec.es = null;
+    source.onmessage = null;
+    source.onopen = null;
+    source.onerror = null;
+    try { source.close(); } catch { /* ignore */ }
+    scheduleThreadReconnect(rec);
+  };
+
+  source.onmessage = onEvent;
+}
+
+export function scheduleThreadReconnect(rec) {
+  if (!rec || rec.closed || rec.retry || !state.streams.has(rec.id)) return;
+  rec.reconnected = true;
+  const delay = Math.min(STREAM_RETRY_MS * Math.max(1, rec.attempt), STREAM_RETRY_MAX_MS);
+  rec.attempt = Math.min(rec.attempt + 1, 10);
+  rec.retry = setTimeout(() => {
+    rec.retry = 0;
+    attachThreadStream(rec);
+  }, delay);
+}
+
+export function connectEvents(threadId) {
+  state.activeStreamId = threadId;
+  const rec = openThreadStream(threadId);
+  if (!rec) return;
+  state.esOpen = rec.open;
+  if (rec.open) setConn('live', 'stream live');
+}
+
+/* Snapshot resync: the authoritative fix for gaps, stale seqs, and
+   snapshot_required. Throttled so a bad cursor can never loop. */
+export function resyncThread(threadId) {
+  if (!threadId) return;
+  const now = Date.now();
+  if (now - (state.resyncAt.get(threadId) || 0) < RESYNC_MIN_MS) return;
+  state.resyncAt.set(threadId, now);
+  if (threadId === state.currentThreadId) reconcileLiveTurn(threadId);
+  else refreshLiveFromDetail(threadId);
+}
+
+export function routeStreamEvent(streamId, event) {
+  const type = String(event.type || '');
+  if (!STREAM_TYPES.includes(type)) return;
+  const threadId = String(event.threadId || streamId || '');
+  if (!threadId) return;
+
+  /* Idempotent resume: a replayed event must never be applied twice. */
+  const seq = Number(event.seq) || 0;
+  if (seq > 0) {
+    const known = state.lastSeq.get(threadId) || 0;
+    if (seq <= known) {
+      const rec = state.streams.get(streamId);
+      if (rec) {
+        rec.dropped = (rec.dropped || 0) + 1;
+        /* A long run of stale seqs usually means the daemon restarted and its
+           counter reset; drop the cursor and resync instead of stalling. */
+        if (rec.dropped > 8) {
+          rec.dropped = 0;
+          state.lastSeq.delete(threadId);
+          resyncThread(threadId);
+        }
+      }
+      return;
+    }
+    state.lastSeq.set(threadId, seq);
+    const rec = state.streams.get(streamId);
+    if (rec) rec.dropped = 0;
+  }
+
+  if (type === 'snapshot_required') {
+    resyncThread(threadId);
+    return;
+  }
+
+  /* Queue state is thread metadata: update the bar and never seed a turn. */
+  if (type === 'queue_updated') {
+    setQueueState(threadId, event.queue);
+    return;
+  }
+
+  /* Usage is thread telemetry, not turn content: merge it (providers emit
+     partial readings) and never let it seed a fake live turn. */
+  if (type === 'usage_update') {
+    const raw = event.usage && typeof event.usage === 'object' ? event.usage : event;
+    const usage = normalizeUsage(raw);
+    if (usage) {
+      state.threadUsage.set(threadId, mergeUsage(state.threadUsage.get(threadId), usage));
+      if (threadId === state.currentThreadId) renderContextMeter();
+      if (raw.final) scheduleUsageRefresh();
+    }
+    return;
+  }
+
+  /* Keep the per-thread cache hot for every event, including threads that are
+     not on screen. Terminal events clear it (the transcript is persisted). */
+  if (type !== 'thread_updated' && type !== 'done' && type !== 'error'
+    && type !== 'question' && type !== 'question_resolved'
+    && type !== 'queue_updated' && type !== 'user_message') {
+    let live = liveTurnFor(threadId);
+    const eventTurn = String(event.turnId || '');
+    if (eventTurn && live.turnId && live.turnId !== eventTurn) {
+      /* A new turn began while this stream was away: cached text, tools and
+         subagent cards belong to the previous turn and must not bleed in. */
+      live = newLiveTurn(threadId, live.provider, live.model);
+      state.liveTurns.set(threadId, live);
+      if (threadId === state.currentThreadId && state.turn && !state.turn.finished) {
+        finishTurn(state.turn);
+        state.turn = null;
+      }
+    }
+    if (eventTurn) live.turnId = eventTurn;
+    if (seq > 0) live.seq = seq;
+    if (!live.provider || !live.model) {
+      const listed = state.threads.find((thread) => thread.id === threadId);
+      const source = listed || (state.currentThread?.id === threadId ? state.currentThread : null);
+      if (source) {
+        live.provider = live.provider || source.provider || '';
+        live.model = live.model || source.model || '';
+      }
+    }
+
+    let payload = event;
+    /* Offsets make text assembly exact: overlaps are trimmed, gaps resync. */
+    if (type === 'text_delta' && typeof event.offset === 'number') {
+      const tail = alignTextDelta(live, event.text, event.offset);
+      if (tail === null) {
+        const failures = (state.offsetGaps.get(threadId) || 0) + 1;
+        state.offsetGaps.set(threadId, failures);
+        if (failures <= OFFSET_GAP_RESYNCS) {
+          resyncThread(threadId);
+          return;
+        }
+        /* Snapshot and stream disagree about the cursor: trust the stream text
+           rather than dropping deltas forever. */
+        state.offsetGaps.delete(threadId);
+      } else {
+        state.offsetGaps.delete(threadId);
+        if (!tail) return; // already applied
+        payload = { ...event, text: tail };
+      }
+    }
+
+    applyLiveEvent(live, payload);
+    refreshOpenSubagentLive(threadId);
+    event = payload;
+  }
+
+  if (state.currentThreadId === threadId) {
+    handleStreamEvent(event);
+    return;
+  }
+  handleBackgroundStreamEvent(threadId, event);
+}
+
+/* Rebuild the on-screen streaming turn from the authoritative REST snapshot.
+   Called after an EventSource reconnect, where deltas may have been lost. */
+export function reconcileLiveTurn(threadId) {
+  fetchThreadDetail(threadId).then(({ thread, activeTurn }) => {
+    if (state.currentThreadId !== threadId) return;
+    if (state.loadingId === threadId) return; // hydration merges the snapshot itself
+    if (!activeTurn) {
+      state.liveTurns.delete(threadId);
+      if (!thread || thread.status !== 'running') {
+        endRunning(threadId, thread?.status === 'error' ? 'error' : 'idle');
+      }
+      return;
+    }
+    const live = mergeLiveTurn(
+      liveTurnFromSnapshot(activeTurn, thread, threadId),
+      state.liveTurns.get(threadId),
+    );
+    state.liveTurns.set(threadId, live);
+    if (!isThreadRunning(threadId)) markThreadRunning(threadId);
+
+    const stick = isNearBottom();
+    const existing = state.turn && !state.turn.finished ? state.turn : null;
+    if (existing) {
+      existing.root.remove();
+      state.turn = null;
+    }
+    seedLiveTurn(live, stick);
+  }).catch(() => { /* keep whatever already streamed */ });
+}
+
+/* Refill a background thread's cache after its stream reconnects. */
+export function refreshLiveFromDetail(threadId) {
+  fetchThreadDetail(threadId).then(({ thread, activeTurn }) => {
+    if (state.currentThreadId === threadId) return;
+    if (activeTurn) {
+      const remote = liveTurnFromSnapshot(activeTurn, thread, threadId);
+      state.liveTurns.set(threadId, mergeLiveTurn(remote, state.liveTurns.get(threadId)));
+      markThreadRunning(threadId);
+      return;
+    }
+    state.liveTurns.delete(threadId);
+    if (isThreadRunning(threadId)) endRunning(threadId, thread?.status === 'error' ? 'error' : 'idle');
+  }).catch(() => { /* non-fatal */ });
+}
+
+export function handleBackgroundStreamEvent(threadId, event) {
+  const type = String(event.type || '');
+
+  if (type === 'question' || type === 'question_resolved') {
+    handleQuestionEvent(threadId, type, event);
+    return;
+  }
+
+  if (type === 'thread_updated') {
+    const title = String(event.summary || event.title || '').trim();
+    if (!title) return;
+    const listed = state.threads.find((thread) => thread.id === threadId);
+    if (listed && listed.title !== title) {
+      listed.title = title;
+      renderThreads();
+      if (state.currentThread?.parentId === threadId) renderChildBanner();
+    }
+    return;
+  }
+
+  if (type === 'done' || type === 'error') {
+    if (isStaleTurnEvent(threadId, event)) return;
+    endRunning(threadId, type === 'error' ? 'error' : 'idle');
+    if (type === 'error') notifyTurnFinished(threadId, 'error', event.error || event.text || '');
+    else notifyTurnFinished(threadId);
+    return;
+  }
+
+  if (type === 'user_message') {
+    markThreadRunning(threadId);
+    return;
+  }
+
+  markThreadRunning(threadId);
+  if (type === 'subagent_update') renderThreads();
+}

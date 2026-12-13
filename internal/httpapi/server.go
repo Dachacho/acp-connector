@@ -103,6 +103,9 @@ type Server struct {
 	// deleted remembers thread ids whose rows are gone, so a late ask_question
 	// defer (or a finishing turn) cannot resurrect a zombie hub.
 	deleted map[string]struct{}
+	// Count writes, stream setup and background jobs that can still publish
+	// after a delete. Long-lived SSE readers only hold their original hub.
+	publishers int
 
 	// closed rejects new turns, streams, questions, and delegations while the
 	// daemon drains. wg tracks the turn goroutines that must exit before the
@@ -255,6 +258,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		s.startPublisher()
+		defer s.finishPublisher()
+	}
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -367,6 +374,9 @@ func (s *Server) Close() {
 	close(s.closeDone)
 }
 
+func (s *Server) startPublisher()  { s.mu.Lock(); s.publishers++; s.mu.Unlock() }
+func (s *Server) finishPublisher() { s.mu.Lock(); s.publishers--; s.mu.Unlock() }
+
 // spawn runs fn as a tracked goroutine, or reports false when the server is
 // already shutting down so the caller can unwind without starting new work.
 func (s *Server) spawn(fn func()) bool {
@@ -376,9 +386,11 @@ func (s *Server) spawn(fn func()) bool {
 		return false
 	}
 	s.wg.Add(1)
+	s.publishers++
 	s.mu.Unlock()
 	go func() {
 		defer s.wg.Done()
+		defer s.finishPublisher()
 		fn()
 	}()
 	return true
@@ -409,6 +421,9 @@ func (s *Server) janitor() {
 // finished tasks past the retention window, and stale usage readings.
 func (s *Server) prune(now time.Time) {
 	s.mu.Lock()
+	if s.publishers == 0 && len(s.deleted) > 0 {
+		s.deleted = make(map[string]struct{})
+	}
 	for id, h := range s.hubs {
 		if s.turns[id] != nil {
 			continue
@@ -641,398 +656,6 @@ func sortedProviders(providers map[string]provider.Provider) []string {
 	return names
 }
 
-// --- threads ------------------------------------------------------------
-
-type createThreadRequest struct {
-	Title             string `json:"title"`
-	CWD               string `json:"cwd"`
-	Provider          string `json:"provider"`
-	ActiveProvider    string `json:"activeProvider"`
-	Model             string `json:"model"`
-	ActiveModel       string `json:"activeModel"`
-	CreateWorktree    bool   `json:"createWorktree"`
-	Branch            string `json:"branch"`
-	ParentThreadID    string `json:"parentThreadId"`
-	ParentThreadIDSnk string `json:"parent_thread_id"`
-}
-
-// threadSummary is a thread row plus the live prompt (if any) blocking it, so
-// the sidebar can show "needs input" even after a reload.
-type threadSummary struct {
-	store.Thread
-	PendingQuestion *provider.PendingQuestion `json:"pendingQuestion,omitempty"`
-}
-
-// listThreads returns top-level threads and lazily records the source repo of
-// worktree threads created before worktree_repo existed. Backfill is
-// best-effort: a failure leaves the column empty and the UI groups by cwd.
-func (s *Server) listThreads() ([]store.Thread, error) {
-	threads, err := s.store.ListThreads()
-	if err != nil {
-		return nil, err
-	}
-	for i := range threads {
-		s.backfillWorktreeRepo(&threads[i])
-	}
-	return threads, nil
-}
-
-// backfillWorktreeRepo resolves and stores a worktree's source repository once.
-// SetThreadWorktreeRepo leaves updated_at untouched, so the sidebar order holds.
-func (s *Server) backfillWorktreeRepo(thread *store.Thread) {
-	if thread.WorktreeBranch == nil || thread.WorktreeRepo != nil {
-		return
-	}
-	repo, err := worktreeSourceRepo(thread.CWD)
-	if err != nil || repo == "" {
-		return
-	}
-	if err := s.store.SetThreadWorktreeRepo(thread.ID, repo); err != nil {
-		return
-	}
-	thread.WorktreeRepo = &repo
-}
-
-func (s *Server) handleListThreads(w http.ResponseWriter, _ *http.Request) {
-	threads, err := s.listThreads()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	pending := s.pendingQuestions()
-	rows := make([]threadSummary, len(threads))
-	for i, thread := range threads {
-		rows[i] = threadSummary{Thread: thread, PendingQuestion: pending[thread.ID]}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"threads": rows})
-}
-
-func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
-	var req createThreadRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	cwd := strings.TrimSpace(req.CWD)
-	if cwd == "" {
-		writeError(w, http.StatusBadRequest, "cwd is required")
-		return
-	}
-	if !filepath.IsAbs(cwd) {
-		writeError(w, http.StatusBadRequest, "cwd must be an absolute path: "+cwd)
-		return
-	}
-	abs, err := filepath.Abs(cwd)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "cwd is invalid: "+cwd)
-		return
-	}
-	cwd = filepath.Clean(abs)
-	if info, err := os.Stat(cwd); err != nil || !info.IsDir() {
-		writeError(w, http.StatusBadRequest, "cwd is not a directory: "+cwd)
-		return
-	}
-
-	providerName := firstNonEmpty(req.Provider, req.ActiveProvider, store.ProviderOpenCode)
-	if !knownProvider(providerName) {
-		writeError(w, http.StatusBadRequest, "unknown provider: "+providerName)
-		return
-	}
-	model := firstNonEmpty(req.Model, req.ActiveModel, defaultModel(providerName))
-	parent := firstNonEmpty(req.ParentThreadID, req.ParentThreadIDSnk)
-
-	// Validate the parent before touching git: a bad request must never leave a
-	// fresh worktree behind on disk.
-	if parent != "" {
-		if _, err := s.store.GetThread(parent); err != nil {
-			writeError(w, http.StatusBadRequest, "parent thread not found: "+parent)
-			return
-		}
-	}
-
-	worktreeBranch := ""
-	worktreeRepo := ""
-	if req.CreateWorktree {
-		branch := strings.TrimSpace(req.Branch)
-		if branch == "" {
-			branch = "acp/" + shortID()
-		}
-		dest := s.worktreeDestination(cwd, branch)
-		ctx, cancel := context.WithTimeout(r.Context(), defaultGitTimeout)
-		err := gitWorktreeAdd(ctx, cwd, branch, dest)
-		cancel()
-		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		worktreeRepo = cwd
-		if repo, err := worktreeSourceRepo(cwd); err == nil && repo != "" {
-			worktreeRepo = repo
-		}
-		cwd = dest
-		worktreeBranch = branch
-	}
-
-	thread, err := s.store.CreateThread(store.CreateThreadParams{
-		Title:          firstNonEmpty(req.Title, placeholderTitle),
-		CWD:            cwd,
-		WorktreeBranch: worktreeBranch,
-		WorktreeRepo:   worktreeRepo,
-		ParentThreadID: parent,
-		ActiveProvider: providerName,
-		ActiveModel:    model,
-	})
-	if err != nil {
-		if worktreeBranch != "" {
-			removeWorktree(cwd)
-		}
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusCreated, map[string]any{"thread": thread})
-}
-
-func (s *Server) worktreeDestination(cwd, branch string) string {
-	repo := filepath.Base(filepath.Clean(cwd))
-	name := sanitizeBranch(repo) + "-" + sanitizeBranch(branch)
-	return filepath.Join(s.worktrees, name+"-"+shortID())
-}
-
-func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	thread, err := s.store.GetThread(id)
-	if err != nil {
-		writeStoreError(w, err, "thread not found")
-		return
-	}
-	/* The topbar breadcrumb wants repo / branch / title. Worktree threads
-	   already record their branch; for a normal checkout ask git once here
-	   (list polling never pays this cost). */
-	if thread.WorktreeBranch != nil {
-		thread.GitBranch = *thread.WorktreeBranch
-	} else {
-		thread.GitBranch = gitCurrentBranch(r.Context(), thread.CWD)
-	}
-	// Read the in-flight snapshot BEFORE the transcript. A turn that completes
-	// between the two reads may then appear both in the snapshot and as its
-	// persisted answer, but it can never be missing from both.
-	active := s.activeTurn(id)
-	messages, err := s.store.ListMessages(id)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	s.decorateMessages(messages)
-	children, err := s.store.ListChildThreads(id)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	response := map[string]any{
-		"thread":   thread,
-		"messages": messages,
-		"children": children,
-	}
-	// A running turn's in-flight text/tools/thoughts are not persisted yet, so
-	// clients that switch back to (or reload on) this thread hydrate from here.
-	if active != nil {
-		response["activeTurn"] = active
-	}
-	if question := s.pendingQuestion(id); question != nil {
-		response["pendingQuestion"] = question
-	}
-	if queue := s.queueSnapshot(id); queue != nil {
-		response["queue"] = queue.Items
-		response["queuePaused"] = queue.Paused
-	}
-	if usage := s.threadUsageFor(id); usage != nil {
-		response["usage"] = usage
-	}
-	writeJSON(w, http.StatusOK, response)
-}
-
-type patchThreadRequest struct {
-	Title               *string `json:"title"`
-	ActiveProvider      *string `json:"active_provider"`
-	ActiveProviderCamel *string `json:"activeProvider"`
-	ActiveModel         *string `json:"active_model"`
-	ActiveModelCamel    *string `json:"activeModel"`
-	WorktreeBranch      *string `json:"worktree_branch"`
-	WorktreeBranchCamel *string `json:"worktreeBranch"`
-	Status              *string `json:"status"`
-	Resolved            *bool   `json:"resolved"`
-}
-
-func (s *Server) handlePatchThread(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	var req patchThreadRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	thread, err := s.store.GetThread(id)
-	if err != nil {
-		writeStoreError(w, err, "thread not found")
-		return
-	}
-
-	params := store.UpdateThreadParams{
-		WorktreeBranch: firstStringPtr(req.WorktreeBranch, req.WorktreeBranchCamel),
-		Resolved:       req.Resolved,
-	}
-
-	if req.Title != nil {
-		title := strings.TrimSpace(*req.Title)
-		if title == "" {
-			writeError(w, http.StatusBadRequest, "title must not be blank")
-			return
-		}
-		params.Title = &title
-	}
-
-	if provider := firstStringPtr(req.ActiveProvider, req.ActiveProviderCamel); provider != nil {
-		name := strings.TrimSpace(*provider)
-		if !knownProvider(name) {
-			writeError(w, http.StatusBadRequest, "unknown provider: "+name)
-			return
-		}
-		if name != thread.ActiveProvider && s.turnActive(id) {
-			writeError(w, http.StatusConflict, "cannot switch provider while a turn is running")
-			return
-		}
-		params.ActiveProvider = &name
-	}
-
-	if model := firstStringPtr(req.ActiveModel, req.ActiveModelCamel); model != nil {
-		activeModel := strings.TrimSpace(*model)
-		if activeModel == "" {
-			writeError(w, http.StatusBadRequest, "activeModel must not be blank")
-			return
-		}
-		params.ActiveModel = &activeModel
-	}
-
-	if req.Status != nil {
-		status := strings.TrimSpace(*req.Status)
-		switch status {
-		case store.StatusIdle, store.StatusError:
-			params.Status = &status
-		default:
-			writeError(w, http.StatusBadRequest, "status must be idle or error")
-			return
-		}
-	}
-
-	thread, err = s.store.UpdateThread(id, params)
-	if err != nil {
-		writeStoreError(w, err, "thread not found")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"thread": thread})
-}
-
-// errThreadDeleted rejects work addressed to a thread whose DELETE has already
-// committed. Callers surface it to the tool that raced the deletion.
-var errThreadDeleted = errors.New("thread was deleted")
-
-func (s *Server) handleDeleteThread(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-
-	// One transaction removes the thread and every delegated descendant.
-	threads, err := s.store.DeleteThreadTree(id)
-	if err != nil {
-		writeStoreError(w, err, "thread not found")
-		return
-	}
-
-	deleted := make(map[string]struct{}, len(threads))
-	ids := make([]string, 0, len(threads))
-	for _, thread := range threads {
-		deleted[thread.ID] = struct{}{}
-		ids = append(ids, thread.ID)
-	}
-
-	// Collect runtime state under the map lock, then tear it down outside so a
-	// provider goroutine can never deadlock against a gated cancellation.
-	s.mu.Lock()
-	turns := make(map[string]*turnState, len(ids))
-	hubs := make([]*hub, 0, len(ids))
-	taskCancels := make([]context.CancelFunc, 0, len(s.tasks))
-	orphanChildren := make([]string, 0, len(s.tasks))
-	for _, threadID := range ids {
-		s.deleted[threadID] = struct{}{}
-		if turn := s.turns[threadID]; turn != nil {
-			turns[threadID] = turn
-		}
-		if h := s.hubs[threadID]; h != nil {
-			delete(s.hubs, threadID)
-			hubs = append(hubs, h)
-		}
-		delete(s.threadUsage, threadID)
-		delete(s.queues, threadID)
-	}
-	for taskID, task := range s.tasks {
-		_, parentGone := deleted[task.parentID]
-		childID := task.childID()
-		_, childGone := deleted[childID]
-		if !parentGone && !childGone {
-			continue
-		}
-		if childID != "" && !childGone {
-			// The child row appeared after DeleteThreadTree ran, so its cascade
-			// missed it; delete it below to leave no orphan behind.
-			orphanChildren = append(orphanChildren, childID)
-			deleted[childID] = struct{}{}
-			s.deleted[childID] = struct{}{}
-		}
-		if task.cancel != nil {
-			taskCancels = append(taskCancels, task.cancel)
-		}
-		delete(s.tasks, taskID)
-	}
-	s.mu.Unlock()
-
-	for threadID, turn := range turns {
-		s.endTurn(threadID, turn)
-	}
-	// Unblock any ask_question tool waiting on a deleted thread. Its defer now
-	// publishes into the throwaway hub returned by hubFor, not a live one.
-	for _, threadID := range ids {
-		s.cancelPendingQuestion(threadID)
-	}
-	for _, cancel := range taskCancels {
-		cancel()
-	}
-	for _, childID := range orphanChildren {
-		_, _ = s.store.DeleteThreadTree(childID)
-	}
-	for _, h := range hubs {
-		h.close()
-	}
-	for _, thread := range threads {
-		s.removeThreadAttachments(thread.ID)
-		s.removeThreadWorktree(thread)
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-// removeThreadWorktree deletes a worktree created by POST /api/threads, but only
-// for paths under the server's own worktree root. User directories are never
-// touched.
-func (s *Server) removeThreadWorktree(thread store.Thread) {
-	if thread.WorktreeBranch == nil {
-		return
-	}
-	cwd := filepath.Clean(thread.CWD)
-	root := filepath.Clean(s.worktrees)
-	if cwd == root || !strings.HasPrefix(cwd, root+string(os.PathSeparator)) {
-		return
-	}
-	removeWorktree(cwd)
-}
-
 // --- shared helpers -----------------------------------------------------
 
 func (s *Server) hubFor(threadID string) *hub {
@@ -1071,16 +694,19 @@ func (s *Server) mcpURL(threadID string) string {
 	return s.mcpBase + "/mcp?thread_id=" + url.QueryEscape(threadID) + "&key=" + url.QueryEscape(s.mcpKey)
 }
 
-// removeWorktree removes a worktree created by handleCreateThread. Running git
-// from inside the worktree resolves the shared repository metadata; on any
-// failure (already removed, not a repo) fall back to the filesystem so the
-// directory is still gone.
-func removeWorktree(dest string) {
+// Git may remove ignored files even without --force. Preserve them too.
+func removeWorktree(dest string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultGitTimeout)
 	defer cancel()
-	if _, err := runGit(ctx, dest, "worktree", "remove", "--force", dest); err != nil {
-		_ = os.RemoveAll(dest)
+	status, err := runGit(ctx, dest, "status", "--porcelain", "--untracked-files=normal", "--ignored", "--ignore-submodules=none")
+	if err != nil {
+		return err
 	}
+	if status != "" {
+		return errors.New("local changes, untracked or ignored files")
+	}
+	_, err = runGit(ctx, dest, "worktree", "remove", dest)
+	return err
 }
 
 func knownProvider(name string) bool {

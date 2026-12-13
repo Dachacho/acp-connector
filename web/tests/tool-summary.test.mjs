@@ -1,71 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import vm from 'node:vm';
-
 import { loadApp } from './harness.mjs';
 
-const app = loadApp();
-
-/* harness.mjs exposes a fixed list of helpers and does not include
-   summarizeTools / renderPersistedToolGroup, so load the same concatenated
-   modules here with those two names added to the exposure trailer. */
-function loadToolApp() {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const order = ['state', 'notify', 'api', 'markdown', 'timeline', 'sidebar', 'composer', 'drawers', 'main'];
-  const source = order
-    .map((name) => readFileSync(join(here, '..', 'js', `${name}.js`), 'utf8'))
-    .join('\n')
-    .replace(/^import\b[^\n]*\n/gm, '')
-    .replace(/^export\s+/gm, '');
-  const trimmed = source.replace(/boot\(\)\.catch\(\(err\) => \{[\s\S]*$/, '');
-  if (trimmed === source) throw new Error('tool-summary: could not strip boot()');
-
-  const storage = new Map();
-  const sandbox = {
-    document: app.document,
-    window: app.window,
-    location: { hash: '', pathname: '/', search: '' },
-    history: { replaceState() {}, pushState() {} },
-    localStorage: {
-      getItem: (key) => (storage.has(key) ? storage.get(key) : null),
-      setItem: (key, value) => storage.set(key, String(value)),
-      removeItem: (key) => storage.delete(key),
-    },
-    navigator: { platform: '', userAgent: '' },
-    console,
-    URL,
-    URLSearchParams,
-    Intl,
-    TextEncoder,
-    TextDecoder,
-    EventSource: class {},
-    requestAnimationFrame: () => 0,
-    cancelAnimationFrame: () => {},
-    setTimeout: () => 0,
-    clearTimeout: () => {},
-    setInterval: () => 0,
-    clearInterval: () => {},
-    confirm: () => false,
-    alert: () => {},
-    fetch: () => Promise.reject(new Error('network is disabled in tests')),
-  };
-  sandbox.globalThis = sandbox;
-  sandbox.window.document = app.document;
-
-  const exposure = [
-    'summarizeTools', 'renderPersistedToolGroup', 'describeTool', 'formatToolLabel',
-    'createAssistantTurn', 'handleToolStart', 'handleToolEnd', 'el', 'state',
-  ];
-  const trailer = `\n;globalThis.__toolApp = { ${exposure.join(', ')} };\n`;
-  vm.createContext(sandbox);
-  vm.runInContext(trimmed + trailer, sandbox, { filename: 'web/js/main.js' });
-  return sandbox.__toolApp;
-}
-
-const toolApp = loadToolApp();
+const toolApp = loadApp();
 const { summarizeTools } = toolApp;
 
 const tool = (name, detail = '', state) => ({ name, detail, state });

@@ -1,0 +1,318 @@
+/* acp-connector web UI — model-picker module. Native ES module, zero build step. */
+import { EFFORT_LABELS, PINNED_KEY, PROVIDER_SECTIONS, RECENT_KEY, RECENT_LIMIT, dom, el, modelLabel, modelPick, providerLabel, state, toast, writeList } from './state.js';
+import { groupDefaultModel, groupForSelection, modelEffortBadge, modelGroups } from './models.js';
+import { pick } from './normalize.js';
+import { changeModel } from './main.js';
+
+export function renderModelPill() {
+  if (!dom.modelPillBtn) return;
+  const canPick = Boolean(state.currentThreadId) || state.drafting;
+  const provider = state.selection.provider || '';
+  const model = state.selection.model || '';
+  dom.modelPillBtn.disabled = !canPick;
+  dom.modelPillBtn.dataset.provider = provider;
+
+  if (!canPick) {
+    dom.modelPillLabel.textContent = 'No thread';
+    dom.modelPillEffort.hidden = true;
+    dom.modelPillBtn.title = 'Select a thread to pick a model';
+    return;
+  }
+  if (!model) {
+    dom.modelPillLabel.textContent = 'Choose model';
+    dom.modelPillEffort.hidden = true;
+    dom.modelPillBtn.title = 'Choose a model for this thread';
+    return;
+  }
+  const group = groupForSelection({ provider, model }, modelGroups());
+  dom.modelPillLabel.textContent = group ? group.name : modelLabel(provider, model);
+  const badge = modelEffortBadge(provider, model);
+  dom.modelPillEffort.textContent = badge;
+  dom.modelPillEffort.hidden = !badge;
+  dom.modelPillBtn.title = `${providerLabel(provider)} · ${model}`;
+}
+
+export function rememberRecent(group) {
+  if (!group) return;
+  const key = group.key;
+  state.recentModels = [key, ...state.recentModels.filter((item) => item !== key)].slice(0, RECENT_LIMIT);
+  writeList(RECENT_KEY, state.recentModels);
+}
+
+export function togglePin(group) {
+  if (!group) return;
+  const key = group.key;
+  const pinned = state.pinnedModels.includes(key);
+  state.pinnedModels = pinned
+    ? state.pinnedModels.filter((item) => item !== key)
+    : [key, ...state.pinnedModels].slice(0, 12);
+  writeList(PINNED_KEY, state.pinnedModels);
+  renderModelList();
+  toast(pinned ? `Unpinned ${group.name}` : `Pinned ${group.name}`, 'info', 1600);
+}
+
+export function modelRow(group, index) {
+  const selectedGroup = Boolean(groupForSelection(state.selection, [group]));
+  const currentEffort = selectedGroup ? activeGroupEffort(group) : '';
+  const row = el('div', `model-row${selectedGroup ? ' is-selected' : ''}`);
+  row.dataset.index = String(index);
+  row.setAttribute('role', 'option');
+  row.setAttribute('tabindex', '-1');
+  row.setAttribute('aria-selected', selectedGroup ? 'true' : 'false');
+
+  const main = el('span', 'model-row-main');
+  main.appendChild(el('span', 'model-row-name', group.name));
+  main.appendChild(el('span', 'model-row-meta', `${providerLabel(group.provider)} · ${group.baseId}`));
+  row.appendChild(main);
+
+  if (group.efforts.filter((key) => key !== 'default').length > 1) {
+    const strip = el('span', 'model-efforts');
+    strip.setAttribute('role', 'group');
+    strip.setAttribute('aria-label', 'Effort');
+    for (const key of group.efforts) {
+      if (key === 'default') continue;
+      const model = group.variants.get(key);
+      if (!model) continue;
+      const pill = el('button', `effort-pill${currentEffort === key ? ' is-on' : ''}`, EFFORT_LABELS[key] || key);
+      pill.type = 'button';
+      pill.dataset.effort = key;
+      pill.title = `${group.name} · ${EFFORT_LABELS[key] || key}`;
+      pill.addEventListener('click', (event) => {
+        event.stopPropagation();
+        chooseModel(model, group);
+      });
+      strip.appendChild(pill);
+    }
+    row.appendChild(strip);
+  } else {
+    const only = group.efforts.find((key) => key !== 'default');
+    row.appendChild(el('span', 'model-effort-static', only ? EFFORT_LABELS[only] : ''));
+  }
+
+  const pin = el('button', `model-pin${state.pinnedModels.includes(group.key) ? ' is-on' : ''}`);
+  pin.type = 'button';
+  pin.title = state.pinnedModels.includes(group.key) ? 'Unpin model' : 'Pin to top';
+  pin.setAttribute('aria-label', pin.title);
+  pin.textContent = state.pinnedModels.includes(group.key) ? '★' : '☆';
+  pin.addEventListener('click', (event) => {
+    event.stopPropagation();
+    togglePin(group);
+  });
+  row.appendChild(pin);
+
+  row.addEventListener('click', () => {
+    const active = groupDefaultModel(group, currentEffort);
+    if (active) chooseModel(active, group);
+  });
+  row.addEventListener('mouseenter', () => setModelPickActive(index, false));
+  return row;
+}
+
+export function appendModelSection(list, title, groups, cursor) {
+  if (!groups.length) return;
+  const box = el('div', 'model-group');
+  box.appendChild(el('div', 'model-group-head', title));
+  for (const group of groups) box.appendChild(modelRow(group, cursor.index++));
+  list.appendChild(box);
+}
+
+export function renderModelList() {
+  if (!dom.modelList) return;
+  const query = modelPick.query.trim().toLowerCase();
+  const all = modelGroups();
+  const matches = query ? all.filter((group) => group.haystack.includes(query)) : all.slice();
+
+  const byKey = new Map(all.map((group) => [group.key, group]));
+  const pinned = state.pinnedModels.map((key) => byKey.get(key)).filter(Boolean);
+  const recent = state.recentModels
+    .map((key) => byKey.get(key))
+    .filter((group) => group && !pinned.includes(group));
+
+  const ordered = [];
+  if (!query) {
+    for (const group of pinned) if (matches.includes(group)) ordered.push(group);
+    for (const group of recent) if (matches.includes(group) && !ordered.includes(group)) ordered.push(group);
+  }
+  const rest = matches.filter((group) => !ordered.includes(group));
+  for (const group of rest) ordered.push(group);
+
+  dom.modelList.replaceChildren();
+  modelPick.rows = [];
+  modelPick.active = -1;
+  if (dom.modelSearch) dom.modelSearch.removeAttribute('aria-activedescendant');
+
+  if (!state.currentThreadId && !state.drafting) {
+    dom.modelList.appendChild(el('div', 'model-empty', 'Select a thread to choose a model.'));
+    if (dom.modelCount) dom.modelCount.textContent = '';
+    return;
+  }
+  if (!all.length) {
+    dom.modelList.appendChild(el('div', 'model-empty', 'No models available.'));
+    if (dom.modelCount) dom.modelCount.textContent = '';
+    return;
+  }
+  if (!ordered.length) {
+    dom.modelList.appendChild(el('div', 'model-empty', `No models match “${modelPick.query.trim()}”.`));
+    if (dom.modelCount) dom.modelCount.textContent = '0 models';
+    return;
+  }
+
+  const cursor = { index: 0 };
+  if (!query && pinned.length) appendModelSection(dom.modelList, 'Pinned', pinned, cursor);
+  if (!query && recent.length) appendModelSection(dom.modelList, 'Recent', recent, cursor);
+
+  const sections = new Map();
+  for (const group of rest) {
+    if (!sections.has(group.provider)) sections.set(group.provider, []);
+    sections.get(group.provider).push(group);
+  }
+  for (const [provider, groups] of sections) {
+    appendModelSection(dom.modelList, PROVIDER_SECTIONS[provider] || providerLabel(provider), groups, cursor);
+  }
+
+  modelPick.rows = ordered;
+  const rowEls = [...dom.modelList.querySelectorAll('.model-row')];
+  rowEls.forEach((rowEl, index) => {
+    rowEl.dataset.index = String(index);
+    rowEl.id = `model-row-${index}`;
+  });
+  const selectedRow = rowEls.find((rowEl) => rowEl.classList.contains('is-selected'));
+  setModelPickActive(selectedRow ? Number(selectedRow.dataset.index) : 0, false);
+
+  if (dom.modelCount) {
+    const total = all.length;
+    const hint = state.modelsFallback ? ' · loading more…' : '';
+    dom.modelCount.textContent = query
+      ? `${ordered.length} of ${total} models${hint}`
+      : `${total} model${total === 1 ? '' : 's'} · ↑↓ move · ⏎ pick${hint}`;
+  }
+}
+
+export function setModelPickActive(index, scroll = true) {
+  if (!dom.modelList) return;
+  const rows = [...dom.modelList.querySelectorAll('.model-row')];
+  if (!rows.length) {
+    modelPick.active = -1;
+    if (dom.modelSearch) dom.modelSearch.removeAttribute('aria-activedescendant');
+    return;
+  }
+  const next = Math.max(0, Math.min(index, rows.length - 1));
+  modelPick.active = next;
+  rows.forEach((row, i) => {
+    const on = i === next;
+    row.classList.toggle('is-active', on);
+    row.setAttribute('aria-selected', row.classList.contains('is-selected') ? 'true' : 'false');
+  });
+  if (dom.modelSearch) dom.modelSearch.setAttribute('aria-activedescendant', rows[next].id || '');
+  if (scroll) {
+    try { rows[next].scrollIntoView({ block: 'nearest' }); } catch { /* ignore */ }
+  }
+}
+
+export function moveModelPick(delta) {
+  const count = dom.modelList?.querySelectorAll('.model-row').length || 0;
+  if (!count) return;
+  if (modelPick.active < 0) {
+    setModelPickActive(0);
+    return;
+  }
+  setModelPickActive((modelPick.active + delta + count) % count);
+}
+
+export function activeModelRow() {
+  if (!dom.modelList || modelPick.active < 0) return null;
+  const row = dom.modelList.querySelector(`.model-row[data-index="${modelPick.active}"]`);
+  if (!row) return null;
+  return modelPick.rows[modelPick.active] || null;
+}
+
+export function openModelPicker() {
+  if ((!state.currentThreadId && !state.drafting) || !dom.modelPop) return;
+  modelPick.open = true;
+  modelPick.query = '';
+  if (dom.modelSearch) dom.modelSearch.value = '';
+  dom.modelPop.hidden = false;
+  dom.modelPillBtn.setAttribute('aria-expanded', 'true');
+  dom.modelPillBtn.classList.add('is-open');
+  renderModelList();
+  try { dom.modelSearch.focus({ preventScroll: true }); dom.modelSearch.select?.(); } catch { /* ignore */ }
+}
+
+export function closeModelPicker() {
+  if (!modelPick.open || !dom.modelPop) return;
+  modelPick.open = false;
+  dom.modelPop.hidden = true;
+  dom.modelPillBtn.setAttribute('aria-expanded', 'false');
+  dom.modelPillBtn.classList.remove('is-open');
+  modelPick.query = '';
+  if (dom.modelSearch) dom.modelSearch.value = '';
+}
+
+export function toggleModelPicker() {
+  if (modelPick.open) closeModelPicker();
+  else openModelPicker();
+}
+
+export function chooseModel(model, group, close = true) {
+  if (!model) return;
+  if (close) {
+    if (group) rememberRecent(group);
+    closeModelPicker();
+  }
+  if (state.selection.provider === model.provider && state.selection.model === model.id) {
+    renderModelPill();
+    return;
+  }
+  changeModel({ provider: model.provider, model: model.id });
+  if (!close && modelPick.open) renderModelList();
+}
+
+export function activeGroupEffort(group) {
+  if (!group) return '';
+  for (const [key, model] of group.variants.entries()) {
+    if (model.provider === state.selection.provider && model.id === state.selection.model) return key;
+  }
+  return '';
+}
+
+export function handleModelSearchKey(event) {
+  if (event.key === 'ArrowDown') {
+    event.preventDefault();
+    moveModelPick(1);
+    return;
+  }
+  if (event.key === 'ArrowUp') {
+    event.preventDefault();
+    moveModelPick(-1);
+    return;
+  }
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    const group = activeModelRow();
+    if (!group) return;
+    const model = groupDefaultModel(group, activeGroupEffort(group));
+    if (model) chooseModel(model, group);
+    return;
+  }
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    event.stopPropagation();
+    closeModelPicker();
+    dom.prompt?.focus();
+    return;
+  }
+  if ((event.key === 'ArrowLeft' || event.key === 'ArrowRight')
+    && (!dom.modelSearch?.value || event.altKey)) {
+    const group = activeModelRow();
+    if (!group) return;
+    const keys = group.efforts.filter((key) => key !== 'default');
+    if (keys.length < 2) return;
+    event.preventDefault();
+    const current = activeGroupEffort(group);
+    const from = keys.indexOf(current);
+    const step = event.key === 'ArrowRight' ? 1 : -1;
+    const nextKey = keys[(from < 0 ? 0 : (from + step + keys.length) % keys.length)];
+    const model = group.variants.get(nextKey);
+    if (model) chooseModel(model, group, false);
+  }
+}

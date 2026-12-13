@@ -125,12 +125,15 @@ Supporting rules:
   - `state.js` — app/store state, thread + turn snapshots, persistence.
   - `logo.js` — geometric brand mark SVG built with `createElementNS`.
   - `notify.js` — notifications, attention state, settings popover.
-  - `api.js` — REST + SSE client, retries, `Last-Event-ID` resume.
+  - `api.js` handles REST requests. `normalize.js` converts API responses into UI data.
+  - `streams.js` manages SSE connections, retries and resume. `live.js` merges live updates with snapshots.
+  - `usage.js` formats quota and usage data. `models.js` groups model variants for `model-picker.js`.
   - `markdown.js` — streaming-safe markdown renderer (code, inline code, emphasis, lists, links).
   - `sidebar.js` — thread search, flat Recents rows, collapse, resolved toggle, usage line, connection status.
-  - `timeline.js` — messages, activity groups, subagent chips, attachments, lightbox, jump pill.
-  - `composer.js` — dock, queue, model/effort picker, slash popover, send/queue/stop.
-  - `drawers.js` — Diff, Code Viewer, Usage, `ask_question` modal.
+  - `timeline.js` renders conversation history and live turns. `tools.js` groups tool calls and `subagents.js` manages child cards and streams.
+  - `composer.js` handles attachments, sending and cancellation. `draft.js` creates threads and `queue.js` manages follow-up prompts.
+  - `commands.js` handles slash commands. `questions.js` handles agent questions and quick replies.
+  - `drawers.js` — Diff, Code Viewer and Usage.
   - `main.js` — boot, routing, keyboard shortcuts, wiring.
 - **XSS hygiene is non-negotiable:** never assign untrusted content through `innerHTML`. Build nodes with `document.createElement` / `textContent`, or use the renderer's explicit allowlist. Sanitize links and never execute model output.
 - Memory budgets: daemon under ~30 MB RSS, browser tab under ~60 MB. No unbounded caches, no retained DOM for folded/hidden history, prune replay and usage state.

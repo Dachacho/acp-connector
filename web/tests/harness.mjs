@@ -19,7 +19,7 @@ import vm from 'node:vm';
 const here = dirname(fileURLToPath(import.meta.url));
 /* Topological order: dependencies first. Must stay in lockstep with the real
    /js/main.js import graph. */
-const MODULE_ORDER = ['state', 'logo', 'notify', 'api', 'markdown', 'timeline', 'sidebar', 'composer', 'drawers', 'main'];
+export const MODULE_ORDER = ['state', 'logo', 'notify', 'api', 'normalize', 'usage', 'models', 'live', 'streams', 'markdown', 'timeline', 'tools', 'subagents', 'sidebar', 'model-picker', 'commands', 'questions', 'composer', 'queue', 'draft', 'drawers', 'main'];
 
 function readModules() {
   const chunks = MODULE_ORDER.map((name) => (
@@ -118,6 +118,10 @@ class FakeNode {
   }
 
   insertBefore(node, reference) {
+    if (node.isFragment) {
+      for (const child of [...node.childNodes]) this.insertBefore(child, reference);
+      return node;
+    }
     if (!reference) return this.appendChild(node);
     const idx = this.childNodes.indexOf(reference);
     if (idx < 0) return this.appendChild(node);
@@ -294,7 +298,7 @@ export function loadApp() {
     'alignTextDelta', 'isFinalToolStatus', 'isStaleTurnEvent', 'liveHasContent',
     'pruneThreadState', 'state', 'normalizeQueueState', 'normalizeQueuedItems',
     'DRAFT_PREFIX', 'MAX_DRAFT_CHARS', 'draftKey', 'setDraft', 'getDraft', 'discardNewThreadDraft',
-    'normalizeThreadDetail', 'renderQueueBar', 'normalizeAttachment', 'normalizeAttachments',
+    'historyFragment', 'normalizeThreadDetail', 'renderQueueBar', 'normalizeAttachment', 'normalizeAttachments',
     'normalizeMessage', 'normalizeActiveTool', 'normalizeActiveSubagent', 'normalizeActiveTurn',
     'mergeActiveTools', 'mergedSubagentsFor', 'runningSubagentsFor', 'createSubagentCard',
     'applySubagentCardState', 'renderSubagentToolList',
@@ -308,7 +312,7 @@ export function loadApp() {
     'recentFolders', 'renderDraftProjects',
     'activitySummary', 'foldActivity', 'updateJumpButton', 'el',
     'providerLabel', 'modelLabel', 'renderMessage', 'renderTopbarMeta', 'modelRow',
-    'createAssistantTurn', 'appendTurnThought', 'handleToolStart',
+    'createAssistantTurn', 'appendTurnThought', 'handleToolStart', 'handleToolEnd', 'summarizeTools', 'renderPersistedToolGroup',
     'NATIVE_COMMANDS', 'isSupportedCommand', 'filterCommands',
     'notificationsEnabled', 'pendingAttentionCount', 'attentionTitle', 'refreshAttention',
     'renderNotifyButton', 'toggleNotifications', 'toggleSettingsPop', 'closeSettingsPop', 'setConn',
@@ -323,6 +327,7 @@ export function loadApp() {
 
   return {
     ...sandbox.__testApp,
+    setFetch: (fn) => { sandbox.fetch = fn; },
     document,
     window,
     localStorage,

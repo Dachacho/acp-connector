@@ -1,10 +1,19 @@
 /* acp-connector web UI — main module. Native ES module, zero build step. */
 import { FALLBACK_MODELS, HEALTH_MS, LAST_MODEL_KEY, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, basename, dom, el, firstSelection, getDraft, loadingNote, modelLabel, modelPick, persistedSubCards, providerLabel, providerOk, scrollToBottom, setDraft, slashPick, state, threadIdFromHash, toast, writeStored, runtime } from './state.js';
-import { api, closeAllStreams, closeEvents, closeThreadStream, connectEvents, isStaleTurnEvent, liveTurnFromSnapshot, mergeLiveTurn, normalizeModels, normalizeThreadDetail, resolveModels } from './api.js';
+import { api } from './api.js';
+import { closeAllStreams, closeEvents, closeThreadStream, connectEvents } from './streams.js';
+import { isStaleTurnEvent, liveTurnFromSnapshot, mergeLiveTurn } from './live.js';
+import { normalizeModels, normalizeThreadDetail, resolveModels } from './normalize.js';
 import { copyText, openExternalTarget } from './markdown.js';
-import { appendTurnText, appendTurnThought, closeLightbox, closeSubagentStreams, ensureTurn, finishTurn, handleSubagentUpdate, handleToolEnd, handleToolStart, registerChildren, renderMessages, renderSubagentBar, seedLiveTurn, updateJumpButton } from './timeline.js';
+import { appendTurnText, appendTurnThought, closeLightbox, ensureTurn, finishTurn, handleToolEnd, handleToolStart, renderMessages, seedLiveTurn, updateJumpButton } from './timeline.js';
+import { closeSubagentStreams, handleSubagentUpdate, registerChildren, renderSubagentBar } from './subagents.js';
 import { applySidebarState, applyThreadTitle, closeSidebar, closeThreadMenu, loadHealth, loadProjects, loadThreads, openThreadMenu, projectCard, renameThread, renderThreads, setConn, setThreadQuery, startSidebarRename, toggleResolveThread, toggleSidebar, toggleSidebarCollapsed } from './sidebar.js';
-import { addFilesToComposer, applyUserMessageEvent, autosize, browseDraftFolder, cancelQuestion, cancelTurn, clearPendingAttachments, clearPendingUserEchoes, closeDraft, closeDraftFolderPop, closeModelPicker, closeSlashPop, currentCommandCwd, discardNewThreadDraft, draftFolderOpen, handleModelSearchKey, handleQuestionEvent, handleQuestionKey, handleSlashKey, loadCommands, openDraftThread, removeQuickReplies, renderContextMeter, renderModelList, renderModelPill, renderQuestionModal, renderQueueBar, renderQuickReplies, sendMessage, setDraftBranch, setDraftCwd, setDraftWorktree, submitQuestion, syncCommandsForThread, toggleDraftFolderPop, toggleModelPicker, updateSlashPop } from './composer.js';
+import { addFilesToComposer, autosize, cancelTurn, clearPendingAttachments, clearPendingUserEchoes, renderContextMeter, sendMessage } from './composer.js';
+import { applyUserMessageEvent, renderQueueBar } from './queue.js';
+import { browseDraftFolder, closeDraft, closeDraftFolderPop, discardNewThreadDraft, draftFolderOpen, openDraftThread, setDraftBranch, setDraftCwd, setDraftWorktree, toggleDraftFolderPop } from './draft.js';
+import { cancelQuestion, handleQuestionEvent, handleQuestionKey, removeQuickReplies, renderQuestionModal, renderQuickReplies, submitQuestion } from './questions.js';
+import { closeModelPicker, handleModelSearchKey, renderModelList, renderModelPill, toggleModelPicker } from './model-picker.js';
+import { closeSlashPop, currentCommandCwd, handleSlashKey, loadCommands, syncCommandsForThread, updateSlashPop } from './commands.js';
 import { activeCodeTab, closeCodeViewer, closeUsageDrawer, loadUsage, openCodeTarget, openUsageDrawer, resetCodeViewer, scheduleUsageRefresh, toggleCodeWrap } from './drawers.js';
 import { closeSettingsPop, installAudioUnlock, notifyTurnFinished, refreshAttention, renderNotifyButton, toggleNotifications, toggleSettingsPop } from './notify.js';
 import { logoMark } from './logo.js';
@@ -424,13 +433,14 @@ export async function selectThread(id) {
   else setConn(state.esOpen ? 'live' : 'offline', state.esOpen ? 'stream live' : 'offline');
 }
 
-export async function fetchThreadDetail(id) {
-  const raw = await api(`/api/threads/${encodeURIComponent(id)}`);
+export async function fetchThreadDetail(id, before = 0) {
+  const suffix = before ? `?before=${before}` : '';
+  const raw = await api(`/api/threads/${encodeURIComponent(id)}${suffix}`);
   return normalizeThreadDetail(raw, id);
 }
 
 export async function loadThreadDetail(id) {
-  const { thread, messages, children, activeTurn, usage, pendingQuestion, queue, queuePaused } = await fetchThreadDetail(id);
+  const { thread, messages, hasMore, children, activeTurn, usage, pendingQuestion, queue, queuePaused } = await fetchThreadDetail(id);
   if (state.currentThreadId !== id) return;
   if (!thread) throw new Error('Thread not found.');
 
@@ -480,7 +490,7 @@ export async function loadThreadDetail(id) {
   renderModelPill();
   /* The snapshot replaces every bubble, so optimistic echoes are stale. */
   clearPendingUserEchoes(id);
-  renderMessages(messages);
+  renderMessages(messages, hasMore);
   const live = state.liveTurns.get(id);
   if (live && (activeTurn || isThreadRunning(id))) seedLiveTurn(live);
   renderThreadMeta();
@@ -858,7 +868,11 @@ export function wireEvents() {
     scrollToBottom();
     updateJumpButton();
   });
-  dom.messages?.addEventListener('scroll', updateJumpButton, { passive: true });
+  dom.messages?.addEventListener('scroll', () => {
+    updateJumpButton();
+    const first = dom.messagesInner.firstElementChild;
+    if (dom.messages.scrollTop <= 60 && first?.classList.contains('history-more')) first.click();
+  }, { passive: true });
 
   dom.ctxMeter?.addEventListener('click', openUsageDrawer);
   dom.sidebarFoot?.addEventListener('click', openUsageDrawer);

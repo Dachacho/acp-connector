@@ -1,0 +1,543 @@
+package httpapi
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"runtime/debug"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Dachacho/acp-connector/internal/mcp"
+	"github.com/Dachacho/acp-connector/internal/provider"
+	"github.com/Dachacho/acp-connector/internal/store"
+)
+
+const (
+	// A delegated fan-out is bounded so one agent cannot fork an unbounded
+	// number of provider turns on a low-RAM machine.
+	maxActiveDelegationsGlobal    = 8
+	maxActiveDelegationsPerParent = 4
+)
+
+// --- delegation (mcp.Delegator) ----------------------------------------
+
+type delegateTask struct {
+	id        string
+	parentID  string
+	title     string
+	createdAt time.Time
+	// cancel is installed once at reservation and never replaced, so Close and
+	// CancelTask can call it safely even while the reservation is still being
+	// filled in (the wrapper is a no-op until the turn context is armed).
+	cancel context.CancelFunc
+	done   chan struct{}
+
+	// mu guards every field that is filled in after the task is published, so
+	// CancelTask, DELETE, and the child goroutine can all read them safely.
+	mu            sync.Mutex
+	childThreadID string
+	cardMessageID string
+	innerCancel   context.CancelFunc
+	// cancelPending remembers a cancellation that arrived before the turn
+	// context was armed, so it is applied as soon as the task starts.
+	cancelPending bool
+	status        string
+	summary       string
+	errText       string
+	finishedAt    time.Time
+}
+
+// newDelegateTask reserves a task slot in the running state. The caller must
+// publish it under s.mu before doing any slow work.
+func newDelegateTask(parentID, title string) *delegateTask {
+	task := &delegateTask{
+		id:        "task_" + shortID(),
+		parentID:  parentID,
+		title:     title,
+		createdAt: time.Now(),
+		done:      make(chan struct{}),
+		status:    "running",
+	}
+	task.cancel = task.cancelTurn
+	return task
+}
+
+// cancelTurn cancels the delegated turn once beginTurn has armed it. Before
+// that it is a no-op, so a cancellation racing the reservation never panics.
+func (t *delegateTask) cancelTurn() {
+	t.mu.Lock()
+	cancel := t.innerCancel
+	if cancel == nil {
+		t.cancelPending = true
+	}
+	t.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// active reports whether the task still occupies a delegation slot.
+func (t *delegateTask) active() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.status == "running"
+}
+
+// childID returns the delegated child thread id, or "" while the task is still
+// being reserved.
+func (t *delegateTask) childID() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.childThreadID
+}
+
+// armTurn publishes the child thread and its turn cancellation, reporting
+// whether a cancellation arrived before the turn existed so the caller can
+// apply it to the freshly armed context.
+func (t *delegateTask) armTurn(childID string, cancel context.CancelFunc) (cancelPending bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.childThreadID = childID
+	t.innerCancel = cancel
+	return t.cancelPending
+}
+
+// setCardID records the persisted parent-thread card message once it exists.
+func (t *delegateTask) setCardID(id string) {
+	t.mu.Lock()
+	t.cardMessageID = id
+	t.mu.Unlock()
+}
+
+func (t *delegateTask) cardID() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.cardMessageID
+}
+
+// subagentCard is the JSON content of the RoleSystem message that persists a
+// delegated child card in the parent transcript, so it survives reloads.
+type subagentCard struct {
+	Kind          string `json:"kind"`
+	TaskID        string `json:"taskId"`
+	ChildThreadID string `json:"childThreadId"`
+	Title         string `json:"title"`
+	Status        string `json:"status"`
+	Summary       string `json:"summary"`
+}
+
+// finish applies a terminal status. The first terminal transition wins, so a
+// completion racing a cancellation cannot overwrite the winner.
+func (t *delegateTask) finish(status, summary, errText string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.status != "running" {
+		return false
+	}
+	t.status = status
+	t.finishedAt = time.Now()
+	if summary != "" {
+		t.summary = summary
+	}
+	if errText != "" {
+		t.errText = errText
+	}
+	return true
+}
+
+// terminalBefore reports whether the task finished before cutoff.
+func (t *delegateTask) terminalBefore(cutoff time.Time) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.status != "running" && !t.finishedAt.IsZero() && t.finishedAt.Before(cutoff)
+}
+
+func (t *delegateTask) snapshot() mcp.DelegateStatus {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return mcp.DelegateStatus{
+		TaskID:        t.id,
+		ChildThreadID: t.childThreadID,
+		Status:        t.status,
+		Summary:       t.summary,
+		Error:         t.errText,
+	}
+}
+
+// reserveDelegation atomically enforces the global and per-parent caps and
+// publishes a running placeholder for the new task. The placeholder is what
+// makes the reservation visible to concurrent delegates; it is removed again by
+// releaseDelegation if the child thread or its turn cannot be created.
+func (s *Server) reserveDelegation(parentID, title string) (*delegateTask, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// A DELETE that already committed must reject the delegation outright: its
+	// cascade has run, so any child thread created now would be orphaned.
+	if _, gone := s.deleted[parentID]; gone {
+		return nil, errThreadDeleted
+	}
+	if s.closed {
+		return nil, errServerClosed
+	}
+
+	global, perParent := 0, 0
+	for _, task := range s.tasks {
+		if !task.active() {
+			continue
+		}
+		global++
+		if task.parentID == parentID {
+			perParent++
+		}
+	}
+	if global >= maxActiveDelegationsGlobal {
+		return nil, fmt.Errorf("delegation limit reached: %d tasks already running", maxActiveDelegationsGlobal)
+	}
+	if perParent >= maxActiveDelegationsPerParent {
+		return nil, fmt.Errorf("delegation limit reached: %d tasks already running for this thread", maxActiveDelegationsPerParent)
+	}
+
+	task := newDelegateTask(parentID, title)
+	s.tasks[task.id] = task
+	return task, nil
+}
+
+// releaseDelegation discards a reservation that never became a real task and
+// wakes anyone waiting on its done channel.
+func (s *Server) releaseDelegation(task *delegateTask) {
+	if task == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.tasks[task.id] == task {
+		delete(s.tasks, task.id)
+	}
+	s.mu.Unlock()
+	close(task.done)
+}
+
+// DelegateTask implements mcp.Delegator.
+func (s *Server) DelegateTask(ctx context.Context, req mcp.DelegateRequest) (mcp.DelegateStatus, error) {
+	taskText := strings.TrimSpace(req.Task)
+	if taskText == "" {
+		return mcp.DelegateStatus{}, errors.New("task is required")
+	}
+
+	cwd := strings.TrimSpace(req.CWD)
+	parentID := strings.TrimSpace(req.ParentThreadID)
+	if cwd == "" && parentID != "" {
+		if parent, err := s.store.GetThread(parentID); err == nil {
+			cwd = parent.CWD
+		}
+	}
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	if cwd == "" {
+		return mcp.DelegateStatus{}, errors.New("cwd is required")
+	}
+
+	model := firstNonEmpty(req.Model, store.DefaultOpenCodeModel)
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		title = truncateText(firstLine(taskText), 60)
+	}
+
+	// Check the caps and reserve the slot in one critical section so racing
+	// delegates cannot both observe a free slot and overshoot the limit.
+	task, err := s.reserveDelegation(parentID, title)
+	if err != nil {
+		return mcp.DelegateStatus{}, err
+	}
+
+	child, err := s.store.CreateThread(store.CreateThreadParams{
+		Title:          title,
+		CWD:            cwd,
+		ParentThreadID: parentID,
+		ActiveProvider: store.ProviderOpenCode,
+		ActiveModel:    model,
+		Status:         store.StatusRunning,
+	})
+	if err != nil {
+		s.releaseDelegation(task)
+		return mcp.DelegateStatus{}, err
+	}
+
+	taskCtx, turn, err := s.beginTurn(child.ID, store.ProviderOpenCode, model)
+	if err != nil {
+		s.releaseDelegation(task)
+		_ = s.store.SetThreadStatus(child.ID, store.StatusIdle)
+		if errors.Is(err, errServerClosed) {
+			return mcp.DelegateStatus{}, err
+		}
+		return mcp.DelegateStatus{}, errors.New("a turn is already running in the child thread")
+	}
+
+	// Arm the task and check for a concurrent parent DELETE in one critical
+	// section: DELETE either observes the armed child id and removes its row,
+	// or this check observes the deletion and unwinds the child here. Either
+	// way no orphaned child thread is left behind in SQLite.
+	s.mu.Lock()
+	_, parentGone := s.deleted[parentID]
+	cancelPending := false
+	if !parentGone {
+		cancelPending = task.armTurn(child.ID, turn.cancel)
+	}
+	s.mu.Unlock()
+
+	if parentGone {
+		s.endTurn(child.ID, turn)
+		_, _ = s.store.DeleteThreadTree(child.ID)
+		s.releaseDelegation(task)
+		return mcp.DelegateStatus{}, errThreadDeleted
+	}
+	if cancelPending {
+		turn.cancel()
+	}
+
+	s.persistSubagentCard(task)
+	if !s.spawn(func() {
+		s.runDelegated(taskCtx, turn, task, child, taskText, model)
+	}) {
+		s.endTurn(child.ID, turn)
+		_, _ = s.store.DeleteThreadTree(child.ID)
+		s.releaseDelegation(task)
+		return mcp.DelegateStatus{}, errServerClosed
+	}
+
+	if req.Wait {
+		select {
+		case <-task.done:
+		case <-ctx.Done():
+			// The client disconnected; the child keeps running so CancelTask or
+			// TaskResult can still reach it.
+		}
+	}
+	return task.snapshot(), nil
+}
+
+func (s *Server) runDelegated(ctx context.Context, turn *turnState, task *delegateTask, child *store.Thread, taskText, model string) {
+	defer close(task.done)
+	defer s.endTurn(child.ID, turn)
+	defer func() {
+		if r := recover(); r != nil {
+			s.logger.Printf("delegated task %s panic: %v\n%s", task.id, r, debug.Stack())
+			message := fmt.Sprintf("internal error: %v", r)
+			if task.finish("error", "", message) {
+				s.updateSubagentCard(task, "error", message)
+				s.publishSubagent(task, "error", message)
+			}
+			_ = s.store.SetThreadStatus(child.ID, store.StatusError)
+			s.finishTurn(s.hubFor(child.ID), turn, child.ID, provider.StreamEvent{
+				Type:     provider.EventError,
+				ThreadID: child.ID,
+				Error:    message,
+			})
+		}
+	}()
+
+	h := s.hubFor(child.ID)
+
+	fail := func(err error) {
+		cancelled := ctx.Err() != nil || errors.Is(err, context.Canceled)
+		status := "error"
+		threadStatus := store.StatusError
+		message := err.Error()
+		if cancelled {
+			status = "cancelled"
+			threadStatus = store.StatusIdle
+			message = "cancelled"
+		}
+		if task.finish(status, "", message) {
+			s.updateSubagentCard(task, status, message)
+			s.publishSubagent(task, status, message)
+		}
+		_ = s.store.SetThreadStatus(child.ID, threadStatus)
+		if cancelled {
+			s.finishTurn(h, turn, child.ID, provider.StreamEvent{Type: provider.EventDone, ThreadID: child.ID, Status: "cancelled"})
+			return
+		}
+		s.finishTurn(h, turn, child.ID, provider.StreamEvent{Type: provider.EventError, ThreadID: child.ID, Error: err.Error()})
+	}
+
+	p := s.providers[store.ProviderOpenCode]
+	if p == nil {
+		fail(errors.New("opencode provider unavailable"))
+		return
+	}
+
+	userMsg, err := s.store.AppendMessage(store.AppendMessageParams{
+		ThreadID: child.ID,
+		Role:     store.RoleUser,
+		Provider: store.ProviderOpenCode,
+		Model:    model,
+		Content:  taskText,
+	})
+	if err != nil {
+		fail(err)
+		return
+	}
+
+	// Announce the child immediately so the parent card appears before the
+	// provider emits its first delta.
+	s.publishSubagent(task, "running", taskText)
+	lastProgress := time.Now()
+
+	// Keep only the newest output for the parent card: the head is never shown
+	// and a growing builder would make every update O(transcript).
+	progress := ""
+	emit := func(event provider.StreamEvent) {
+		if event.Type == provider.EventChildSession {
+			// The delegated worker spawned its own subagent: mirror it under
+			// the child thread so every level stays openable.
+			s.startMirroredChild(child, event)
+			return
+		}
+		if event.Type == provider.EventUsage && event.Usage != nil {
+			s.trackUsage(child.ID, store.ProviderOpenCode, model, event.Usage)
+		}
+		s.trackProviderQuestion(child.ID, p, event)
+		// Child turns stream through the same hub + snapshot path as normal
+		// turns, so opening the child thread shows live thoughts and tools.
+		s.publishTurnEvent(h, turn, event, child.ID)
+
+		text := event.Text
+		switch event.Type {
+		case provider.EventTextDelta:
+			progress = truncateTail(progress+event.Text, subagentLimit)
+			text = progress
+		case provider.EventToolStart, provider.EventToolEnd:
+			// Tool transitions are rare and meaningful: always forward them.
+			s.publishSubagent(task, "running", event.Summary)
+			return
+		case provider.EventError:
+			text = event.Error
+		}
+		if text == "" {
+			text = progress
+		}
+		if time.Since(lastProgress) < subagentThrottle {
+			return
+		}
+		lastProgress = time.Now()
+		s.publishSubagent(task, "running", text)
+	}
+
+	params := provider.SendParams{
+		ThreadID:  child.ID,
+		SessionID: sessionIDFor(child, store.ProviderOpenCode),
+		CWD:       child.CWD,
+		Model:     model,
+		Prompt:    taskText,
+	}
+	sessionID, finalText, summaries, err := p.Send(ctx, params, emit)
+	if sessionID != "" {
+		_ = s.store.SetProviderSession(child.ID, store.ProviderOpenCode, sessionID)
+	}
+	if err != nil {
+		fail(err)
+		return
+	}
+
+	lastSeq := userMsg.Seq
+	if strings.TrimSpace(finalText) != "" {
+		if assistant, appendErr := s.store.AppendMessage(store.AppendMessageParams{
+			ThreadID: child.ID,
+			Role:     store.RoleAssistant,
+			Provider: store.ProviderOpenCode,
+			Model:    model,
+			Content:  finalText,
+		}); appendErr == nil {
+			lastSeq = assistant.Seq
+		}
+	}
+	for _, summary := range summaries {
+		if strings.TrimSpace(summary) == "" {
+			continue
+		}
+		if row, appendErr := s.store.AppendMessage(store.AppendMessageParams{
+			ThreadID: child.ID,
+			Role:     store.RoleToolSummary,
+			Provider: store.ProviderOpenCode,
+			Model:    model,
+			Content:  summary,
+		}); appendErr == nil {
+			lastSeq = row.Seq
+		}
+	}
+	if lastSeq > 0 {
+		_ = s.store.SetSyncedSeq(child.ID, store.ProviderOpenCode, lastSeq)
+	}
+	_ = s.store.SetThreadStatus(child.ID, store.StatusIdle)
+	terminalStatus := "done"
+	if task.finish("done", truncateText(finalText, summaryLimit), "") {
+		s.updateSubagentCard(task, "done", finalText)
+		s.publishSubagent(task, "done", finalText)
+	} else if task.snapshot().Status == "cancelled" {
+		// A cancellation won the race while the provider was finishing.
+		terminalStatus = "cancelled"
+	}
+	s.finishTurn(h, turn, child.ID, provider.StreamEvent{Type: provider.EventDone, ThreadID: child.ID, Status: terminalStatus})
+}
+
+// persistSubagentCard appends the parent-thread card message that mirrors a
+// delegated task and remembers its id for later status updates.
+func (s *Server) persistSubagentCard(task *delegateTask) {
+	if task.parentID == "" {
+		return
+	}
+	data, err := json.Marshal(subagentCard{
+		Kind:          "subagent",
+		TaskID:        task.id,
+		ChildThreadID: task.childID(),
+		Title:         task.title,
+		Status:        "running",
+	})
+	if err != nil {
+		return
+	}
+	msg, err := s.store.AppendMessage(store.AppendMessageParams{
+		ThreadID: task.parentID,
+		Role:     store.RoleSystem,
+		Content:  string(data),
+	})
+	if err != nil {
+		s.logger.Printf("persist subagent card: %v", err)
+		return
+	}
+	task.setCardID(msg.ID)
+}
+
+// updateSubagentCard rewrites the persisted card with the terminal status and a
+// tail-truncated summary (the newest output matters, not the oldest).
+func (s *Server) updateSubagentCard(task *delegateTask, status, summary string) {
+	if task == nil {
+		return
+	}
+	cardID := task.cardID()
+	if cardID == "" {
+		return
+	}
+	data, err := json.Marshal(subagentCard{
+		Kind:          "subagent",
+		TaskID:        task.id,
+		ChildThreadID: task.childID(),
+		Title:         task.title,
+		Status:        status,
+		Summary:       truncateTail(strings.TrimSpace(summary), subagentLimit),
+	})
+	if err != nil {
+		return
+	}
+	if err := s.store.UpdateMessageContent(cardID, string(data)); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		// ErrNoRows is expected when the parent thread was deleted while the
+		// child was finishing; the cascade removed its card message.
+		s.logger.Printf("update subagent card: %v", err)
+	}
+}
