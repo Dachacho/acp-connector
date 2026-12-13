@@ -140,7 +140,7 @@ test('the settings popover toggles and reports expanded state', () => {
   delete app.dom.settingsBtn;
 });
 
-test('setConn tints the trigger, mirrors the label, and toasts on a dropped live stream', () => {
+test('setConn updates the status light, mirrors the label, and toasts on a dropped live stream', () => {
   reset();
   const text = app.document.createElement('span');
   const btn = app.document.createElement('button');
@@ -150,13 +150,20 @@ test('setConn tints the trigger, mirrors the label, and toasts on a dropped live
 
   app.setConn('live', 'stream live');
   assert.equal(text.textContent, 'Live');
-  assert.ok(!btn.classList.contains('is-warn'));
+  assert.ok(btn.classList.contains('is-live'));
+  app.toggleNotifications();
+  assert.ok(btn.classList.contains('is-muted'));
+  assert.match(btn.title, /muted.*Live/);
 
   app.setConn('offline', 'offline');
   assert.equal(text.textContent, 'Offline');
   assert.equal(text.className, 'settings-conn-text is-offline');
   assert.ok(btn.classList.contains('is-danger'));
-  assert.match(btn.title, /Offline/);
+  assert.ok(!btn.classList.contains('is-live'));
+  assert.match(btn.getAttribute('aria-label'), /muted.*Offline/);
+  app.toggleNotifications();
+  assert.ok(!btn.classList.contains('is-muted'));
+  assert.match(btn.title, /Notifications on.*Offline/);
   assert.equal(app.dom.toasts.querySelectorAll('.toast').length, 1);
 
   app.setConn('reconnecting', 'reconnecting');

@@ -79,14 +79,14 @@ Supporting rules:
 - Thread rows: single line, full-width title, a conversation or worktree icon replaced by a status dot during activity (sage pulsing = running, amber = waiting on your answer, dim = subagent, danger red = failed, idle = outline icon — never text badges; the tooltip/aria-label carries the word), relative time always visible at the right edge, and the worktree branch pill only on hover/focus/active (always on touch).
 - Resolved threads collapse into a `Resolved threads (24)` toggle pinned below the stretching `flex: 1` list, so it never scrolls away; when popped up, resolved rows appear in their own scroll area directly above the toggle, capped at half the sidebar height. The toggle carries the only resolved count, inline as plain tabular text — no pill/badge and no second tally in the Recents label.
 - No per-row action clutter; rename/delete live in a row context menu.
-- **Usage line:** the pinned toggle sits above one quiet footer line at the very bottom: each provider name sits beside its remaining quota or plan in neutral text (`OpenCode 5% left   ACP 0% left`). It is a click target for the Usage drawer, hidden when no provider reports quota. Quota no longer lives in the topbar; connection state lives behind the topbar overflow trigger. RSS and provider chips belong in the Usage drawer header.
+- **Usage line:** the pinned toggle sits above one quiet footer line at the very bottom: each provider name sits beside its remaining quota or plan in neutral text (`OpenCode 5% left   ACP 0% left`). It is a click target for the Usage drawer, hidden when no provider reports quota. RSS and provider chips belong in the Usage drawer header.
 
 ### Topbar — `56px`, single row
 
 - Left: a **repo / branch / thread breadcrumb** — `acp-connector / ⎇ main / thread title`. Repo and branch are `12px` faint text (branch carries a small git glyph; worktree threads use their worktree branch, normal checkouts ask git once per thread detail), separators are dim, and the title stays `13px` and double-click renamable.
-- Right side: only the **overflow trigger** (`⋯`) that opens the settings/status popover. No running/model pills in the topbar — live-turn state stays in the sidebar dot and the composer's Stop button, and the active model stays only in the composer picker.
+- Right side: a single bell button opens the notification and connection popover. A slash marks muted notifications. No running/model pills in the topbar — live-turn state stays in the sidebar dot and the composer's Stop button, and the active model stays only in the composer picker.
 - Responsive: below `900px` the repo segment drops; at `768px` and below only the title remains (branch hides — the composer's Stop still signals a live turn).
-- Connection state is never its own topbar element: the trigger tints amber while reconnecting and red while offline/auth, a toast announces a dropped live stream, and the popover spells the state out. No status dots in the topbar.
+- The light beside the bell is neutral while connecting, green when live, amber while reconnecting and red and square when offline or authentication is required. The popover names the state and a toast announces a dropped live stream.
 - Sidebar-collapse stays in the sidebar head; when the sidebar is collapsed its expand affordance joins the topbar.
 - No tabs, no second row.
 

@@ -805,10 +805,28 @@ kbd {
 /* ---------------------------------------------------------------- settings */
 
 .settings-wrap { position: relative; flex: none; }
-/* The trigger is the only connection chrome in the topbar: silent while
-   healthy, tinted while degraded. The popover carries the detail. */
-.topbar-controls .settings-trigger.is-warn { color: var(--warn); }
-.topbar-controls .settings-trigger.is-danger { color: var(--danger); }
+.topbar-controls .icon-btn.settings-trigger {
+  width: 42px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 0;
+}
+.settings-trigger .ic { width: 17px; height: 17px; }
+.settings-trigger:not(.is-muted) .bell-off,
+.settings-trigger.is-muted .bell-on { display: none; }
+.settings-trigger::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--faint);
+}
+.settings-trigger.is-live::after { background: var(--emerald); }
+.settings-trigger.is-warn::after { background: var(--warn); }
+.settings-trigger.is-danger::after { background: var(--danger); border-radius: 1px; }
+.settings-trigger[aria-expanded="true"] { background: var(--hover); color: var(--text); }
 .settings-pop {
   position: absolute;
   right: 0;

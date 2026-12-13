@@ -130,9 +130,17 @@ export function refreshAttention() {
   document.title = attentionTitle(base);
 }
 
-/* Syncs the settings popover switch with the persisted mute. Kept under its
-   historical name: it is the single render path for the notification toggle. */
+export function renderStatusTrigger(connection = dom.settingsConnText?.textContent || 'Connecting…') {
+  const btn = dom.settingsBtn;
+  if (!btn) return;
+  const on = notificationsEnabled();
+  btn.classList.toggle('is-muted', !on);
+  btn.title = `Notifications ${on ? 'on' : 'muted'} · Connection: ${connection}`;
+  btn.setAttribute('aria-label', btn.title);
+}
+
 export function renderNotifyButton() {
+  renderStatusTrigger();
   const sw = dom.notifySwitch;
   if (!sw) return;
   const on = notificationsEnabled();

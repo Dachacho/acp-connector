@@ -5,7 +5,7 @@ import { closeThreadStream, openThreadStream } from './streams.js';
 import { normalizeProjects, normalizeThread, normalizeThreads, pick, preferCasedPath, projectsFromThreads } from './normalize.js';
 import { quotaMeterEntries, quotaMeterTitle, quotaMeterValue, shortQuotaLabel } from './usage.js';
 import { runningSubagentsFor } from './subagents.js';
-import { refreshAttention } from './notify.js';
+import { refreshAttention, renderStatusTrigger } from './notify.js';
 import { clearThread, isThreadRunning, loadModels, modelsWantedByHealth, renderEmptyState, renderThreadMeta, resetModelsRetry, setRunningUI } from './main.js';
 
 /* The shortcut hint lives next to the New button; fill it from the shared
@@ -88,9 +88,6 @@ const CONN_LABELS = {
 
 let lastConnKind = '';
 
-/* Connection state never adds chrome to the topbar: the overflow trigger
-   tints amber/red when degraded, the popover spells it out, and a toast
-   interrupts only a user who was already connected. */
 export function setConn(kind, label) {
   const friendly = CONN_LABELS[label] || label;
   if (dom.settingsConnText) {
@@ -100,9 +97,8 @@ export function setConn(kind, label) {
   if (dom.settingsBtn) {
     dom.settingsBtn.classList.toggle('is-warn', kind === 'reconnecting');
     dom.settingsBtn.classList.toggle('is-danger', kind === 'offline' || kind === 'auth');
-    const title = kind === 'live' ? 'Settings & status' : `Settings & status — ${friendly}`;
-    dom.settingsBtn.title = title;
-    dom.settingsBtn.setAttribute('aria-label', title);
+    dom.settingsBtn.classList.toggle('is-live', kind === 'live');
+    renderStatusTrigger(friendly);
   }
   if (lastConnKind === 'live' && (kind === 'reconnecting' || kind === 'offline' || kind === 'auth')) {
     toast(kind === 'reconnecting' ? 'Connection lost — reconnecting…' : `Connection lost — ${friendly.toLowerCase()}`, 'error');
