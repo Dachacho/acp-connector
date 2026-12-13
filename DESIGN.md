@@ -79,7 +79,7 @@ Supporting rules:
 - Thread rows: single line, full-width title, a conversation or worktree icon replaced by a status dot during activity (sage pulsing = running, amber = waiting on your answer, dim = subagent, danger red = failed, idle = outline icon — never text badges; the tooltip/aria-label carries the word), relative time always visible at the right edge, and the worktree branch pill only on hover/focus/active (always on touch).
 - Resolved threads collapse into a `Resolved threads (24)` toggle pinned below the stretching `flex: 1` list, so it never scrolls away; when popped up, resolved rows appear in their own scroll area directly above the toggle, capped at half the sidebar height. The toggle carries the only resolved count, inline as plain tabular text — no pill/badge and no second tally in the Recents label.
 - No per-row action clutter; rename/delete live in a row context menu.
-- **Usage line:** the pinned toggle sits above one quiet footer line at the very bottom: a neutral dot, provider name and remaining quota per provider, with no separator glyph (`● OpenCode 5% left   ● ACP 0% left`). Quota is informational here and never colored amber/red; the dot stays faint. It is a click target for the Usage drawer, hidden when no provider reports quota. Quota no longer lives in the topbar; connection state lives behind the topbar overflow trigger. RSS and provider chips belong in the Usage drawer header.
+- **Usage line:** the pinned toggle sits above one quiet footer line at the very bottom: each provider name sits beside its remaining quota or plan in neutral text (`OpenCode 5% left   ACP 0% left`). It is a click target for the Usage drawer, hidden when no provider reports quota. Quota no longer lives in the topbar; connection state lives behind the topbar overflow trigger. RSS and provider chips belong in the Usage drawer header.
 
 ### Topbar — `56px`, single row
 
@@ -113,7 +113,7 @@ Supporting rules:
 
 ### Right-side drawers and modal
 
-- Drawers slide from the right: **Git Diff**, **Code Viewer**, **Usage**. Usage drawer header carries RSS + provider chips.
+- Drawers slide from the right: **Git Diff**, **Code Viewer**, **Usage**. The Usage header shows provider status and RSS. Group quota windows by provider with reset times beside the labels and remaining percentages aligned right. Separate providers with hairlines. A single token table compares today, the last seven days and all time, with totals, turns and reported cost.
 - `ask_question` modal: numbered options `1`–`9`, `Enter` confirms, keyboard-first, single focused question at a time.
 
 ---
@@ -147,4 +147,4 @@ Supporting rules:
 3. Every interactive element has visible hover, focus-visible, and pressed states within `120ms`.
 4. Keyboard access is not optional: sidebar toggle, drawers, picker, slash menu, and question modal all work without a mouse.
 5. When in doubt, remove chrome and widen whitespace before adding another surface.
-6. Status color is signal, never decoration: the sidebar quota line is informational, so its dot and values stay neutral even when a window runs low.
+6. Status color is signal, never decoration: the sidebar quota line is informational, so its labels and values stay neutral even when a window runs low.

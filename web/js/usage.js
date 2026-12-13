@@ -1,5 +1,5 @@
 /* acp-connector web UI — usage module. Native ES module, zero build step. */
-import { PROVIDER_ORDER, bucketTotal, clampPercent, providerLabel, state } from './state.js';
+import { PROVIDER_ORDER, bucketTotal, clampPercent, providerLabel } from './state.js';
 import { pick, toCount } from './normalize.js';
 
 /* --------------------------------------------------------------- helpers */
@@ -211,10 +211,4 @@ export function sumUsageBuckets(buckets) {
     total.costUsd += Number(bucket.costUsd) || 0;
   }
   return total;
-}
-
-export function combinedUsage(windowKey = 'today') {
-  const summary = state.usageSummary;
-  if (!summary) return null;
-  return sumUsageBuckets(PROVIDER_ORDER.map((name) => summary.providers?.[name]?.[windowKey]));
 }

@@ -1,7 +1,7 @@
 /* acp-connector web UI — drawers module. Native ES module, zero build step. */
-import { PROVIDER_ORDER, basename, bucketTotal, clampPercent, dom, el, formatCompact, formatCost, loadingNote, safeHttpUrl, state, toast, runtime } from './state.js';
+import { PROVIDER_ORDER, basename, bucketTotal, clampPercent, dom, el, formatCompact, formatCost, loadingNote, providerLabel, safeHttpUrl, state, toast, runtime } from './state.js';
 import { api } from './api.js';
-import { combinedUsage, formatResetCountdown, normalizeUsageBucket, normalizeUsageSummary, quotaMeterState, sumUsageBuckets } from './usage.js';
+import { formatResetCountdown, normalizeUsageBucket, normalizeUsageSummary, quotaMeterState, sumUsageBuckets } from './usage.js';
 import { highlightCode } from './markdown.js';
 import { closeSidebar, renderQuotaMeters } from './sidebar.js';
 import { closeModelPicker } from './model-picker.js';
@@ -293,84 +293,56 @@ function bucketTooltip(bucket) {
   return parts.join(' · ');
 }
 
-function buildUsageKpiCell(label, bucket, subtextOverride = '') {
-  const data = bucket || normalizeUsageBucket({});
-  const total = bucketTotal(data);
-  const cell = el('div', 'usage-kpi');
-  cell.title = bucketTooltip(data);
-  cell.appendChild(el('span', 'usage-kpi-label', label));
-  cell.appendChild(el('span', 'usage-kpi-val', formatCompact(total)));
-  let sub = subtextOverride;
-  if (!sub) {
-    if (data.costUsd > 0) sub = formatCost(data.costUsd);
-    else if (data.turns > 0) sub = `${data.turns} turn${data.turns === 1 ? '' : 's'}`;
-  }
-  if (sub) cell.appendChild(el('span', 'usage-kpi-sub', sub));
-  return cell;
-}
-
-/* Compact 3-column KPI strip + 6px stacked horizontal provider-share bar. */
 export function buildUsageOverviewSection(summary) {
-  const today = combinedUsage('today') || sumUsageBuckets([]);
-  const week = combinedUsage('week') || sumUsageBuckets([]);
-  const allTime = combinedUsage('allTime') || sumUsageBuckets([]);
+  const periods = [['today', 'Today'], ['week', '7 days'], ['allTime', 'All time']];
+  const table = el('table', 'usage-table');
+  table.appendChild(el('caption', '', 'Token usage'));
+  const head = el('thead');
+  const headers = el('tr');
+  headers.appendChild(el('th', '', 'Provider'));
+  for (const [, label] of periods) headers.appendChild(el('th', '', label));
+  head.appendChild(headers);
+  table.appendChild(head);
 
-  const section = el('section', 'usage-section');
-  const card = el('div', 'usage-card usage-overview-card');
-
-  const kpis = el('div', 'usage-kpi-strip');
-  kpis.append(
-    buildUsageKpiCell('Today', today),
-    buildUsageKpiCell('7-Day', week),
-    buildUsageKpiCell('All-Time', allTime),
-  );
-  card.appendChild(kpis);
-
-  /* Stacked horizontal provider-share bar + compact 1-line legend. */
-  const shares = PROVIDER_ORDER.map((name) => ({
-    name,
-    label: name === 'acp' ? 'Antigravity' : 'OpenCode',
-    tokens: bucketTotal(summary.providers?.[name]?.allTime) || bucketTotal(summary.providers?.[name]?.today),
-  }));
-  const shareTotal = shares.reduce((sum, item) => sum + item.tokens, 0);
-
-  const shareWrap = el('div', 'usage-share');
-  const track = el('div', 'usage-share-track');
-  track.setAttribute('aria-label', 'Provider token share');
-  for (const item of shares) {
-    const pct = shareTotal > 0 ? (item.tokens / shareTotal) * 100 : 0;
-    if (pct <= 0) continue;
-    const seg = el('span', `usage-share-seg is-${item.name}`);
-    seg.style.width = `${pct.toFixed(2)}%`;
-    seg.title = `${item.label}: ${formatCompact(item.tokens)} (${Math.round(pct)}%)`;
-    track.appendChild(seg);
+  function addRow(parent, label, buckets, format) {
+    const row = el('tr');
+    const title = el('th', '', label);
+    title.scope = 'row';
+    row.appendChild(title);
+    for (const bucket of buckets) {
+      const cell = el('td', '', format(bucket));
+      cell.title = bucketTooltip(bucket);
+      row.appendChild(cell);
+    }
+    parent.appendChild(row);
   }
-  shareWrap.appendChild(track);
 
-  const legend = el('div', 'usage-share-legend');
-  for (const item of shares) {
-    const pct = shareTotal > 0 ? Math.round((item.tokens / shareTotal) * 100) : 0;
-    const entry = el('span', 'usage-share-item');
-    entry.appendChild(el('span', 'usage-share-name', item.label));
-    entry.appendChild(el('span', 'usage-share-pct', shareTotal > 0 ? `${pct}%` : '0%'));
-    legend.appendChild(entry);
+  const body = el('tbody');
+  const tokens = (bucket) => formatCompact(bucketTotal(bucket));
+  for (const name of PROVIDER_ORDER) {
+    addRow(body, providerLabel(name), periods.map(([key]) => summary.providers[name]?.[key]), tokens);
   }
-  shareWrap.appendChild(legend);
-  card.appendChild(shareWrap);
-
-  section.appendChild(card);
-  return section;
+  const totals = periods.map(([key]) =>
+    sumUsageBuckets(PROVIDER_ORDER.map((name) => summary.providers[name]?.[key])));
+  const foot = el('tfoot');
+  addRow(foot, 'Total tokens', totals, tokens);
+  addRow(foot, 'Turns', totals, (bucket) => formatCompact(bucket.turns));
+  if (totals.some((bucket) => bucket.costUsd > 0)) {
+    addRow(foot, 'Cost', totals, (bucket) => bucket.costUsd > 0 ? formatCost(bucket.costUsd) : '—');
+  }
+  table.append(body, foot);
+  return table;
 }
 
-/* Subscription quota block: live windows when present, an observed tier
-   otherwise, plus optional console/upgrade link. */
-export function buildUsageQuotaBlock(quota) {
-  const wrap = el('div', 'usage-quota');
+export function buildUsageQuotaBlock(quota, name, tier) {
+  const wrap = el('section', 'usage-quota');
   const head = el('div', 'usage-quota-head');
-  head.appendChild(el('span', 'usage-quota-title', 'Subscription quota'));
-  if (quota.plan) head.appendChild(el('span', 'usage-quota-plan', quota.plan));
-  const source = quota.source === 'tier' ? 'tier' : quota.source === 'live' ? 'live' : '';
-  if (source) head.appendChild(el('span', `usage-quota-source is-${source}`, source));
+  const title = name ? providerLabel(name) : 'Subscription quota';
+  head.appendChild(el('h3', '', title));
+  const plans = new Set([quota.plan, tier?.name]);
+  for (const plan of plans) {
+    if (plan && plan !== title) head.appendChild(el('span', 'usage-quota-plan', plan));
+  }
   wrap.appendChild(head);
 
   if (quota.windows?.length) {
@@ -378,7 +350,11 @@ export function buildUsageQuotaBlock(quota) {
     for (const window of quota.windows) {
       const row = el('div', 'usage-quota-window');
       const top = el('div', 'usage-goal-head');
-      top.appendChild(el('span', 'usage-goal-label', window.label));
+      const label = el('span', 'usage-goal-label');
+      label.appendChild(document.createTextNode(window.label));
+      const reset = formatResetCountdown(window.resetsAt);
+      if (reset) label.appendChild(el('span', 'usage-quota-reset', reset));
+      top.appendChild(label);
       const pct = Math.round(clampPercent(window.remainingPercent));
       const val = el('span', 'usage-goal-value', window.limited ? 'limit reached' : `${pct}% remaining`);
       const meterState = quotaMeterState(window);
@@ -398,8 +374,6 @@ export function buildUsageQuotaBlock(quota) {
       bar.appendChild(fill);
       row.appendChild(bar);
 
-      const reset = formatResetCountdown(window.resetsAt);
-      if (reset) row.appendChild(el('span', 'usage-quota-reset', reset));
       list.appendChild(row);
     }
     wrap.appendChild(list);
@@ -428,59 +402,19 @@ export function buildUsageQuotaBlock(quota) {
     link.href = linkUrl;
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
-    wrap.appendChild(link);
+    head.appendChild(link);
   }
   return wrap;
 }
 
 export function buildUsageQuotasSection(summary) {
-  const entries = PROVIDER_ORDER
-    .map((name) => ({ name, quota: summary.providers?.[name]?.quota }))
-    .filter((item) => Boolean(item.quota));
-  if (!entries.length) return null;
-
-  const section = el('section', 'usage-section');
-  const head = el('div', 'usage-section-head');
-  head.appendChild(el('h3', '', 'Live Subscription Quotas'));
-  section.appendChild(head);
-
-  for (const { name, quota } of entries) {
-    const card = el('div', 'usage-card usage-quota-card');
-    card.dataset.provider = name;
-    card.appendChild(buildUsageQuotaBlock(quota));
-    section.appendChild(card);
+  const section = el('div', 'usage-quotas');
+  for (const name of PROVIDER_ORDER) {
+    const { quota, tier } = summary.providers[name] || {};
+    if (!quota && !tier?.name) continue;
+    section.appendChild(buildUsageQuotaBlock(quota || {}, name, tier));
   }
-  return section;
-}
-
-export function buildUsageProviderCard(name, entry) {
-  const card = el('section', 'usage-card usage-provider-card');
-  const head = el('div', 'usage-provider-head');
-  const titleWrap = el('div', 'usage-provider-title');
-  titleWrap.appendChild(el('span', 'usage-provider-name', name === 'acp' ? 'Antigravity' : 'OpenCode'));
-  if (entry?.tier?.name) {
-    const tier = el('span', 'tier-pill', entry.tier.name);
-    tier.title = entry.tier.id || entry.tier.name;
-    titleWrap.appendChild(tier);
-  }
-  head.appendChild(titleWrap);
-  head.appendChild(el('span', 'usage-provider-total', `${formatCompact(bucketTotal(entry?.allTime))} tok`));
-  card.appendChild(head);
-
-  const stats = el('div', 'usage-provider-stats');
-  for (const [label, bucket] of [
-    ['Today', entry?.today],
-    ['7-Day', entry?.week],
-    ['All-Time', entry?.allTime],
-  ]) {
-    const cell = el('div', 'usage-provider-stat');
-    cell.title = bucketTooltip(bucket);
-    cell.appendChild(el('span', 'usage-provider-stat-label', label));
-    cell.appendChild(el('span', 'usage-provider-stat-val', formatCompact(bucketTotal(bucket))));
-    stats.appendChild(cell);
-  }
-  card.appendChild(stats);
-  return card;
+  return section.children.length ? section : null;
 }
 
 export function renderUsageDrawer() {
@@ -493,20 +427,9 @@ export function renderUsageDrawer() {
   }
 
   const fragment = document.createDocumentFragment();
-  fragment.appendChild(buildUsageOverviewSection(summary));
-
   const quotas = buildUsageQuotasSection(summary);
   if (quotas) fragment.appendChild(quotas);
-
-  const providerSection = el('section', 'usage-section');
-  const providerHead = el('div', 'usage-section-head');
-  providerHead.appendChild(el('h3', '', 'Providers'));
-  providerSection.appendChild(providerHead);
-  for (const name of PROVIDER_ORDER) {
-    providerSection.appendChild(buildUsageProviderCard(name, summary.providers?.[name]));
-  }
-  fragment.appendChild(providerSection);
-
+  fragment.appendChild(buildUsageOverviewSection(summary));
   body.replaceChildren(fragment);
 }
 
