@@ -176,3 +176,92 @@ test('question events update the pending map for background threads too', () => 
   app.handleQuestionEvent('t1', 'question_resolved', { toolId: 'q9' });
   assert.equal(app.state.pendingQuestions.has('t1'), false);
 });
+
+test('shouldNotifyTurn is false for the visible current thread, true when hidden or background', () => {
+  reset();
+  const prevHidden = app.document.hidden;
+  try {
+    app.document.hidden = false;
+    app.state.currentThreadId = 't1';
+    assert.equal(app.shouldNotifyTurn('t1'), false);
+    assert.equal(app.shouldNotifyTurn('t1', { hidden: false, currentId: 't1' }), false);
+    assert.equal(app.shouldNotifyTurn('t2'), true);
+    assert.equal(app.shouldNotifyTurn('t2', { hidden: false, currentId: 't1' }), true);
+
+    app.document.hidden = true;
+    assert.equal(app.shouldNotifyTurn('t1'), true);
+    assert.equal(app.shouldNotifyTurn('t1', { hidden: true, currentId: 't1' }), true);
+
+    assert.equal(app.shouldNotifyTurn(''), false);
+    assert.equal(app.shouldNotifyTurn('', { hidden: true, currentId: 't1' }), false);
+    assert.equal(app.shouldNotifyTurn(null), false);
+  } finally {
+    app.document.hidden = prevHidden;
+  }
+});
+
+test('notifyTurnFinished fires only when the user is not looking at the thread', () => {
+  reset();
+  const prevHidden = app.document.hidden;
+  const wasEnabled = app.notificationsEnabled();
+  app.state.threads = [thread({ id: 't1' }), thread({ id: 't2', title: 'Background' })];
+  try {
+    if (!app.notificationsEnabled()) app.toggleNotifications();
+    app.document.hidden = false;
+    app.state.currentThreadId = 't1';
+    assert.equal(app.notifyTurnFinished('t1'), false);
+    assert.equal(app.notifyTurnFinished('t1', 'error', 'boom'), false);
+    assert.equal(app.notifyTurnFinished('t2'), true);
+    assert.equal(app.notifyTurnFinished('t2', 'error', 'boom'), true);
+
+    app.document.hidden = true;
+    assert.equal(app.notifyTurnFinished('t1'), true);
+    assert.equal(app.notifyTurnFinished(''), false);
+  } finally {
+    app.document.hidden = prevHidden;
+    if (app.notificationsEnabled() !== wasEnabled) app.toggleNotifications();
+  }
+});
+
+test('notifyTurnFinished stays quiet when notifications are muted', () => {
+  reset();
+  const prevHidden = app.document.hidden;
+  const wasEnabled = app.notificationsEnabled();
+  try {
+    if (app.notificationsEnabled()) app.toggleNotifications();
+    assert.equal(app.notificationsEnabled(), false);
+    app.document.hidden = true;
+    app.state.currentThreadId = 't1';
+    assert.equal(app.shouldNotifyTurn('t2'), true);
+    assert.equal(app.notifyTurnFinished('t1'), false);
+    assert.equal(app.notifyTurnFinished('t2'), false);
+    assert.equal(app.notifyTurnFinished('t2', 'error', 'boom'), false);
+  } finally {
+    app.document.hidden = prevHidden;
+    if (app.notificationsEnabled() !== wasEnabled) app.toggleNotifications();
+  }
+});
+
+test('notifyTurnFinished does not throw when AudioContext/Notification are absent', () => {
+  reset();
+  const prevHidden = app.document.hidden;
+  const wasEnabled = app.notificationsEnabled();
+  app.state.threads = [thread({ id: 't2', title: 'Background' })];
+  try {
+    if (!app.notificationsEnabled()) app.toggleNotifications();
+    /* The harness window has no AudioContext and the sandbox global has no
+       Notification; make the absence explicit before exercising the path. */
+    delete app.window.AudioContext;
+    delete app.window.webkitAudioContext;
+    assert.equal(app.window.AudioContext, undefined);
+    app.document.hidden = true;
+    app.state.currentThreadId = 't1';
+    assert.doesNotThrow(() => app.notifyTurnFinished('t2'));
+    assert.equal(app.notifyTurnFinished('t2'), true);
+    assert.doesNotThrow(() => app.notifyTurnFinished('t2', 'error', 'boom'));
+    assert.equal(app.notifyTurnFinished('t2', 'error', 'boom'), true);
+  } finally {
+    app.document.hidden = prevHidden;
+    if (app.notificationsEnabled() !== wasEnabled) app.toggleNotifications();
+  }
+});

@@ -6,7 +6,7 @@ import { appendTurnText, appendTurnThought, closeLightbox, closeSubagentStreams,
 import { applySidebarState, applyThreadTitle, closeSidebar, closeThreadMenu, loadHealth, loadProjects, loadThreads, openThreadMenu, projectCard, renameThread, renderThreads, setConn, startSidebarRename, toggleResolveThread, toggleSidebar } from './sidebar.js';
 import { addFilesToComposer, applyUserMessageEvent, autosize, browseDraftFolder, cancelQuestion, cancelTurn, clearPendingAttachments, clearPendingUserEchoes, closeDraft, closeDraftFolderPop, closeModelPicker, closeSlashPop, currentCommandCwd, discardDraft, draftFolderOpen, handleModelSearchKey, handleQuestionEvent, handleQuestionKey, handleSlashKey, loadCommands, openDraftThread, removeQuickReplies, renderContextMeter, renderModelList, renderModelPill, renderQuestionModal, renderQueueBar, renderQuickReplies, sendMessage, setDraftBranch, setDraftCwd, setDraftWorktree, submitQuestion, syncCommandsForThread, toggleDraftFolderPop, toggleModelPicker, updateSlashPop } from './composer.js';
 import { activeCodeTab, closeCodeViewer, closeUsageDrawer, loadUsage, openCodeTarget, openUsageDrawer, resetCodeViewer, scheduleUsageRefresh, toggleCodeWrap } from './drawers.js';
-import { closeSettingsPop, installAudioUnlock, refreshAttention, renderNotifyButton, toggleNotifications, toggleSettingsPop } from './notify.js';
+import { closeSettingsPop, installAudioUnlock, notifyTurnFinished, refreshAttention, renderNotifyButton, toggleNotifications, toggleSettingsPop } from './notify.js';
 import { logoMark } from './logo.js';
 
 export async function loadModels() {
@@ -582,6 +582,7 @@ export function handleStreamEvent(event) {
       const threadId = state.currentThreadId;
       if (turn) finishTurn(turn);
       endRunning(threadId);
+      notifyTurnFinished(threadId);
       scheduleUsageRefresh();
       if (empty && threadId) {
         loadThreadDetail(threadId).catch(() => { /* keep streamed view */ });
@@ -599,6 +600,7 @@ export function handleStreamEvent(event) {
         finishTurn(turn);
       }
       endRunning(state.currentThreadId, 'error');
+      notifyTurnFinished(state.currentThreadId, 'error', message);
       toast(message, 'error');
       break;
     }
