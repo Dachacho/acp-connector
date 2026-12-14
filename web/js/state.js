@@ -94,6 +94,7 @@ export const state = {
   draft: null, // { cwd, worktree, branch }
   draftReturnId: null,
   currentThreadId: null,
+  checkpoint: null,
   currentThread: null,
   currentChildren: [],
   loadingId: null,

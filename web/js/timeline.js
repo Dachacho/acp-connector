@@ -1,5 +1,6 @@
 /* acp-connector web UI — timeline module. Native ES module, zero build step. */
 import { dom, el, formatClock, isNearBottom, modelLabel, persistedSubCards, providerLabel, scrollToBottom, state, toast, runtime, svgIcon } from './state.js';
+import { refreshDiffBadge } from './drawers.js';
 import { api } from './api.js';
 import { isFinalToolStatus } from './live.js';
 import { copyText, markdownBlockEnd, renderMarkdown, renderMarkdownInto, splitMarkdownText } from './markdown.js';
@@ -50,7 +51,7 @@ export function renderUserAttachments(container, attachments) {
   return wrap;
 }
 
-export function renderMessage(message, fallbackProvider = '') {
+export function renderMessage(message, fallbackProvider = '', editable = true) {
   if (message.role === 'system') {
     const sub = parseSubagentPayload(message.content);
     if (sub) {
@@ -73,7 +74,7 @@ export function renderMessage(message, fallbackProvider = '') {
       article.appendChild(body);
     }
     renderUserAttachments(article, message.attachments);
-    if (message.id) article.appendChild(createEditButton(article, message));
+    if (editable && message.id) article.appendChild(createEditButton(article, message));
     return article;
   }
 
@@ -119,7 +120,7 @@ function historyButton(id, before) {
       const top = box.scrollTop;
       const height = box.scrollHeight;
       if (page.messages.length) {
-        const fragment = historyFragment(page.messages, page.hasMore);
+        const fragment = historyFragment(page.messages, page.hasMore, !dom.messagesInner.querySelector('.msg-edit-btn'));
         dom.messagesInner.insertBefore(fragment, button);
       }
       button.remove();
@@ -133,7 +134,8 @@ function historyButton(id, before) {
   return button;
 }
 
-function historyFragment(messages, hasMore) {
+function historyFragment(messages, hasMore, allowEdit = true) {
+  const latest = allowEdit && messages.findLast((m) => m.role === 'user' && m.id);
   const fragment = document.createDocumentFragment();
   if (hasMore && messages[0]?.seq) fragment.appendChild(historyButton(state.currentThreadId, messages[0].seq));
   runtime.collectingPersistedSubs = true;
@@ -151,7 +153,7 @@ function historyFragment(messages, hasMore) {
         continue;
       }
       flushToolBatch();
-      fragment.appendChild(renderMessage(message));
+      fragment.appendChild(renderMessage(message, '', message === latest));
     }
     flushToolBatch();
   } finally {
@@ -743,6 +745,17 @@ function openMessageEditor(article, message, editButton) {
   input.rows = 2;
   input.setAttribute('aria-label', 'Edit prompt');
   const actions = el('div', 'msg-edit-actions');
+  const checkpoint = state.checkpoint;
+  let revertBox;
+  if (checkpoint?.count > 0 && !checkpoint.undo && !checkpoint.notice &&
+      (!checkpoint.seq || !message.seq || checkpoint.seq === message.seq)) {
+    const label = el('label', 'msg-edit-revert');
+    revertBox = el('input', 'msg-edit-checkbox');
+    revertBox.type = 'checkbox';
+    revertBox.checked = true;
+    label.append(revertBox, el('span', '', `Revert ${checkpoint.count} file${checkpoint.count === 1 ? '' : 's'}`));
+    actions.appendChild(label);
+  }
   const resend = el('button', 'btn btn-primary msg-edit-resend', 'Resend');
   resend.type = 'button';
   const cancel = el('button', 'btn btn-ghost msg-edit-cancel', 'Cancel');
@@ -775,6 +788,8 @@ function openMessageEditor(article, message, editButton) {
     const selection = state.selection || {};
     const provider = selection.provider || state.currentThread?.provider || '';
     const model = selection.model || state.currentThread?.model || '';
+    const revert = Boolean(revertBox?.checked);
+    if (revertBox) revertBox.disabled = true;
     form._submitting = true;
     input.disabled = true;
     resend.disabled = true;
@@ -782,11 +797,13 @@ function openMessageEditor(article, message, editButton) {
     try {
       await api(
         `/api/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(message.id)}/edit`,
-        { method: 'POST', body: { content, provider, model } },
+        { method: 'POST', body: { content, provider, model, revert, checkpoint_id: revert ? checkpoint.id : undefined } },
       );
       if (state.currentThreadId !== threadId) return;
+      if (revert) refreshDiffBadge(true);
       await loadThreadDetail(threadId);
     } catch (err) {
+      if (revertBox) revertBox.disabled = false;
       form._submitting = false;
       input.disabled = false;
       resend.disabled = false;

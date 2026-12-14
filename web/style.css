@@ -895,6 +895,17 @@ kbd {
 .msg-edit-input:focus-visible { border-color: var(--accent-line); outline: none; }
 .msg-edit-input:disabled { opacity: 0.65; }
 .msg-edit-actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--sp-3); flex-wrap: wrap; }
+.msg-edit-revert {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-3);
+  margin-inline-end: auto;
+  min-height: 30px;
+  font-size: 13px;
+  color: var(--text);
+  cursor: pointer;
+}
+.msg-edit-checkbox { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); cursor: inherit; }
 .msg-edit-actions .btn { min-height: 30px; padding-inline: var(--sp-6); }
 
 .turn-wait-banner { color: var(--dim); font-size: var(--fs-sm); }

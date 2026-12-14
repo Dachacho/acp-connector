@@ -11,6 +11,8 @@ import (
 )
 
 type editMessageRequest struct {
+	Revert              bool              `json:"revert"`
+	CheckpointID        string            `json:"checkpoint_id"`
 	Content             string            `json:"content"`
 	Provider            string            `json:"provider"`
 	ActiveProvider      string            `json:"active_provider"`
@@ -94,6 +96,15 @@ func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := s.store.CheckLatestUser(id, messageID); err != nil {
+		if errors.Is(err, store.ErrNotLatestUser) {
+			writeError(w, 409, err.Error())
+		} else {
+			writeError(w, 500, err.Error())
+		}
+		return
+	}
+
 	var newAttachments []store.Attachment
 	if hasNewAttachments {
 		newAttachments, err = s.persistAttachments(id, req.Attachments)
@@ -134,12 +145,20 @@ func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Reserve first: beginTurn itself takes the gate for reading.
+	if req.Revert && !s.restoreCheckpoint(w, id, req.CheckpointID, target, turn) {
+		s.endTurn(id, turn)
+		return
+	}
+
 	deletedAttachments, keptAttachments, err := s.store.TruncateMessagesFrom(id, messageID)
 	if err != nil {
 		s.endTurn(id, turn)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			writeError(w, http.StatusNotFound, "message not found")
+		case errors.Is(err, store.ErrNotLatestUser):
+			writeError(w, 409, err.Error())
 		case errors.Is(err, store.ErrNotUserMessage):
 			writeError(w, http.StatusBadRequest, "only user messages can be edited")
 		default:

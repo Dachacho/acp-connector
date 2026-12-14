@@ -197,32 +197,46 @@ func (s *Server) handleRevert(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "checkpoint id required")
 		return
 	}
-	id := r.PathValue("id")
+	if s.restoreCheckpoint(w, r.PathValue("id"), req.ID, nil, nil) {
+		writeJSON(w, 200, map[string]any{"ok": true})
+	}
+}
+
+func (s *Server) restoreCheckpoint(w http.ResponseWriter, id, version string, target *store.Message, reserved *turnState) bool {
 	m := &s.checkpoints
 	m.gate.Lock()
 	defer m.gate.Unlock()
 	thread, err := s.store.GetThread(id)
 	if err != nil {
 		writeStoreError(w, err, "thread not found")
-		return
+		return false
+	}
+	if target != nil {
+		if err := s.store.CheckLatestUser(id, target.ID); err != nil {
+			writeError(w, 409, err.Error())
+			return false
+		}
 	}
 	var c checkpointRecord
 	root, err := s.store.CheckpointForThread(id, &c)
-	if err != nil || c.ID != req.ID || len(c.Changes) == 0 {
+	if err != nil || (version != "" && c.ID != version) || (target != nil && (c.Seq != target.Seq || c.Undo || c.Notice != "")) || len(c.Changes) == 0 {
 		writeError(w, 409, "Checkpoint expired. Reload the thread.")
-		return
+		return false
 	}
 	ws, err := s.workspace(thread.CWD)
 	if err != nil || ws.Root != root {
 		writeError(w, 409, "Worktree changed")
-		return
+		return false
 	}
 	m.mu.Lock()
 	busy := m.active[root] != nil
 	m.mu.Unlock()
 	s.mu.Lock()
 	var ids []string
-	for tid := range s.turns {
+	for tid, active := range s.turns {
+		if active == reserved {
+			continue
+		}
 		ids = append(ids, tid)
 	}
 	s.mu.Unlock()
@@ -240,7 +254,7 @@ func (s *Server) handleRevert(w http.ResponseWriter, r *http.Request) {
 	}
 	if busy {
 		writeError(w, 409, "Wait for active turns in this worktree to finish.")
-		return
+		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -250,7 +264,7 @@ func (s *Server) handleRevert(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		writeError(w, 409, err.Error())
-		return
+		return false
 	}
 	action := "Reverted"
 	if c.Undo {
@@ -261,11 +275,14 @@ func (s *Server) handleRevert(w http.ResponseWriter, r *http.Request) {
 	c.ID = rand.Text()
 	if err := s.store.PutCheckpoint(root, id, c); err != nil {
 		writeError(w, 500, err.Error())
-		return
+		return false
+	}
+	if target != nil {
+		return true
 	}
 	_, err = s.store.AppendMessage(store.AppendMessageParams{ThreadID: id, Role: store.RoleSystem, Content: fmt.Sprintf("%s working files for prompt #%d (%d files). Check the workspace before continuing.", action, c.Seq, len(c.Changes))})
 	if err != nil {
 		s.logger.Printf("checkpoint note: %v", err)
 	}
-	writeJSON(w, 200, map[string]any{"ok": true})
+	return true
 }

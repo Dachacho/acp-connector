@@ -213,7 +213,7 @@ export async function ensureSubagentDetail(card) {
     const parts = [];
     if (messages.length) {
       const wrap = el('div', 'subagent-messages');
-      for (const message of messages) wrap.appendChild(renderMessage(message, thread?.provider || 'opencode'));
+      for (const message of messages) wrap.appendChild(renderMessage(message, thread?.provider || 'opencode', false));
       parts.push(wrap);
     }
     card.detail.replaceChildren(...parts);

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -81,6 +82,12 @@ func TestEditAndResendTruncatesAndSeedsFreshSession(t *testing.T) {
 	}
 	if target == nil {
 		t.Fatalf("second user message missing from %+v", messages)
+	}
+
+	respOld := env.do(t, "POST", "/api/threads/"+thread.ID+"/messages/"+messages[0].ID+"/edit", map[string]any{"content": "old"}, "")
+	respOld.Body.Close()
+	if respOld.StatusCode != 409 {
+		t.Fatalf("earlier edit: %d", respOld.StatusCode)
 	}
 
 	// Seed other provider sessions so the edit must clear every provider, not
@@ -362,7 +369,7 @@ func TestEditCleansRemovedAttachmentFilesAndPreservesTarget(t *testing.T) {
 	}
 	laterAtt := makeFile("att_later")
 	if _, err := env.store.AppendMessage(store.AppendMessageParams{
-		ThreadID: thread.ID, Role: store.RoleUser, Content: "third", Attachments: []store.Attachment{laterAtt},
+		ThreadID: thread.ID, Role: store.RoleAssistant, Content: "third", Attachments: []store.Attachment{laterAtt},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -458,5 +465,58 @@ func TestEditReplacesAttachmentsAndRemovesOldFiles(t *testing.T) {
 	}
 	if _, err := env.store.GetAttachment(thread.ID, newAtt.ID); err != nil {
 		t.Errorf("new attachment row missing: %v", err)
+	}
+}
+
+func TestEditWorkspace(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		revert bool
+		status int
+		want   string
+	}{
+		{"restore", true, 202, "before"}, {"keep", false, 202, "agent"}, {"dirty", true, 409, "manual"}, {"expired", true, 409, "agent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := newTestGitRepo(t)
+			e := newTestEnv(t, "")
+			th := checkpointThread(t, e, repo)
+			writeCheckpointFile(t, repo, "README.md", "before")
+			e.opencode.setSend(func(context.Context, provider.SendParams, func(provider.StreamEvent)) (string, string, []string, error) {
+				return "first", "reply", nil, os.WriteFile(filepath.Join(repo, "README.md"), []byte("agent"), 0644)
+			})
+			c := checkpointSend(t, e, th)
+			before, err := e.store.ListMessages(th.ID)
+			if err != nil || len(before) < 2 {
+				t.Fatalf("initial messages: %v %v", before, err)
+			}
+			if tc.name == "dirty" {
+				writeCheckpointFile(t, repo, "README.md", "manual")
+			}
+			if tc.name == "expired" {
+				c.ID = "expired"
+			}
+			e.opencode.setSend(func(context.Context, provider.SendParams, func(provider.StreamEvent)) (string, string, []string, error) {
+				return "next", "edited reply", nil, nil
+			})
+			resp := e.do(t, "POST", "/api/threads/"+th.ID+"/messages/"+before[0].ID+"/edit", map[string]any{"content": "edited", "revert": tc.revert, "checkpoint_id": c.ID}, "")
+			defer resp.Body.Close()
+			if resp.StatusCode != tc.status {
+				body, _ := io.ReadAll(resp.Body)
+				t.Fatalf("status %d: %s", resp.StatusCode, body)
+			}
+			checkFile(t, repo, "README.md", tc.want)
+			after, err := e.store.ListMessages(th.ID)
+			if err != nil || len(after) == 0 {
+				t.Fatalf("messages: %v %v", after, err)
+			}
+			if tc.status == 409 {
+				if !reflect.DeepEqual(before, after) {
+					t.Fatalf("changed transcript: %v", after)
+				}
+			} else if after[0].Content != "edited" {
+				t.Fatalf("unexpected transcript: %v", after)
+			}
+		})
 	}
 }

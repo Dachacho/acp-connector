@@ -176,6 +176,7 @@ test('Edit opens an inline editor; Escape cancels and Cmd/Ctrl+Enter submits and
     'POST',
     {
       content: 'edited prompt',
+      revert: false,
       provider: 'opencode',
       model: 'opencode-go/deepseek-v4.1-flash',
     },
@@ -276,11 +277,12 @@ test('live user_message echoes attach an Edit button that unlocks when the turn 
   state.runningThreads.delete('thr_edit');
   state.currentThread.status = 'idle';
   app.syncMessageEditState();
-  assert.equal(edit.hidden, false);
-  assert.equal(edit.disabled, false);
-  edit.dispatch('click', { preventDefault() {}, stopPropagation() {} });
-  assert.equal(article.classList.contains('is-editing'), true);
-  assert.equal(article.querySelector('.msg-edit-input').value, 'live prompt');
+  assert.equal(article.querySelector('.msg-edit-btn'), null);
+  const latest = fresh.querySelector('.msg-edit-btn');
+  assert.equal(latest.hidden, false);
+  assert.equal(latest.disabled, false);
+  latest.dispatch('click', {});
+  assert.equal(fresh.querySelector('.msg-edit-input').value, 'fresh prompt');
   assert.equal(article.querySelectorAll('.msg-attachments').length, 1);
 });
 
@@ -335,4 +337,43 @@ test('snapshot_required from an edit reloads other tabs without the edit click',
   assert.equal(detailFetches, 1);
   assert.deepEqual(Array.from(state.messages, (m) => m.content), ['earlier prompt', 'edited prompt']);
   assert.equal(state.turn.fullText, 'partial');
+});
+
+test('only the latest prompt offers a matching checkpoint and failed edits can retry without reverting', async () => {
+  const app = setupEditThread();
+  const { dom, state } = app;
+  const messages = [
+    { role: 'user', id: 'first', seq: 1, content: 'first' },
+    { role: 'user', id: 'last', seq: 2, content: 'last' },
+    { role: 'assistant', id: 'reply', seq: 3, content: 'reply' },
+  ];
+  const checkpoint = { id: 'version', count: 2, seq: 2, paths: ['a', 'b'] };
+  for (const override of [null, { count: 0 }, { undo: true }, { notice: 'expired' }, { seq: 1 }, {}]) {
+    app.renderMessages(messages);
+    app.renderCheckpoint(state.currentThreadId, override && { ...checkpoint, ...override });
+    assert.equal(dom.messagesInner.querySelectorAll('.msg-edit-btn').length, 1);
+    dom.messagesInner.querySelector('.msg-edit-btn').dispatch('click', {});
+    assert.equal(dom.messagesInner.querySelector('.msg-edit-input').value, 'last');
+    assert.equal(Boolean(dom.messagesInner.querySelector('.msg-edit-checkbox')), !!override && !Object.keys(override).length);
+  }
+  const box = dom.messagesInner.querySelector('.msg-edit-checkbox');
+  assert.equal(box.checked, true);
+  const input = dom.messagesInner.querySelector('.msg-edit-input');
+  input.value = 'keep my draft';
+  const resend = dom.messagesInner.querySelector('.msg-edit-resend');
+  const bodies = [];
+  app.setFetch(async (_, init) => {
+    bodies.push(JSON.parse(init.body));
+    throw new Error('Workspace changed');
+  });
+  for (const revert of [true, false]) {
+    box.checked = revert;
+    resend.dispatch('click', {});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(bodies.at(-1).revert, revert);
+    assert.equal(bodies.at(-1).checkpoint_id, revert ? 'version' : undefined);
+    assert.equal(dom.messagesInner.querySelector('.msg-edit-input').value, 'keep my draft');
+    assert.equal(box.disabled, false);
+    assert.equal(resend.disabled, false);
+  }
 });

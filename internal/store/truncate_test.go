@@ -32,7 +32,7 @@ func TestTruncateMessagesFrom(t *testing.T) {
 	mustAppendMessage(t, s, AppendMessageParams{ThreadID: th.ID, Role: RoleAssistant, Content: "stale answer"})
 	later := mustAppendMessage(t, s, AppendMessageParams{
 		ThreadID:    th.ID,
-		Role:        RoleUser,
+		Role:        RoleAssistant,
 		Content:     "later question",
 		Attachments: []Attachment{attachmentRow(th.ID, "att_later")},
 	})
@@ -84,6 +84,9 @@ func TestTruncateMessagesFrom(t *testing.T) {
 		t.Fatalf("reset updated_at: %v", err)
 	}
 
+	if _, _, err := s.TruncateMessagesFrom(th.ID, before.ID); !errors.Is(err, ErrNotLatestUser) {
+		t.Fatalf("earlier edit: %v", err)
+	}
 	deleted, kept, err := s.TruncateMessagesFrom(th.ID, target.ID)
 	if err != nil {
 		t.Fatalf("TruncateMessagesFrom() error = %v", err)

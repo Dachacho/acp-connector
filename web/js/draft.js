@@ -84,6 +84,7 @@ export function openDraftThread(prefill) {
   closeSubagentStreams();
   state.drafting = true;
   state.draft = { cwd, worktree: false, branch: '' };
+  state.checkpoint = null;
   state.currentThreadId = null;
   state.currentThread = null;
   state.currentChildren = [];

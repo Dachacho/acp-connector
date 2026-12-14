@@ -135,7 +135,25 @@ func (s *Store) GetMessage(threadID, messageID string) (*Message, error) {
 	return &messages[0], nil
 }
 
-// TruncateMessagesFrom deletes the target user message and every later row in
+var ErrNotLatestUser = errors.New("only the latest user message can be edited")
+
+func (s *Store) CheckLatestUser(threadID, messageID string) error {
+	return checkLatestUser(s.db, threadID, messageID)
+}
+
+func checkLatestUser(q interface{ QueryRow(string, ...any) *sql.Row }, threadID, messageID string) error {
+	var latest string
+	err := q.QueryRow(`SELECT id FROM messages WHERE thread_id = ? AND role = ? ORDER BY seq DESC LIMIT 1`, threadID, RoleUser).Scan(&latest)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if latest != messageID {
+		return ErrNotLatestUser
+	}
+	return nil
+}
+
+// TruncateMessagesFrom deletes the latest user message and every later row in
 // one transaction, returning the attachments that belonged to the deleted
 // range and the subset attached to the target message (so callers can choose
 // to preserve the original prompt's images). It also clears every cached
@@ -168,6 +186,10 @@ func (s *Store) TruncateMessagesFrom(threadID, messageID string) (deletedAttachm
 	}
 	if role != RoleUser {
 		return nil, nil, ErrNotUserMessage
+	}
+
+	if err := checkLatestUser(tx, threadID, messageID); err != nil {
+		return nil, nil, err
 	}
 
 	rows, err := tx.Query(`SELECT a.id, a.thread_id, a.message_id, a.name, a.mime_type,

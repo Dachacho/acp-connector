@@ -35,6 +35,17 @@ export function applyUserMessageEvent(threadId, event) {
       if (child.classList?.contains('msg-user') && child.dataset?.messageId === messageId) return;
     }
   }
+  if (messageId && threadId === state.currentThreadId) {
+    const previous = dom.messagesInner.querySelector('.msg-edit-btn');
+    const article = previous?.parentNode;
+    if (article?.classList.contains('is-editing')) {
+      article.querySelector('.msg-edit-form')?.remove();
+      article.classList.remove('is-editing');
+      const body = article.querySelector('.user-body');
+      if (body) body.hidden = false;
+    }
+    previous?.remove();
+  }
   for (let i = state.pendingUserEchoes.length - 1; i >= 0; i--) {
     const entry = state.pendingUserEchoes[i];
     if (entry.threadId !== threadId || entry.text.trim() !== text.trim()) continue;

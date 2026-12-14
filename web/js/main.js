@@ -275,7 +275,10 @@ export function isThreadRunning(threadId) {
 
 export function markThreadRunning(threadId) {
   if (!threadId) return;
-  if (threadId === state.currentThreadId) dom.messagesInner?.querySelector('.checkpoint')?.remove();
+  if (threadId === state.currentThreadId) {
+    state.checkpoint = null;
+    dom.messagesInner?.querySelector('.checkpoint')?.remove();
+  }
   const changed = !state.runningThreads.has(threadId);
   state.runningThreads.add(threadId);
   const listed = state.threads.find((thread) => thread.id === threadId);
@@ -359,6 +362,7 @@ export function clearThread() {
     clearPendingUserEchoes(state.currentThreadId);
   }
   flushDrafts();
+  state.checkpoint = null;
   state.currentThreadId = null;
   state.currentThread = null;
   state.currentChildren = [];
@@ -426,6 +430,7 @@ export async function selectThread(id) {
   }
   flushDrafts();
   if (id !== previousThreadId) clearPendingAttachments();
+  state.checkpoint = null;
   state.currentThreadId = id;
   refreshDiffBadge(true);
   state.loadingId = id;
@@ -506,6 +511,7 @@ async function refreshCheckpoint(id) {
 
 export function renderCheckpoint(id, checkpoint) {
   if (!dom.messagesInner || state.currentThreadId !== id || isThreadRunning(id)) return;
+  state.checkpoint = checkpoint ?? null;
   dom.messagesInner.querySelector('.checkpoint')?.remove();
   if (!checkpoint) return;
   const bar = el('div', 'checkpoint');
