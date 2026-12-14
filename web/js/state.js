@@ -330,6 +330,13 @@ export function providerLabel(provider) {
 export function modelLabel(provider, id) {
   if (!id) return '';
   const found = state.models.find((model) => model.provider === provider && model.id === id);
+  if (found?.label) return found.label;
+  if (String(id).includes('#effort=')) {
+    const baseId = String(id).slice(0, String(id).indexOf('#effort='));
+    const base = state.models.find((model) => model.provider === provider && model.id === baseId);
+    if (base?.label) return base.label;
+    return baseId;
+  }
   return found?.label || id;
 }
 

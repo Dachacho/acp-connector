@@ -140,6 +140,10 @@ export function modelEffortBadge(provider, id) {
   const group = groupForSelection({ provider, model: id }, modelGroups());
   if (!group) return '';
   const entry = [...group.variants.entries()].find(([, model]) => model.id === id);
-  if (!entry || entry[0] === 'default') return '';
+  if (!entry) return '';
+  if (entry[0] === 'default') {
+    if (group.defaultEffort) return EFFORT_LABELS[group.defaultEffort] || group.defaultEffort;
+    return '';
+  }
   return EFFORT_LABELS[entry[0]] || entry[0];
 }

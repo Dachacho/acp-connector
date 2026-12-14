@@ -318,7 +318,7 @@ export function loadApp() {
     'setDraftCwd', 'setDraftWorktree', 'setDraftBranch', 'openDraftFolderPop', 'closeDraftFolderPop', 'draftFolderOpen',
     'recentFolders', 'renderDraftProjects',
     'activitySummary', 'foldActivity', 'updateJumpButton', 'el',
-    'providerLabel', 'modelLabel', 'renderMessage', 'refreshDiffBadge', 'renderDiff', 'renderCheckpoint', 'renderTopbarMeta', 'modelRow',
+    'providerLabel', 'modelLabel', 'renderMessage', 'refreshDiffBadge', 'renderDiff', 'renderCheckpoint', 'renderTopbarMeta', 'modelRow', 'activeGroupEffort',
     'createAssistantTurn', 'appendTurnThought', 'handleToolStart', 'handleToolEnd', 'summarizeTools', 'renderPersistedToolGroup',
     'NATIVE_COMMANDS', 'isSupportedCommand', 'filterCommands',
     'notificationsEnabled', 'pendingAttentionCount', 'attentionTitle', 'refreshAttention',

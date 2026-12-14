@@ -197,6 +197,39 @@ test('summarizeTools handles OpenCode file and Subagent-prefixed tool names', ()
   );
 });
 
+test('raw Codex tool names render verbs and buckets instead of falling into other tools', () => {
+  assert.equal(summarizeTools([tool('commandExecution', 'npm test')]), 'Ran npm test');
+  assert.equal(summarizeTools([tool('fileChange', 'a.txt')]), 'Edited a.txt');
+  assert.equal(summarizeTools([tool('mcpToolCall', 'delegate_task')]), 'MCP call delegate_task');
+  assert.equal(summarizeTools([tool('webSearch', 'docs')]), 'Searched web docs');
+  assert.equal(
+    summarizeTools([
+      tool('commandExecution', 'one'),
+      tool('bash', 'two'),
+      tool('fileChange', 'a.txt'),
+      tool('edit_file', 'b.txt'),
+      tool('webSearch', 'one'),
+      tool('web_search', 'two'),
+    ]),
+    'Edited 2 files · ran 2 commands · 2 web searches',
+  );
+});
+
+test('renderPersistedToolGroup renders persisted Codex tool summaries with proper verbs', () => {
+  const group = toolApp.renderPersistedToolGroup([
+    { content: 'commandExecution: npm test' },
+    { content: 'fileChange: a.txt' },
+    { content: 'webSearch: docs' },
+    { content: 'mcpToolCall: delegate_task' },
+  ]);
+  assert.equal(
+    group.querySelector('.tool-group-label').textContent,
+    'Edited 1 file · ran 1 command · 1 web search · +1 more',
+  );
+  const names = group.querySelectorAll('.tool-name').map((node) => node.textContent);
+  assert.deepEqual(names, ['Ran', 'Edited', 'Searched web', 'MCP call']);
+});
+
 test('renderPersistedToolGroup keeps distinct unknown tools separate instead of merging into Other', () => {
   const { renderPersistedToolGroup } = toolApp;
   const group = renderPersistedToolGroup([

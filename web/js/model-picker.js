@@ -277,7 +277,12 @@ export function chooseModel(model, group, close = true) {
 export function activeGroupEffort(group) {
   if (!group) return '';
   for (const [key, model] of group.variants.entries()) {
-    if (model.provider === state.selection.provider && model.id === state.selection.model) return key;
+    if (model.provider === state.selection.provider && model.id === state.selection.model) {
+      if (key === 'default' && group.defaultEffort && group.variants.has(group.defaultEffort)) {
+        return group.defaultEffort;
+      }
+      return key;
+    }
   }
   return '';
 }

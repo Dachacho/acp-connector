@@ -86,3 +86,29 @@ test('Codex exposes the advertised levels in one row and preserves the selected 
   assert.equal(app.modelEffortBadge('codex', id + '#effort=persistent'), 'Persistent');
   assert.equal(group.variants.get('default').id, id);
 });
+
+test('Codex base model selection highlights and badges its default effort', () => {
+  const app = loadApp();
+  const id = 'gpt-6.3-astra';
+  const reasoningEfforts = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
+  app.state.models = app.normalizeModels({ models: [
+    { provider: 'codex', id, label: 'GPT-6.3-Astra', reasoningEfforts, defaultEffort: 'low' },
+  ] });
+  const group = app.modelGroups()[0];
+  app.state.selection = { provider: 'codex', model: id };
+  assert.equal(app.activeGroupEffort(group), 'low');
+  assert.equal(app.modelEffortBadge('codex', id), 'Low');
+  const row = app.modelRow(group, 0);
+  assert.equal(row.querySelector('.effort-pill.is-on').textContent, 'Low');
+});
+
+test('modelLabel strips effort suffixes when the exact model or catalog is absent', () => {
+  const app = loadApp();
+  app.state.models = [];
+  assert.equal(app.modelLabel('codex', 'gpt-6.3-astra#effort=high'), 'gpt-6.3-astra');
+
+  app.state.models = [{ provider: 'codex', id: 'gpt-6.3-astra', label: 'GPT-6.3-Astra' }];
+  assert.equal(app.modelLabel('codex', 'gpt-6.3-astra#effort=high'), 'GPT-6.3-Astra');
+  assert.equal(app.modelLabel('opencode', 'gpt-6.3-astra#effort=high'), 'gpt-6.3-astra');
+  assert.equal(app.modelLabel('codex', 'gpt-other#effort=high'), 'gpt-other');
+});
