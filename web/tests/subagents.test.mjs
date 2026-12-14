@@ -160,3 +160,92 @@ test('renderSubagentBar hides duplicate bar when active turn wait banner is acti
   app.renderSubagentBar([{ id: 'c1', title: 'Worker', status: 'running' }]);
   assert.equal(app.dom.subagentBar.hidden, false);
 });
+
+const click = node => node.dispatch('click', { preventDefault() {}, stopPropagation() {} });
+
+test('running native agents share one split pane and keep the parent turn selected', () => {
+  const app = loadApp();
+  app.dom.app = app.el('div');
+  app.state.currentThreadId = 'parent';
+  const turn = app.state.turn = app.createAssistantTurn({ provider: 'acp' });
+  const first = app.createSubagentCard({ native: true, title: 'Search' });
+  const second = app.createSubagentCard({ native: true, title: 'Review' });
+  click(first.root.querySelector('.subagent-head'));
+  const pane = () => app.dom.app.querySelector('.agent-pane');
+  app.applySubagentCardState(first, { subagentTool: { id: '1', name: 'read_file', summary: 'main.go' } });
+  assert.match(textOf(pane()), /main.go/);
+  click(second.root.querySelector('.subagent-head'));
+  assert.equal(app.dom.app.querySelectorAll('.agent-pane').length, 1);
+  assert.match(textOf(pane()), /Review/);
+  assert.equal(first.body.parentNode, first.root);
+  click(pane().querySelector('.agent-close'));
+  assert.equal(pane(), null);
+  assert.equal(app.state.currentThreadId, 'parent');
+  assert.equal(app.state.turn, turn);
+});
+
+test('delegated pane streams child output and loads the final transcript in place', async () => {
+  const app = loadApp();
+  app.dom.app = app.el('div');
+  app.state.currentThreadId = 'parent';
+  let content = 'Worker prompt';
+  app.setFetch(async () => new Response(JSON.stringify({
+    thread: { id: 'child' }, messages: [{ role: 'assistant', content, seq: 1 }],
+  })));
+  const card = app.createSubagentCard({ childThreadId: 'child', title: 'Worker' });
+  click(card.inlineOpen);
+  await new Promise(setImmediate);
+  const pane = app.dom.app.querySelector('.agent-pane');
+  assert.match(textOf(pane), /Worker prompt/);
+  app.state.liveTurns.set('child', { text: 'In progress', tools: [], subs: [] });
+  app.refreshOpenSubagentLive('child');
+  app.flushTimers();
+  assert.match(textOf(pane), /In progress/);
+  app.state.liveTurns.delete('child');
+  content = 'Final result';
+  app.finishAgentPane('child', 'done');
+  await new Promise(setImmediate);
+  assert.match(textOf(pane), /Final result/);
+  assert.doesNotMatch(textOf(pane), /In progress/);
+  assert.equal(app.state.currentThreadId, 'parent');
+});
+
+test('switching panes discards a late child snapshot, including its running state', async () => {
+  const app = loadApp();
+  app.dom.app = app.el('div');
+  app.dom.subagentBar = app.el('div');
+  app.state.currentThreadId = 'parent';
+  let resolve;
+  app.setFetch(() => new Promise(done => { resolve = done; }));
+  app.renderSubagentBar([{ id: 'child', title: 'Worker', status: 'running' }]);
+  click(app.dom.subagentBar.querySelector('.bar-card'));
+  const next = app.createSubagentCard({ native: true, title: 'Reviewer' });
+  click(next.root.querySelector('.subagent-head'));
+  resolve(new Response(JSON.stringify({
+    thread: { id: 'child', status: 'running' }, activeTurn: { text: 'Late response' },
+  })));
+  await new Promise(setImmediate);
+  assert.equal(app.state.liveTurns.has('child'), false);
+  assert.equal(app.state.subagentStreams.has('child'), false);
+  assert.match(textOf(app.dom.app.querySelector('.agent-pane')), /Reviewer/);
+});
+
+test('clicking a completed mirrored task opens its split pane even with an empty summary', async () => {
+  const app = loadApp();
+  app.dom.app = app.el('div');
+  app.state.currentThreadId = 'parent';
+  app.setFetch(async () => new Response(JSON.stringify({ messages: [] })));
+  const message = app.renderMessage({
+    role: 'system',
+    content: JSON.stringify({
+      kind: 'subagent', taskId: UUID, childThreadId: 'child', title: '/root/count_ui_files',
+      status: 'done', summary: '',
+    }),
+  });
+  click(message.querySelector('.subagent-head'));
+  await new Promise(setImmediate);
+  const pane = app.dom.app.querySelector('.agent-pane');
+  assert.match(textOf(pane), /count_ui_files/);
+  assert.match(textOf(pane), /no messages yet/);
+  assert.equal(app.state.currentThreadId, 'parent');
+});
