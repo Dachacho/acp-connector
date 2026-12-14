@@ -1,9 +1,10 @@
 /* acp-connector web UI — timeline module. Native ES module, zero build step. */
 import { dom, el, formatClock, isNearBottom, modelLabel, persistedSubCards, providerLabel, scrollToBottom, state, toast, runtime, svgIcon } from './state.js';
+import { api } from './api.js';
 import { isFinalToolStatus } from './live.js';
 import { copyText, markdownBlockEnd, renderMarkdown, renderMarkdownInto, splitMarkdownText } from './markdown.js';
 import { renderQuickReplies } from './questions.js';
-import { fetchThreadDetail } from './main.js';
+import { fetchThreadDetail, loadThreadDetail } from './main.js';
 import { shortenToolDetail, formatToolLabel, describeTool, toolBucketForName, isFailedTool, summarizeTools, createToolIcon, syncToolRun, appendToolToGroup, renderPersistedToolGroup } from './tools.js';
 import { syncTurnWaitingBanner, createSubagentCard, parseSubagentPayload, registerPersistedSubagent, isPersistedSubagent, handleSubagentUpdate } from './subagents.js';
 
@@ -72,6 +73,7 @@ export function renderMessage(message, fallbackProvider = '') {
       article.appendChild(body);
     }
     renderUserAttachments(article, message.attachments);
+    if (message.id) article.appendChild(createEditButton(article, message));
     return article;
   }
 
@@ -674,6 +676,146 @@ export function appendUserMessage(content, optimistic = false, attachments = [])
   }
   scrollToBottom();
   return article;
+}
+
+/* ------------------------------------------------------ edit & resend */
+
+export function messageEditingBlocked(threadId = state.currentThreadId) {
+  if (!threadId) return true;
+  if (state.runningThreads.has(threadId)) return true;
+  const thread = state.currentThread;
+  if (thread?.id === threadId && thread.status === 'running') return true;
+  return false;
+}
+
+export function syncMessageEditState() {
+  const blocked = messageEditingBlocked();
+  const buttons = dom.messagesInner?.querySelectorAll?.('.msg-edit-btn') || [];
+  for (const button of buttons) {
+    const article = button.parentNode;
+    if (article?.classList?.contains?.('is-editing')) continue;
+    button.disabled = blocked;
+    button.hidden = blocked;
+  }
+}
+
+export function attachEditButton(article, message) {
+  if (!article || !message?.id) return null;
+  if (article.dataset && !article.dataset.messageId) article.dataset.messageId = message.id;
+  const existing = article.querySelector?.('.msg-edit-btn');
+  if (existing) return existing;
+  const button = createEditButton(article, message);
+  article.appendChild(button);
+  return button;
+}
+
+function createEditButton(article, message) {
+  const button = el('button', 'msg-edit-btn', 'Edit');
+  button.type = 'button';
+  button.title = 'Edit and resend';
+  button.setAttribute('aria-label', 'Edit message');
+  const blocked = messageEditingBlocked();
+  button.disabled = blocked;
+  button.hidden = blocked;
+  button.addEventListener('click', (event) => {
+    event?.preventDefault?.();
+    event?.stopPropagation?.();
+    if (!message.id || messageEditingBlocked()) return;
+    openMessageEditor(article, message, button);
+  });
+  return button;
+}
+
+function openMessageEditor(article, message, editButton) {
+  if (!article || article.classList.contains('is-editing')) return;
+  const threadId = state.currentThreadId;
+  if (!threadId || !message?.id || messageEditingBlocked(threadId)) return;
+
+  article.classList.add('is-editing');
+  editButton.hidden = true;
+  editButton.disabled = true;
+  const body = article.querySelector('.user-body');
+  if (body) body.hidden = true;
+
+  const form = el('div', 'msg-edit-form');
+  const input = el('textarea', 'msg-edit-input');
+  input.value = String(message.content || '');
+  input.rows = 2;
+  input.setAttribute('aria-label', 'Edit prompt');
+  const actions = el('div', 'msg-edit-actions');
+  const resend = el('button', 'btn btn-primary msg-edit-resend', 'Resend');
+  resend.type = 'button';
+  const cancel = el('button', 'btn btn-ghost msg-edit-cancel', 'Cancel');
+  cancel.type = 'button';
+  actions.append(resend, cancel);
+  form.append(input, actions);
+  article.appendChild(form);
+
+  const close = () => {
+    form.remove();
+    article.classList.remove('is-editing');
+    if (body) body.hidden = false;
+    const blocked = messageEditingBlocked(threadId);
+    editButton.hidden = blocked;
+    editButton.disabled = blocked;
+  };
+
+  const submit = async () => {
+    if (form._submitting) return;
+    if (messageEditingBlocked(threadId) || state.currentThreadId !== threadId) {
+      toast('Wait for the active turn to finish before editing.', 'info');
+      return;
+    }
+    const content = input.value.trim();
+    const hasAttachments = Array.isArray(message.attachments) && message.attachments.length > 0;
+    if (!content && !hasAttachments) {
+      toast('Prompt cannot be empty.', 'error');
+      return;
+    }
+    const selection = state.selection || {};
+    const provider = selection.provider || state.currentThread?.provider || '';
+    const model = selection.model || state.currentThread?.model || '';
+    form._submitting = true;
+    input.disabled = true;
+    resend.disabled = true;
+    cancel.disabled = true;
+    try {
+      await api(
+        `/api/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(message.id)}/edit`,
+        { method: 'POST', body: { content, provider, model } },
+      );
+      if (state.currentThreadId !== threadId) return;
+      await loadThreadDetail(threadId);
+    } catch (err) {
+      form._submitting = false;
+      input.disabled = false;
+      resend.disabled = false;
+      cancel.disabled = false;
+      toast(err?.message || 'Could not edit message.', 'error');
+    }
+  };
+
+  resend.addEventListener('click', (event) => {
+    event?.preventDefault?.();
+    event?.stopPropagation?.();
+    submit();
+  });
+  cancel.addEventListener('click', (event) => {
+    event?.preventDefault?.();
+    event?.stopPropagation?.();
+    close();
+  });
+  input.addEventListener('keydown', (event) => {
+    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+      event.preventDefault?.();
+      submit();
+    } else if (event.key === 'Escape') {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      close();
+    }
+  });
+  input.focus?.();
 }
 
 /* ------------------------------------------------------- image attachments */

@@ -230,6 +230,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PATCH /api/threads/{id}", s.handlePatchThread)
 	s.mux.HandleFunc("DELETE /api/threads/{id}", s.handleDeleteThread)
 	s.mux.HandleFunc("POST /api/threads/{id}/messages", s.handleSendMessage)
+	s.mux.HandleFunc("POST /api/threads/{id}/messages/{mid}/edit", s.handleEditMessage)
 	s.mux.HandleFunc("GET /api/threads/{id}/attachments/{aid}", s.handleGetAttachment)
 	s.mux.HandleFunc("POST /api/threads/{id}/cancel", s.handleCancelTurn)
 	s.mux.HandleFunc("GET /api/threads/{id}/queue", s.handleGetQueue)

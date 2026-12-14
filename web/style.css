@@ -785,6 +785,7 @@ kbd {
 
 /* Keep prompts distinct from full-width responses. */
 .msg-user {
+  position: relative;
   align-self: flex-end;
   max-width: 88%;
   display: flex;
@@ -797,6 +798,7 @@ kbd {
   color: var(--text);
   box-shadow: none;
 }
+.msg-user.is-editing { width: min(100%, 620px); max-width: 100%; }
 /* Add space between turns. Scoped to the
    main timeline so user cards inside subagent cards are unaffected. */
 .messages-inner > .msg-user { margin-top: var(--sp-8); }
@@ -846,6 +848,54 @@ kbd {
 .msg-copy-btn.is-copied { opacity: 1; }
 .msg-copy-btn:hover { background: var(--hover); border-color: var(--line); color: var(--text); }
 .msg-copy-btn.is-copied { color: var(--emerald); }
+
+.msg-edit-btn {
+  position: absolute;
+  top: -11px;
+  right: 8px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--line);
+  border-radius: var(--r-xs);
+  background: var(--surface);
+  color: var(--dim);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  line-height: var(--lh-none);
+  padding: var(--sp-2) var(--sp-4);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 120ms var(--ease-out), background 120ms var(--ease-out), color 120ms var(--ease-out), border-color 120ms var(--ease-out);
+}
+.msg-user:hover .msg-edit-btn,
+.msg-user:focus-within .msg-edit-btn,
+.msg-edit-btn:focus-visible { opacity: 1; }
+.msg-edit-btn:hover { background: var(--surface-2); border-color: var(--line-strong); color: var(--text); }
+.msg-edit-btn:disabled { opacity: 0.42; cursor: not-allowed; }
+
+.msg-edit-form { display: flex; flex-direction: column; gap: var(--sp-4); }
+.msg-edit-input {
+  display: block;
+  width: 100%;
+  min-height: 64px;
+  max-height: 200px;
+  padding: var(--sp-4) var(--sp-5);
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 15px;
+  line-height: var(--lh-relaxed);
+  resize: vertical;
+  outline: none;
+}
+.msg-edit-input:focus-visible { border-color: var(--accent-line); outline: none; }
+.msg-edit-input:disabled { opacity: 0.65; }
+.msg-edit-actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--sp-3); flex-wrap: wrap; }
+.msg-edit-actions .btn { min-height: 30px; padding-inline: var(--sp-6); }
 
 .turn-wait-banner { color: var(--dim); font-size: var(--fs-sm); }
 
@@ -3089,6 +3139,7 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
   .model-esc, .empty-new-kbd, .empty-hints { display: none; }
   .chip-icon, .btn-send { width: 38px; height: 38px; }
   .msg-copy-btn { opacity: 1; min-height: 28px; }
+  .msg-edit-btn { position: static; align-self: flex-end; opacity: 1; min-height: 28px; }
   .thread-row:not(.is-active):not(:focus-within) .thread-open { padding-right: 10px; }
   .thread-row:is(.is-active,:focus-within) .thread-tail { display: none; }
 }

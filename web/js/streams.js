@@ -167,14 +167,17 @@ export function connectEvents(threadId) {
 }
 
 /* Snapshot resync: the authoritative fix for gaps, stale seqs, and
-   snapshot_required. Throttled so a bad cursor can never loop. */
-export function resyncThread(threadId) {
+   snapshot_required. Throttled so a bad cursor can never loop; an edited
+   transcript forces a fresh reload so truncated history is reflected. */
+export function resyncThread(threadId, force = false) {
   if (!threadId) return;
   const now = Date.now();
-  if (now - (state.resyncAt.get(threadId) || 0) < RESYNC_MIN_MS) return;
+  if (!force && now - (state.resyncAt.get(threadId) || 0) < RESYNC_MIN_MS) return;
   state.resyncAt.set(threadId, now);
-  if (threadId === state.currentThreadId) reconcileLiveTurn(threadId);
-  else refreshLiveFromDetail(threadId);
+  if (threadId === state.currentThreadId) {
+    if (force) loadThreadDetail(threadId).catch(() => { /* keep streamed view */ });
+    else reconcileLiveTurn(threadId);
+  } else refreshLiveFromDetail(threadId);
 }
 
 export function routeStreamEvent(streamId, event) {
@@ -207,7 +210,7 @@ export function routeStreamEvent(streamId, event) {
   }
 
   if (type === 'snapshot_required') {
-    resyncThread(threadId);
+    resyncThread(threadId, event.summary === 'edit');
     return;
   }
 

@@ -5,7 +5,7 @@ import { closeAllStreams, closeEvents, closeThreadStream, connectEvents } from '
 import { isStaleTurnEvent, liveTurnFromSnapshot, mergeLiveTurn } from './live.js';
 import { normalizeModels, normalizeThreadDetail, resolveModels } from './normalize.js';
 import { copyText, openExternalTarget } from './markdown.js';
-import { appendTurnText, appendTurnThought, closeLightbox, ensureTurn, finishTurn, handleToolEnd, handleToolStart, renderMessages, seedLiveTurn, updateJumpButton } from './timeline.js';
+import { appendTurnText, appendTurnThought, closeLightbox, ensureTurn, finishTurn, handleToolEnd, handleToolStart, renderMessages, seedLiveTurn, syncMessageEditState, updateJumpButton } from './timeline.js';
 import { closeAgentPane, closeSubagentStreams, handleSubagentUpdate, registerChildren, renderSubagentBar } from './subagents.js';
 import { applySidebarState, applyThreadTitle, closeSidebar, closeThreadMenu, loadHealth, loadProjects, loadThreads, openThreadMenu, projectCard, renameThread, renderThreads, setConn, setThreadQuery, startSidebarRename, toggleResolveThread, toggleSidebar, toggleSidebarCollapsed } from './sidebar.js';
 import { addFilesToComposer, autosize, cancelTurn, clearPendingAttachments, clearPendingUserEchoes, renderContextMeter, sendMessage } from './composer.js';
@@ -342,6 +342,7 @@ export function setRunningUI() {
     dom.sendBtn.title = 'Send message';
     dom.sendBtn.setAttribute('aria-label', 'Send message');
   }
+  syncMessageEditState();
 }
 
 export function clearThread() {

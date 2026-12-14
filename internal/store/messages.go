@@ -10,6 +10,10 @@ import (
 
 // --- messages -----------------------------------------------------------
 
+// ErrNotUserMessage rejects edit/truncate operations aimed at an assistant,
+// tool, or system row instead of a user prompt.
+var ErrNotUserMessage = errors.New("store: message is not a user message")
+
 const messageSelect = `SELECT m.id, m.thread_id, m.seq, m.role, m.provider, m.model, m.content, m.created_at
 	FROM messages m`
 
@@ -108,6 +112,120 @@ func (s *Store) AppendMessage(p AppendMessageParams) (*Message, error) {
 // ListMessages returns the full transcript in seq order.
 func (s *Store) ListMessages(threadID string) ([]Message, error) {
 	return s.listMessages(messageSelect+` WHERE m.thread_id = ? ORDER BY m.seq ASC`, threadID)
+}
+
+// GetMessage returns one message scoped to its thread, with attachments
+// hydrated. A missing message or a message from another thread returns
+// sql.ErrNoRows.
+func (s *Store) GetMessage(threadID, messageID string) (*Message, error) {
+	if strings.TrimSpace(threadID) == "" || strings.TrimSpace(messageID) == "" {
+		return nil, sql.ErrNoRows
+	}
+	msg, err := scanMessage(s.db.QueryRow(messageSelect+` WHERE m.thread_id = ? AND m.id = ?`, threadID, messageID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, sql.ErrNoRows
+		}
+		return nil, fmt.Errorf("store: get message %q: %w", messageID, err)
+	}
+	messages := []Message{msg}
+	if err := s.hydrateAttachments(messages); err != nil {
+		return nil, err
+	}
+	return &messages[0], nil
+}
+
+// TruncateMessagesFrom deletes the target user message and every later row in
+// one transaction, returning the attachments that belonged to the deleted
+// range and the subset attached to the target message (so callers can choose
+// to preserve the original prompt's images). It also clears every cached
+// provider session and synced cursor on the thread, forcing the next turn to
+// create a fresh provider session seeded from the surviving transcript.
+func (s *Store) TruncateMessagesFrom(threadID, messageID string) (deletedAttachments []Attachment, keptAttachments []Attachment, err error) {
+	if strings.TrimSpace(threadID) == "" || strings.TrimSpace(messageID) == "" {
+		return nil, nil, sql.ErrNoRows
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, nil, fmt.Errorf("store: truncate messages: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := requireThreadTx(tx, threadID); err != nil {
+		return nil, nil, err
+	}
+
+	var (
+		seq  int
+		role string
+	)
+	if err := tx.QueryRow(`SELECT seq, role FROM messages WHERE id = ? AND thread_id = ?`,
+		messageID, threadID).Scan(&seq, &role); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, sql.ErrNoRows
+		}
+		return nil, nil, fmt.Errorf("store: load target message: %w", err)
+	}
+	if role != RoleUser {
+		return nil, nil, ErrNotUserMessage
+	}
+
+	rows, err := tx.Query(`SELECT a.id, a.thread_id, a.message_id, a.name, a.mime_type,
+			a.size_bytes, a.rel_path, a.created_at
+		FROM message_attachments a
+		JOIN messages m ON m.id = a.message_id
+		WHERE a.thread_id = ? AND m.thread_id = ? AND m.seq >= ?
+		ORDER BY m.seq ASC, a.created_at ASC, a.id ASC`, threadID, threadID, seq)
+	if err != nil {
+		return nil, nil, fmt.Errorf("store: load truncated attachments: %w", err)
+	}
+	deletedAttachments = make([]Attachment, 0)
+	keptAttachments = make([]Attachment, 0)
+	for rows.Next() {
+		att, err := scanAttachment(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, nil, fmt.Errorf("store: scan truncated attachment: %w", err)
+		}
+		deletedAttachments = append(deletedAttachments, att)
+		if att.MessageID == messageID {
+			keptAttachments = append(keptAttachments, att)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, nil, fmt.Errorf("store: iterate truncated attachments: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, nil, fmt.Errorf("store: close truncated attachments: %w", err)
+	}
+
+	if _, err := tx.Exec(`DELETE FROM messages WHERE thread_id = ? AND seq >= ?`, threadID, seq); err != nil {
+		return nil, nil, fmt.Errorf("store: delete messages: %w", err)
+	}
+
+	now := nowMillis()
+	if _, err := tx.Exec(`UPDATE thread_sessions
+		SET session_id = NULL, synced_seq = 0, updated_at = ?
+		WHERE thread_id = ?`, now, threadID); err != nil {
+		return nil, nil, fmt.Errorf("store: clear provider sessions: %w", err)
+	}
+	if _, err := tx.Exec(`UPDATE threads SET
+		opencode_session_id = NULL,
+		acp_session_id = NULL,
+		codex_session_id = NULL,
+		opencode_synced_seq = 0,
+		acp_synced_seq = 0,
+		codex_synced_seq = 0,
+		updated_at = ?
+		WHERE id = ?`, now, threadID); err != nil {
+		return nil, nil, fmt.Errorf("store: reset thread sessions: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, nil, fmt.Errorf("store: truncate messages: %w", err)
+	}
+	return deletedAttachments, keptAttachments, nil
 }
 
 const MessagePageSize = 75

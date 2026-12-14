@@ -224,6 +224,16 @@ func (s *Server) launchPrompt(reqCtx context.Context, thread *store.Thread, prov
 		default:
 		}
 	}
+	return s.launchReservedPrompt(ctx, turn, thread, providerName, model, content, attachments, queueID, nil)
+}
+
+// launchReservedPrompt runs the shared send pipeline on a turn slot already
+// reserved by the caller. Edit & resend truncates the transcript while holding
+// the reservation so no concurrent send can interleave between truncate and
+// launch. beforeRun, when non-nil, publishes after the user message is
+// persisted and before the provider goroutine starts.
+func (s *Server) launchReservedPrompt(ctx context.Context, turn *turnState, thread *store.Thread, providerName, model, content string, attachments []store.Attachment, queueID string, beforeRun func()) (store.Message, string, error) {
+	threadID := thread.ID
 
 	// Coalesce the placeholder-title, reopen, and provider/model writes into a
 	// single UpdateThread so the hot path pays one SQLite write, not three.
@@ -338,6 +348,9 @@ func (s *Server) launchPrompt(reqCtx context.Context, thread *store.Thread, prov
 		prompt = handoff + prompt
 	}
 
+	if beforeRun != nil {
+		beforeRun()
+	}
 	images := s.imageAttachments(attachments)
 	if !s.spawn(func() {
 		s.runTurn(ctx, turn, thread, providerName, model, prompt, userMsg.Seq, recoveryBudget, images)

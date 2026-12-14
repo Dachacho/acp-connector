@@ -2,7 +2,7 @@
 import { dom, el, svgIcon, state, toast, runtime } from './state.js';
 import { api } from './api.js';
 import { normalizeAttachments, normalizeQueueState, normalizeQueuedItems } from './normalize.js';
-import { appendUserMessage, renderUserAttachments } from './timeline.js';
+import { appendUserMessage, attachEditButton, renderUserAttachments } from './timeline.js';
 import { markThreadRunning, setRunningUI } from './main.js';
 
 /* ---------------------------------------------------------------- queue */
@@ -46,11 +46,17 @@ export function applyUserMessageEvent(threadId, event) {
       const existing = entry.node.querySelector?.('.msg-attachments');
       if (!existing) renderUserAttachments(entry.node, attachments);
     }
+    if (messageId && entry.node) {
+      attachEditButton(entry.node, { id: messageId, content: text, attachments });
+    }
     return;
   }
   if (threadId !== state.currentThreadId) return;
   const node = appendUserMessage(text, false, attachments);
   if (messageId && node?.dataset) node.dataset.messageId = messageId;
+  if (messageId && node) {
+    attachEditButton(node, { id: messageId, content: text, attachments });
+  }
 }
 
 export function queueButton(label, kind, handler) {
