@@ -2754,6 +2754,187 @@ func TestModelsRecoversProviderPanic(t *testing.T) {
 	}
 }
 
+// A Codex placeholder is just as transient as an OpenCode one: the UI must not
+// treat it as a real catalog and shrink the picker.
+func TestModelsReportsFallbackWhenCodexFails(t *testing.T) {
+	codex := newFakeProvider(store.ProviderCodex, nil)
+	codex.setModels(nil, errors.New("codex signed out"))
+	env := newTestEnvWith(t, "", func(cfg *Config) {
+		cfg.Providers[store.ProviderCodex] = codex
+	})
+
+	out := decodeResponse[struct {
+		Models            []provider.ModelInfo `json:"models"`
+		Fallback          bool                 `json:"fallback"`
+		FallbackProviders []string             `json:"fallbackProviders"`
+	}](t, env.do(t, http.MethodGet, "/api/models", nil, ""))
+
+	if !out.Fallback {
+		t.Fatal("fallback = false after a Codex failure, want true")
+	}
+	if len(out.FallbackProviders) != 1 || out.FallbackProviders[0] != store.ProviderCodex {
+		t.Fatalf("fallbackProviders = %+v, want [codex]", out.FallbackProviders)
+	}
+	codexModels := 0
+	for _, model := range out.Models {
+		if model.Provider == store.ProviderCodex {
+			codexModels++
+		}
+	}
+	if codexModels != 1 {
+		t.Fatalf("codex fallback models = %d (%+v), want 1", codexModels, out.Models)
+	}
+}
+
+// The orchestrator must hand Codex a lazy history prefix that stops before the
+// prompt being sent, so recovery never repeats the current turn.
+func TestCodexSendReceivesRecoveryPrefix(t *testing.T) {
+	recovered := make(chan string, 1)
+	codex := newFakeProvider(store.ProviderCodex, []provider.ModelInfo{
+		{Provider: store.ProviderCodex, ID: store.DefaultCodexModel, Label: "Codex"},
+	})
+	codex.setSend(func(_ context.Context, p provider.SendParams, emit func(provider.StreamEvent)) (string, string, []string, error) {
+		if p.RecoverContext == nil {
+			recovered <- "<missing>"
+		} else if prefix, err := p.RecoverContext(); err != nil {
+			recovered <- "error: " + err.Error()
+		} else {
+			recovered <- prefix
+		}
+		emit(provider.StreamEvent{Type: provider.EventTextDelta, ThreadID: p.ThreadID, Text: "answer"})
+		return "fresh", "answer", nil, nil
+	})
+	env := newTestEnvWith(t, "", func(cfg *Config) {
+		cfg.Providers[store.ProviderCodex] = codex
+	})
+
+	thread := env.createThread(t, map[string]any{
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderCodex,
+		"model":    store.DefaultCodexModel,
+	})
+	old, err := env.store.AppendMessage(store.AppendMessageParams{
+		ThreadID: thread.ID, Role: store.RoleUser, Content: "earlier question",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.SetProviderSession(thread.ID, store.ProviderCodex, "dead-thread"); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.SetSyncedSeq(thread.ID, store.ProviderCodex, old.Seq); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{
+		"content":  "new question",
+		"provider": store.ProviderCodex,
+		"model":    store.DefaultCodexModel,
+	}, env.token)
+	if resp.StatusCode != http.StatusAccepted {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("send status = %d: %s", resp.StatusCode, payload)
+	}
+	resp.Body.Close()
+
+	var prefix string
+	select {
+	case prefix = <-recovered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("provider never received a send")
+	}
+	if !strings.Contains(prefix, "earlier question") {
+		t.Fatalf("recovery prefix = %q, want the earlier question", prefix)
+	}
+	if strings.Contains(prefix, "new question") {
+		t.Fatalf("recovery prefix repeated the current prompt: %q", prefix)
+	}
+}
+
+// Recovery history must fit in whatever budget the normal delta handoff left,
+// not receive another full 16k block of its own.
+func TestCodexRecoverySharesHandoffBudget(t *testing.T) {
+	type sent struct {
+		prompt    string
+		recovered string
+	}
+	got := make(chan sent, 1)
+	codex := newFakeProvider(store.ProviderCodex, []provider.ModelInfo{
+		{Provider: store.ProviderCodex, ID: store.DefaultCodexModel, Label: "Codex"},
+	})
+	codex.setSend(func(_ context.Context, p provider.SendParams, emit func(provider.StreamEvent)) (string, string, []string, error) {
+		recovered := ""
+		if p.RecoverContext != nil {
+			value, err := p.RecoverContext()
+			if err != nil {
+				recovered = "error: " + err.Error()
+			} else {
+				recovered = value
+			}
+		}
+		got <- sent{prompt: p.Prompt, recovered: recovered}
+		emit(provider.StreamEvent{Type: provider.EventTextDelta, ThreadID: p.ThreadID, Text: "answer"})
+		return "fresh", "answer", nil, nil
+	})
+	env := newTestEnvWith(t, "", func(cfg *Config) {
+		cfg.Providers[store.ProviderCodex] = codex
+	})
+
+	thread := env.createThread(t, map[string]any{
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderCodex,
+		"model":    store.DefaultCodexModel,
+	})
+	history, err := env.store.AppendMessage(store.AppendMessageParams{
+		ThreadID: thread.ID, Role: store.RoleUser, Content: strings.Repeat("h", 9000),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.store.AppendMessage(store.AppendMessageParams{
+		ThreadID: thread.ID, Role: store.RoleUser, Content: strings.Repeat("d", 9000),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.SetProviderSession(thread.ID, store.ProviderCodex, "dead-thread"); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.SetSyncedSeq(thread.ID, store.ProviderCodex, history.Seq); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{
+		"content":  "new question",
+		"provider": store.ProviderCodex,
+		"model":    store.DefaultCodexModel,
+	}, env.token)
+	if resp.StatusCode != http.StatusAccepted {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("send status = %d: %s", resp.StatusCode, payload)
+	}
+	resp.Body.Close()
+
+	var out sent
+	select {
+	case out = <-got:
+	case <-time.After(5 * time.Second):
+		t.Fatal("provider never received a send")
+	}
+	if out.recovered == "" {
+		t.Fatal("recovery produced no history block")
+	}
+	end := strings.Index(out.prompt, "</context_handoff>\n")
+	if end < 0 {
+		t.Fatalf("prompt has no delta handoff: %.120q", out.prompt)
+	}
+	deltaBlock := out.prompt[:end+len("</context_handoff>\n")]
+	if used := len([]rune(out.recovered)) + len([]rune(deltaBlock)); used > store.DefaultHandoffChars {
+		t.Fatalf("handoff budget = %d runes, want <= %d", used, store.DefaultHandoffChars)
+	}
+}
+
 func TestPatchThreadResolvedAndAutoReopen(t *testing.T) {
 	env := newTestEnv(t, "")
 	thread := env.createThread(t, map[string]any{

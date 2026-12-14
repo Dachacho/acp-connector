@@ -76,6 +76,7 @@ When sending a user message to `targetProvider` (`opencode`, `acp` or `codex`):
    transcript is never fully loaded to be truncated).
 3. If rows exist, format a compact `<context_handoff>` block (newest messages kept, capped to **16,000 chars**, oldest dropped with `[...earlier context truncated]`) and prepend it before the new user prompt.
 4. On turn completion, append the assistant reply (plus compact 1-line `tool_summary` rows for tool calls) and update `<targetProvider>_synced_seq = latest_seq`.
+5. If a saved provider session has verifiably vanished (Codex `no rollout found for thread id`), recover with a bounded history block built from messages at or before that provider's `synced_seq`. The normal delta handoff already covers everything after the cursor, so the two blocks must not overlap. Both blocks share the same **16,000-char** budget: recovery receives only what the delta handoff did not use.
 
 ---
 
@@ -118,6 +119,9 @@ type SendParams struct {
 	Model      string
 	Prompt     string
 	MCPURL     string // optional HTTP MCP endpoint for ACP delegation
+	// RecoverContext lazily rebuilds a bounded history prefix after a verified
+	// missing-session error; normal turns never call it.
+	RecoverContext func() (string, error)
 }
 
 type Provider interface {
@@ -199,7 +203,7 @@ Exposes 4 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1
 
 - `GET /` — serves embedded `web/index.html` (+ `js/*.js` ES modules, `style.css`).
 - `GET /api/health` — `{ ok, rssMB, providers }`.
-- `GET /api/models` — unified model list across `opencode` + `acp`.
+- `GET /api/models` — unified model list across `opencode`, `acp` and `codex`; `fallback` plus `fallbackProviders` name any provider serving a placeholder list.
 - `GET /api/threads` — list top-level threads (with child task counts and any live `pendingQuestion` blocking a thread).
 - `POST /api/threads` — `{ title?, cwd, provider, model, createWorktree?, branch? }` → creates thread (and optional `git worktree add`; a worktree thread records the source repo in `worktreeRepo`).
 - `GET /api/threads/{id}` — thread details + newest 75 messages in ascending sequence order + `hasMore` + child subagent summaries; includes the live `activeTurn` snapshot while a turn runs, the checked-out `gitBranch` (transient, empty for detached HEAD/non-git; taken from the worktree branch when set), and, when non-empty or paused, the in-memory `queue` + `queuePaused`.

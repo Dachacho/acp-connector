@@ -618,15 +618,20 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// OpenCode serves two hardcoded models when /api/model is not answering
-	// yet (typical during boot). Tell the UI so it can retry the real catalog.
-	fallback := false
+	// Any provider can serve a hardcoded placeholder while its real catalog is
+	// unavailable (OpenCode booting, Codex signed out, ACP probing). Tell the UI
+	// so it never shrinks a populated picker to that placeholder.
+	fallbackProviders := make([]string, 0, len(results))
 	for _, result := range results {
-		if result.name == store.ProviderOpenCode && result.fellBack {
-			fallback = true
+		if result.fellBack {
+			fallbackProviders = append(fallbackProviders, result.name)
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"models": models, "fallback": fallback})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"models":            models,
+		"fallback":          len(fallbackProviders) > 0,
+		"fallbackProviders": fallbackProviders,
+	})
 }
 
 func fallbackModels(providerName string) []provider.ModelInfo {

@@ -951,7 +951,18 @@ to inspect the installed protocol.
   localImage (path). Match notifications to the returned turn.id.
   Stream `item/agentMessage/delta`, handle tool items via `item/started`
   and `item/completed`, and read `thread/tokenUsage/updated`. The first
-  total minus last is the pre-turn usage baseline.
+  total minus last is the pre-turn usage baseline. `TokenUsageBreakdown`
+  includes `cacheWriteInputTokens`; reporting it must include that field.
+- Notifications can arrive before the response to an RPC call (for example
+  `item/agentMessage/delta` while `turn/start` is answering). Queue them with
+  fixed frame and byte bounds and let the turn stream consume them in order.
+  Coalesce matching streaming deltas and replace disposable snapshots such as
+  `account/rateLimits/updated`; if critical frames still exceed the bounds,
+  fail explicitly rather than returning a truncated successful turn. Terminal
+  `error`, `thread/status/changed` and `turn/completed` notifications queued
+  before the `turn/start` response belong to the previous turn and must be
+  discarded both before and after that call, or a stale `idle` can turn a
+  partial EOF into a false success.
 - **`idle` is a precursor, not a terminal signal.** `thread/status/changed`
   with `status.type == "idle"` arrives *before* `turn/completed` on every
   observed turn, so ending the turn there looks harmless — but a following
@@ -975,7 +986,9 @@ to inspect the installed protocol.
 - Reasoning streams as `item/reasoning/summaryTextDelta` (human-readable) and
   `item/reasoning/textDelta` (raw). Prefer the summary and use the text only
   when no summary was seen for that item. Not every model emits summaries:
-  gpt-6.1-sol at effort=high emitted none.
+  gpt-6.1-sol at effort=high emitted none. The completed reasoning item
+  repeats the same `summary`/`content`; emit only the tail that did not
+  already stream, never the whole body again.
 - Subagents appear as `collabAgentToolCall` (with `receiverThreadIds` and
   `agentsStates`) and `subAgentActivity` (with `agentThreadId`). Key the card
   on the agent thread id, not on the collab call id, or every follow-up call
@@ -994,7 +1007,9 @@ to inspect the installed protocol.
 - `thread/resume` failures are not interchangeable. Only a vanished thread
   is safe to recover from by starting a new one: CLI 0.164.0 reports
   `no rollout found for thread id <id>` (code -32600) for a deleted, archived,
-  or never-persisted thread. Every other resume error — `invalid session id`,
-  `-32603 internal error`, a thread busy in another client — must surface:
-  falling back silently starts a fresh thread and drops the conversation.
+  or never-persisted thread. Re-inject the bounded transcript prefix from the
+  connector's SQLite history before the fresh thread's first turn. Every other
+  resume error — `invalid session id`, `-32603 internal error`, a thread busy
+  in another client — must surface: falling back silently starts a fresh
+  thread and drops the conversation.
 - Close stdin on completion. Unsupported server requests receive error -32601.

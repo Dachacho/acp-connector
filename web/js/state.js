@@ -139,8 +139,11 @@ export const state = {
   pinnedModels: readList(PINNED_KEY),
   showResolved: readStored(RESOLVED_OPEN_KEY) === '1',
   sidebarCollapsed: readStored(SIDEBAR_KEY) === '1',
-  /* /api/models reported fallback:true — OpenCode was still warming up. */
+  /* /api/models reported fallback:true — at least one provider served a
+     placeholder list. The provider names decide which health transition may
+     trigger a refresh (Codex signed out is not an OpenCode boot retry). */
   modelsFallback: false,
+  modelsFallbackProviders: [],
   /* Slash palette and usage telemetry caches, keyed for cheap re-renders. */
   commands: new Map(), // cwd -> normalized CommandInfo[]
   commandsPending: new Map(), // cwd -> Promise

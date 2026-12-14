@@ -26,6 +26,10 @@ type nativeMirror struct {
 	provider string
 	turn     *turnState
 	tools    map[string]struct{}
+	// done marks a terminal mirror that stays registered until its parent turn
+	// ends. Codex can repeat the terminal signal (collab call and subagent
+	// activity); recreating the mirror would duplicate the child thread.
+	done bool
 }
 
 // nativeMirrorTerminal reports whether a native subagent status is final.
@@ -51,6 +55,10 @@ func (s *Server) mirrorNativeSubagent(parent *store.Thread, providerName string,
 
 	s.mu.Lock()
 	m := s.nativeMirrors[subID]
+	if m != nil && m.done {
+		s.mu.Unlock()
+		return m.threadID
+	}
 	s.mu.Unlock()
 
 	if m == nil {
@@ -151,11 +159,11 @@ func (s *Server) finishNativeMirror(subID string, m *nativeMirror, status, summa
 		return
 	}
 	s.mu.Lock()
-	if s.nativeMirrors[subID] != m {
+	if s.nativeMirrors[subID] != m || m.done {
 		s.mu.Unlock()
 		return
 	}
-	delete(s.nativeMirrors, subID)
+	m.done = true
 	s.mu.Unlock()
 
 	h := s.hubFor(m.threadID)
@@ -190,7 +198,9 @@ func (s *Server) finishNativeMirror(subID string, m *nativeMirror, status, summa
 }
 
 // finishNativeMirrors is the turn-end safety net: any native subagent the
-// provider never finalized must not leave a thread stuck on running.
+// provider never finalized must not leave a thread stuck on running. Finished
+// mirrors are released here, so a repeated terminal signal cannot recreate
+// them during the same parent turn.
 func (s *Server) finishNativeMirrors(parentID string) {
 	s.mu.Lock()
 	ids := make([]string, 0, len(s.nativeMirrors))
@@ -205,7 +215,18 @@ func (s *Server) finishNativeMirrors(parentID string) {
 	s.mu.Unlock()
 	for i, m := range mirrors {
 		s.finishNativeMirror(ids[i], m, "done", "")
+		s.releaseNativeMirror(ids[i], m)
 	}
+}
+
+// releaseNativeMirror forgets a mirror once its parent turn is over, so the
+// same agent thread can open a fresh mirror in a later turn.
+func (s *Server) releaseNativeMirror(subID string, m *nativeMirror) {
+	s.mu.Lock()
+	if s.nativeMirrors[subID] == m {
+		delete(s.nativeMirrors, subID)
+	}
+	s.mu.Unlock()
 }
 
 func (s *Server) publishSubagent(task *delegateTask, status, text string) {

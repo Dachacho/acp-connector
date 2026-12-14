@@ -30,6 +30,35 @@ test('first paint keeps the fallback when there is nothing to preserve', () => {
   assert.deepEqual(app.resolveModels([], fallback, true), fallback);
 });
 
+test('loadModels records which provider served a fallback list', async () => {
+  const app = loadApp();
+  app.setFetch(async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => 'application/json' },
+    text: async () => JSON.stringify({
+      models: [{ provider: 'codex', id: 'default', label: 'Codex (default)' }],
+      fallback: true,
+      fallbackProviders: ['codex'],
+    }),
+  }));
+  await app.loadModels();
+  assert.deepEqual(Array.from(app.state.modelsFallbackProviders), ['codex']);
+  assert.equal(app.modelsWantedByHealth({ providers: [{ name: 'opencode', ok: true }] }), false);
+});
+
+test('a signed-out Codex fallback does not retry models on every health poll', () => {
+  const app = loadApp();
+  const health = { providers: [{ name: 'opencode', ok: true }] };
+  app.state.modelsFallback = true;
+  app.state.modelsFallbackProviders = ['codex'];
+  assert.equal(app.modelsWantedByHealth(health), false);
+  app.state.modelsFallbackProviders = ['opencode'];
+  assert.equal(app.modelsWantedByHealth(health), true);
+  app.state.modelsFallback = false;
+  assert.equal(app.modelsWantedByHealth(health), false);
+});
+
 test('Codex and OpenCode can offer the same model independently', () => {
   const app = loadApp();
   app.state.models = ['codex', 'opencode'].map(provider => ({ provider, id: 'gpt-test', label: 'GPT Test' }));

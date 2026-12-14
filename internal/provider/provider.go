@@ -313,6 +313,10 @@ type SendParams struct {
 	Model     string
 	Prompt    string
 	MCPURL    string // optional HTTP MCP endpoint for ACP delegation
+	// RecoverContext rebuilds the bounded transcript prefix when a saved
+	// provider session has vanished. Providers call it lazily, only after a
+	// verified missing-session error, so normal turns never pay for the query.
+	RecoverContext func() (string, error)
 	// Attachments are images read from disk only while building the outbound
 	// request.
 	Attachments []ImageAttachment

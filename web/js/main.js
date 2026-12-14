@@ -20,9 +20,18 @@ import { logoMark } from './logo.js';
 
 export async function loadModels() {
   let fallback = false;
+  let fallbackProviders = [];
   try {
     const raw = await api('/api/models');
-    fallback = Boolean(raw && typeof raw === 'object' && !Array.isArray(raw) && raw.fallback === true);
+    const object = raw && typeof raw === 'object' && !Array.isArray(raw);
+    fallback = Boolean(object && raw.fallback === true);
+    if (object && Array.isArray(raw.fallbackProviders)) {
+      fallbackProviders = raw.fallbackProviders
+        .map((name) => String(name || '').toLowerCase())
+        .filter(Boolean);
+    }
+    // A legacy daemon only knew the OpenCode boot fallback.
+    if (fallback && !fallbackProviders.length) fallbackProviders = ['opencode'];
     const incoming = normalizeModels(raw);
     const models = incoming.length ? incoming : FALLBACK_MODELS.slice();
     state.models = resolveModels(state.models, models, fallback);
@@ -31,8 +40,10 @@ export async function loadModels() {
        health poll recover as soon as the daemon answers again. */
     state.models = state.models.length ? state.models : FALLBACK_MODELS.slice();
     fallback = true;
+    fallbackProviders = ['opencode'];
   }
   state.modelsFallback = fallback;
+  state.modelsFallbackProviders = fallback ? fallbackProviders : [];
   renderModelPill();
   if (fallback) scheduleModelsRetry();
   else resetModelsRetry();
@@ -54,9 +65,13 @@ export function scheduleModelsRetry() {
   }, MODELS_RETRY_MS);
 }
 
-/* Health transition: opencode came up after a fallback boot — pull the real list. */
+/* Health transition: OpenCode came up after its own fallback boot. A Codex
+   sign-in fallback must not keep firing this every health poll — that is an
+   unbounded retry of a provider the health check cannot authenticate. */
 export function modelsWantedByHealth(health) {
   if (!state.modelsFallback) return false;
+  const reasons = Array.isArray(state.modelsFallbackProviders) ? state.modelsFallbackProviders : [];
+  if (!reasons.includes('opencode')) return false;
   return providerOk(health?.providers, 'opencode');
 }
 

@@ -338,6 +338,56 @@ func TestActiveTurnSnapshotCollectsNativeSubagents(t *testing.T) {
 	releaseTurn()
 }
 
+// Codex can report the same agent as finished through both its collab item and
+// a subAgentActivity item. A repeated terminal update must reuse the mirror
+// instead of creating a duplicate child thread.
+func TestNativeSubagentRepeatedTerminalKeepsOneMirror(t *testing.T) {
+	env := newTestEnv(t, "")
+	const agent = "agent-thread-1"
+
+	env.opencode.setSend(func(_ context.Context, p provider.SendParams, emit func(provider.StreamEvent)) (string, string, []string, error) {
+		for _, status := range []string{"running", "done", "done"} {
+			emit(provider.StreamEvent{
+				Type:     provider.EventSubagent,
+				ThreadID: p.ThreadID,
+				ToolID:   agent,
+				ToolName: "Explorer",
+				Status:   status,
+				Summary:  "mapping the repo",
+				Native:   true,
+			})
+		}
+		return p.ThreadID, "parent done", nil, nil
+	})
+
+	parent := env.createThread(t, map[string]any{
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+	parentSSE, closeParentSSE := env.openSSE(t, parent.ID)
+	defer closeParentSSE()
+
+	resp := env.do(t, http.MethodPost, "/api/threads/"+parent.ID+"/messages", map[string]any{
+		"content": "spawn a native subagent",
+	}, "")
+	if resp.StatusCode != http.StatusAccepted {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("send status = %d: %s", resp.StatusCode, payload)
+	}
+	resp.Body.Close()
+	readUntil(t, parentSSE, isDone)
+
+	children, err := env.store.ListChildThreads(parent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(children) != 1 {
+		t.Fatalf("child mirrors = %d (%+v), want exactly 1", len(children), children)
+	}
+}
+
 func TestOpenCodeChildSessionIsMirroredAsThread(t *testing.T) {
 	env := newTestEnv(t, "")
 	const childSessionID = "ses_child_mirror"

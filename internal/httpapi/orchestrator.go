@@ -8,6 +8,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Dachacho/acp-connector/internal/mcp"
 	"github.com/Dachacho/acp-connector/internal/provider"
@@ -237,6 +238,14 @@ func (s *Server) launchTurn(reqCtx context.Context, thread *store.Thread, provid
 		s.endTurn(threadID, turn)
 		return store.Message{}, "", err
 	}
+	// Recovery history and the normal delta share one bounded context budget.
+	recoveryBudget := store.DefaultHandoffChars
+	if handoff != "" {
+		recoveryBudget -= utf8.RuneCountInString(handoff)
+	}
+	if recoveryBudget < 0 {
+		recoveryBudget = 0
+	}
 
 	userMsg, err := s.store.AppendMessage(store.AppendMessageParams{
 		ThreadID:    threadID,
@@ -278,7 +287,7 @@ func (s *Server) launchTurn(reqCtx context.Context, thread *store.Thread, provid
 
 	images := s.imageAttachments(attachments)
 	if !s.spawn(func() {
-		s.runTurn(ctx, turn, thread, providerName, model, prompt, userMsg.Seq, images)
+		s.runTurn(ctx, turn, thread, providerName, model, prompt, userMsg.Seq, recoveryBudget, images)
 	}) {
 		s.endTurn(threadID, turn)
 		return store.Message{}, "", errServerClosed
@@ -380,7 +389,7 @@ func (s *Server) runTurn(
 	turn *turnState,
 	thread *store.Thread,
 	providerName, model, prompt string,
-	userSeq int,
+	userSeq, recoveryBudget int,
 	attachments []provider.ImageAttachment,
 ) {
 	// clean drives auto-dispatch: only a completed turn (err == nil) may start
@@ -441,6 +450,16 @@ func (s *Server) runTurn(
 	}
 	if providerName == store.ProviderACP {
 		params.MCPURL = s.mcpURL(thread.ID)
+	}
+	if providerName == store.ProviderCodex && recoveryBudget > 0 {
+		// A vanished Codex rollout must regain the context it had already
+		// consumed. The synced cursor splits the transcript: this prefix is
+		// replayed from SQLite, while the delta handoff already carries the rest.
+		// Both blocks stay inside the shared 16k handoff budget.
+		upTo := thread.CodexSyncedSeq
+		params.RecoverContext = func() (string, error) {
+			return s.store.BuildHistoryHandoff(thread.ID, upTo, recoveryBudget)
+		}
 	}
 
 	sessionID, finalText, summaries, err := s.providers[providerName].Send(ctx, params, emit)

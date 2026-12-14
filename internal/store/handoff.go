@@ -60,16 +60,59 @@ func (s *Store) BuildDeltaHandoff(threadID, targetProvider string, maxChars int)
 	if !sessionID.Valid || strings.TrimSpace(sessionID.String) == "" {
 		syncedSeq = 0
 	}
+	return buildHandoffTx(tx, threadID, syncedSeq, 0, maxChars)
+}
 
+// BuildHistoryHandoff renders the transcript through upToSeq for a provider
+// session that no longer exists. A vanished thread still needs the context it
+// had already consumed; the caller's delta handoff covers everything after
+// upToSeq, so the two blocks never overlap.
+func (s *Store) BuildHistoryHandoff(threadID string, upToSeq, maxChars int) (string, error) {
+	if strings.TrimSpace(threadID) == "" {
+		return "", errors.New("store: thread id is required")
+	}
+	if maxChars <= 0 {
+		maxChars = DefaultHandoffChars
+	}
+
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return "", fmt.Errorf("store: begin handoff: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var exists int
+	if err := tx.QueryRow(`SELECT 1 FROM threads WHERE id = ?`, threadID).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", sql.ErrNoRows
+		}
+		return "", fmt.Errorf("store: load handoff thread: %w", err)
+	}
+	if upToSeq <= 0 {
+		return "", nil
+	}
+	return buildHandoffTx(tx, threadID, 0, upToSeq, maxChars)
+}
+
+// buildHandoffTx reads newest-first within the inclusive upper bound and stops
+// as soon as the rune budget is exhausted, so a long transcript is never fully
+// loaded just to be truncated.
+func buildHandoffTx(tx *sql.Tx, threadID string, afterSeq, upToSeq, maxChars int) (string, error) {
 	overhead := utf8.RuneCountInString(handoffOpen) + utf8.RuneCountInString(handoffClose)
 	budget := maxChars - overhead
 	if budget <= 0 {
 		return "", nil
 	}
 
-	rows, err := tx.Query(
-		messageSelect+` WHERE m.thread_id = ? AND m.seq > ? ORDER BY m.seq DESC`,
-		threadID, syncedSeq)
+	query := messageSelect + ` WHERE m.thread_id = ? AND m.seq > ?`
+	args := []any{threadID, afterSeq}
+	if upToSeq > 0 {
+		query += ` AND m.seq <= ?`
+		args = append(args, upToSeq)
+	}
+	query += ` ORDER BY m.seq DESC`
+
+	rows, err := tx.Query(query, args...)
 	if err != nil {
 		return "", fmt.Errorf("store: list handoff messages: %w", err)
 	}

@@ -38,6 +38,11 @@ const (
 	codexIdleSettle     = 3 * time.Second
 	codexToolSummaryMax = 500
 	codexSubagentMax    = 280
+	// Bound notifications buffered while an RPC response is pending. Deltas are
+	// coalesced first; if critical frames still exceed either bound the turn
+	// fails explicitly instead of losing content.
+	codexPendingMax      = 256
+	codexPendingMaxBytes = 8 << 20
 )
 
 func NewCodex(binary string) *Codex { return &Codex{binary: binary} }
@@ -70,6 +75,11 @@ type codexRPC struct {
 	// threadID/turnID identify the turn to interrupt when the context dies.
 	threadID string
 	turnID   string
+	// pending holds notifications read while call waits for a response. Dropping
+	// them would lose quota snapshots or turn progress that arrives before the
+	// matching response.
+	pending      []codexFrame
+	pendingBytes int
 }
 
 type codexFrame struct {
@@ -244,6 +254,13 @@ func (r *codexRPC) call(method string, params codexParams, dst any) error {
 			return err
 		}
 		if string(f.ID) != want {
+			if f.Method != "" {
+				// A notification raced the response. Keep it for the stream
+				// instead of discarding provider state it carries.
+				if err := r.queuePending(f); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		if f.Error != nil {
@@ -254,6 +271,181 @@ func (r *codexRPC) call(method string, params codexParams, dst any) error {
 		}
 		return json.Unmarshal(f.Result, dst)
 	}
+}
+
+func codexFrameSize(f codexFrame) int {
+	return len(f.ID) + len(f.Method) + len(f.Params) + len(f.Result)
+}
+
+func codexDeltaMethod(method string) bool {
+	switch method {
+	case "item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta":
+		return true
+	default:
+		return false
+	}
+}
+
+func codexCriticalNotification(method string) bool {
+	switch method {
+	case "item/agentMessage/delta",
+		"item/reasoning/summaryTextDelta",
+		"item/reasoning/textDelta",
+		"item/started", "item/completed",
+		"thread/tokenUsage/updated",
+		"thread/status/changed",
+		"error",
+		"turn/completed":
+		return true
+	default:
+		return false
+	}
+}
+
+// codexDeltaPayload is the mergeable subset of one streaming delta notification.
+type codexDeltaPayload struct {
+	ThreadID     string `json:"threadId"`
+	TurnID       string `json:"turnId"`
+	ItemID       string `json:"itemId"`
+	Delta        string `json:"delta"`
+	ContentIndex *int   `json:"contentIndex,omitempty"`
+	SummaryIndex *int   `json:"summaryIndex,omitempty"`
+}
+
+func codexParseDelta(f codexFrame) (codexDeltaPayload, bool) {
+	var d codexDeltaPayload
+	if err := json.Unmarshal(f.Params, &d); err != nil {
+		return d, false
+	}
+	return d, true
+}
+
+func codexSameDeltaStream(a, b codexDeltaPayload) bool {
+	return a.ThreadID == b.ThreadID && a.TurnID == b.TurnID && a.ItemID == b.ItemID
+}
+
+// queuePending retains a notification read while waiting for an RPC response.
+// Streaming deltas are coalesced, disposable snapshots are replaced/dropped,
+// and critical events fail loudly when even the coalesced queue cannot hold
+// them. Silently dropping a delta would return a successful but truncated turn.
+func (r *codexRPC) queuePending(f codexFrame) error {
+	if codexDeltaMethod(f.Method) {
+		if merged, err := r.mergePendingDelta(f); merged {
+			return err
+		}
+	}
+	if f.Method == "account/rateLimits/updated" {
+		for i := range r.pending {
+			if r.pending[i].Method != f.Method {
+				continue
+			}
+			oldSize := codexFrameSize(r.pending[i])
+			newSize := codexFrameSize(f)
+			if r.pendingBytes-oldSize+newSize > codexPendingMaxBytes {
+				return nil // disposable: keep the older snapshot
+			}
+			r.pending[i] = f
+			r.pendingBytes += newSize - oldSize
+			return nil
+		}
+	}
+
+	size := codexFrameSize(f)
+	projected := r.pendingBytes + size
+	if !codexCriticalNotification(f.Method) && (len(r.pending) >= codexPendingMax || projected > codexPendingMaxBytes) {
+		return nil
+	}
+	if len(r.pending) >= codexPendingMax || projected > codexPendingMaxBytes {
+		return fmt.Errorf("Codex notification buffer exceeded: %s needs %d bytes with %d frames queued",
+			f.Method, size, len(r.pending))
+	}
+	r.pending = append(r.pending, f)
+	r.pendingBytes = projected
+	return nil
+}
+
+// mergePendingDelta appends an early streaming delta to an existing matching
+// frame. The first bool reports whether a merge was attempted.
+func (r *codexRPC) mergePendingDelta(f codexFrame) (bool, error) {
+	if len(r.pending) == 0 {
+		return false, nil
+	}
+	next, ok := codexParseDelta(f)
+	if !ok {
+		return false, nil
+	}
+	// Only the newest frame may absorb the delta. Merging across an intervening
+	// notification would reorder text and tool/progress events.
+	prevFrame := r.pending[len(r.pending)-1]
+	if prevFrame.Method != f.Method {
+		return false, nil
+	}
+	prev, ok := codexParseDelta(prevFrame)
+	if !ok || !codexSameDeltaStream(prev, next) {
+		return false, nil
+	}
+	prev.Delta += next.Delta
+	params, err := json.Marshal(prev)
+	if err != nil {
+		return true, fmt.Errorf("Codex coalesce %s: %w", f.Method, err)
+	}
+	oldSize := codexFrameSize(prevFrame)
+	prevFrame.Params = params
+	newSize := codexFrameSize(prevFrame)
+	projected := r.pendingBytes - oldSize + newSize
+	if projected > codexPendingMaxBytes {
+		return true, fmt.Errorf("Codex notification buffer exceeded: coalesced %s needs %d bytes",
+			f.Method, projected)
+	}
+	r.pending[len(r.pending)-1] = prevFrame
+	r.pendingBytes = projected
+	return true, nil
+}
+
+// codexPreTurnTerminal reports notifications that can only describe work
+// before turn/start. A stale one from thread/resume or thread/start must not
+// terminate the new turn.
+func codexPreTurnTerminal(method string) bool {
+	switch method {
+	case "error", "thread/status/changed", "turn/completed":
+		return true
+	default:
+		return false
+	}
+}
+
+// discardPreTurnTerminals drops queued terminal state from the session setup
+// calls. Rate-limit and other non-terminal notifications are preserved.
+func (r *codexRPC) discardPreTurnTerminals() {
+	if len(r.pending) == 0 {
+		return
+	}
+	kept := make([]codexFrame, 0, len(r.pending))
+	for _, f := range r.pending {
+		if !codexPreTurnTerminal(f.Method) {
+			kept = append(kept, f)
+		}
+	}
+	r.pending = kept
+	r.pendingBytes = 0
+	for _, f := range kept {
+		r.pendingBytes += codexFrameSize(f)
+	}
+}
+
+// next returns a notification queued during an RPC call before reading further
+// from the wire, preserving the order the server emitted it.
+func (r *codexRPC) next() (codexFrame, error) {
+	if len(r.pending) > 0 {
+		f := r.pending[0]
+		r.pending = r.pending[1:]
+		r.pendingBytes -= codexFrameSize(f)
+		if r.pendingBytes < 0 {
+			r.pendingBytes = 0
+		}
+		return f, nil
+	}
+	return r.read()
 }
 
 func (c *Codex) Models(ctx context.Context, _ string) ([]ModelInfo, error) {
@@ -316,6 +508,7 @@ func (c *Codex) Send(ctx context.Context, p SendParams, emit func(StreamEvent)) 
 		params["model"] = model
 	}
 	var session struct{ Thread struct{ ID string } }
+	recovered := ""
 	if p.SessionID != "" {
 		params["threadId"] = p.SessionID
 		params["excludeTurns"] = true
@@ -327,6 +520,15 @@ func (c *Codex) Send(ctx context.Context, p SendParams, emit func(StreamEvent)) 
 		if err = r.call("thread/resume", params, &session); err != nil {
 			if !codexThreadMissing(err) {
 				return "", "", nil, err
+			}
+			// The vanished thread already saw everything up to the local synced
+			// cursor. Re-inject that prefix from SQLite so starting over keeps
+			// the conversation instead of silently dropping it.
+			if p.RecoverContext != nil {
+				recovered, err = p.RecoverContext()
+				if err != nil {
+					return "", "", nil, fmt.Errorf("rebuild Codex context: %w", err)
+				}
 			}
 			delete(params, "threadId")
 			delete(params, "excludeTurns")
@@ -343,10 +545,17 @@ func (c *Codex) Send(ctx context.Context, p SendParams, emit func(StreamEvent)) 
 		return "", "", nil, errors.New("Codex returned an unexpected thread ID")
 	}
 
-	input := []codexParams{{"type": "text", "text": p.Prompt}}
+	prompt := p.Prompt
+	if recovered != "" {
+		prompt = recovered + prompt
+	}
+	input := []codexParams{{"type": "text", "text": prompt}}
 	for _, a := range p.Attachments {
 		input = append(input, codexParams{"type": "localImage", "path": a.Path})
 	}
+	// A failed/idle status queued while resuming the thread describes the
+	// previous turn; it must not be mistaken for this turn's terminal state.
+	r.discardPreTurnTerminals()
 	var started struct{ Turn struct{ ID string } }
 	turn := codexParams{"threadId": id, "input": input}
 	if effort != "" {
@@ -358,6 +567,9 @@ func (c *Codex) Send(ctx context.Context, p SendParams, emit func(StreamEvent)) 
 	if started.Turn.ID == "" {
 		return "", "", nil, errors.New("Codex returned no turn ID")
 	}
+	// A stale idle/failure can also sit behind the resume response and ahead of
+	// the turn/start response. It is still pre-turn state, not this turn's end.
+	r.discardPreTurnTerminals()
 	r.setTarget(id, started.Turn.ID)
 
 	text, tools, err := c.stream(r, id, started.Turn.ID, func(e StreamEvent) { e.ThreadID = p.ThreadID; emit(e) })
@@ -368,7 +580,8 @@ func (c *Codex) Send(ctx context.Context, p SendParams, emit func(StreamEvent)) 
 }
 
 type codexTokens struct {
-	InputTokens, OutputTokens, CachedInputTokens, ReasoningOutputTokens, TotalTokens int64
+	InputTokens, OutputTokens, CachedInputTokens, CacheWriteInputTokens,
+	ReasoningOutputTokens, TotalTokens int64
 }
 
 // codexUpdate is the union of every notification payload stream reads. Missing
@@ -414,6 +627,55 @@ type codexRateWindow struct {
 	ResetsAt           int64 `json:"resetsAt"`
 }
 
+// codexThought buffers the reasoning text already streamed for one item.
+// strings.Builder keeps many small deltas linear instead of repeatedly copying
+// the growing string.
+type codexThought struct {
+	streamed strings.Builder
+	summary  bool
+}
+
+type codexThoughts map[string]*codexThought
+
+// delta records one streamed reasoning fragment. Raw text is ignored once the
+// item has emitted a human-readable summary.
+func (t codexThoughts) delta(id, delta string, summary bool) bool {
+	if delta == "" {
+		return false
+	}
+	item := t[id]
+	if item == nil {
+		item = &codexThought{}
+		t[id] = item
+	}
+	if summary {
+		item.summary = true
+	} else if item.summary {
+		return false
+	}
+	item.streamed.WriteString(delta)
+	return true
+}
+
+// complete emits only the part of body that did not already stream and releases
+// the item's buffer. The same reasoning arrives again on item/completed.
+func (t codexThoughts) complete(id, body string) string {
+	body = strings.TrimSpace(body)
+	prior := t[id]
+	delete(t, id)
+	if body == "" {
+		return ""
+	}
+	if prior == nil || prior.streamed.Len() == 0 {
+		return body
+	}
+	streamed := prior.streamed.String()
+	if strings.HasPrefix(body, streamed) {
+		return body[len(streamed):]
+	}
+	return ""
+}
+
 func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent)) (string, []string, error) {
 	if emit == nil {
 		emit = func(StreamEvent) {}
@@ -423,7 +685,7 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 	var lastItem string
 	var first, total codexTokens
 	var window, used int64
-	var haveUsage bool
+	var haveUsage, usageEmitted bool
 	var lastErr string
 	// Codex reports idle *before* turn/completed. Ending the turn on idle would
 	// report a following failed or interrupted completion as success, so idle
@@ -435,25 +697,33 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 			idleTimer.Stop()
 		}
 	}()
-	// summarySeen tracks reasoning items that already streamed a human-readable
-	// summary, so the completed item's raw content is not duplicated.
-	summarySeen := make(map[string]bool, 4)
 
-	// finish emits the turn's usage exactly once. Codex reports idle before
-	// turn/completed, so either terminal signal can be the one that ends the
-	// turn and must produce identical events.
-	finish := func() (string, []string, error) {
-		if haveUsage {
-			emit(StreamEvent{Type: EventUsage, Usage: &UsageInfo{
-				Provider: "codex", Final: true,
-				InputTokens:      total.InputTokens - first.InputTokens,
-				OutputTokens:     total.OutputTokens - first.OutputTokens,
-				CachedReadTokens: total.CachedInputTokens - first.CachedInputTokens,
-				ThoughtTokens:    total.ReasoningOutputTokens - first.ReasoningOutputTokens,
-				TotalTokens:      total.TotalTokens - first.TotalTokens,
-				ContextUsed:      used, ContextSize: window,
-			}})
+	// Every terminal path — success, failure, interruption and cancellation —
+	// ends here, so usage is published exactly once whenever the turn reported
+	// it. Codex reports idle before turn/completed, so neither signal may own it.
+	defer func() {
+		if !haveUsage || usageEmitted {
+			return
 		}
+		usageEmitted = true
+		emit(StreamEvent{Type: EventUsage, Usage: &UsageInfo{
+			Provider: "codex", Final: true,
+			InputTokens:       total.InputTokens - first.InputTokens,
+			OutputTokens:      total.OutputTokens - first.OutputTokens,
+			CachedReadTokens:  total.CachedInputTokens - first.CachedInputTokens,
+			CachedWriteTokens: total.CacheWriteInputTokens - first.CacheWriteInputTokens,
+			ThoughtTokens:     total.ReasoningOutputTokens - first.ReasoningOutputTokens,
+			TotalTokens:       total.TotalTokens - first.TotalTokens,
+			ContextUsed:       used, ContextSize: window,
+		}})
+	}()
+
+	// thought tracks what already streamed for one reasoning item, so the
+	// completed item can only add content that was never emitted. Codex sends
+	// the same reasoning as deltas and again on item/completed.
+	thoughts := make(codexThoughts, 4)
+
+	finish := func() (string, []string, error) {
 		return text.String(), tools, nil
 	}
 
@@ -470,7 +740,7 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 	}
 
 	for {
-		f, err := r.read()
+		f, err := r.next()
 		if err != nil {
 			// The watchdog (or the server) closed the stream after idle: the
 			// streamed text is the answer unless a retryable error never cleared.
@@ -514,8 +784,7 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 			write(u.ItemID, u.Delta)
 		case "item/reasoning/summaryTextDelta":
 			lastErr = ""
-			if u.Delta != "" {
-				summarySeen[u.ItemID] = true
+			if thoughts.delta(u.ItemID, u.Delta, true) {
 				emit(StreamEvent{Type: EventThought, Text: u.Delta})
 			}
 		case "item/reasoning/textDelta":
@@ -523,7 +792,7 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 			// summary also emit it as summaryTextDelta, and showing both would
 			// duplicate the thought.
 			lastErr = ""
-			if u.Delta != "" && !summarySeen[u.ItemID] {
+			if thoughts.delta(u.ItemID, u.Delta, false) {
 				emit(StreamEvent{Type: EventThought, Text: u.Delta})
 			}
 		case "item/started", "item/completed":
@@ -536,13 +805,16 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 					write(item.ID, item.Text)
 				}
 			case "reasoning":
-				if f.Method == "item/completed" && !summarySeen[item.ID] {
-					body := strings.TrimSpace(strings.Join(codexStrings(item.Summary), "\n\n"))
-					if body == "" {
-						body = strings.TrimSpace(strings.Join(codexStrings(item.Content), "\n\n"))
+				if f.Method == "item/completed" {
+					body := strings.Join(codexStrings(item.Summary), "\n\n")
+					if strings.TrimSpace(body) == "" {
+						body = strings.Join(codexStrings(item.Content), "\n\n")
 					}
-					if body != "" {
-						emit(StreamEvent{Type: EventThought, Text: body})
+					// Deltas normally carry the whole body already; emit only
+					// the tail if the completed item turns out longer. The
+					// buffer is released whether or not anything remains.
+					if rest := thoughts.complete(item.ID, body); rest != "" {
+						emit(StreamEvent{Type: EventThought, Text: rest})
 					}
 				}
 			case "collabAgentToolCall":
@@ -616,6 +888,7 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 					InputTokens:           t.InputTokens - l.InputTokens,
 					OutputTokens:          t.OutputTokens - l.OutputTokens,
 					CachedInputTokens:     t.CachedInputTokens - l.CachedInputTokens,
+					CacheWriteInputTokens: t.CacheWriteInputTokens - l.CacheWriteInputTokens,
 					ReasoningOutputTokens: t.ReasoningOutputTokens - l.ReasoningOutputTokens,
 					TotalTokens:           t.TotalTokens - l.TotalTokens,
 				}
@@ -683,19 +956,14 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 
 // codexThreadMissing reports the one resume failure that is safe to recover
 // from: the saved thread no longer exists on disk. Verified message from CLI
-// 0.164.0 is "no rollout found for thread id <id>"; a malformed id reports
-// "invalid session id", which must surface instead of being papered over.
+// 0.164.0 is "no rollout found for thread id <id>". Broader phrases such as
+// "does not exist" also describe a bad working directory or a malformed id and
+// must surface instead of silently starting a fresh thread.
 func codexThreadMissing(err error) bool {
 	if err == nil {
 		return false
 	}
-	msg := strings.ToLower(err.Error())
-	for _, needle := range []string{"no rollout found", "thread not found", "does not exist"} {
-		if strings.Contains(msg, needle) {
-			return true
-		}
-	}
-	return false
+	return strings.Contains(strings.ToLower(err.Error()), "no rollout found for thread id")
 }
 
 // codexStrings decodes a JSON string array, tolerating the object arrays that

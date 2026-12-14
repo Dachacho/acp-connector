@@ -944,6 +944,54 @@ func TestBuildDeltaHandoff(t *testing.T) {
 	}
 }
 
+func TestBuildHistoryHandoff(t *testing.T) {
+	t.Run("returns the prefix through the cursor", func(t *testing.T) {
+		s := newTestStore(t)
+		th := mustCreateThread(t, s, CreateThreadParams{CWD: "/work", ActiveProvider: ProviderCodex})
+		first := mustAppendMessage(t, s, AppendMessageParams{ThreadID: th.ID, Role: RoleUser, Content: "first question"})
+		answer := mustAppendMessage(t, s, AppendMessageParams{ThreadID: th.ID, Role: RoleAssistant, Content: "first answer"})
+		mustAppendMessage(t, s, AppendMessageParams{ThreadID: th.ID, Role: RoleUser, Content: "second question"})
+
+		got, err := s.BuildHistoryHandoff(th.ID, answer.Seq, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{first.Content, answer.Content} {
+			if !strings.Contains(got, want) {
+				t.Errorf("history missing %q:\n%s", want, got)
+			}
+		}
+		if strings.Contains(got, "second question") {
+			t.Errorf("history leaked messages after the cursor:\n%s", got)
+		}
+	})
+
+	t.Run("bounds the prefix to the newest messages", func(t *testing.T) {
+		s := newTestStore(t)
+		th := mustCreateThread(t, s, CreateThreadParams{CWD: "/work"})
+		mustAppendMessage(t, s, AppendMessageParams{ThreadID: th.ID, Role: RoleUser, Content: strings.Repeat("old ", 80)})
+		last := mustAppendMessage(t, s, AppendMessageParams{ThreadID: th.ID, Role: RoleAssistant, Content: "newest answer"})
+
+		got, err := s.BuildHistoryHandoff(th.ID, last.Seq, 120)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(got, "newest answer") || !strings.Contains(got, "[...earlier context truncated]") {
+			t.Fatalf("bounded history = %q", got)
+		}
+		if n := utf8.RuneCountInString(got); n > 120 {
+			t.Fatalf("history runes = %d, want <= 120", n)
+		}
+	})
+
+	t.Run("missing thread", func(t *testing.T) {
+		s := newTestStore(t)
+		if _, err := s.BuildHistoryHandoff("thr_missing", 3, 0); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("error = %v, want sql.ErrNoRows", err)
+		}
+	})
+}
+
 func TestJSONUsesCamelCase(t *testing.T) {
 	branch := "feature/x"
 	parent := "thr_parent"

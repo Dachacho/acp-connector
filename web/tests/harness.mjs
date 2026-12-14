@@ -293,7 +293,7 @@ export function loadApp() {
   const exposure = [
     'renderMarkdown', 'renderMarkdownInto', 'renderInline', 'renderListBlock',
     'splitTableRow', 'highlightCode', 'codeBlock', 'shouldHighlightLine',
-    'prettifyModelId', 'modelGroups', 'normalizeModels', 'modelEffortBadge', 'groupDefaultModel', 'resolveModels', 'newLiveTurn', 'liveTurnFromSnapshot',
+    'prettifyModelId', 'modelGroups', 'normalizeModels', 'modelEffortBadge', 'groupDefaultModel', 'resolveModels', 'loadModels', 'modelsWantedByHealth', 'newLiveTurn', 'liveTurnFromSnapshot',
     'mergeLiveTurn', 'upsertLiveTool', 'upsertLiveSub', 'applyLiveEvent',
     'alignTextDelta', 'isFinalToolStatus', 'isStaleTurnEvent', 'liveHasContent',
     'pruneThreadState', 'state', 'normalizeQueueState', 'normalizeQueuedItems',

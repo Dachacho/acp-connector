@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -438,6 +439,442 @@ echo '{"method":"turn/completed","params":{"threadId":"fresh","turn":{"id":"t","
 
 // Send wraps emit in a closure, so a nil guard inside stream never protected
 // Send's callers.
+// ThreadTokenUsage carries cache-write tokens too; dropping them undercounts
+// the turn in the usage drawer.
+func TestCodexUsageIncludesCacheWrites(t *testing.T) {
+	r := codexFixture(`{"method":"thread/tokenUsage/updated","params":{"threadId":"s","turnId":"t","tokenUsage":{"last":{"cacheWriteInputTokens":20,"totalTokens":10},"total":{"cacheWriteInputTokens":100,"totalTokens":120}}}}
+{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"completed"}}}`)
+	var usage *UsageInfo
+	if _, _, err := (&Codex{}).stream(r, "s", "t", func(e StreamEvent) {
+		if e.Type == EventUsage {
+			usage = e.Usage
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if usage == nil || usage.CachedWriteTokens != 20 {
+		t.Fatalf("usage = %+v, want 20 cache-write tokens", usage)
+	}
+}
+
+// The same reasoning arrives as streaming deltas and again on item/completed.
+// The completed item must only add content that never streamed.
+func TestCodexReasoningDeltasNotDuplicatedByCompleted(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		lines    string
+		wantText string
+	}{
+		{
+			name: "raw text delta is not repeated from content",
+			lines: `{"method":"item/reasoning/textDelta","params":{"threadId":"s","turnId":"t","itemId":"r","delta":"step one"}}
+{"method":"item/completed","params":{"threadId":"s","turnId":"t","item":{"type":"reasoning","id":"r","content":["step one"]}}}
+{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"completed"}}}`,
+			wantText: "step one",
+		},
+		{
+			name: "summary delta is not repeated from summary",
+			lines: `{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"s","turnId":"t","itemId":"r","delta":"checking files"}}
+{"method":"item/completed","params":{"threadId":"s","turnId":"t","item":{"type":"reasoning","id":"r","summary":["checking files"]}}}
+{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"completed"}}}`,
+			wantText: "checking files",
+		},
+		{
+			name: "completed item is authoritative when no delta streamed",
+			lines: `{"method":"item/completed","params":{"threadId":"s","turnId":"t","item":{"type":"reasoning","id":"r","summary":["done thinking"]}}}
+{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"completed"}}}`,
+			wantText: "done thinking",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := codexFixture(tc.lines)
+			var thought string
+			if _, _, err := (&Codex{}).stream(r, "s", "t", func(e StreamEvent) {
+				if e.Type == EventThought {
+					thought += e.Text
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if thought != tc.wantText {
+				t.Fatalf("thought = %q, want %q", thought, tc.wantText)
+			}
+		})
+	}
+}
+
+// Token usage belongs to the turn, not to its success: a failed, interrupted or
+// abruptly closed turn must still publish the one snapshot it received.
+func TestCodexTerminalFailuresEmitUsageOnce(t *testing.T) {
+	const usage = `{"method":"thread/tokenUsage/updated","params":{"threadId":"s","turnId":"t","tokenUsage":{"last":{"totalTokens":10},"total":{"totalTokens":120},"modelContextWindow":475000}}}
+`
+	for _, tc := range []struct {
+		name       string
+		lines      string
+		wantCancel bool
+		wantErr    string
+	}{
+		{
+			name:    "failed completion",
+			lines:   usage + `{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"failed","error":{"message":"model overloaded"}}}}`,
+			wantErr: "model overloaded",
+		},
+		{
+			name:       "interrupted completion",
+			lines:      usage + `{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"interrupted"}}}`,
+			wantCancel: true,
+		},
+		{
+			name:    "stream closes without a terminal frame",
+			lines:   usage,
+			wantErr: "closed unexpectedly",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := codexFixture(tc.lines)
+			var usages []*UsageInfo
+			_, _, err := (&Codex{}).stream(r, "s", "t", func(e StreamEvent) {
+				if e.Type == EventUsage && e.Usage != nil {
+					usages = append(usages, e.Usage)
+				}
+			})
+			switch {
+			case tc.wantCancel && !errors.Is(err, context.Canceled):
+				t.Fatalf("error = %v, want context.Canceled", err)
+			case !tc.wantCancel && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+				t.Fatalf("error = %v, want %q", err, tc.wantErr)
+			}
+			if len(usages) != 1 {
+				t.Fatalf("usage events = %d, want exactly 1", len(usages))
+			}
+			if usages[0].ContextSize != 475000 || usages[0].TotalTokens != 10 {
+				t.Fatalf("usage = %+v", usages[0])
+			}
+		})
+	}
+}
+
+// Only Codex's verified vanished-rollout message may trigger recovery. Other
+// errors that merely mention a missing object must surface unchanged.
+func TestCodexThreadMissingIsNarrow(t *testing.T) {
+	for _, tc := range []struct {
+		message string
+		want    bool
+	}{
+		{"no rollout found for thread id thr_1", true},
+		{"NO ROLLOUT FOUND FOR THREAD ID thr_1", true},
+		{"working directory does not exist", false},
+		{"thread not found", false},
+		{"invalid session id", false},
+		{"transport does not exist", false},
+	} {
+		err := errors.New(tc.message)
+		if got := codexThreadMissing(err); got != tc.want {
+			t.Errorf("codexThreadMissing(%q) = %v, want %v", tc.message, got, tc.want)
+		}
+	}
+	if codexThreadMissing(nil) {
+		t.Error("codexThreadMissing(nil) = true")
+	}
+}
+
+// Notifications that arrive before an RPC response used to be dropped. A quota
+// snapshot delivered while thread/resume was answering must still reach the
+// stream and update the cache.
+func TestCodexCallQueuesNotifications(t *testing.T) {
+	c := &Codex{}
+	r := codexFixture(`{"method":"account/rateLimits/updated","params":{"rateLimits":{"planType":"plus","primary":{"usedPercent":42,"windowDurationMins":300}}}}
+{"id":1,"result":{"thread":{"id":"s"}}}
+{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"completed"}}}`)
+	var session struct{ Thread struct{ ID string } }
+	if err := r.call("thread/resume", codexParams{}, &session); err != nil {
+		t.Fatal(err)
+	}
+	if session.Thread.ID != "s" {
+		t.Fatalf("thread id = %q", session.Thread.ID)
+	}
+	if _, _, err := c.stream(r, "s", "t", func(StreamEvent) {}); err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	quota := cloneQuotaInfo(c.quota)
+	c.mu.Unlock()
+	if quota == nil || len(quota.Windows) != 1 || quota.Windows[0].UsedPercent != 42 {
+		t.Fatalf("quota = %+v, want the queued 42%% window", quota)
+	}
+}
+
+// A vanished rollout restarts the thread, but the new one must receive the
+// bounded transcript prefix so the conversation is not silently lost.
+func TestCodexMissingThreadRecoversContext(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "codex")
+	requests := filepath.Join(dir, "requests")
+	t.Setenv("REQUESTS", requests)
+	script := `#!/bin/sh
+read_request() { IFS= read -r request || exit 1; printf '%s\n' "$request" >> "$REQUESTS"; }
+read_request
+echo '{"id":1,"result":{}}'
+read_request
+read_request
+echo '{"id":2,"result":{"account":{"type":"chatgpt"}}}'
+read_request
+echo '{"id":3,"error":{"code":-32600,"message":"no rollout found for thread id s"}}'
+read_request
+echo '{"id":4,"result":{"thread":{"id":"fresh"}}}'
+read_request
+echo '{"id":5,"result":{"turn":{"id":"t"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"fresh","turn":{"id":"t","status":"completed","items":[{"type":"agentMessage","id":"m","text":"ok"}]}}}'
+`
+	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const recovered = "<context_handoff>\n[user] earlier question\n</context_handoff>\n"
+	session, text, _, err := NewCodex(binary).Send(t.Context(), SendParams{
+		SessionID: "s", CWD: dir, Prompt: "new question",
+		RecoverContext: func() (string, error) { return recovered, nil },
+	}, func(StreamEvent) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if session != "fresh" || text != "ok" {
+		t.Fatalf("session %q text %q", session, text)
+	}
+	data, err := os.ReadFile(requests)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) < 6 {
+		t.Fatalf("requests = %s", data)
+	}
+	turnRequest := lines[len(lines)-1]
+	recoveredAt := strings.Index(turnRequest, "earlier question")
+	newAt := strings.Index(turnRequest, "new question")
+	if recoveredAt < 0 || newAt < 0 || recoveredAt > newAt {
+		t.Fatalf("turn input missing recovered context before prompt: %s", turnRequest)
+	}
+}
+
+// Notifications queued while resuming the thread describe the previous turn. A
+// stale fatal error or systemError must not terminate the turn just starting.
+func TestCodexStalePreTurnNotificationsDoNotFailNewTurn(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "codex")
+	requests := filepath.Join(dir, "requests")
+	t.Setenv("REQUESTS", requests)
+	script := `#!/bin/sh
+read_request() { IFS= read -r request || exit 1; printf '%s\n' "$request" >> "$REQUESTS"; }
+read_request
+echo '{"id":1,"result":{}}'
+read_request
+read_request
+echo '{"id":2,"result":{"account":{"type":"chatgpt"}}}'
+read_request
+echo '{"method":"error","params":{"threadId":"s","turnId":"old","error":{"message":"stale transport error"},"willRetry":false}}'
+echo '{"method":"thread/status/changed","params":{"threadId":"s","status":{"type":"systemError"}}}'
+echo '{"id":3,"result":{"thread":{"id":"s"}}}'
+read_request
+echo '{"id":4,"result":{"turn":{"id":"t"}}}'
+echo '{"method":"item/agentMessage/delta","params":{"threadId":"s","turnId":"t","itemId":"a","delta":"ok"}}'
+echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"completed"}}}'
+`
+	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	_, text, _, err := NewCodex(binary).Send(t.Context(), SendParams{
+		SessionID: "s", CWD: dir, Prompt: "hi",
+	}, func(StreamEvent) {})
+	if err != nil {
+		t.Fatalf("stale pre-turn notification failed the new turn: %v", err)
+	}
+	if text != "ok" {
+		t.Fatalf("text = %q, want ok", text)
+	}
+}
+
+// Early deltas can arrive before the turn/start response. Coalescing must keep
+// every character instead of evicting the oldest frames and returning success.
+func TestCodexEarlyDeltasSurvivePendingQueue(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "codex")
+	t.Setenv("REQUESTS", filepath.Join(dir, "requests"))
+	const deltas = codexPendingMax + 1
+	script := fmt.Sprintf(`#!/bin/sh
+read_request() { IFS= read -r request || exit 1; printf '%%s\n' "$request" >> "$REQUESTS"; }
+read_request
+echo '{"id":1,"result":{}}'
+read_request
+read_request
+echo '{"id":2,"result":{"account":{"type":"chatgpt"}}}'
+read_request
+echo '{"id":3,"result":{"thread":{"id":"s"}}}'
+read_request
+i=0
+while [ "$i" -lt %d ]; do
+ echo '{"method":"item/agentMessage/delta","params":{"threadId":"s","turnId":"t","itemId":"a","delta":"x"}}'
+ i=$((i+1))
+done
+echo '{"id":4,"result":{"turn":{"id":"t"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"completed"}}}'
+`, deltas)
+	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	_, text, _, err := NewCodex(binary).Send(t.Context(), SendParams{
+		SessionID: "s", CWD: dir, Prompt: "hi",
+	}, func(StreamEvent) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text != strings.Repeat("x", deltas) {
+		t.Fatalf("text = %d runes, want %d (an early delta was dropped)", len(text), deltas)
+	}
+}
+
+// Stale idle can arrive after thread/resume responds but before turn/start
+// responds. It is still pre-turn state; partial output followed by EOF must not
+// be reported as a successful turn.
+func TestCodexStaleIdleBeforeTurnStartDoesNotSucceedOnEOF(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "codex")
+	t.Setenv("REQUESTS", filepath.Join(dir, "requests"))
+	script := `#!/bin/sh
+read_request() { IFS= read -r request || exit 1; printf '%s\n' "$request" >> "$REQUESTS"; }
+read_request
+echo '{"id":1,"result":{}}'
+read_request
+read_request
+echo '{"id":2,"result":{"account":{"type":"chatgpt"}}}'
+read_request
+echo '{"id":3,"result":{"thread":{"id":"s"}}}'
+read_request
+echo '{"method":"thread/status/changed","params":{"threadId":"s","status":{"type":"idle"}}}'
+echo '{"id":4,"result":{"turn":{"id":"t"}}}'
+echo '{"method":"item/agentMessage/delta","params":{"threadId":"s","turnId":"t","itemId":"a","delta":"partial"}}'
+`
+	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, err := NewCodex(binary).Send(t.Context(), SendParams{
+		SessionID: "s", CWD: dir, Prompt: "hi",
+	}, func(StreamEvent) {})
+	if err == nil || !strings.Contains(err.Error(), "closed unexpectedly") {
+		t.Fatalf("error = %v, want the EOF failure instead of a successful partial turn", err)
+	}
+}
+
+func TestCodexDiscardPreTurnTerminals(t *testing.T) {
+	r := &codexRPC{pending: []codexFrame{
+		{Method: "error"},
+		{Method: "thread/status/changed"},
+		{Method: "turn/completed"},
+		{Method: "account/rateLimits/updated"},
+	}}
+	r.discardPreTurnTerminals()
+	if len(r.pending) != 1 || r.pending[0].Method != "account/rateLimits/updated" {
+		t.Fatalf("pending = %+v, want only the rate-limit notification", r.pending)
+	}
+}
+
+func TestCodexNotificationQueueFailsExplicitly(t *testing.T) {
+	r := &codexRPC{}
+	for i := 0; i < codexPendingMax; i++ {
+		if err := r.queuePending(codexFrame{
+			Method: "item/started",
+			Params: json.RawMessage(fmt.Sprintf(`{"i":%d}`, i)),
+		}); err != nil {
+			t.Fatalf("queue frame %d: %v", i, err)
+		}
+	}
+	err := r.queuePending(codexFrame{Method: "item/started", Params: json.RawMessage(`{"i":999}`)})
+	if err == nil || !strings.Contains(err.Error(), "buffer exceeded") {
+		t.Fatalf("overflow error = %v, want explicit buffer error", err)
+	}
+	if len(r.pending) != codexPendingMax {
+		t.Fatalf("pending = %d, want %d", len(r.pending), codexPendingMax)
+	}
+}
+
+func TestCodexNotificationQueueCoalescesDeltas(t *testing.T) {
+	r := &codexRPC{}
+	const count = codexPendingMax + 1
+	for i := 0; i < count; i++ {
+		if err := r.queuePending(codexFrame{
+			Method: "item/agentMessage/delta",
+			Params: json.RawMessage(`{"threadId":"s","turnId":"t","itemId":"a","delta":"x"}`),
+		}); err != nil {
+			t.Fatalf("queue delta %d: %v", i, err)
+		}
+	}
+	if len(r.pending) != 1 {
+		t.Fatalf("pending = %d, want one coalesced delta", len(r.pending))
+	}
+	var delta codexDeltaPayload
+	if err := json.Unmarshal(r.pending[0].Params, &delta); err != nil {
+		t.Fatal(err)
+	}
+	if delta.Delta != strings.Repeat("x", count) {
+		t.Fatalf("coalesced delta = %d runes, want %d", len(delta.Delta), count)
+	}
+}
+
+func TestCodexNotificationQueueReplacesRateLimits(t *testing.T) {
+	r := &codexRPC{}
+	first := codexFrame{Method: "account/rateLimits/updated", Params: json.RawMessage(`{"rateLimits":{"planType":"plus"}}`)}
+	second := codexFrame{Method: "account/rateLimits/updated", Params: json.RawMessage(`{"rateLimits":{"planType":"pro"}}`)}
+	if err := r.queuePending(first); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.queuePending(second); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.pending) != 1 || string(r.pending[0].Params) != string(second.Params) {
+		t.Fatalf("pending = %+v, want only the newest disposable snapshot", r.pending)
+	}
+}
+
+func TestCodexNotificationQueueEnforcesByteBound(t *testing.T) {
+	r := &codexRPC{pendingBytes: codexPendingMaxBytes}
+	err := r.queuePending(codexFrame{Method: "item/started", Params: json.RawMessage(`{}`)})
+	if err == nil || !strings.Contains(err.Error(), "buffer exceeded") {
+		t.Fatalf("byte overflow error = %v, want explicit buffer error", err)
+	}
+}
+
+func TestCodexThoughtBuffersReleaseOnCompletion(t *testing.T) {
+	thoughts := codexThoughts{}
+	if !thoughts.delta("r", "check", true) || !thoughts.delta("r", "ing", true) {
+		t.Fatal("summary deltas were not recorded")
+	}
+	if rest := thoughts.complete("r", "checking"); rest != "" {
+		t.Fatalf("completed rest = %q, want empty (already streamed)", rest)
+	}
+	if len(thoughts) != 0 {
+		t.Fatalf("thought buffers = %d after completion, want 0", len(thoughts))
+	}
+
+	thoughts.delta("r2", "start", true)
+	if rest := thoughts.complete("r2", "start and finish"); rest != " and finish" {
+		t.Fatalf("completed rest = %q, want the unseen tail", rest)
+	}
+	if len(thoughts) != 0 {
+		t.Fatalf("thought buffers = %d after completion, want 0", len(thoughts))
+	}
+
+	thoughts.delta("r3", "raw", false)
+	if thoughts.delta("r3", "summary", true) != true {
+		t.Fatal("summary delta was not recorded")
+	}
+	if thoughts.delta("r3", "late raw", false) {
+		t.Fatal("raw delta accepted after a summary")
+	}
+	thoughts.complete("r3", "summary")
+	if len(thoughts) != 0 {
+		t.Fatalf("thought buffers = %d after completion, want 0", len(thoughts))
+	}
+}
+
 func TestCodexSendNilEmit(t *testing.T) {
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "codex")
