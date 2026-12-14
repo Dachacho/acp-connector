@@ -61,6 +61,7 @@ export function closeCodeViewer(keepBackdrop = false) {
 
 /* Drop viewer tabs and release their DOM when the active thread/project changes. */
 export function resetCodeViewer() {
+  if (dom.diffDrawer?.open) dom.diffDrawer.close();
   codeViewer.tabs = [];
   codeViewer.activePath = '';
   codeViewer.loadSeq += 1; /* a response for the old context must not land here */
@@ -486,4 +487,78 @@ export function closeUsageDrawer(keepBackdrop = false) {
     dom.usageDrawer.hidden = true;
     if (!keepBackdrop && dom.codeDrawer?.hidden) dom.drawerBackdrop.hidden = true;
   }, 260);
+}
+
+/* ----------------------------------------------------------- Git changes */
+
+function diffCounts(node, added, deleted) {
+  node.append(el('span', 'diff-add', '+' + added), el('span', 'diff-del', '−' + deleted));
+}
+
+function diffPatch(patch) {
+  const pre = el('pre', 'diff-patch');
+  pre.tabIndex = 0;
+  let inHunk = false;
+  let count = 0;
+  for (const [line] of patch.matchAll(/^.*$/gm)) {
+    if (++count > 2000) {
+      pre.append(el('span', 'diff-note', 'Preview limited to 2,000 lines.'));
+      break;
+    }
+    const hunk = line.startsWith('@@');
+    if (hunk) inHunk = true;
+    const kind = hunk ? 'diff-hunk' : inHunk && line.startsWith('+') ? 'diff-add'
+      : inHunk && line.startsWith('-') ? 'diff-del' : '';
+    pre.append(el('span', kind, line || ' '));
+  }
+  return pre;
+}
+
+export function renderDiff({ files, truncated }) {
+  const body = dom.diffBody;
+  body.replaceChildren();
+  let added = 0;
+  let deleted = 0;
+  if (truncated) body.append(el('div', 'diff-note', 'Large change set. File list, totals or patches may be incomplete.'));
+  if (!files.length && !truncated) body.append(el('div', 'diff-empty', 'Working tree clean.'));
+  for (const file of files) {
+    added += file.added;
+    deleted += file.deleted;
+    const expandable = file.patch && !file.binary;
+    const row = el(expandable ? 'details' : 'div', 'diff-file');
+    const header = el(expandable ? 'summary' : 'div', 'diff-row');
+    const path = file.previous ? file.previous + ' → ' + file.path : file.path;
+    header.append(el('span', 'diff-path', path));
+    if (file.untracked || file.binary) {
+      header.append(el('span', '', file.untracked ? 'Untracked' : 'Binary'));
+    } else {
+      diffCounts(header, file.added, file.deleted);
+    }
+    row.append(header);
+    if (expandable) {
+      row.name = 'git-patches';
+      row.addEventListener('toggle', () => {
+        row.children[1]?.remove();
+        if (row.open) row.append(diffPatch(file.patch));
+      });
+    }
+    body.append(row);
+  }
+  dom.diffTotals.replaceChildren(el('span', '', files.length + (files.length === 1 ? ' file' : ' files')));
+  diffCounts(dom.diffTotals, added, deleted);
+}
+
+export async function loadDiff() {
+  const id = state.currentThreadId;
+  const loading = el('div', 'diff-empty', 'Reading Git changes…');
+  dom.diffTotals.replaceChildren();
+  dom.diffBody.replaceChildren(loading);
+  const current = () => dom.diffDrawer.open && id === state.currentThreadId && loading.parentNode === dom.diffBody;
+  try {
+    const result = await api('/api/threads/' + encodeURIComponent(id) + '/diff?view=files');
+    if (current()) renderDiff(result);
+  } catch (err) {
+    if (current()) loading.textContent = /not a git repository/i.test(err.message)
+      ? 'This folder is not a Git repository.' : err.message;
+  }
 }

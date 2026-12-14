@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -211,4 +212,94 @@ func sanitizeBranch(branch string) string {
 		return "worktree"
 	}
 	return branch
+}
+
+const maxDiffFiles = 1000
+
+type diffFile struct {
+	Path      string `json:"path"`
+	Previous  string `json:"previous,omitempty"`
+	Added     int    `json:"added"`
+	Deleted   int    `json:"deleted"`
+	Binary    bool   `json:"binary,omitempty"`
+	Untracked bool   `json:"untracked,omitempty"`
+	Patch     string `json:"patch,omitempty"`
+}
+
+func gitDiffFiles(ctx context.Context, cwd string) ([]diffFile, bool, error) {
+	others, clipped, err := runGitBounded(ctx, cwd, maxGitStatusBytes, "ls-files", "--others", "--exclude-standard", "--full-name", "-z", ":/")
+	if err != nil {
+		return nil, false, err
+	}
+	base := "HEAD"
+	if _, err := runGit(ctx, cwd, "rev-parse", "--verify", "HEAD"); err != nil {
+		// Before the first commit compare against the empty tree in this repo's hash format.
+		base, err = runGit(ctx, cwd, "hash-object", "-t", "tree", "--stdin")
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	out, truncated, err := runGitBounded(ctx, cwd, maxGitDiffBytes, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--submodule=short", "--find-renames", "--numstat", "-z", "--patch", base, "--")
+	if err != nil {
+		return nil, false, err
+	}
+	files := parseDiffFiles(out)
+	for len(files) < maxDiffFiles && others != "" {
+		path, rest, ok := strings.Cut(others, "\x00")
+		if !ok {
+			break
+		}
+		files = append(files, diffFile{Path: path, Untracked: true})
+		others = rest
+	}
+	return files[:min(len(files), maxDiffFiles)], clipped || truncated || others != "" || len(files) > maxDiffFiles, nil
+}
+
+// Git emits NUL-terminated stats in patch order, with an extra NUL before
+// the first patch. Renames have an empty name followed by two path fields.
+func parseDiffFiles(out string) []diffFile {
+	files := make([]diffFile, 0)
+	stats, patches, complete := strings.Cut(out, "\x00\x00")
+	if complete {
+		stats += "\x00"
+	}
+	for stats != "" && len(files) <= maxDiffFiles {
+		record, rest, ok := strings.Cut(stats, "\x00")
+		if !ok {
+			return files
+		}
+		stats = rest
+		fields := strings.SplitN(record, "\t", 3)
+		if len(fields) != 3 {
+			return files
+		}
+		f := diffFile{Path: fields[2], Binary: fields[0] == "-"}
+		f.Added, _ = strconv.Atoi(fields[0])
+		f.Deleted, _ = strconv.Atoi(fields[1])
+		if f.Path == "" {
+			f.Previous, stats, ok = strings.Cut(stats, "\x00")
+			if !ok {
+				return files
+			}
+			f.Path, stats, ok = strings.Cut(stats, "\x00")
+			if !ok {
+				return files
+			}
+		}
+		files = append(files, f)
+	}
+	out = patches
+	for i := range files {
+		if !strings.HasPrefix(out, "diff --git ") {
+			break
+		}
+		end := strings.Index(out, "\ndiff --git ")
+		if end < 0 {
+			files[i].Patch = out
+			break
+		}
+		files[i].Patch = out[:end]
+		out = out[end+1:]
+	}
+	return files
 }

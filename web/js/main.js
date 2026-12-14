@@ -14,7 +14,7 @@ import { browseDraftFolder, closeDraft, closeDraftFolderPop, discardNewThreadDra
 import { cancelQuestion, handleQuestionEvent, handleQuestionKey, removeQuickReplies, renderQuestionModal, renderQuickReplies, submitQuestion } from './questions.js';
 import { closeModelPicker, handleModelSearchKey, renderModelList, renderModelPill, toggleModelPicker } from './model-picker.js';
 import { closeSlashPop, currentCommandCwd, handleSlashKey, loadCommands, syncCommandsForThread, updateSlashPop } from './commands.js';
-import { activeCodeTab, closeCodeViewer, closeUsageDrawer, loadUsage, openCodeTarget, openUsageDrawer, resetCodeViewer, scheduleUsageRefresh, toggleCodeWrap } from './drawers.js';
+import { loadDiff, activeCodeTab, closeCodeViewer, closeUsageDrawer, loadUsage, openCodeTarget, openUsageDrawer, resetCodeViewer, scheduleUsageRefresh, toggleCodeWrap } from './drawers.js';
 import { closeSettingsPop, installAudioUnlock, notifyTurnFinished, refreshAttention, renderNotifyButton, toggleNotifications, toggleSettingsPop } from './notify.js';
 import { logoMark } from './logo.js';
 
@@ -111,6 +111,7 @@ export function renderTopbarMeta() {
     dom.brandName.title = project || 'ACP Connector';
     dom.brandMark.replaceChildren(project ? svgIcon('folder') : logoMark(21));
   }
+  if (dom.diffBtn) dom.diffBtn.hidden = !thread || state.drafting;
   if (dom.crumbRepo) {
     dom.crumbRepo.textContent = repo;
     dom.crumbRepo.hidden = !repo;
@@ -655,6 +656,7 @@ export function cacheDom() {
     'questionOverlay', 'questionModal', 'questionTitle',
     'questionBody', 'submitQuestionBtn', 'cancelQuestionBtn', 'closeQuestionBtn',
     'slashPop', 'ctxMeter', 'ctxFill', 'ctxText',
+    'diffBtn', 'diffDrawer', 'diffBody', 'diffTotals', 'closeDiffBtn', 'refreshDiffBtn',
     'usageDrawer', 'usageBody',
     'refreshUsageBtn', 'closeUsageBtn',
   ];
@@ -895,6 +897,16 @@ export function wireEvents() {
     if (dom.messages.scrollTop <= 60 && first?.classList.contains('history-more')) first.click();
   }, { passive: true });
 
+  dom.diffBtn.addEventListener('click', () => {
+    dom.diffDrawer.showModal();
+    loadDiff();
+  });
+  dom.refreshDiffBtn.addEventListener('click', loadDiff);
+  dom.closeDiffBtn.addEventListener('click', () => dom.diffDrawer.close());
+  dom.diffDrawer.addEventListener('click', (event) => {
+    if (event.target === dom.diffDrawer && event.clientX < dom.diffDrawer.getBoundingClientRect().left) dom.diffDrawer.close();
+  });
+  dom.diffDrawer.addEventListener('close', () => dom.diffBody.replaceChildren());
   dom.ctxMeter?.addEventListener('click', openUsageDrawer);
   dom.sidebarFoot?.addEventListener('click', openUsageDrawer);
   dom.refreshUsageBtn?.addEventListener('click', loadUsage);
@@ -951,6 +963,7 @@ export function wireEvents() {
   });
 
   document.addEventListener('keydown', (event) => {
+    if (dom.diffDrawer.open) return;
     if (handleQuestionKey(event)) return;
     if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey
       && String(event.key).toLowerCase() === 'n') {

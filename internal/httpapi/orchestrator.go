@@ -571,6 +571,15 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), defaultGitTimeout)
 	defer cancel()
+	if r.URL.Query().Get("view") == "files" {
+		files, truncated, err := gitDiffFiles(ctx, thread.CWD)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"files": files, "truncated": truncated})
+		return
+	}
 	status, diff, truncated, err := gitChanges(ctx, thread.CWD)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())

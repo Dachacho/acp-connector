@@ -4213,3 +4213,58 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
   .app.is-sidebar-collapsed .composer { padding-bottom: 32px; }
   .app.is-sidebar-collapsed .composer-shell { border-radius: 24px; }
 }
+
+/* Git changes */
+#diffDrawer {
+  position: fixed;
+  inset: 0 0 0 auto;
+  margin: 0;
+  padding: 0;
+  width: min(760px, 100vw);
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
+  border: none;
+  border-left: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-lg);
+}
+#diffDrawer[open] { display: flex; flex-direction: column; }
+#diffDrawer::backdrop { background: rgb(0 0 0 / 42%); }
+@media (prefers-reduced-motion: no-preference) {
+  #diffDrawer[open] { animation: diff-slide 220ms var(--ease-out); }
+}
+@keyframes diff-slide { from { transform: translateX(100%); } }
+#diffBody { overflow: auto; overscroll-behavior: contain; flex: 1; }
+#diffTotals, .diff-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--dim);
+  font: var(--fs-sm)/1.6 var(--mono);
+}
+.diff-file { border-bottom: 1px solid var(--line); }
+.diff-row { padding: 13px 20px; }
+.diff-row::before { content: ''; width: 10px; flex: none; }
+summary.diff-row { cursor: pointer; list-style: none; }
+summary.diff-row::-webkit-details-marker { display: none; }
+summary.diff-row::before { content: '›'; font: 18px/1 var(--font); text-align: center; }
+.diff-file[open] summary::before { transform: rotate(90deg); }
+summary.diff-row:hover, .diff-file[open] summary { background: var(--hover); }
+.diff-path { flex: 1; overflow-wrap: anywhere; white-space: pre-wrap; color: var(--text); }
+.diff-add { color: var(--emerald); }
+.diff-del { color: #ff9393; }
+.diff-note { padding: 14px 20px; color: var(--warn); font-size: var(--fs-sm); }
+.diff-patch {
+  margin: 0;
+  overflow: auto;
+  background: var(--code-bg);
+  font: var(--fs-sm)/1.65 var(--mono);
+  tab-size: 4;
+  white-space: pre;
+}
+.diff-patch span { display: block; padding: 0 16px; min-width: 100%; width: max-content; }
+.diff-patch .diff-add { background: rgb(110 200 155 / 10%); }
+.diff-patch .diff-del { background: var(--danger-soft); }
+.diff-hunk { color: #a7c9fd; background: rgb(125 170 255 / 9%); }
