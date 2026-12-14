@@ -114,10 +114,10 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		item := queuedPrompt(content, providerName, model, attachmentMetas(attachments))
 		queued, err := s.enqueueIfBusy(id, item, req.RedirectTurnID)
 		if err != nil {
-			writeError(w, http.StatusConflict, err.Error())
+			writeError(w, queueErrorStatus(err), err.Error())
 			return
 		}
-		if !queued {
+		if queued == nil {
 			writeError(w, http.StatusConflict, "turn has ended")
 			return
 		}
@@ -163,14 +163,10 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		item := queuedPrompt(content, providerName, model, attachmentMetas(attachments))
 		queued, queueErr := s.enqueueIfBusy(id, item, "")
 		if queueErr != nil {
-			status := http.StatusConflict
-			if errors.Is(queueErr, errQueueFull) {
-				status = http.StatusBadRequest
-			}
-			writeError(w, status, queueErr.Error())
+			writeError(w, queueErrorStatus(queueErr), queueErr.Error())
 			return
 		}
-		if !queued {
+		if queued == nil {
 			// The turn slot freed before we could enqueue: reload and retry.
 			latest, getErr := s.store.GetThread(id)
 			if getErr != nil {
@@ -181,7 +177,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		keepAttachments = true
-		state := s.queueState(id)
+		state := queued
 		writeJSON(w, http.StatusAccepted, map[string]any{
 			"queued":      true,
 			"item":        item,
@@ -193,11 +189,28 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	writeError(w, http.StatusConflict, errTurnRunning.Error())
 }
 
+// queueErrorStatus maps expected enqueue failures to client errors and leaves
+// unexpected store errors as 500.
+func queueErrorStatus(err error) int {
+	switch {
+	case errors.Is(err, errQueueFull):
+		return http.StatusBadRequest
+	case errors.Is(err, errQueueConflict):
+		return http.StatusConflict
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
 // launchTurn reserves a turn slot and starts the shared send path: auto-title,
 // reopen, provider/model persistence, handoff, user-message append, slash
 // expansion, and the runTurn goroutine. Immediate sends, queued dispatches, and
 // send-now all flow through here so they behave identically.
 func (s *Server) launchTurn(reqCtx context.Context, thread *store.Thread, providerName, model, content string, attachments []store.Attachment) (store.Message, string, error) {
+	return s.launchPrompt(reqCtx, thread, providerName, model, content, attachments, "")
+}
+
+func (s *Server) launchPrompt(reqCtx context.Context, thread *store.Thread, providerName, model, content string, attachments []store.Attachment, queueID string) (store.Message, string, error) {
 	threadID := thread.ID
 	ctx, turn, err := s.beginTurn(threadID, providerName, model)
 	if err != nil {
@@ -286,6 +299,7 @@ func (s *Server) launchTurn(reqCtx context.Context, thread *store.Thread, provid
 	}
 
 	userMsg, err := s.store.AppendMessage(store.AppendMessageParams{
+		QueueID:     queueID,
 		ThreadID:    threadID,
 		Role:        store.RoleUser,
 		Provider:    providerName,
@@ -329,7 +343,7 @@ func (s *Server) launchTurn(reqCtx context.Context, thread *store.Thread, provid
 		s.runTurn(ctx, turn, thread, providerName, model, prompt, userMsg.Seq, recoveryBudget, images)
 	}) {
 		s.endTurn(threadID, turn)
-		return store.Message{}, "", errServerClosed
+		return *userMsg, "", errServerClosed
 	}
 	return *userMsg, newTitle, nil
 }

@@ -130,6 +130,8 @@ type UpdateThreadParams struct {
 
 // AppendMessageParams appends a message. Seq is assigned by the store.
 type AppendMessageParams struct {
+	// QueueID consumes the pending prompt atomically with the user message.
+	QueueID     string       `json:"-"`
 	ThreadID    string       `json:"threadId"`
 	Role        string       `json:"role"`
 	Provider    string       `json:"provider,omitempty"`

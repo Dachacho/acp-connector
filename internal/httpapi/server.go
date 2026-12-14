@@ -93,10 +93,12 @@ type Server struct {
 	// process and handed to ACP sessions inside their mcpServers URL.
 	mcpKey string
 
+	queueMu sync.Mutex
+	queues  map[string]*promptQueue
+
 	mu            sync.Mutex
 	hubs          map[string]*hub
 	turns         map[string]*turnState
-	queues        map[string]*promptQueue
 	tasks         map[string]*delegateTask
 	questions     map[string]*pendingQuestionState
 	threadUsage   map[string]*usageRecord
@@ -234,6 +236,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PATCH /api/threads/{id}/queue/{qid}", s.handlePatchQueueItem)
 	s.mux.HandleFunc("DELETE /api/threads/{id}/queue/{qid}", s.handleDeleteQueueItem)
 	s.mux.HandleFunc("DELETE /api/threads/{id}/queue", s.handleClearQueue)
+	s.mux.HandleFunc("POST /api/threads/{id}/queue/reorder", s.handleReorderQueue)
 	s.mux.HandleFunc("POST /api/threads/{id}/queue/resume", s.handleResumeQueue)
 	s.mux.HandleFunc("POST /api/threads/{id}/queue/{qid}/send-now", s.handleSendNow)
 	s.mux.HandleFunc("GET /api/threads/{id}/events", s.handleEvents)
@@ -338,20 +341,10 @@ func (s *Server) Close() {
 	for _, question := range s.questions {
 		questions = append(questions, question)
 	}
-	// Queued follow-ups die with the process: they are in-memory only and no
-	// persisted message references their attachment bytes yet.
-	queued := make([]provider.QueuedPrompt, 0, len(s.queues))
-	for _, q := range s.queues {
-		queued = append(queued, q.items...)
-	}
-	s.queues = make(map[string]*promptQueue)
 	s.nativeMirrors = make(map[string]*nativeMirror)
 	s.mu.Unlock()
 
 	close(s.stop)
-	for _, item := range queued {
-		s.removeAttachmentFiles(queueAttachments(item))
-	}
 	for _, turn := range turns {
 		turn.cancel()
 	}

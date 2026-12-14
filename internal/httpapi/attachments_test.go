@@ -371,7 +371,10 @@ func TestRemovingQueuedItemDeletesAttachmentFiles(t *testing.T) {
 		t.Fatalf("expected queued response, got %#v", out)
 	}
 
-	state := env.server.queueState(thread.ID)
+	state, err := env.server.queueState(thread.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(state.Items) != 1 || len(state.Items[0].Attachments) != 1 {
 		t.Fatalf("queue state = %#v", state)
 	}

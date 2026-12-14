@@ -71,8 +71,80 @@ export function queueButton(label, kind, handler) {
   return button;
 }
 
-export function queueRow(threadId, item) {
+function queueHandle(threadId, list, before, from) {
+  const handle = el('button', 'queue-handle', String(from + 1));
+  handle.type = 'button';
+  handle.title = 'Drag or use ↑ and ↓ to reorder';
+  handle.setAttribute('aria-label', `Reorder prompt ${from + 1}. ${handle.title}`);
+  async function move(to, keepFocus) {
+    if (list._reordering || to === from || to < 0 || to >= before.length) return;
+    list._reordering = true;
+    const ids = before.slice();
+    ids.splice(to, 0, ...ids.splice(from, 1));
+    try {
+      const raw = await api(`/api/threads/${encodeURIComponent(threadId)}/queue/reorder`, {
+        method: 'POST', body: { before, ids },
+      });
+      // A newer SSE snapshot may already have replaced this list.
+      const attached = Boolean(list.parentNode);
+      if (attached) setQueueState(threadId, raw);
+      if (keepFocus && attached && threadId === state.currentThreadId) {
+        dom.queueBar.querySelectorAll('.queue-handle')[to]?.focus();
+      }
+    } catch (err) {
+      toast(err.message || 'Could not reorder queue.', 'error');
+      refreshQueue(threadId);
+    } finally {
+      list._reordering = false;
+    }
+  }
+  handle.addEventListener('keydown', event => {
+    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+    event.preventDefault();
+    event.stopPropagation();
+    move(from + (event.key === 'ArrowUp' ? -1 : 1), true);
+  });
+  let pointer = null;
+  let target = from;
+  function reset() {
+    list.children[from].classList.remove('dragging');
+    list.children[target].classList.remove('drop-before', 'drop-after');
+    pointer = null;
+    target = from;
+  }
+  handle.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || pointer !== null) return;
+    pointer = event.pointerId;
+    handle.setPointerCapture(pointer);
+    list.children[from].classList.add('dragging');
+  });
+  handle.addEventListener('pointermove', event => {
+    if (pointer !== event.pointerId) return;
+    const y = event.clientY;
+    const bounds = list.getBoundingClientRect();
+    if (y < bounds.top + 12) list.scrollTop -= 10;
+    if (y > bounds.bottom - 12) list.scrollTop += 10;
+    const rows = Array.from(list.children);
+    rows[target].classList.remove('drop-before', 'drop-after');
+    target = rows.filter((row, i) => {
+      const rect = row.getBoundingClientRect();
+      return i !== from && y > rect.top + rect.height / 2;
+    }).length;
+    if (target !== from) rows[target].classList.add(target < from ? 'drop-before' : 'drop-after');
+  });
+  handle.addEventListener('pointerup', event => {
+    if (pointer !== event.pointerId) return;
+    const to = target;
+    reset();
+    move(to, false);
+  });
+  handle.addEventListener('lostpointercapture', reset);
+  return handle;
+}
+
+export function queueRow(threadId, item, list, before, index) {
   const row = el('div', 'queue-item');
+  if (before.length > 1 && !runtime.queueEditId) row.appendChild(queueHandle(threadId, list, before, index));
   if (runtime.queueEditId === item.id) {
     const input = el('input', 'queue-edit-input');
     input.type = 'text';
@@ -168,7 +240,9 @@ export function renderQueueBar() {
       });
       sync();
     }
-    for (const item of queue.items) list.appendChild(queueRow(threadId, item));
+    const before = queue.items.map(item => item.id);
+    if (!before.includes(runtime.queueEditId)) runtime.queueEditId = '';
+    queue.items.forEach((item, index) => list.appendChild(queueRow(threadId, item, list, before, index)));
     frag.appendChild(list);
   } else {
     frag.appendChild(el('p', 'queue-empty', 'Queue paused — no prompts waiting.'));

@@ -92,3 +92,96 @@ test('multiple prompts collapse and expand without losing queue actions', () => 
   assert.equal(bar.querySelector('.queue-list').hidden, false);
   assert.equal(bar.querySelector('.queue-btn-send').textContent, 'Steer');
 });
+
+test('moving a queue number by pointer or keyboard submits the previous and new order', async () => {
+  const app = loadApp();
+  const bar = app.dom.queueBar = app.document.createElement('div');
+  app.state.currentThreadId = 'a';
+  app.dom.cancelBtn = app.document.createElement('button');
+  app.dom.sendBtn = app.document.createElement('button');
+  app.dom.prompt = app.document.createElement('textarea');
+  app.dom.prompt.value = '';
+  const items = ['1', '2', '3'].map(id => ({ id, content: id }));
+  app.state.queues.set('a', { items, paused: true });
+  const requests = [];
+  app.setFetch(async (url, init) => {
+    const body = JSON.parse(init.body);
+    requests.push([url, init.method, body]);
+    return { ok: true, status: 200, headers: { get: () => 'application/json' },
+      text: async () => JSON.stringify({ items: body.ids.map(id => items.find(item => item.id === id)), paused: true }) };
+  });
+  app.renderQueueBar();
+  const list = bar.querySelector('.queue-list');
+  list.getBoundingClientRect = () => ({ top: 0, bottom: 120 });
+  Array.from(list.children).forEach((row, i) => {
+    row.getBoundingClientRect = () => ({ top: i * 40, height: 40 });
+  });
+  const handle = bar.querySelector('.queue-handle');
+  handle.setPointerCapture = () => {};
+  handle.dispatch('pointerdown', { button: 0, pointerId: 1 });
+  handle.dispatch('pointermove', { clientY: 105, pointerId: 1 });
+  handle.dispatch('pointerup', { pointerId: 1 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requests[0], ['/api/threads/a/queue/reorder', 'POST', { before: ['1','2','3'], ids: ['2','3','1'] }]);
+  assert.equal(app.state.queues.get('a').paused, true);
+  bar.querySelector('.queue-handle').dispatch('keydown', { key: 'ArrowDown', preventDefault() {}, stopPropagation() {} });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requests[1][2], { before: ['2','3','1'], ids: ['3','2','1'] });
+});
+
+test('keyboard reorder preserves focus while drag does not and rapid presses do not double-submit', async () => {
+  const app = loadApp();
+  const bar = app.dom.queueBar = app.document.createElement('div');
+  app.state.currentThreadId = 'a';
+  app.dom.cancelBtn = app.document.createElement('button');
+  app.dom.sendBtn = app.document.createElement('button');
+  app.dom.prompt = app.document.createElement('textarea');
+  app.dom.prompt.value = '';
+  const items = ['1', '2', '3'].map(id => ({ id, content: id }));
+  app.state.queues.set('a', { items, paused: true });
+  const requests = [];
+  let hold = false;
+  let releaseHold = () => {};
+  app.setFetch(async (url, init) => {
+    const body = JSON.parse(init.body);
+    requests.push([url, init.method, body]);
+    if (hold) await new Promise(resolve => { releaseHold = resolve; });
+    return { ok: true, status: 200, headers: { get: () => 'application/json' },
+      text: async () => JSON.stringify({ items: body.ids.map(id => items.find(item => item.id === id)), paused: true }) };
+  });
+  app.renderQueueBar();
+  const firstList = bar.querySelector('.queue-list');
+  firstList.getBoundingClientRect = () => ({ top: 0, bottom: 120 });
+  Array.from(firstList.children).forEach((row, i) => {
+    row.getBoundingClientRect = () => ({ top: i * 40, height: 40 });
+  });
+  const focused = [];
+  const handleProto = Object.getPrototypeOf(bar.querySelector('.queue-handle'));
+  handleProto.focus = function () { focused.push(this.textContent); };
+
+  const dragHandle = bar.querySelector('.queue-handle');
+  dragHandle.setPointerCapture = () => {};
+  dragHandle.dispatch('pointerdown', { button: 0, pointerId: 1 });
+  dragHandle.dispatch('pointermove', { clientY: 105, pointerId: 1 });
+  dragHandle.dispatch('pointerup', { pointerId: 1 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests.length, 1);
+  assert.deepEqual(requests[0][2], { before: ['1','2','3'], ids: ['2','3','1'] });
+  assert.deepEqual(focused, []);
+
+  bar.querySelectorAll('.queue-handle')[1].dispatch('keydown', { key: 'ArrowUp', preventDefault() {}, stopPropagation() {} });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1][2], { before: ['2','3','1'], ids: ['3','2','1'] });
+  assert.deepEqual(focused, ['1']);
+
+  hold = true;
+  const rapid = bar.querySelector('.queue-handle');
+  rapid.dispatch('keydown', { key: 'ArrowDown', preventDefault() {}, stopPropagation() {} });
+  rapid.dispatch('keydown', { key: 'ArrowDown', preventDefault() {}, stopPropagation() {} });
+  assert.equal(requests.length, 3);
+  releaseHold();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests.length, 3);
+  assert.deepEqual(requests[2][2], { before: ['3','2','1'], ids: ['2','3','1'] });
+});

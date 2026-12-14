@@ -593,11 +593,14 @@ func TestQueueClearedOnThreadDelete(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	env.server.mu.Lock()
+	env.server.queueMu.Lock()
 	_, exists := env.server.queues[thread.ID]
-	env.server.mu.Unlock()
+	env.server.queueMu.Unlock()
 	if exists {
 		t.Fatal("queue survived thread deletion")
+	}
+	if rows, err := env.store.ListQueue(thread.ID); err != nil || len(rows) != 0 {
+		t.Fatalf("persisted queue after deletion: %v %v", rows, err)
 	}
 }
 
@@ -658,4 +661,85 @@ func TestQueueUpdatedBroadcastsToEveryClient(t *testing.T) {
 	}
 
 	releaseFirst()
+}
+
+func TestQueueReorderRestartAndResume(t *testing.T) {
+	env := newTestEnv(t, "")
+	started := make(chan struct{})
+	env.opencode.setSend(func(ctx context.Context, p provider.SendParams, _ func(provider.StreamEvent)) (string, string, []string, error) {
+		close(started)
+		<-ctx.Done()
+		return p.ThreadID, "", nil, ctx.Err()
+	})
+	id := env.createThread(t, map[string]any{"cwd": t.TempDir(), "provider": store.ProviderOpenCode}).ID
+	base := "/api/threads/" + id
+	send := func(body map[string]any) sendMessageResponse {
+		return decodeResponse[sendMessageResponse](t, env.do(t, "POST", base+"/messages", body, ""))
+	}
+	send(map[string]any{"content": "running"})
+	waitStarted(t, started, "running")
+	a := send(map[string]any{"content": "first"}).Item
+	b := send(map[string]any{"content": "second", "attachments": []map[string]any{attachmentBody("queued.png", "image/png", pngData(16))}}).Item
+	if len(b.Attachments) != 1 {
+		t.Fatal("missing attachment")
+	}
+	decodeResponse[queuePayload](t, env.do(t, "PATCH", base+"/queue/"+b.ID, map[string]string{"content": "edited"}, ""))
+	before, after := []string{a.ID, b.ID}, []string{b.ID, a.ID}
+	reorder := func(ids []string, want int) {
+		resp := env.do(t, "POST", base+"/queue/reorder", map[string]any{"before": before, "ids": ids}, "")
+		defer resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("reorder %v: got %d want %d", ids, resp.StatusCode, want)
+		}
+	}
+	reorder([]string{a.ID, a.ID}, 409)
+	reorder([]string{b.ID, "other"}, 409)
+	reorder(after, 200)
+	reorder(before, 409)
+	if q := env.getQueue(t, id); q.Paused || len(q.Items) != 2 || q.Items[0].ID != b.ID {
+		t.Fatalf("live queue: %+v", q)
+	}
+
+	env.server.Close()
+	env.ts.Close()
+	path := env.store.Path()
+	if err := env.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	restarted := newTestEnvWith(t, "", func(cfg *Config) { cfg.Store = st; cfg.AttachmentsDir = env.server.attachmentsDir })
+	defer restarted.server.Close()
+	q := restarted.getQueue(t, id)
+	if !q.Paused || len(q.Items) != 2 || q.Items[0].ID != b.ID || q.Items[0].Content != "edited" || q.Items[1].ID != a.ID {
+		t.Fatalf("restored queue: %+v", q)
+	}
+	resp := restarted.do(t, "GET", b.Attachments[0].URL, nil, "")
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("restored image: %d", resp.StatusCode)
+	}
+	scanner, stop := restarted.openSSE(t, id)
+	defer stop()
+	decodeResponse[queuePayload](t, restarted.do(t, "POST", base+"/queue/resume", nil, ""))
+	readUntilStopping(t, scanner, func(events []provider.StreamEvent) bool { return countDone(events) == 2 })
+	if rows, err := st.ListQueue(id); err != nil || len(rows) != 0 {
+		t.Fatalf("remaining queue: %+v %v", rows, err)
+	}
+	msgs, err := st.ListMessages(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var users []store.Message
+	for _, msg := range msgs {
+		if msg.Role == store.RoleUser {
+			users = append(users, msg)
+		}
+	}
+	if len(users) != 3 || users[1].Content != "edited" || len(users[1].Attachments) != 1 || users[2].Content != "first" {
+		t.Fatalf("messages: %+v", users)
+	}
 }

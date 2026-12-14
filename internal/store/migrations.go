@@ -128,6 +128,22 @@ var migrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_threads_cwd ON threads(cwd) WHERE cwd <> ''`,
 		},
 	},
+	{
+		version: 9,
+		statements: []string{
+			`CREATE TABLE IF NOT EXISTS queued_prompts (
+				thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+				id TEXT NOT NULL,
+				position INTEGER NOT NULL,
+				content TEXT NOT NULL,
+				provider TEXT NOT NULL,
+				model TEXT NOT NULL,
+				created_at INTEGER NOT NULL,
+				attachments BLOB NOT NULL,
+				PRIMARY KEY(thread_id, id)
+			)`,
+		},
+	},
 }
 
 func migrate(db *sql.DB) error {

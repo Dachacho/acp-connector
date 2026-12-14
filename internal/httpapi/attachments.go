@@ -311,10 +311,10 @@ func (s *Server) decorateMessages(messages []store.Message) {
 // queuedAttachment resolves an attachment that is still waiting in a queue (its
 // message row does not exist yet).
 func (s *Server) queuedAttachment(threadID, attachmentID string) (store.Attachment, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	q := s.queues[threadID]
-	if q == nil {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	q, err := s.loadQueueLocked(threadID)
+	if err != nil {
 		return store.Attachment{}, false
 	}
 	for _, item := range q.items {
@@ -345,7 +345,7 @@ func (s *Server) handleGetAttachment(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// A queued prompt's bytes exist on disk before its message row is
-		// created, so serve them from the in-memory queue until dispatch.
+		// created, so serve them from the pending queue until dispatch.
 		queued, ok := s.queuedAttachment(threadID, attachmentID)
 		if !ok {
 			writeError(w, http.StatusNotFound, "attachment not found")

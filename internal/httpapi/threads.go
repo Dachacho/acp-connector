@@ -196,7 +196,7 @@ func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Has("before") {
 		before, err = strconv.Atoi(r.URL.Query().Get("before"))
 		if err != nil || before < 1 {
-			writeError(w, 400, "before must be a positive sequence number")
+			writeError(w, http.StatusBadRequest, "before must be a positive sequence number")
 			return
 		}
 	}
@@ -214,7 +214,7 @@ func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {
 	}
 	s.decorateMessages(messages)
 	if before > 0 {
-		writeJSON(w, 200, map[string]any{"messages": messages, "hasMore": more})
+		writeJSON(w, http.StatusOK, map[string]any{"messages": messages, "hasMore": more})
 		return
 	}
 	/* The topbar breadcrumb wants repo / branch / title. Worktree threads
@@ -246,7 +246,10 @@ func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {
 	if question := s.pendingQuestion(id); question != nil {
 		response["pendingQuestion"] = question
 	}
-	if queue := s.queueSnapshot(id); queue != nil {
+	if queue, err := s.queueState(id); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	} else if len(queue.Items) > 0 {
 		response["queue"] = queue.Items
 		response["queuePaused"] = queue.Paused
 	}
@@ -344,6 +347,7 @@ var errThreadDeleted = errors.New("thread was deleted")
 func (s *Server) handleDeleteThread(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 
+	s.queueMu.Lock()
 	s.checkpoints.gate.RLock()
 	gateLocked := true
 	defer func() {
@@ -354,6 +358,7 @@ func (s *Server) handleDeleteThread(w http.ResponseWriter, r *http.Request) {
 	// One transaction removes the thread and every delegated descendant.
 	threads, err := s.store.DeleteThreadTree(id)
 	if err != nil {
+		s.queueMu.Unlock()
 		writeStoreError(w, err, "thread not found")
 		return
 	}
@@ -411,6 +416,7 @@ func (s *Server) handleDeleteThread(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.mu.Unlock()
+	s.queueMu.Unlock()
 
 	for threadID, turn := range turns {
 		s.endTurn(threadID, turn)

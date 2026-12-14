@@ -29,6 +29,18 @@ func (s *Store) AppendMessage(p AppendMessageParams) (*Message, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if p.QueueID != "" {
+		result, err := tx.Exec(`DELETE FROM queued_prompts WHERE thread_id=? AND id=?`, p.ThreadID, p.QueueID)
+		if err != nil {
+			return nil, err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return nil, err
+		} else if n != 1 {
+			return nil, sql.ErrNoRows
+		}
+	}
+
 	var seq int
 	if err := tx.QueryRow(`SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE thread_id = ?`,
 		p.ThreadID).Scan(&seq); err != nil {

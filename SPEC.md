@@ -68,6 +68,10 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 ```
 
+### Prompt queues
+
+Migration 9 adds `queued_prompts` keyed by `(thread_id, id)` with a cascading thread foreign key, position, content, provider, model, creation time and JSON attachment metadata. Image bytes stay on disk. Dispatch deletes the pending row in the same transaction that inserts its user message. Only pending prompts are restored, always paused. Steer requests do not replay after restart.
+
 ### Checkpoints
 
 Migration 7 adds `checkpoints(root TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE, record BLOB NOT NULL)` with an index on `thread_id`. Each canonical Git worktree has one current checkpoint, shared across its threads. The JSON record holds a version ID, prompt sequence, Git state fingerprint, changed paths, content hashes, file permissions, restore direction and an in-progress flag.
@@ -212,14 +216,15 @@ Exposes 4 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1
 - `GET /api/models` — unified model list across `opencode`, `acp` and `codex`; `fallback` plus `fallbackProviders` name any provider serving a placeholder list.
 - `GET /api/threads` — list top-level threads (with child task counts and any live `pendingQuestion` blocking a thread).
 - `POST /api/threads` — `{ title?, cwd, provider, model, createWorktree?, branch? }` → creates thread (and optional `git worktree add`; a worktree thread records the source repo in `worktreeRepo`).
-- `GET /api/threads/{id}` — thread details + newest 75 messages in ascending sequence order + `hasMore` + child subagent summaries; includes the live `activeTurn` snapshot while a turn runs, the checked-out `gitBranch` (transient, empty for detached HEAD/non-git; taken from the worktree branch when set), and, when non-empty or paused, the in-memory `queue` + `queuePaused`.
+- `GET /api/threads/{id}` — thread details + newest 75 messages in ascending sequence order + `hasMore` + child subagent summaries; includes the live `activeTurn` snapshot while a turn runs, the checked-out `gitBranch` (transient, empty for detached HEAD/non-git; taken from the worktree branch when set), and, when non-empty or paused, the persisted `queue` + `queuePaused`.
 - `GET /api/threads/{id}?before=<seq>` — returns only `messages` and `hasMore` for the preceding 75 messages, excluding the cursor.
 - `PATCH /api/threads/{id}` — update `title`, `active_provider`, `active_model`, `resolved`; rejects blank/invalid values, client-forced `status: "running"`, and provider switches while a turn runs (`409`).
 - `DELETE /api/threads/{id}` — deletes the thread tree recursively, cancels its turns, pending questions, delegated tasks, and queued prompts. Removes clean managed worktrees only. Returns 204 when cleanup succeeds or 200 with `keptWorktrees` paths when local changes, untracked or ignored files, or Git errors prevent removal.
 - `POST /api/threads/{id}/messages` — `{ content, provider?, model? }` (camelCase `activeProvider`/`activeModel` accepted) → starts turn (triggers delta handoff if provider changed). While a turn is running it enqueues instead, returning `202 { queued: true, item, queue, queuePaused }`; a full queue (20 items) returns `400`.
 - Include `redirectTurnId` on a message to stop the specified turn and run this prompt next, preserving the rest of the FIFO. Use the `turnId` from `user_message` or `activeTurn`. Returns `202 { redirected: true, item }` or `409` if the target changed, ended, is mirrored, already has a priority prompt, or the queue is full. Each redirect starts a separate turn with its own checkpoint. A delegated task reports its original outcome to the parent and follow-ups run in the child thread. Passive mirrors (`activeTurn.mirrored`) reject queued messages and redirects.
 - `POST /api/threads/{id}/cancel` — cancels active turn.
-- `GET /api/threads/{id}/queue` — `{ items, paused }` for the in-memory FIFO.
+- `GET /api/threads/{id}/queue` — `{ items, paused }` for the persisted queue.
+- `POST /api/threads/{id}/queue/reorder` — `{ before, ids }` contains the current and requested ordered prompt ID lists. Returns the updated queue, or 409 for a stale order or invalid permutation.
 - `PATCH /api/threads/{id}/queue/{qid}` — edits a queued prompt's `content` (required) and optional `provider`/`model`.
 - `DELETE /api/threads/{id}/queue/{qid}` — removes one queued prompt (clearing `paused` when it empties the queue).
 - `DELETE /api/threads/{id}/queue` — clears every prompt and `paused`.
@@ -234,7 +239,7 @@ Exposes 4 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1
 Turn lifecycle invariants:
 - A turn publishes exactly one terminal `done`/`error` event, before its slot is released, so a follow-up turn can never receive the previous turn's terminal event.
 - The turn slot is released before a queued prompt dispatches. A clean `done` pops the head of an unpaused queue and starts it; a cancel/error sets `paused` so queued prompts stay intact and editable. An armed `send-now` item bypasses the pause once.
-- While shutting down, new turns, SSE streams, questions, and delegations are rejected with `503`; background turn goroutines get a bounded drain before the store is closed. Queues are in-memory only and cleared with the thread or the process.
+- While shutting down, new turns, SSE streams, questions, and delegations are rejected with `503`; background turn goroutines get a bounded drain before the store is closed. Pending prompts and their attachments survive shutdown and are cleared with the thread.
 - Deleted thread IDs are released on the next cleanup pass with no active writers, stream setup or background jobs. Idle replay rings, finished delegated tasks, and stale live-usage readings are pruned after a grace window to keep the daemon within its memory budget.
 
 Security invariants:
@@ -254,7 +259,7 @@ Vanilla HTML + CSS + native ES modules (`web/index.html`, `web/style.css`, `web/
   - Unified model dropdown (`Gemini 4 Neon` / `DeepSeek V4.1 Flash` / `DeepSeek V4 Pro`) that switches provider mid-thread seamlessly
   - Streaming markdown renderer (lightweight inline parser for code blocks, inline code, bold, lists, links—zero heavy CDN deps)
   - Collapsible tool-call pills + live subagent status cards
-  - During a turn, press Enter to queue, choose Stop to interrupt, or choose Steer on a queued prompt to interrupt and send it next. ⌘/Ctrl+Enter steers with the current draft. Click the Queue heading to collapse multiple prompts.
+  - During a turn, press Enter to queue, choose Stop to interrupt, or choose Steer on a queued prompt to interrupt and send it next. ⌘/Ctrl+Enter steers with the current draft. Drag a queue number or focus it and press ↑/↓ to reorder pending prompts. Click the Queue heading to collapse multiple prompts.
   - Stop/Cancel button + quick Git Diff drawer + live server RSS badge in the sidebar footer!
   - Prompt queue while a turn streams: compact queue bar with pause badge, resume/clear, per-item send-now/edit/remove, and live hydration across tabs.
   - Image paste/drop attachments: up to 4 images per message, persisted on disk and rendered as thumbnails with a lightbox.

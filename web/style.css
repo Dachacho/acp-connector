@@ -1703,7 +1703,14 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
 .queue-list { max-height: min(25dvh, 220px); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; counter-reset: prompt; }
 .queue-item { gap: 10px; padding: 5px 0 5px 4px; counter-increment: prompt; }
 .queue-item + .queue-item { border-top: 1px solid var(--line); }
-.queue-item::before { content: counter(prompt); width: 18px; flex: none; color: var(--faint); text-align: center; font: var(--fs-xs)/1 var(--mono); }
+.queue-item:not(:has(.queue-handle))::before { content: counter(prompt); }
+.queue-handle { background: transparent; border: 0; padding: 0; height: 28px; cursor: grab; touch-action: none; user-select: none; }
+.queue-handle:hover, .queue-handle:focus-visible { color: var(--accent); background: var(--hover); border-radius: 4px; }
+.queue-item.dragging { opacity: .5; }
+.queue-item.dragging .queue-handle { cursor: grabbing; }
+.queue-item.drop-before { box-shadow: inset 0 2px var(--accent); }
+.queue-item.drop-after { box-shadow: inset 0 -2px var(--accent); }
+.queue-item::before, .queue-handle { width: 18px; flex: none; color: var(--faint); text-align: center; font: var(--fs-xs)/1 var(--mono); }
 .queue-text {
   flex: 1;
   min-width: 0;
