@@ -219,7 +219,7 @@ Exposes 4 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1
 - `POST /api/threads/{id}/queue/{qid}/send-now` — arms the chosen prompt for the next turn, cancels an active turn if needed, and dispatches immediately when idle.
 - `POST /api/threads/{id}/queue/resume` — clears `paused` and dispatches the head when idle.
 - `GET /api/threads/{id}/events` — SSE stream (`text_delta`, `thought_delta`, `tool_start`, `tool_end`, `subagent_update`, `queue_updated`, `user_message`, `done`, `error`). Each thread keeps a bounded replay ring; a slow client is disconnected and resumes from its `Last-Event-ID` (or `?after=`) cursor, receiving `snapshot_required` when the gap is no longer retained.
-- `GET /api/threads/{id}/diff` — runs `git status --short` + `git diff` in thread `cwd`. With `?view=files`, returns `{files, truncated}` for up to 1,000 files. Tracked files include net line counts and unified patches against HEAD (empty tree before the first commit). Untracked files are listed by name only.
+- `GET /api/threads/{id}/diff` — runs `git status --short` + `git diff` in thread `cwd`. With `?view=files`, returns `{files, truncated}` for up to 1,000 files. Tracked files include net line counts and unified patches against HEAD (empty tree before the first commit). Untracked files are listed by name only. The top bar uses `?view=summary` for `{added, deleted, truncated}` without generating patches.
 - `POST /mcp` — MCP JSON-RPC endpoint for delegation (requires the per-process key).
 
 Turn lifecycle invariants:

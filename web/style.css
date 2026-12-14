@@ -790,6 +790,8 @@ kbd {
 .topbar-controls { display: flex; align-items: center; gap: var(--sp-2); flex: none; }
 .topbar-controls .btn { height: 26px; padding: 0 var(--sp-4); font-size: var(--fs-xs); }
 .topbar-controls .icon-btn { width: 28px; height: 28px; }
+#diffBtn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; width: auto; min-width: 28px; padding: 0 5px; }
+#diffBadge { display: inline-flex; gap: 5px; font: 500 var(--fs-xs)/1 var(--mono); }
 /* Expand lives in the topbar only while the sidebar is hidden; connection
    status lives behind the overflow trigger. The compound selectors outrank
    .icon-btn's display so the button stays hidden. */

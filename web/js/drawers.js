@@ -495,6 +495,34 @@ function diffCounts(node, added, deleted) {
   node.append(el('span', 'diff-add', '+' + added), el('span', 'diff-del', '−' + deleted));
 }
 
+let badgeRequest = 0;
+
+export function setDiffBadge(added = 0, deleted = 0, truncated = false) {
+  if (!dom.diffBadge) return;
+  const visible = !truncated && (added > 0 || deleted > 0);
+  dom.diffBadge.hidden = !visible;
+  dom.diffBadge.replaceChildren();
+  if (visible) diffCounts(dom.diffBadge, added, deleted);
+  const label = visible ? `Git changes, ${added} additions, ${deleted} deletions` : 'Git changes';
+  dom.diffBtn.title = label;
+  dom.diffBtn.setAttribute('aria-label', label);
+}
+
+export async function refreshDiffBadge(reset = false) {
+  const id = state.currentThreadId;
+  if (!id || !dom.diffBadge) return;
+  const request = ++badgeRequest;
+  if (reset) setDiffBadge();
+  try {
+    const stats = await api('/api/threads/' + encodeURIComponent(id) + '/diff?view=summary');
+    if (request === badgeRequest && id === state.currentThreadId) {
+      setDiffBadge(stats.added, stats.deleted, stats.truncated);
+    }
+  } catch {
+    if (request === badgeRequest && id === state.currentThreadId) setDiffBadge();
+  }
+}
+
 function diffPatch(patch) {
   const pre = el('pre', 'diff-patch');
   pre.tabIndex = 0;
@@ -546,6 +574,12 @@ export function renderDiff({ files, truncated }) {
   }
   dom.diffTotals.replaceChildren(el('span', '', files.length + (files.length === 1 ? ' file' : ' files')));
   diffCounts(dom.diffTotals, added, deleted);
+  if (!truncated) {
+    badgeRequest++;
+    setDiffBadge(added, deleted);
+  } else {
+    refreshDiffBadge();
+  }
 }
 
 export async function loadDiff() {

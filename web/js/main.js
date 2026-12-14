@@ -14,7 +14,7 @@ import { browseDraftFolder, closeDraft, closeDraftFolderPop, discardNewThreadDra
 import { cancelQuestion, handleQuestionEvent, handleQuestionKey, removeQuickReplies, renderQuestionModal, renderQuickReplies, submitQuestion } from './questions.js';
 import { closeModelPicker, handleModelSearchKey, renderModelList, renderModelPill, toggleModelPicker } from './model-picker.js';
 import { closeSlashPop, currentCommandCwd, handleSlashKey, loadCommands, syncCommandsForThread, updateSlashPop } from './commands.js';
-import { loadDiff, activeCodeTab, closeCodeViewer, closeUsageDrawer, loadUsage, openCodeTarget, openUsageDrawer, resetCodeViewer, scheduleUsageRefresh, toggleCodeWrap } from './drawers.js';
+import { loadDiff, refreshDiffBadge, activeCodeTab, closeCodeViewer, closeUsageDrawer, loadUsage, openCodeTarget, openUsageDrawer, resetCodeViewer, scheduleUsageRefresh, toggleCodeWrap } from './drawers.js';
 import { closeSettingsPop, installAudioUnlock, notifyTurnFinished, refreshAttention, renderNotifyButton, toggleNotifications, toggleSettingsPop } from './notify.js';
 import { logoMark } from './logo.js';
 
@@ -393,6 +393,7 @@ export async function selectThread(id) {
   if (state.currentThreadId) setDraft(state.currentThreadId, dom.prompt.value);
   if (id !== state.currentThreadId) clearPendingAttachments();
   state.currentThreadId = id;
+  refreshDiffBadge(true);
   state.loadingId = id;
   state.currentThread = listThread || null;
   state.currentChildren = [];
@@ -607,6 +608,7 @@ export function handleStreamEvent(event) {
       const threadId = state.currentThreadId;
       if (turn) finishTurn(turn);
       endRunning(threadId);
+      refreshDiffBadge();
       notifyTurnFinished(threadId);
       scheduleUsageRefresh();
       if (empty && threadId) {
@@ -625,6 +627,7 @@ export function handleStreamEvent(event) {
         finishTurn(turn);
       }
       endRunning(state.currentThreadId, 'error');
+      refreshDiffBadge();
       notifyTurnFinished(state.currentThreadId, 'error', message);
       toast(message, 'error');
       break;
@@ -656,7 +659,7 @@ export function cacheDom() {
     'questionOverlay', 'questionModal', 'questionTitle',
     'questionBody', 'submitQuestionBtn', 'cancelQuestionBtn', 'closeQuestionBtn',
     'slashPop', 'ctxMeter', 'ctxFill', 'ctxText',
-    'diffBtn', 'diffDrawer', 'diffBody', 'diffTotals', 'closeDiffBtn', 'refreshDiffBtn',
+    'diffBtn', 'diffBadge', 'diffDrawer', 'diffBody', 'diffTotals', 'closeDiffBtn', 'refreshDiffBtn',
     'usageDrawer', 'usageBody',
     'refreshUsageBtn', 'closeUsageBtn',
   ];
@@ -1054,6 +1057,7 @@ export function wireEvents() {
      pull the thread list so the sidebar matches the daemon again. */
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) return;
+    refreshDiffBadge();
     loadHealth();
     loadThreads();
   });

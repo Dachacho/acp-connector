@@ -237,6 +237,10 @@ func TestGitDiffFiles(t *testing.T) {
 	if err != nil || cut || len(files) != 4 {
 		t.Fatalf("changes: %+v %v %v", files, cut, err)
 	}
+	stats, clipped, err := gitTrackedChanges(ctx, repo, false)
+	if err != nil || clipped || len(stats) != 3 || stats[2].Added != 2 || stats[2].Patch != "" {
+		t.Fatalf("summary: %+v %v %v", stats, clipped, err)
+	}
 	if files[0].Previous != "README.md" || files[0].Path != "a new.md" || !strings.Contains(files[0].Patch, "rename to") || !files[1].Binary || files[2].Added != 2 || !strings.Contains(files[2].Patch, "+two") || !files[3].Untracked {
 		t.Fatalf("files: %+v", files)
 	}

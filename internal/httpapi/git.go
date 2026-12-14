@@ -231,19 +231,10 @@ func gitDiffFiles(ctx context.Context, cwd string) ([]diffFile, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	base := "HEAD"
-	if _, err := runGit(ctx, cwd, "rev-parse", "--verify", "HEAD"); err != nil {
-		// Before the first commit compare against the empty tree in this repo's hash format.
-		base, err = runGit(ctx, cwd, "hash-object", "-t", "tree", "--stdin")
-		if err != nil {
-			return nil, false, err
-		}
-	}
-	out, truncated, err := runGitBounded(ctx, cwd, maxGitDiffBytes, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--submodule=short", "--find-renames", "--numstat", "-z", "--patch", base, "--")
+	files, truncated, err := gitTrackedChanges(ctx, cwd, true)
 	if err != nil {
 		return nil, false, err
 	}
-	files := parseDiffFiles(out)
 	for len(files) < maxDiffFiles && others != "" {
 		path, rest, ok := strings.Cut(others, "\x00")
 		if !ok {
@@ -252,7 +243,30 @@ func gitDiffFiles(ctx context.Context, cwd string) ([]diffFile, bool, error) {
 		files = append(files, diffFile{Path: path, Untracked: true})
 		others = rest
 	}
-	return files[:min(len(files), maxDiffFiles)], clipped || truncated || others != "" || len(files) > maxDiffFiles, nil
+	return files, clipped || truncated || others != "", nil
+}
+
+func gitTrackedChanges(ctx context.Context, cwd string, patches bool) ([]diffFile, bool, error) {
+	base := "HEAD"
+	if _, err := runGit(ctx, cwd, "rev-parse", "--verify", "HEAD"); err != nil {
+		// Before the first commit compare against the empty tree in this repo's hash format.
+		base, err = runGit(ctx, cwd, "hash-object", "-t", "tree", "--stdin")
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	args := []string{"diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--submodule=short", "--find-renames", "--numstat", "-z"}
+	limit := maxGitStatusBytes
+	if patches {
+		args = append(args, "--patch")
+		limit = maxGitDiffBytes
+	}
+	out, truncated, err := runGitBounded(ctx, cwd, limit, append(args, base, "--")...)
+	if err != nil {
+		return nil, false, err
+	}
+	files := parseDiffFiles(out)
+	return files[:min(len(files), maxDiffFiles)], truncated || len(files) > maxDiffFiles, nil
 }
 
 // Git emits NUL-terminated stats in patch order, with an extra NUL before
