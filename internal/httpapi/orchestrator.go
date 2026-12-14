@@ -573,7 +573,7 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	switch r.URL.Query().Get("view") {
 	case "summary":
-		files, truncated, err := gitTrackedChanges(ctx, thread.CWD, false)
+		files, truncated, err := gitDiffFiles(ctx, thread.CWD, false)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
@@ -586,7 +586,7 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"added": added, "deleted": deleted, "truncated": truncated})
 		return
 	case "files":
-		files, truncated, err := gitDiffFiles(ctx, thread.CWD)
+		files, truncated, err := gitDiffFiles(ctx, thread.CWD, true)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return

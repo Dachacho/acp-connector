@@ -528,7 +528,7 @@ function diffPatch(patch) {
   pre.tabIndex = 0;
   let inHunk = false;
   let count = 0;
-  for (const [line] of patch.matchAll(/^.*$/gm)) {
+  for (const [line] of patch.matchAll(/[^\n]+/g)) {
     if (++count > 2000) {
       pre.append(el('span', 'diff-note', 'Preview limited to 2,000 lines.'));
       break;
@@ -537,7 +537,7 @@ function diffPatch(patch) {
     if (hunk) inHunk = true;
     const kind = hunk ? 'diff-hunk' : inHunk && line.startsWith('+') ? 'diff-add'
       : inHunk && line.startsWith('-') ? 'diff-del' : '';
-    pre.append(el('span', kind, line || ' '));
+    pre.append(el('span', kind, line.replace(/\r$/, '')));
   }
   return pre;
 }
@@ -557,9 +557,10 @@ export function renderDiff({ files, truncated }) {
     const header = el(expandable ? 'summary' : 'div', 'diff-row');
     const path = file.previous ? file.previous + ' → ' + file.path : file.path;
     header.append(el('span', 'diff-path', path));
-    if (file.untracked || file.binary) {
-      header.append(el('span', '', file.untracked ? 'Untracked' : 'Binary'));
-    } else {
+    if (file.untracked) header.append(el('span', '', 'Untracked'));
+    if (file.binary) {
+      header.append(el('span', '', 'Binary'));
+    } else if (!file.untracked || file.added) {
       diffCounts(header, file.added, file.deleted);
     }
     row.append(header);

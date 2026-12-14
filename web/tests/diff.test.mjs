@@ -51,3 +51,23 @@ test('top bar ignores stale totals and hides clean or incomplete counts', async 
     assert.equal(dom.diffBadge.hidden, true);
   }
 });
+
+test('untracked text contributes to both totals and opens as added lines', () => {
+  const { dom, document, renderDiff } = loadApp();
+  for (const key of ['diffBody', 'diffTotals', 'diffBadge', 'diffBtn']) {
+    dom[key] = document.createElement('div');
+  }
+  renderDiff({ files: [
+    { path: 'new', untracked: true, added: 2, deleted: 0, patch: '@@ -0,0 +1,2 @@\n+one\r\n+two\n' },
+    { path: 'image', untracked: true, binary: true, added: 0, deleted: 0 },
+  ] });
+  assert.match(textOf(dom.diffTotals), /2 files.*\+2.*−0/);
+  assert.equal(textOf(dom.diffBadge), '+2−0');
+  const [row, image] = dom.diffBody.children;
+  assert.match(textOf(image), /Binary/);
+  assert.match(textOf(row), /Untracked.*\+2/);
+  row.open = true;
+  row.dispatch('toggle');
+  assert.equal(row.children[1].children.length, 3);
+  assert.match(textOf(row), /\+two/);
+});

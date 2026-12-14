@@ -217,7 +217,7 @@ func TestBoundedBufferTruncatesAndDrains(t *testing.T) {
 func TestGitDiffFiles(t *testing.T) {
 	repo := newTestGitRepo(t)
 	ctx := context.Background()
-	files, cut, err := gitDiffFiles(ctx, repo)
+	files, cut, err := gitDiffFiles(ctx, repo, true)
 	if err != nil || cut || len(files) != 0 {
 		t.Fatalf("clean: %+v %v %v", files, cut, err)
 	}
@@ -233,7 +233,7 @@ func TestGitDiffFiles(t *testing.T) {
 	gitInDir(t, repo, "add", ".")
 	write("text", "one\ntwo\n")
 	write("other", "untracked")
-	files, cut, err = gitDiffFiles(ctx, repo)
+	files, cut, err = gitDiffFiles(ctx, repo, true)
 	if err != nil || cut || len(files) != 4 {
 		t.Fatalf("changes: %+v %v %v", files, cut, err)
 	}
@@ -249,7 +249,7 @@ func TestGitDiffFiles(t *testing.T) {
 func TestGitDiffFilesBeforeFirstCommit(t *testing.T) {
 	repo := newTestGitRepo(t)
 	gitInDir(t, repo, "checkout", "--orphan", "empty")
-	files, cut, err := gitDiffFiles(context.Background(), repo)
+	files, cut, err := gitDiffFiles(context.Background(), repo, true)
 	if err != nil || cut || len(files) != 1 || files[0].Added != 1 || files[0].Patch == "" {
 		t.Fatalf("initial diff: %+v %v %v", files, cut, err)
 	}
@@ -260,5 +260,54 @@ func TestDiffFileLimit(t *testing.T) {
 	files := parseDiffFiles(stats + "\x00diff --git a/file b/file\n+line")
 	if len(files) != maxDiffFiles+1 || files[0].Patch == "" {
 		t.Fatalf("expected files plus one overflow record, got %d", len(files))
+	}
+}
+
+func TestGitDiffUntrackedFromSubdirectory(t *testing.T) {
+	repo := newTestGitRepo(t)
+	sub := filepath.Join(repo, "sub")
+	if err := os.Mkdir(sub, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		".git/info/exclude": "ignored\n",
+		"ignored":           "not shown",
+		"binary":            "a\x00b",
+		"empty":             "",
+		"sub/new file":      "one\r\n\ntwo",
+		"outside":           "line\n",
+	} {
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("outside", filepath.Join(repo, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, patches := range []bool{false, true} {
+		files, cut, err := gitDiffFiles(t.Context(), sub, patches)
+		if err != nil || cut || len(files) != 5 {
+			t.Fatalf("patches=%t: %+v %v %v", patches, files, cut, err)
+		}
+		for _, file := range files {
+			want := map[string]int{"outside": 1, "sub/new file": 3}[file.Path]
+			if !file.Untracked || file.Binary != (file.Path == "binary") || file.Added != want || file.Deleted != 0 || (file.Patch != "") != (patches && want > 0) {
+				t.Errorf("patches=%t: %+v", patches, file)
+			}
+			if patches && want == 3 && file.Patch != "@@ -0,0 +1,3 @@\n+one\r\n+\n+two" {
+				t.Errorf("unexpected patch %q", file.Patch)
+			}
+		}
+	}
+}
+
+func TestGitDiffUntrackedLimit(t *testing.T) {
+	repo := newTestGitRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "large"), []byte(strings.Repeat("x", maxGitDiffBytes+1)), 0644); err != nil {
+		t.Fatal(err)
+	}
+	files, cut, err := gitDiffFiles(t.Context(), repo, true)
+	if err != nil || !cut || len(files) != 1 || files[0].Path != "large" || files[0].Patch != "" {
+		t.Fatalf("large file: %d files, cut=%v, err=%v", len(files), cut, err)
 	}
 }

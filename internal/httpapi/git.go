@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -226,24 +227,111 @@ type diffFile struct {
 	Patch     string `json:"patch,omitempty"`
 }
 
-func gitDiffFiles(ctx context.Context, cwd string) ([]diffFile, bool, error) {
+func gitDiffFiles(ctx context.Context, cwd string, patches bool) ([]diffFile, bool, error) {
 	others, clipped, err := runGitBounded(ctx, cwd, maxGitStatusBytes, "ls-files", "--others", "--exclude-standard", "--full-name", "-z", ":/")
 	if err != nil {
 		return nil, false, err
 	}
-	files, truncated, err := gitTrackedChanges(ctx, cwd, true)
+	files, truncated, err := gitTrackedChanges(ctx, cwd, patches)
 	if err != nil {
 		return nil, false, err
 	}
+	if others == "" {
+		return files, clipped || truncated, nil
+	}
+	top, err := runGit(ctx, cwd, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return nil, false, err
+	}
+	root, err := os.OpenRoot(top)
+	if err != nil {
+		return nil, false, err
+	}
+	defer root.Close()
+
+	// Share the patch cap with tracked files. Count new lines independently
+	// so the summary doesn't need to build patches.
+	preview := 0
+	if patches {
+		preview = maxGitDiffBytes
+		for _, file := range files {
+			preview -= len(file.Patch)
+		}
+	}
+	remaining := 4 << 20
 	for len(files) < maxDiffFiles && others != "" {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
 		path, rest, ok := strings.Cut(others, "\x00")
 		if !ok {
 			break
 		}
-		files = append(files, diffFile{Path: path, Untracked: true})
+		file := diffFile{Path: path, Untracked: true}
+		if !readUntracked(root, &file, &remaining, patches, preview) {
+			truncated = true
+		}
+		preview -= len(file.Patch)
+		files = append(files, file)
 		others = rest
 	}
 	return files, clipped || truncated || others != "", nil
+}
+
+// Never follow untracked links or read special files. Nested repositories
+// appear in ls-files as directories and stay name-only.
+func readUntracked(root *os.Root, file *diffFile, remaining *int, patches bool, preview int) bool {
+	info, err := root.Lstat(file.Path)
+	if err != nil {
+		return false
+	}
+	if !info.Mode().IsRegular() {
+		return true
+	}
+	f, err := root.Open(file.Path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	limit := min(*remaining, maxGitDiffBytes)
+	if info.Size() > int64(limit) {
+		limit = min(limit, 8000)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, int64(limit)))
+	*remaining -= len(data)
+	if err != nil {
+		return false
+	}
+	if bytes.IndexByte(data[:min(len(data), 8000)], 0) >= 0 {
+		file.Binary = true
+		return true
+	}
+	if int64(len(data)) != info.Size() {
+		return false
+	}
+	if len(data) == 0 {
+		return true
+	}
+	file.Added = bytes.Count(data, []byte{'\n'})
+	if data[len(data)-1] != '\n' {
+		file.Added++
+	}
+	if !patches {
+		return true
+	}
+	header := fmt.Sprintf("@@ -0,0 +1,%d @@\n", file.Added)
+	if len(header)+len(data)+file.Added > preview {
+		return false
+	}
+	var patch strings.Builder
+	patch.Grow(len(header) + len(data) + file.Added)
+	patch.WriteString(header)
+	for line := range bytes.Lines(data) {
+		patch.WriteByte('+')
+		patch.Write(line)
+	}
+	file.Patch = patch.String()
+	return true
 }
 
 func gitTrackedChanges(ctx context.Context, cwd string, patches bool) ([]diffFile, bool, error) {
