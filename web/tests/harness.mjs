@@ -307,6 +307,8 @@ export function loadApp() {
     'normalizeMessage', 'normalizeActiveTool', 'normalizeActiveSubagent', 'normalizeActiveTurn',
     'mergeActiveTools', 'mergedSubagentsFor', 'runningSubagentsFor', 'createSubagentCard',
     'applySubagentCardState', 'renderSubagentToolList', 'finishAgentPane', 'refreshOpenSubagentLive',
+    'handleSubagentUpdate', 'handleBackgroundStreamEvent', 'routeStreamEvent',
+    'openThreadMenu', 'closeThreadMenu',
     'normalizeUsageSummary', 'normalizeQuotaWindow', 'normalizeQuotaBudget', 'normalizeQuotaInfo',
     'quotaMeterState', 'quotaMeterEntries', 'quotaMeterValue', 'shortQuotaLabel', 'formatResetCountdown',
     'quotaMeterTitle', 'safeHttpUrl', 'buildUsageQuotaBlock', 'buildUsageOverviewSection',

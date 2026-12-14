@@ -6,7 +6,7 @@ import { mergeActiveTools, pick } from './normalize.js';
 import { renderMarkdownInto } from './markdown.js';
 import { renderThreads } from './sidebar.js';
 import { fetchThreadDetail, isThreadRunning, markThreadRunning, selectThread } from './main.js';
-import { renderMessage, flushTextBoundary, createToolPill, toolStateFromStatus } from './timeline.js';
+import { createStreamMarkdownCache, renderMarkdownIncremental, renderMessage, flushTextBoundary, createToolPill, toolStateFromStatus } from './timeline.js';
 
 export function subStatusClass(status) {
   const value = String(status || '').toLowerCase();
@@ -444,13 +444,16 @@ export function handleSubagentUpdate(turn, event) {
   const childId = String(event.childThreadId || event.childThreadID || '');
   const native = Boolean(event.native);
   const stick = isNearBottom();
+  const threadId = state.currentThreadId;
+  const hadRunningSub = threadId ? runningSubagentsFor(threadId).length > 0 : false;
   if (!native) syncCurrentChildStatus(event);
 
   /* Dedupe against persisted cards: the transcript already owns this task. */
   if (syncPersistedSubagent(event)) {
     syncTurnWaitingBanner(turn);
     renderSubagentBar();
-    renderThreads();
+    const hasRunningSub = threadId ? runningSubagentsFor(threadId).length > 0 : false;
+    if (hasRunningSub !== hadRunningSub) renderThreads();
     if (stick) scrollToBottom();
     return;
   }
@@ -485,7 +488,8 @@ export function handleSubagentUpdate(turn, event) {
   });
   syncTurnWaitingBanner(turn);
   renderSubagentBar();
-  renderThreads();
+  const hasRunningSub = threadId ? runningSubagentsFor(threadId).length > 0 : false;
+  if (hasRunningSub !== hadRunningSub) renderThreads();
   if (stick) scrollToBottom();
 }
 
@@ -606,42 +610,111 @@ export function refreshOpenSubagentLive(threadId) {
   }
 }
 
-export function renderLiveInline(container, live) {
-  const previousThought = container.querySelector?.('.thought');
-  const thoughtWasOpen = Boolean(previousThought?.open);
-  container.replaceChildren();
-  if (!live || !liveHasContent(live)) return;
-  const wrap = el('div', 'subagent-live-body');
+const liveInlineViews = new WeakMap(); // container -> incremental DOM state
 
-  if (live.thought) {
-    const thought = el('details', 'thought');
-    thought.open = thoughtWasOpen;
-    const summary = el('summary');
-    summary.append(el('span', 'chev'), el('span', 'thought-label', 'Live thought'));
-    const body = el('div', 'thought-body', live.thought);
-    thought.append(summary, body);
-    wrap.appendChild(thought);
+function applyLiveToolState(pill, tool) {
+  const cls = isFinalToolStatus(tool.status) ? toolStateFromStatus(tool.status) : 'running';
+  pill.details.classList.remove('is-running', 'is-done', 'is-failed', 'is-cancelled');
+  pill.details.classList.add(`is-${cls}`);
+  pill.status.textContent = tool.status || cls;
+  pill.output.textContent = tool.summary || '';
+}
+
+export function renderLiveInline(container, live) {
+  if (!container) return;
+  if (!live || !liveHasContent(live)) {
+    liveInlineViews.delete(container);
+    container.replaceChildren();
+    return;
   }
 
-  if (live.tools.length) {
-    const tools = el('div', 'tools-list');
-    for (const tool of live.tools) {
-      const pill = createToolPill(tool.name);
-      const cls = isFinalToolStatus(tool.status) ? toolStateFromStatus(tool.status) : 'running';
-      pill.details.classList.remove('is-running');
-      pill.details.classList.add(`is-${cls}`);
-      pill.status.textContent = tool.status || cls;
-      if (tool.summary) pill.output.textContent = tool.summary;
-      tools.appendChild(pill.details);
+  let view = liveInlineViews.get(container);
+  if (view && view.wrap.parentNode !== container) {
+    liveInlineViews.delete(container);
+    view = null;
+  }
+  if (!view) {
+    const thoughtWasOpen = Boolean(container.querySelector?.('.thought')?.open);
+    container.replaceChildren();
+    const wrap = el('div', 'subagent-live-body');
+    container.appendChild(wrap);
+    view = {
+      wrap,
+      thought: null,
+      thoughtBody: null,
+      thoughtText: '',
+      thoughtOpen: thoughtWasOpen,
+      tools: null,
+      toolPills: new Map(),
+      md: null,
+      mdCache: createStreamMarkdownCache(),
+    };
+    liveInlineViews.set(container, view);
+  }
+
+  if (live.thought) {
+    if (!view.thought) {
+      const thought = el('details', 'thought');
+      thought.open = view.thoughtOpen;
+      const summary = el('summary');
+      summary.append(el('span', 'chev'), el('span', 'thought-label', 'Live thought'));
+      const body = el('div', 'thought-body');
+      thought.append(summary, body);
+      view.wrap.insertBefore(thought, view.wrap.firstChild);
+      view.thought = thought;
+      view.thoughtBody = body;
+      view.thoughtText = '';
     }
-    wrap.appendChild(tools);
+    if (view.thoughtText !== live.thought) {
+      view.thoughtBody.textContent = live.thought;
+      view.thoughtText = live.thought;
+    }
+  } else if (view.thought) {
+    view.thoughtOpen = Boolean(view.thought.open);
+    view.thought.remove();
+    view.thought = null;
+    view.thoughtBody = null;
+    view.thoughtText = '';
+  }
+
+  const tools = Array.isArray(live.tools) ? live.tools : [];
+  if (tools.length) {
+    if (!view.tools) {
+      view.tools = el('div', 'tools-list');
+      if (view.md) view.wrap.insertBefore(view.tools, view.md);
+      else view.wrap.appendChild(view.tools);
+    }
+    const nextPills = new Map();
+    const ordered = [];
+    tools.forEach((tool, index) => {
+      const key = String(tool?.id || `${tool?.name || 'tool'}:${index}`);
+      const name = String(tool?.name || '');
+      let entry = view.toolPills.get(key);
+      if (!entry || entry.name !== name) {
+        entry = { name, pill: createToolPill(tool?.name) };
+      }
+      applyLiveToolState(entry.pill, tool || {});
+      nextPills.set(key, entry);
+      ordered.push(entry.pill.details);
+    });
+    view.toolPills = nextPills;
+    view.tools.replaceChildren(...ordered);
+  } else if (view.tools) {
+    view.tools.remove();
+    view.tools = null;
+    view.toolPills = new Map();
   }
 
   if (live.text) {
-    const md = el('div', 'md');
-    renderMarkdownInto(md, live.text);
-    wrap.appendChild(md);
+    if (!view.md) {
+      view.md = el('div', 'md');
+      view.wrap.appendChild(view.md);
+      view.mdCache = createStreamMarkdownCache();
+    }
+    renderMarkdownIncremental(view.md, live.text, view.mdCache);
+  } else if (view.md) {
+    view.md.remove();
+    view.md = null;
+    view.mdCache = createStreamMarkdownCache();
   }
-
-  container.appendChild(wrap);
 }

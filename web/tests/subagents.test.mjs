@@ -255,3 +255,143 @@ test('clicking a completed mirrored task opens its split pane even with an empty
   assert.match(textOf(pane), /no messages yet/);
   assert.equal(app.state.currentThreadId, 'parent');
 });
+
+function setupSubagentSidebar(app, extraThreads = []) {
+  app.dom.app = app.el('div');
+  app.dom.threadList = app.document.createElement('ul');
+  app.dom.threadEmpty = app.document.createElement('p');
+  app.dom.resolvedFoot = app.document.createElement('div');
+  app.dom.resolvedFoot.hidden = true;
+  app.dom.resolvedPop = app.document.createElement('div');
+  app.dom.resolvedPop.hidden = true;
+  app.dom.resolvedList = app.document.createElement('ul');
+  app.dom.subagentBar = app.el('div', 'subagent-bar');
+  app.state.threads = [
+    { id: 'parent', title: 'Parent', cwd: '/tmp', status: 'idle', resolved: false, updatedAt: 1 },
+    ...extraThreads,
+  ];
+  app.state.currentThreadId = 'parent';
+  app.state.currentThread = { id: 'parent', title: 'Parent', cwd: '/tmp', status: 'idle' };
+  app.state.currentChildren = [];
+  app.state.runningThreads.clear();
+  app.state.pendingQuestions.clear();
+  app.state.showResolved = false;
+  app.state.liveTurns.clear();
+  app.state.turn = null;
+  app.renderThreads();
+}
+
+function sidebarRow(app, threadId) {
+  return app.dom.threadList.querySelectorAll('.thread-row')
+    .find((row) => row.querySelector('.thread-open')?.dataset.id === threadId);
+}
+
+test('repeated running subagent updates do not rebuild the sidebar or close an open row menu', () => {
+  const app = loadApp();
+  setupSubagentSidebar(app);
+  const turn = app.state.turn = app.createAssistantTurn({ provider: 'acp' });
+  const update = (status, summary = '') => ({
+    toolId: 'task-1', toolName: 'Worker', childThreadId: 'child-1', status, summary,
+  });
+
+  app.handleSubagentUpdate(turn, update('running', 'starting'));
+  const row = sidebarRow(app, 'parent');
+  assert.ok(row);
+  assert.equal(row.classList.contains('is-running'), true);
+
+  app.openThreadMenu('parent', row.querySelector('.thread-menu-btn'));
+  const menu = app.document.body.querySelector('.thread-menu');
+  assert.ok(menu);
+
+  for (let i = 0; i < 5; i += 1) {
+    app.handleSubagentUpdate(turn, update('running', `progress ${i}`));
+  }
+  assert.equal(sidebarRow(app, 'parent'), row);
+  assert.equal(app.document.body.querySelector('.thread-menu'), menu);
+  assert.equal(menu.parentNode, app.document.body);
+
+  app.handleSubagentUpdate(turn, update('done', 'finished'));
+  const nextRow = sidebarRow(app, 'parent');
+  assert.notEqual(nextRow, row);
+  assert.equal(nextRow.classList.contains('is-running'), false);
+  assert.equal(app.document.body.querySelector('.thread-menu'), null);
+});
+
+test('background subagent progress updates only re-render the sidebar when running state flips', () => {
+  const app = loadApp();
+  setupSubagentSidebar(app, [
+    { id: 'bg', title: 'Background', cwd: '/tmp', status: 'idle', resolved: false, updatedAt: 2 },
+  ]);
+  const live = app.newLiveTurn('bg');
+  app.state.liveTurns.set('bg', live);
+  const send = (status, summary = '') => {
+    const event = {
+      type: 'subagent_update',
+      threadId: 'bg',
+      toolId: 'task-bg',
+      toolName: 'Worker',
+      childThreadId: 'child-bg',
+      status,
+      summary,
+    };
+    app.applyLiveEvent(live, event);
+    app.handleBackgroundStreamEvent('bg', event);
+  };
+
+  send('running', 'starting');
+  const row = sidebarRow(app, 'bg');
+  assert.ok(row);
+  app.openThreadMenu('bg', row.querySelector('.thread-menu-btn'));
+  const menu = app.document.body.querySelector('.thread-menu');
+  assert.ok(menu);
+
+  send('running', 'tick 1');
+  send('running', 'tick 2');
+  assert.equal(sidebarRow(app, 'bg'), row);
+  assert.equal(app.document.body.querySelector('.thread-menu'), menu);
+
+  send('done', 'finished');
+  assert.notEqual(sidebarRow(app, 'bg'), row);
+  assert.equal(app.document.body.querySelector('.thread-menu'), null);
+});
+
+test('renderLiveInline keeps completed markdown blocks and thought state across streaming updates', () => {
+  const app = loadApp();
+  const container = app.el('div');
+  const live = {
+    text: '# Title\n\nFirst paragraph.\n\nSecond paragraph',
+    thought: 'Thinking',
+    tools: [{ id: 'tool-1', name: 'read_file', status: 'running', summary: 'README.md' }],
+    subs: [],
+  };
+
+  app.renderLiveInline(container, live);
+  const body = container.querySelector('.subagent-live-body');
+  const md = container.querySelector('.md');
+  const heading = md.querySelector('h1');
+  const firstParagraph = md.querySelectorAll('p')[0];
+  const thought = container.querySelector('.thought');
+  const tool = container.querySelector('.tool-pill');
+  assert.ok(body && md && heading && firstParagraph && thought && tool);
+  thought.open = true;
+
+  live.text += ' keeps streaming';
+  live.thought += ' more';
+  live.tools[0] = { id: 'tool-1', name: 'read_file', status: 'done', summary: 'README.md done' };
+  app.renderLiveInline(container, live);
+
+  assert.equal(container.querySelector('.subagent-live-body'), body);
+  assert.equal(container.querySelector('.md'), md);
+  assert.equal(md.querySelector('h1'), heading);
+  assert.equal(md.querySelectorAll('p')[0], firstParagraph);
+  assert.equal(container.querySelector('.thought'), thought);
+  assert.equal(thought.open, true);
+  assert.match(textOf(md), /Second paragraph keeps streaming/);
+  assert.match(textOf(thought), /Thinking more/);
+  assert.equal(container.querySelector('.tool-pill'), tool);
+  assert.equal(tool.classList.contains('is-done'), true);
+  assert.match(textOf(tool), /README\.md done/);
+
+  app.renderLiveInline(container, null);
+  assert.equal(container.childNodes.length, 0);
+});

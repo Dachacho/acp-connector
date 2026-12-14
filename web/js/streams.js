@@ -1,7 +1,7 @@
 /* acp-connector web UI — streams module. Native ES module, zero build step. */
 import { OFFSET_GAP_RESYNCS, RESYNC_MIN_MS, STREAM_RETRY_MAX_MS, STREAM_RETRY_MS, STREAM_TYPES, isNearBottom, state } from './state.js';
 import { finishTurn, seedLiveTurn } from './timeline.js';
-import { finishAgentPane, refreshOpenSubagentLive } from './subagents.js';
+import { finishAgentPane, refreshOpenSubagentLive, runningSubagentsFor } from './subagents.js';
 import { renderThreads, setConn } from './sidebar.js';
 import { handleQuestionEvent } from './questions.js';
 import { renderContextMeter } from './composer.js';
@@ -230,6 +230,7 @@ export function routeStreamEvent(streamId, event) {
     return;
   }
 
+  let subagentRunningChanged = false;
   /* Keep the per-thread cache hot for every event, including threads that are
      not on screen. Terminal events clear it (the transcript is persisted). */
   if (type !== 'thread_updated' && type !== 'done' && type !== 'error'
@@ -279,16 +280,22 @@ export function routeStreamEvent(streamId, event) {
       }
     }
 
+    const hadRunningSub = type === 'subagent_update' && runningSubagentsFor(threadId).length > 0;
     applyLiveEvent(live, payload);
+    if (type === 'subagent_update') {
+      subagentRunningChanged = (runningSubagentsFor(threadId).length > 0) !== hadRunningSub;
+    }
     refreshOpenSubagentLive(threadId);
     event = payload;
   }
 
   if (state.currentThreadId === threadId) {
+    const wasRunning = isThreadRunning(threadId);
     handleStreamEvent(event);
+    if (type === 'subagent_update' && subagentRunningChanged && wasRunning) renderThreads();
     return;
   }
-  handleBackgroundStreamEvent(threadId, event);
+  handleBackgroundStreamEvent(threadId, event, subagentRunningChanged);
 }
 
 /* Rebuild the on-screen streaming turn from the authoritative REST snapshot.
@@ -341,7 +348,9 @@ export function refreshLiveFromDetail(threadId) {
   }).catch(() => { /* non-fatal */ });
 }
 
-export function handleBackgroundStreamEvent(threadId, event) {
+const lastSubagentRunning = new Map(); // threadId -> sidebar running boolean
+
+export function handleBackgroundStreamEvent(threadId, event, subagentRunningChanged) {
   const type = String(event.type || '');
 
   if (type === 'question' || type === 'question_resolved') {
@@ -363,6 +372,7 @@ export function handleBackgroundStreamEvent(threadId, event) {
 
   if (type === 'done' || type === 'error') {
     if (isStaleTurnEvent(threadId, event)) return;
+    lastSubagentRunning.delete(threadId);
     endRunning(threadId, type === 'error' ? 'error' : 'idle');
     finishAgentPane(threadId, type === 'error' ? 'error' : 'done');
     if (type === 'error') notifyTurnFinished(threadId, 'error', event.error || event.text || '');
@@ -375,6 +385,16 @@ export function handleBackgroundStreamEvent(threadId, event) {
     return;
   }
 
+  const wasRunning = isThreadRunning(threadId);
   markThreadRunning(threadId);
-  if (type === 'subagent_update') renderThreads();
+  if (type !== 'subagent_update') return;
+  const hasRunningSub = runningSubagentsFor(threadId).length > 0;
+  const previous = lastSubagentRunning.has(threadId)
+    ? lastSubagentRunning.get(threadId)
+    : !hasRunningSub;
+  lastSubagentRunning.set(threadId, hasRunningSub);
+  const changed = subagentRunningChanged === undefined
+    ? previous !== hasRunningSub
+    : Boolean(subagentRunningChanged);
+  if (changed && wasRunning) renderThreads();
 }
