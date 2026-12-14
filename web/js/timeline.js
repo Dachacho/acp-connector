@@ -225,8 +225,7 @@ export function createAssistantTurn(selection) {
   const waitBanner = el('div', 'turn-wait-banner');
   waitBanner.hidden = true;
   const waitLabel = el('span', 'wait-label');
-  const waitNames = el('span', 'wait-names');
-  waitBanner.append(waitLabel, waitNames);
+  waitBanner.append(waitLabel);
   root.appendChild(waitBanner);
 
   const thought = el('details', 'thought');
@@ -252,7 +251,6 @@ export function createAssistantTurn(selection) {
     meta,
     waitBanner,
     waitLabel,
-    waitNames,
     flow,
     thought,
     thoughtBody,

@@ -113,7 +113,7 @@ test('native cards hide open-chat affordances and render read-only tools', () =>
   assert.equal(card.native, true);
   assert.equal(card.root.querySelector('.subagent-open-btn'), null);
   assert.equal(card.root.querySelector('.subagent-actions'), null);
-  assert.equal(card.inlineOpen.hidden, true);
+  assert.equal(card.root.querySelector('.subagent-open-inline'), null);
   assert.equal(card.root.querySelector('.subagent-dot'), null);
   assert.equal(textOf(card.badge), 'running');
   const text = textOf(card.toolsWrap);
@@ -131,8 +131,8 @@ test('delegated subagent cards keep only the header Open action and render markd
     summary: 'Updated **sidebar** and `web/js/timeline.js` <script>alert(1)</script>',
   });
 
-  assert.equal(card.inlineOpen.hidden, false);
-  assert.equal(textOf(card.inlineOpen), 'Open →');
+  assert.equal(card.root.querySelectorAll('button').length, 1);
+  assert.equal(card.root.querySelector('.subagent-open-inline'), null);
   assert.equal(card.root.querySelector('.subagent-open-btn'), null);
   assert.equal(card.root.querySelector('.subagent-actions'), null);
   assert.equal(card.root.querySelector('.subagent-open'), null);
@@ -193,19 +193,25 @@ test('delegated pane streams child output and loads the final transcript in plac
     thread: { id: 'child' }, messages: [{ role: 'assistant', content, seq: 1 }],
   })));
   const card = app.createSubagentCard({ childThreadId: 'child', title: 'Worker' });
-  click(card.inlineOpen);
+  click(card.head);
   await new Promise(setImmediate);
   const pane = app.dom.app.querySelector('.agent-pane');
   assert.match(textOf(pane), /Worker prompt/);
+  assert.equal(pane.querySelector('.agent-full'), null);
+  assert.equal(pane.querySelector('.subagent-name').title, 'Open full chat');
   app.state.liveTurns.set('child', { text: 'In progress', tools: [], subs: [] });
   app.refreshOpenSubagentLive('child');
   app.flushTimers();
   assert.match(textOf(pane), /In progress/);
   app.state.liveTurns.delete('child');
   content = 'Final result';
+  app.applySubagentCardState(card, { status: 'running', summary: content });
   app.finishAgentPane('child', 'done');
   await new Promise(setImmediate);
   assert.match(textOf(pane), /Final result/);
+  assert.equal(card.summary.hidden, true);
+  click(card.head);
+  assert.equal(app.dom.app.querySelector('.agent-pane'), null);
   assert.doesNotMatch(textOf(pane), /In progress/);
   assert.equal(app.state.currentThreadId, 'parent');
 });

@@ -6,7 +6,7 @@ import { isStaleTurnEvent, liveTurnFromSnapshot, mergeLiveTurn } from './live.js
 import { normalizeModels, normalizeThreadDetail, resolveModels } from './normalize.js';
 import { copyText, openExternalTarget } from './markdown.js';
 import { appendTurnText, appendTurnThought, closeLightbox, ensureTurn, finishTurn, handleToolEnd, handleToolStart, renderMessages, seedLiveTurn, updateJumpButton } from './timeline.js';
-import { closeSubagentStreams, handleSubagentUpdate, registerChildren, renderSubagentBar } from './subagents.js';
+import { closeAgentPane, closeSubagentStreams, handleSubagentUpdate, registerChildren, renderSubagentBar } from './subagents.js';
 import { applySidebarState, applyThreadTitle, closeSidebar, closeThreadMenu, loadHealth, loadProjects, loadThreads, openThreadMenu, projectCard, renameThread, renderThreads, setConn, setThreadQuery, startSidebarRename, toggleResolveThread, toggleSidebar, toggleSidebarCollapsed } from './sidebar.js';
 import { addFilesToComposer, autosize, cancelTurn, clearPendingAttachments, clearPendingUserEchoes, renderContextMeter, sendMessage } from './composer.js';
 import { applyUserMessageEvent, renderQueueBar } from './queue.js';
@@ -1109,6 +1109,7 @@ export function wireEvents() {
       return;
     }
     if (dom.sidebar.classList.contains('is-open')) closeSidebar();
+    else closeAgentPane();
   });
 
   window.addEventListener('online', () => {

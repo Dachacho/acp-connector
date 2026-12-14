@@ -78,13 +78,7 @@ export function syncTurnWaitingBanner(turn = state.turn) {
   turn.waitBanner.hidden = false;
   const count = running.length;
   turn.waitLabel.textContent = `Waiting on ${count} subagent${count === 1 ? '' : 's'}…`;
-  turn.waitNames.replaceChildren();
-  for (const sub of running) {
-    const button = el('button', 'wait-agent', sub.title);
-    button.type = 'button';
-    button.addEventListener('click', () => inspectAgent(sub));
-    turn.waitNames.appendChild(button);
-  }
+
 }
 
 export function syncCurrentChildStatus(event) {
@@ -180,12 +174,12 @@ export async function ensureSubagentDetail(card) {
   }
   if (!card.childId) {
     card.detail.replaceChildren(el('div', 'subagent-hint',
-      'This child thread has not been created yet. Reopen the card in a moment.'));
+      'This child thread has not been created yet. Reopen the pane in a moment.'));
     return;
   }
 
   const childId = card.childId;
-  if (agentPane?.card === card) agentPane.pane.querySelector('.agent-full').hidden = false;
+  if (agentPane?.card === card) agentPane.title.disabled = false;
   const running = card.root.classList.contains('is-running');
   if (running) ensureSubagentStream(card);
   if (!running && card.loaded && card.loadedFor === childId) {
@@ -198,6 +192,8 @@ export async function ensureSubagentDetail(card) {
   try {
     const { messages, thread, activeTurn } = await fetchThreadDetail(childId);
     if (request !== card.request) return;
+    card.finalReply = messages.findLast(message => message.role === 'assistant')?.content || '';
+    card.summary.hidden = Boolean(card.finalReply && card.finalReply === card.lastText);
     card.loaded = true;
     card.loadedFor = childId;
 
@@ -244,18 +240,14 @@ export const SUB_BADGES = { running: 'running', done: 'done', error: 'failed', c
 export function createSubagentCard(seed = {}) {
   const taskId = String(seed.taskId || seed.childThreadId || seed.title || 'subagent');
   const native = Boolean(seed.native);
-  const root = el('details', `subagent-card is-running${native ? ' is-native' : ''}`);
+  const root = el('div', `subagent-card is-running${native ? ' is-native' : ''}`);
   root.dataset.task = taskId;
 
-  const head = el('summary', 'subagent-head');
+  const head = el('button', 'subagent-head');
+  head.type = 'button';
+  head.setAttribute('aria-expanded', 'false');
   head.appendChild(svgIcon('branch', 'ic agent-icon'));
   head.appendChild(el('span', 'subagent-name', seed.title || 'subagent'));
-  const inlineOpen = el('span', 'subagent-open-inline', 'Open →');
-  inlineOpen.setAttribute('role', 'button');
-  inlineOpen.tabIndex = 0;
-  inlineOpen.title = 'Open in split view';
-  inlineOpen.hidden = native;
-  head.appendChild(inlineOpen);
   const badge = el('span', 'subagent-badge', 'running');
   const chevron = svgIcon('chevron', 'ic agent-chevron');
   head.append(badge, chevron);
@@ -277,7 +269,7 @@ export function createSubagentCard(seed = {}) {
     toolsWrap,
     detail,
     liveWrap,
-    inlineOpen,
+    head,
     childId: String(seed.childThreadId || ''),
     lastText: '',
     title: String(seed.title || ''),
@@ -288,28 +280,9 @@ export function createSubagentCard(seed = {}) {
     loadedFor: '',
   };
 
-  const open = (clickEvent) => {
-    clickEvent.preventDefault();
-    clickEvent.stopPropagation();
-    openSubagentChat(card);
-  };
-  // Keep the disclosure arrow for inline details, even after the task ends.
-  chevron.addEventListener('click', (event) => {
-    event.stopPropagation();
+  head.addEventListener('click', () => {
     if (agentPane?.card === card) closeAgentPane();
-  });
-  head.addEventListener('click', open);
-  inlineOpen.addEventListener('click', open);
-  inlineOpen.addEventListener('keydown', (keyEvent) => {
-    if (keyEvent.key === 'Enter' || keyEvent.key === ' ') open(keyEvent);
-  });
-  root.addEventListener('toggle', () => {
-    if (root.open) {
-      ensureSubagentDetail(card);
-    } else if (agentPane?.card !== card) {
-      card.request++;
-      closeSubagentStream(card.childId);
-    }
+    else openSubagentChat(card);
   });
 
   applySubagentCardState(card, {
@@ -324,14 +297,10 @@ export function createSubagentCard(seed = {}) {
   return card;
 }
 
-/* Native subagents have no child thread, so the delegated-chat affordances are
-   meaningless for them. Toggling the class hides them without touching the DOM
-   shape (see .subagent-card.is-native in style.css). */
 export function setCardNative(card, native) {
   if (!card) return;
   if (native) card.native = true;
   card.root.classList.toggle('is-native', Boolean(card.native));
-  if (card.inlineOpen) card.inlineOpen.hidden = Boolean(card.native);
 }
 
 export function applySubagentCardState(card, event = {}) {
@@ -354,8 +323,6 @@ export function applySubagentCardState(card, event = {}) {
   if (Array.isArray(event.tools) || event.subagentTool) {
     card.tools = mergeActiveTools(card.tools, event.tools, event.subagentTool);
   }
-  renderSubagentToolList(card);
-
   const statusClass = subStatusFromEvent(event.status);
   card.root.classList.remove('is-running', 'is-done', 'is-error', 'is-cancelled');
   card.root.classList.add(`is-${statusClass}`);
@@ -365,13 +332,15 @@ export function applySubagentCardState(card, event = {}) {
     const nameEl = card.root.querySelector('.subagent-name');
     if (nameEl) nameEl.textContent = card.title;
   }
-  card.root.title = 'Open subagent in split view';
+  if (inspected !== card) card.root.title = 'Open subagent in split view';
 
   const text = String(event.summary || event.text || event.error || '');
   if (text && text !== card.lastText) {
     renderMarkdownInto(card.summary, text);
     card.lastText = text;
+    card.summary.hidden = text === card.finalReply;
   }
+  renderSubagentToolList(card);
   if (inspected === card) {
     agentPane.title.textContent = card.title;
     agentPane.status.textContent = card.badge.textContent;
@@ -379,16 +348,12 @@ export function applySubagentCardState(card, event = {}) {
       ensureSubagentDetail(card);
     }
   }
-  if (card.root.open) {
-    if (!card.native) ensureSubagentStream(card);
-    refreshSubagentLive(card);
-  }
   if (statusClass !== 'running') {
     /* Terminal update: refetch the transcript so the final message lands
-       inline instead of relying on the (now-cleared) live cache. */
+       in the pane instead of relying on the (now-cleared) live cache. */
     card.loaded = false;
     card.loadedFor = '';
-    if ((card.root.open || agentPane?.card === card) && !card.native) ensureSubagentDetail(card);
+    if (agentPane?.card === card && !card.native) ensureSubagentDetail(card);
   }
 }
 
@@ -401,7 +366,9 @@ export function renderSubagentToolList(card) {
 
   const tools = Array.isArray(card.tools) ? card.tools : [];
   if (!tools.length) {
-    card.toolsWrap.appendChild(el('div', 'subagent-tools-hint', 'Waiting for subagent activity…'));
+    if (card.root.classList.contains('is-running') && !card.lastText) {
+      card.toolsWrap.appendChild(el('div', 'subagent-tools-hint', 'Waiting for subagent activity…'));
+    }
     return;
   }
   const list = el('div', 'subagent-tools-list');
@@ -536,9 +503,12 @@ export function closeAgentPane() {
   const { pane, card } = agentPane;
   agentPane = null;
   card.request++;
-  card.root.classList.remove('is-inspected');
+  card.head.setAttribute('aria-expanded', 'false');
+  card.root.title = 'Open subagent in split view';
   card.root.appendChild(card.body);
+  const restoreFocus = pane.contains?.(document.activeElement);
   pane.remove();
+  if (restoreFocus) card.head.focus?.({ preventScroll: true });
   closeSubagentStream(card.childId);
 }
 
@@ -548,26 +518,26 @@ export function openSubagentChat(card) {
   const pane = el('aside', 'agent-pane');
   pane.setAttribute('aria-label', 'Subagent activity');
   const head = el('div', 'agent-pane-head');
-  const title = el('span', 'subagent-name', card.title || 'Subagent');
+  const title = el(card.native ? 'span' : 'button', 'subagent-name', card.title || 'Subagent');
+  if (!card.native) {
+    title.type = 'button';
+    title.title = 'Open full chat';
+    title.disabled = !card.childId;
+    title.addEventListener('click', () => selectThread(card.childId));
+  }
   const status = el('span', 'subagent-badge', card.badge.textContent);
   const close = el('button', 'agent-close', '×');
   close.type = 'button';
   close.setAttribute('aria-label', 'Close subagent view');
   close.addEventListener('click', closeAgentPane);
   head.append(svgIcon('branch', 'ic agent-icon'), title, status);
-  if (!card.native) {
-    const full = el('button', 'agent-full', 'Full chat');
-    full.type = 'button';
-    full.hidden = !card.childId;
-    full.addEventListener('click', () => selectThread(card.childId));
-    head.appendChild(full);
-  }
   head.appendChild(close);
   agentPane = { pane, card, title, status };
-  card.root.open = false;
-  card.root.classList.add('is-inspected');
+  card.head.setAttribute('aria-expanded', 'true');
+  card.root.title = 'Close subagent view';
   pane.append(head, card.body);
   dom.app.appendChild(pane);
+  close.focus?.({ preventScroll: true });
   ensureSubagentDetail(card);
 }
 
@@ -576,8 +546,7 @@ export function finishAgentPane(threadId, status) {
   applySubagentCardState(agentPane.card, { status });
 }
 
-/* Expanding a card subscribes to the child's hub (deduped by state.streams)
-   so its live thoughts and tools show inline too. */
+/* Share the child stream with the sidebar while the pane is open. */
 export function ensureSubagentStream(card) {
   if (!card?.childId) return;
   openThreadStream(card.childId);
@@ -614,20 +583,6 @@ let subagentRefreshFrame = 0;
 
 function flushOpenSubagentLive(threadId) {
   if (agentPane?.card.childId === threadId) refreshSubagentLive(agentPane.card);
-  const seen = new Set();
-  const turn = state.turn;
-  if (turn?.subs?.size) {
-    for (const card of turn.subs.values()) {
-      if (card.childId === threadId && card.root.open) {
-        seen.add(card);
-        refreshSubagentLive(card);
-      }
-    }
-  }
-  for (const card of persistedSubCards.values()) {
-    if (seen.has(card)) continue;
-    if (card.childId === threadId && card.root.open) refreshSubagentLive(card);
-  }
 }
 
 function runSubagentRefreshFrame() {
