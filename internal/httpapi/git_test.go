@@ -94,7 +94,7 @@ func TestGitWorktreeAddCreatesAndReusesBranches(t *testing.T) {
 		}
 	})
 
-	t.Run("existing branch fallback", func(t *testing.T) {
+	t.Run("existing unused branch", func(t *testing.T) {
 		gitInDir(t, repo, "branch", "existing")
 		dest := filepath.Join(t.TempDir(), "wt-existing")
 		if err := gitWorktreeAdd(context.Background(), repo, "existing", dest); err != nil {
@@ -182,7 +182,7 @@ func TestGitDiffFiles(t *testing.T) {
 	if err != nil || cut || len(files) != 4 {
 		t.Fatalf("changes: %+v %v %v", files, cut, err)
 	}
-	stats, clipped, err := gitTrackedChanges(ctx, repo, false)
+	stats, clipped, err := gitTrackedChanges(ctx, repo, "", false)
 	if err != nil || clipped || len(stats) != 3 || stats[2].Added != 2 || stats[2].Patch != "" {
 		t.Fatalf("summary: %+v %v %v", stats, clipped, err)
 	}
@@ -254,5 +254,194 @@ func TestGitDiffUntrackedLimit(t *testing.T) {
 	files, cut, err := gitDiffFiles(t.Context(), repo, true)
 	if err != nil || !cut || len(files) != 1 || files[0].Path != "large" || files[0].Patch != "" {
 		t.Fatalf("large file: %d files, cut=%v, err=%v", len(files), cut, err)
+	}
+}
+
+func TestGitWorktreeAddOccupiedAndStale(t *testing.T) {
+	repo := newTestGitRepo(t)
+	ctx := t.Context()
+	first := filepath.Join(t.TempDir(), "first")
+	second := filepath.Join(t.TempDir(), "nested", "second")
+	const branch = "feature/reuse"
+	if err := gitWorktreeAdd(ctx, repo, branch, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := gitWorktreeAdd(ctx, repo, branch, second); err == nil || !strings.Contains(err.Error(), "already checked out") || !strings.Contains(err.Error(), branch) {
+		t.Fatalf("expected occupied branch error, got %v", err)
+	}
+	if _, err := os.Stat(second); !os.IsNotExist(err) {
+		t.Fatalf("unexpected second worktree: %v", err)
+	}
+	gitInDir(t, first, "commit", "--allow-empty", "-m", "keep this tip")
+	tip := gitInDir(t, first, "rev-parse", "HEAD")
+	if err := os.RemoveAll(first); err != nil {
+		t.Fatal(err)
+	}
+	if err := gitWorktreeAdd(ctx, repo, branch, second); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := gitHeadCommit(ctx, second); err != nil || got != tip {
+		t.Fatalf("reused HEAD = %q, %v, want %q", got, err, tip)
+	}
+}
+
+func TestRemoveWorktreeFrom(t *testing.T) {
+	for _, tc := range []struct {
+		name, branch              string
+		commit, merge, keepBranch bool
+	}{
+		{"ignored files and empty branch", "acp/empty", false, false, false},
+		{"merged branch", "acp/merged", true, true, false},
+		{"unmerged branch", "acp/pending", true, false, true},
+		{"user branch", "feature/user", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := newTestGitRepo(t)
+			if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("*.log\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			gitInDir(t, repo, "add", ".gitignore")
+			gitInDir(t, repo, "commit", "-m", "ignore logs")
+			dest := filepath.Join(t.TempDir(), "wt")
+			if err := gitWorktreeAdd(t.Context(), repo, tc.branch, dest); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dest, "build.log"), []byte("ignored"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if tc.commit {
+				gitInDir(t, dest, "commit", "--allow-empty", "-m", "branch work")
+			}
+			if tc.merge {
+				gitInDir(t, repo, "merge", "--ff-only", tc.branch)
+			}
+			source := repo
+			if tc.keepBranch {
+				source = "" // Exercise source discovery for legacy worktrees.
+			}
+			if err := removeWorktreeFrom(source, dest, tc.branch); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(dest); !os.IsNotExist(err) {
+				t.Fatalf("worktree still present: %v", err)
+			}
+			if got := gitInDir(t, repo, "branch", "--list", tc.branch); (got != "") != tc.keepBranch {
+				t.Fatalf("branch listing = %q, want kept = %v", got, tc.keepBranch)
+			}
+		})
+	}
+}
+
+func TestRemoveWorktreeFromRefusesLocalChanges(t *testing.T) {
+	for _, name := range []string{"README.md", "untracked.txt"} {
+		t.Run(name, func(t *testing.T) {
+			repo := newTestGitRepo(t)
+			dest := filepath.Join(t.TempDir(), "wt")
+			if err := gitWorktreeAdd(t.Context(), repo, "acp/local", dest); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dest, name)
+			if err := os.WriteFile(path, []byte("local"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := removeWorktreeFrom(repo, dest, "acp/local"); err == nil || err.Error() != "local changes or untracked files" {
+				t.Fatalf("unexpected cleanup result: %v", err)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != "local" {
+				t.Fatalf("local file = %q, %v", data, err)
+			}
+			if got := gitCurrentBranch(t.Context(), dest); got != "acp/local" {
+				t.Fatalf("branch = %q", got)
+			}
+		})
+	}
+}
+
+func TestRemoveWorktreeFromAlreadyGone(t *testing.T) {
+	repo := newTestGitRepo(t)
+	dest := filepath.Join(t.TempDir(), "wt")
+	if err := gitWorktreeAdd(t.Context(), repo, "acp/gone", dest); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(dest); err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []string{"", repo} {
+		if err := removeWorktreeFrom(source, dest, "acp/gone"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if list := gitInDir(t, repo, "worktree", "list", "--porcelain"); strings.Contains(list, "refs/heads/acp/gone") {
+		t.Fatalf("stale worktree: %s", list)
+	}
+}
+
+func TestGitDiffFilesAgainst(t *testing.T) {
+	repo := newTestGitRepo(t)
+	ctx := t.Context()
+	base := gitInDir(t, repo, "rev-parse", "HEAD")
+	write := func(name string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(repo, name), []byte("new content\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("main-only")
+	gitInDir(t, repo, "add", "main-only")
+	gitInDir(t, repo, "commit", "-m", "advance main")
+	gitInDir(t, repo, "checkout", "-b", "feature", base)
+	write("committed")
+	gitInDir(t, repo, "add", "committed")
+	gitInDir(t, repo, "commit", "-m", "feature work")
+	write("README.md")
+	write("staged")
+	gitInDir(t, repo, "add", "staged")
+	write("untracked")
+
+	for _, tc := range []struct {
+		name, ref string
+		patches   bool
+		want      string
+	}{
+		{"working tree", "", true, "README.md staged untracked"},
+		{"base commit", base, true, "README.md committed staged untracked"},
+		{"diverged main", "main", false, "README.md committed staged untracked"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var files []diffFile
+			var cut bool
+			var err error
+			if tc.ref == "" {
+				files, cut, err = gitDiffFiles(ctx, repo, tc.patches)
+			} else {
+				files, cut, err = gitDiffFilesAgainst(ctx, repo, tc.ref, tc.patches)
+			}
+			if err != nil || cut {
+				t.Fatalf("diff: truncated=%v err=%v", cut, err)
+			}
+			var paths []string
+			for _, f := range files {
+				paths = append(paths, f.Path)
+				if f.Added != 1 || f.Untracked != (f.Path == "untracked") || (f.Patch != "") != tc.patches {
+					t.Errorf("unexpected file: %+v", f)
+				}
+			}
+			if got := strings.Join(paths, " "); got != tc.want {
+				t.Errorf("paths = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	if _, _, err := gitDiffFilesAgainst(ctx, repo, "missing-ref", false); err == nil {
+		t.Fatal("expected invalid base error")
+	}
+}
+
+func TestGitDiffFilesAgainstUnrelatedHistory(t *testing.T) {
+	repo := newTestGitRepo(t)
+	gitInDir(t, repo, "switch", "--orphan", "other")
+	gitInDir(t, repo, "commit", "--allow-empty", "-m", "independent root")
+	files, cut, err := gitDiffFilesAgainst(t.Context(), repo, "main", false)
+	if err != nil || cut || len(files) != 1 || files[0].Path != "README.md" || files[0].Deleted != 1 {
+		t.Fatalf("direct base fallback: %+v %v %v", files, cut, err)
 	}
 }

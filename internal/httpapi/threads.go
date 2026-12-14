@@ -137,6 +137,7 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 
 	worktreeBranch := ""
 	worktreeRepo := ""
+	worktreeBase := ""
 	if req.CreateWorktree {
 		branch := strings.TrimSpace(req.Branch)
 		if branch == "" {
@@ -144,6 +145,7 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 		}
 		dest := s.worktreeDestination(cwd, branch)
 		ctx, cancel := context.WithTimeout(r.Context(), defaultGitTimeout)
+		worktreeBase, _ = gitHeadCommit(ctx, cwd)
 		err := gitWorktreeAdd(ctx, cwd, branch, dest)
 		cancel()
 		if err != nil {
@@ -163,13 +165,14 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 		CWD:            cwd,
 		WorktreeBranch: worktreeBranch,
 		WorktreeRepo:   worktreeRepo,
+		WorktreeBase:   worktreeBase,
 		ParentThreadID: parent,
 		ActiveProvider: providerName,
 		ActiveModel:    model,
 	})
 	if err != nil {
 		if worktreeBranch != "" {
-			if cleanupErr := removeWorktree(cwd); cleanupErr != nil {
+			if cleanupErr := removeWorktreeFrom(worktreeRepo, cwd, worktreeBranch); cleanupErr != nil {
 				s.logger.Printf("kept worktree %s: %v", cwd, cleanupErr)
 			}
 		}
@@ -217,13 +220,9 @@ func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"messages": messages, "hasMore": more})
 		return
 	}
-	/* The topbar breadcrumb wants repo / branch / title. Worktree threads
-	   already record their branch; for a normal checkout ask git once here
-	   (list polling never pays this cost). */
-	if thread.WorktreeBranch != nil {
+	thread.GitBranch = gitCurrentBranch(r.Context(), thread.CWD)
+	if thread.GitBranch == "" && thread.WorktreeBranch != nil {
 		thread.GitBranch = *thread.WorktreeBranch
-	} else {
-		thread.GitBranch = gitCurrentBranch(r.Context(), thread.CWD)
 	}
 	children, err := s.store.ListChildThreads(id)
 	if err != nil {
@@ -235,6 +234,9 @@ func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {
 		"messages": messages,
 		"hasMore":  more,
 		"children": children,
+	}
+	if worktreeMissing(thread) {
+		response["worktreeMissing"] = true
 	}
 	// A running turn's in-flight text/tools/thoughts are not persisted yet, so
 	// clients that switch back to (or reload on) this thread hydrate from here.
@@ -460,6 +462,14 @@ func (s *Server) handleDeleteThread(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func worktreeMissing(thread *store.Thread) bool {
+	if thread.WorktreeBranch == nil {
+		return false
+	}
+	info, err := os.Stat(thread.CWD)
+	return errors.Is(err, os.ErrNotExist) || (err == nil && !info.IsDir())
+}
+
 // removeThreadWorktree deletes a worktree created by POST /api/threads, but only
 // for paths under the server's own worktree root. User directories are never
 // touched.
@@ -472,5 +482,9 @@ func (s *Server) removeThreadWorktree(thread store.Thread) error {
 	if cwd == root || !pathWithin(root, cwd) {
 		return nil
 	}
-	return removeWorktree(cwd)
+	repo := ""
+	if thread.WorktreeRepo != nil {
+		repo = *thread.WorktreeRepo
+	}
+	return removeWorktreeFrom(repo, cwd, *thread.WorktreeBranch)
 }

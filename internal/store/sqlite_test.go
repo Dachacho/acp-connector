@@ -406,6 +406,79 @@ func TestListThreadsAndChildren(t *testing.T) {
 	}
 }
 
+func TestThreadWorktreeBase(t *testing.T) {
+	s := newTestStore(t)
+
+	withBase := mustCreateThread(t, s, CreateThreadParams{
+		Title:        "with-base",
+		CWD:          "/work",
+		WorktreeBase: "/src/repo/.worktrees/feature",
+	})
+	if withBase.WorktreeBase == nil || *withBase.WorktreeBase != "/src/repo/.worktrees/feature" {
+		t.Fatalf("CreateThread() WorktreeBase = %v, want %q", withBase.WorktreeBase, "/src/repo/.worktrees/feature")
+	}
+
+	got, err := s.GetThread(withBase.ID)
+	if err != nil {
+		t.Fatalf("GetThread() error = %v", err)
+	}
+	if got.WorktreeBase == nil || *got.WorktreeBase != "/src/repo/.worktrees/feature" {
+		t.Errorf("GetThread() WorktreeBase = %v, want %q", got.WorktreeBase, "/src/repo/.worktrees/feature")
+	}
+
+	withoutBase := mustCreateThread(t, s, CreateThreadParams{
+		Title: "without-base",
+		CWD:   "/work",
+	})
+	if withoutBase.WorktreeBase != nil {
+		t.Errorf("CreateThread() WorktreeBase = %v, want nil when omitted", withoutBase.WorktreeBase)
+	}
+	gotWithout, err := s.GetThread(withoutBase.ID)
+	if err != nil {
+		t.Fatalf("GetThread(without base) error = %v", err)
+	}
+	if gotWithout.WorktreeBase != nil {
+		t.Errorf("GetThread() WorktreeBase = %v, want nil when omitted", gotWithout.WorktreeBase)
+	}
+
+	// Child threads also round-trip worktree_base through ListChildThreads.
+	child := mustCreateThread(t, s, CreateThreadParams{
+		Title:          "child",
+		CWD:            "/work",
+		ParentThreadID: withBase.ID,
+		WorktreeBase:   "/src/repo/.worktrees/child",
+	})
+	children, err := s.ListChildThreads(withBase.ID)
+	if err != nil {
+		t.Fatalf("ListChildThreads() error = %v", err)
+	}
+	if len(children) != 1 || children[0].ID != child.ID {
+		t.Fatalf("ListChildThreads() = %+v, want child %q", children, child.ID)
+	}
+	if children[0].WorktreeBase == nil || *children[0].WorktreeBase != "/src/repo/.worktrees/child" {
+		t.Errorf("ListChildThreads() WorktreeBase = %v, want %q", children[0].WorktreeBase, "/src/repo/.worktrees/child")
+	}
+
+	threads, err := s.ListThreads()
+	if err != nil {
+		t.Fatalf("ListThreads() error = %v", err)
+	}
+	found := map[string]*Thread{}
+	for i := range threads {
+		th := &threads[i]
+		found[th.ID] = th
+	}
+	if len(found) != 2 {
+		t.Fatalf("ListThreads() len = %d, want 2", len(found))
+	}
+	if th := found[withBase.ID]; th == nil || th.WorktreeBase == nil || *th.WorktreeBase != "/src/repo/.worktrees/feature" {
+		t.Errorf("ListThreads() WorktreeBase for %q = %+v, want %q", withBase.ID, th, "/src/repo/.worktrees/feature")
+	}
+	if th := found[withoutBase.ID]; th == nil || th.WorktreeBase != nil {
+		t.Errorf("ListThreads() WorktreeBase for %q = %+v, want nil", withoutBase.ID, th)
+	}
+}
+
 func TestAppendMessage(t *testing.T) {
 	s := newTestStore(t)
 	th := mustCreateThread(t, s, CreateThreadParams{CWD: "/work"})

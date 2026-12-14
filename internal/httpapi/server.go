@@ -711,21 +711,6 @@ func (s *Server) mcpURL(threadID string) string {
 	return s.mcpBase + "/mcp?thread_id=" + url.QueryEscape(threadID) + "&key=" + url.QueryEscape(s.mcpKey)
 }
 
-// Git may remove ignored files even without --force. Preserve them too.
-func removeWorktree(dest string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultGitTimeout)
-	defer cancel()
-	status, err := runGit(ctx, dest, "status", "--porcelain", "--untracked-files=normal", "--ignored", "--ignore-submodules=none")
-	if err != nil {
-		return err
-	}
-	if status != "" {
-		return errors.New("local changes, untracked or ignored files")
-	}
-	_, err = runGit(ctx, dest, "worktree", "remove", dest)
-	return err
-}
-
 func (s *Server) knownProvider(name string) bool {
 	if s != nil && s.providers[name] != nil {
 		return true

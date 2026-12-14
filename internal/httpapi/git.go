@@ -37,15 +37,63 @@ func gitWorktreeAdd(ctx context.Context, repo, branch, dest string) error {
 		return fmt.Errorf("worktree: create parent dir: %w", err)
 	}
 
-	_, err := runGit(ctx, repo, "worktree", "add", "-b", branch, "--", dest)
-	if err == nil {
-		return nil
-	}
-	if !strings.Contains(strings.ToLower(err.Error()), "already exists") {
+	_, _ = runGit(ctx, repo, "worktree", "prune")
+	ref := "refs/heads/" + branch
+	if _, err := runGit(ctx, repo, "show-ref", "--verify", "--quiet", ref); err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+			return err
+		}
+		_, err = runGit(ctx, repo, "worktree", "add", "-b", branch, "--", dest)
 		return err
 	}
-	if _, retryErr := runGit(ctx, repo, "worktree", "add", "--", dest, branch); retryErr != nil {
-		return retryErr
+	_, err := runGit(ctx, repo, "worktree", "add", "--", dest, branch)
+	if err != nil {
+		if path, _ := runGit(ctx, repo, "for-each-ref", "--format=%(worktreepath)", ref); path != "" {
+			return fmt.Errorf("worktree: branch %q is already checked out at %q: %w", branch, path, err)
+		}
+	}
+	return err
+}
+
+func gitHeadCommit(ctx context.Context, cwd string) (string, error) {
+	out, err := runGit(ctx, cwd, "rev-parse", "--verify", "HEAD")
+	return strings.TrimSpace(out), err
+}
+
+func removeWorktreeFrom(repo, dest, autoBranch string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultGitTimeout)
+	defer cancel()
+
+	if _, err := os.Stat(dest); errors.Is(err, os.ErrNotExist) {
+		if repo != "" {
+			_, _ = runGit(ctx, repo, "worktree", "prune")
+		}
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if repo == "" {
+		var err error
+		repo, err = worktreeSourceRepo(dest)
+		if err != nil {
+			return err
+		}
+	}
+	status, err := runGit(ctx, dest, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none")
+	if err != nil {
+		return err
+	}
+	if status != "" {
+		return errors.New("local changes or untracked files")
+	}
+	// Allow ignored artifacts only after checking tracked and untracked files.
+	if _, err := runGit(ctx, repo, "worktree", "remove", "--force", dest); err != nil {
+		return err
+	}
+	_, _ = runGit(ctx, repo, "worktree", "prune")
+	if strings.HasPrefix(autoBranch, "acp/") {
+		_, _ = runGit(ctx, repo, "branch", "-d", "--", autoBranch)
 	}
 	return nil
 }
@@ -142,7 +190,7 @@ func runGitBounded(ctx context.Context, cwd string, maxBytes int, args ...string
 	if err := cmd.Run(); err != nil {
 		message := strings.TrimSpace(stderr.String())
 		if message == "" {
-			message = err.Error()
+			return "", stdout.truncated, fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
 		}
 		return "", stdout.truncated, fmt.Errorf("git %s: %s", strings.Join(args, " "), message)
 	}
@@ -204,11 +252,15 @@ type diffFile struct {
 }
 
 func gitDiffFiles(ctx context.Context, cwd string, patches bool) ([]diffFile, bool, error) {
+	return gitDiffFilesAgainst(ctx, cwd, "", patches)
+}
+
+func gitDiffFilesAgainst(ctx context.Context, cwd, baseRef string, patches bool) ([]diffFile, bool, error) {
 	others, clipped, err := runGitBounded(ctx, cwd, maxGitStatusBytes, "ls-files", "--others", "--exclude-standard", "--full-name", "-z", ":/")
 	if err != nil {
 		return nil, false, err
 	}
-	files, truncated, err := gitTrackedChanges(ctx, cwd, patches)
+	files, truncated, err := gitTrackedChanges(ctx, cwd, baseRef, patches)
 	if err != nil {
 		return nil, false, err
 	}
@@ -310,9 +362,22 @@ func readUntracked(root *os.Root, file *diffFile, remaining *int, patches bool, 
 	return true
 }
 
-func gitTrackedChanges(ctx context.Context, cwd string, patches bool) ([]diffFile, bool, error) {
+func gitTrackedChanges(ctx context.Context, cwd, baseRef string, patches bool) ([]diffFile, bool, error) {
 	base := "HEAD"
-	if _, err := runGit(ctx, cwd, "rev-parse", "--verify", "HEAD"); err != nil {
+	if baseRef != "" {
+		if strings.HasPrefix(baseRef, "-") {
+			return nil, false, fmt.Errorf("invalid base ref %q", baseRef)
+		}
+		var err error
+		base, err = runGit(ctx, cwd, "merge-base", baseRef, "HEAD")
+		if err != nil {
+			// Unrelated histories have no merge base.
+			base, err = runGit(ctx, cwd, "rev-parse", "--verify", baseRef)
+			if err != nil {
+				return nil, false, err
+			}
+		}
+	} else if _, err := gitHeadCommit(ctx, cwd); err != nil {
 		// Before the first commit compare against the empty tree in this repo's hash format.
 		base, err = runGit(ctx, cwd, "hash-object", "-t", "tree", "--stdin")
 		if err != nil {

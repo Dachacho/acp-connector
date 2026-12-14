@@ -73,6 +73,7 @@ export function normalizeThread(raw) {
     title: String(raw.title || 'Untitled thread'),
     cwd: String(raw.cwd || ''),
     worktreeBranch: raw.worktreeBranch || '',
+    worktreeBase: raw.worktreeBase || '',
     worktreeRepo: String(raw.worktreeRepo || ''),
     gitBranch: String(raw.gitBranch || ''),
     parentId: raw.parentThreadId ? String(raw.parentThreadId) : null,
@@ -298,6 +299,7 @@ export function normalizeThreadDetail(raw, fallbackId) {
     queue: normalizeQueuedItems(obj.queue ?? []),
     queuePaused: Boolean(obj.queuePaused),
     checkpoint: obj.checkpoint ?? null,
+    worktreeMissing: Boolean(obj.worktreeMissing),
   };
 }
 

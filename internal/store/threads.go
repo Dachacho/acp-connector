@@ -9,7 +9,7 @@ import (
 
 // --- threads ------------------------------------------------------------
 
-const threadSelect = `SELECT t.id, t.title, t.cwd, t.worktree_branch, t.worktree_repo, t.parent_thread_id,
+const threadSelect = `SELECT t.id, t.title, t.cwd, t.worktree_branch, t.worktree_repo, t.worktree_base, t.parent_thread_id,
 	t.active_provider, t.active_model, t.opencode_session_id, t.acp_session_id,
 	t.opencode_synced_seq, t.acp_synced_seq, t.codex_session_id, t.codex_synced_seq, t.status, t.resolved_at, t.created_at, t.updated_at,
 	(SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id)
@@ -28,6 +28,7 @@ func scanThread(sc rowScanner) (Thread, error) {
 		th           Thread
 		branch       sql.NullString
 		worktreeRepo sql.NullString
+		worktreeBase sql.NullString
 		parent       sql.NullString
 		ocSess       sql.NullString
 		acpSess      sql.NullString
@@ -35,7 +36,7 @@ func scanThread(sc rowScanner) (Thread, error) {
 		resolvedAt   sql.NullInt64
 	)
 	if err := sc.Scan(
-		&th.ID, &th.Title, &th.CWD, &branch, &worktreeRepo, &parent,
+		&th.ID, &th.Title, &th.CWD, &branch, &worktreeRepo, &worktreeBase, &parent,
 		&th.ActiveProvider, &th.ActiveModel, &ocSess, &acpSess,
 		&th.OpenCodeSyncedSeq, &th.ACPSyncedSeq, &codexSess, &th.CodexSyncedSeq, &th.Status, &resolvedAt,
 		&th.CreatedAt, &th.UpdatedAt, &th.ChildCount,
@@ -44,6 +45,7 @@ func scanThread(sc rowScanner) (Thread, error) {
 	}
 	th.WorktreeBranch = stringPtr(branch)
 	th.WorktreeRepo = stringPtr(worktreeRepo)
+	th.WorktreeBase = stringPtr(worktreeBase)
 	th.ParentThreadID = stringPtr(parent)
 	th.OpenCodeSessionID = stringPtr(ocSess)
 	th.ACPSessionID = stringPtr(acpSess)
@@ -93,11 +95,11 @@ func (s *Store) CreateThread(p CreateThreadParams) (*Thread, error) {
 	now := nowMillis()
 
 	if _, err := s.db.Exec(`INSERT INTO threads (
-		id, title, cwd, worktree_branch, worktree_repo, parent_thread_id, active_provider, active_model,
+		id, title, cwd, worktree_branch, worktree_repo, worktree_base, parent_thread_id, active_provider, active_model,
 		opencode_session_id, acp_session_id, opencode_synced_seq, acp_synced_seq,
 		status, created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, 0, ?, ?, ?)`,
-		id, title, cwd, nullText(p.WorktreeBranch), nullText(p.WorktreeRepo), nullText(p.ParentThreadID),
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, 0, ?, ?, ?)`,
+		id, title, cwd, nullText(p.WorktreeBranch), nullText(p.WorktreeRepo), nullText(p.WorktreeBase), nullText(p.ParentThreadID),
 		provider, model, status, now, now,
 	); err != nil {
 		return nil, fmt.Errorf("store: create thread: %w", err)

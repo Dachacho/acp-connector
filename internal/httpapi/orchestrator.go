@@ -82,6 +82,11 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if worktreeMissing(thread) {
+		writeError(w, http.StatusConflict, "Worktree directory is missing: "+thread.CWD)
+		return
+	}
+
 	providerName := firstNonEmpty(req.Provider, req.ActiveProvider, req.ActiveProviderCamel, thread.ActiveProvider)
 	if !s.knownProvider(providerName) {
 		writeError(w, http.StatusBadRequest, "unknown provider: "+providerName)
@@ -652,29 +657,45 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	view := r.URL.Query().Get("view")
+	if view != "summary" && view != "files" {
+		writeError(w, http.StatusBadRequest, "view must be summary or files")
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), defaultGitTimeout)
 	defer cancel()
-	switch r.URL.Query().Get("view") {
-	case "summary":
-		files, truncated, err := gitDiffFiles(ctx, thread.CWD, false)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
+	baseRef := ""
+	if thread.WorktreeBranch != nil {
+		if thread.WorktreeBase != nil {
+			baseRef = *thread.WorktreeBase
 		}
+		if baseRef == "" {
+			// Older worktrees predate storage of the source commit.
+			for _, ref := range []string{"refs/remotes/origin/HEAD", "main", "master"} {
+				if commit, err := runGit(ctx, thread.CWD, "rev-parse", "--verify", "--quiet", ref); err == nil && commit != "" {
+					baseRef = commit
+					break
+				}
+			}
+		}
+	}
+
+	files, truncated, err := gitDiffFilesAgainst(ctx, thread.CWD, baseRef, view == "files")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	response := map[string]any{"truncated": truncated}
+	if view == "files" {
+		response["files"] = files
+	} else {
 		var added, deleted int
 		for _, file := range files {
 			added += file.Added
 			deleted += file.Deleted
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"added": added, "deleted": deleted, "truncated": truncated})
-	case "files":
-		files, truncated, err := gitDiffFiles(ctx, thread.CWD, true)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"files": files, "truncated": truncated})
-	default:
-		writeError(w, http.StatusBadRequest, "view must be summary or files")
+		response["added"], response["deleted"] = added, deleted
 	}
+	writeJSON(w, http.StatusOK, response)
 }

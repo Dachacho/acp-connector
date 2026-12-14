@@ -710,7 +710,10 @@ export function renderDiff({ files, truncated }) {
   let added = 0;
   let deleted = 0;
   if (truncated) body.append(el('div', 'diff-note', 'Large change set. File list, totals or patches may be incomplete.'));
-  if (!files.length && !truncated) body.append(el('div', 'diff-empty', 'Working tree clean.'));
+  if (!files.length && !truncated) {
+    body.append(el('div', 'diff-empty',
+      state.currentThread?.worktreeBranch ? 'No changes on this branch yet.' : 'Working tree clean.'));
+  }
   for (const file of files) {
     added += file.added;
     deleted += file.deleted;
@@ -747,10 +750,11 @@ export function renderDiff({ files, truncated }) {
 
 export async function loadDiff() {
   const id = state.currentThreadId;
+  if (!id || !dom.diffBody) return;
   const loading = el('div', 'diff-empty', 'Reading Git changes…');
-  dom.diffTotals.replaceChildren();
+  dom.diffTotals?.replaceChildren();
   dom.diffBody.replaceChildren(loading);
-  const current = () => dom.diffDrawer.open && id === state.currentThreadId && loading.parentNode === dom.diffBody;
+  const current = () => dom.diffDrawer?.open && id === state.currentThreadId && loading.parentNode === dom.diffBody;
   try {
     const result = await api('/api/threads/' + encodeURIComponent(id) + '/diff?view=files');
     if (current()) renderDiff(result);

@@ -1670,6 +1670,36 @@ kbd {
 
 /* ------------------------------------------------------------- composer */
 
+.worktree-missing-banner {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  width: calc(100% - 40px);
+  max-width: calc(var(--maxw) - 40px);
+  margin: 0 auto;
+  padding: var(--sp-4) var(--sp-6);
+  border: 1px solid rgba(217, 169, 89, 0.28);
+  border-radius: var(--r-sm);
+  background: rgba(217, 169, 89, 0.08);
+  color: var(--warn);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-base);
+  overflow-wrap: anywhere;
+}
+.worktree-missing-icon {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  font: 600 var(--fs-2xs)/1 var(--mono);
+  opacity: 0.85;
+}
+.worktree-missing-text { min-width: 0; }
+
 .composer { flex: none; padding: 8px 20px calc(22px + env(safe-area-inset-bottom)); background: var(--bg); z-index: 10; }
 .app.is-no-thread .composer { display: none; }
 
@@ -3038,6 +3068,7 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
   /* Horizontal padding matches .messages-inner (var(--sp-7)) so the shell's
      border edge aligns with the message text on narrow screens too. */
   .composer { padding: var(--sp-2) var(--sp-7) calc(8px + env(safe-area-inset-bottom)); }
+  .worktree-missing-banner { width: calc(100% - 28px); padding: var(--sp-3) var(--sp-5); }
   .queue-bar { padding: 6px 8px; }
   .queue-head { gap: 5px; padding-left: 2px; }
   .queue-btn { height: 34px; padding: 0 6px; }

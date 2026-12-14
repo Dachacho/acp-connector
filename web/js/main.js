@@ -105,6 +105,9 @@ export function renderThreadMeta() {
    Stop button — no pill in the topbar. */
 export function renderTopbarMeta() {
   const thread = state.currentThread;
+  if (state.drafting) {
+    state.worktreeMissing = false;
+  }
   const repoPath = thread ? String(thread.worktreeRepo || thread.cwd || '') : '';
   const repo = repoPath ? basename(repoPath.replace(/\/+$/, '')) : '';
   const branch = thread ? String(thread.worktreeBranch || thread.gitBranch || '') : '';
@@ -128,6 +131,24 @@ export function renderTopbarMeta() {
     dom.crumbBranch.title = branch ? `Git branch · ${branch}` : '';
   }
   if (dom.crumbBranchSep) dom.crumbBranchSep.hidden = !branch;
+  renderWorktreeMissingBanner();
+}
+
+export function renderWorktreeMissingBanner() {
+  const banner = dom.worktreeMissingBanner;
+  if (!banner) return;
+  const thread = state.currentThread;
+  const missing = Boolean(state.worktreeMissing) && Boolean(thread) && !state.drafting;
+  banner.hidden = !missing;
+  banner.replaceChildren();
+  if (!missing) return;
+  const cwd = String(thread.cwd || thread.worktreeBase || '');
+  banner.append(
+    el('span', 'worktree-missing-icon', '!'),
+    el('span', 'worktree-missing-text', cwd
+      ? `Worktree folder is missing on disk: ${cwd}`
+      : 'Worktree folder is missing on disk.'),
+  );
 }
 
 /* When a delegated child thread is open, offer an explicit way back to the
@@ -365,6 +386,7 @@ export function clearThread() {
   state.checkpoint = null;
   state.currentThreadId = null;
   state.currentThread = null;
+  state.worktreeMissing = false;
   state.currentChildren = [];
   state.loadingId = null;
   state.detailLoaded = false;
@@ -432,6 +454,7 @@ export async function selectThread(id) {
   if (id !== previousThreadId) clearPendingAttachments();
   state.checkpoint = null;
   state.currentThreadId = id;
+  state.worktreeMissing = false;
   refreshDiffBadge(true);
   state.loadingId = id;
   state.currentThread = listThread || null;
@@ -548,13 +571,15 @@ export function renderCheckpoint(id, checkpoint) {
 }
 
 export async function loadThreadDetail(id) {
-  const { thread, messages, hasMore, children, activeTurn, usage, pendingQuestion, queue, queuePaused, checkpoint } = await fetchThreadDetail(id);
+  const { thread, messages, hasMore, children, activeTurn, usage, pendingQuestion, queue, queuePaused, checkpoint, worktreeMissing } = await fetchThreadDetail(id);
   if (state.currentThreadId !== id) return;
   if (!thread) throw new Error('Thread not found.');
 
   state.currentThread = thread;
+  state.worktreeMissing = Boolean(worktreeMissing);
   state.currentChildren = children || [];
   state.detailLoaded = true;
+  renderWorktreeMissingBanner();
   if (pendingQuestion) state.pendingQuestions.set(id, pendingQuestion);
   else state.pendingQuestions.delete(id);
   refreshAttention();
@@ -740,7 +765,7 @@ export function cacheDom() {
     'cancelBtn',
     'modelPicker', 'modelPillBtn', 'modelPillLabel', 'modelPillEffort',
     'modelPop', 'modelSearch', 'modelList', 'modelCount',
-    'messages', 'messagesInner', 'subagentBar', 'childBanner', 'composer', 'queueBar', 'promptInput', 'sendBtn',
+    'messages', 'messagesInner', 'subagentBar', 'childBanner', 'worktreeMissingBanner', 'composer', 'queueBar', 'promptInput', 'sendBtn',
     'composerShell', 'attachmentTray', 'attachBtn', 'attachInput',
     'lightbox', 'lightboxImg', 'lightboxClose',
     'settingsBtn', 'settingsPop', 'notifySwitch', 'settingsConnText', 'drawerBackdrop',

@@ -3005,13 +3005,129 @@ func TestPatchThreadResolvedAndAutoReopen(t *testing.T) {
 	}
 }
 
+func TestWorktreeBranchDiff(t *testing.T) {
+	repo := newTestGitRepo(t)
+	base := gitInDir(t, repo, "rev-parse", "HEAD")
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{"cwd": repo, "createWorktree": true})
+	if thread.WorktreeBase == nil || *thread.WorktreeBase != base {
+		t.Fatalf("created thread = %+v, want base %s", thread, base)
+	}
+	stored, err := env.store.GetThread(thread.ID)
+	if err != nil || stored.WorktreeBase == nil || *stored.WorktreeBase != base {
+		t.Fatalf("stored thread = %+v, err = %v, want base %s", stored, err, base)
+	}
+	if err := os.WriteFile(filepath.Join(thread.CWD, "feature.txt"), []byte("feature\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gitInDir(t, thread.CWD, "add", "feature.txt")
+	gitInDir(t, thread.CWD, "commit", "-m", "feature")
+	// Advance main to the same commit so a moving base would yield an empty diff.
+	gitInDir(t, repo, "merge", "--ff-only", *thread.WorktreeBranch)
+
+	for path, content := range map[string]string{"README.md": "edited\n", "new.txt": "untracked\n"} {
+		if err := os.WriteFile(filepath.Join(thread.CWD, path), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A normal thread in the same checkout should only see changes since HEAD.
+	normal := env.createThread(t, map[string]any{"cwd": thread.CWD})
+	for _, tc := range []struct {
+		name, id string
+		want     map[string]string
+	}{
+		{"worktree", thread.ID, map[string]string{"feature.txt": "+feature", "README.md": "+edited", "new.txt": "+untracked"}},
+		{"normal", normal.ID, map[string]string{"README.md": "+edited", "new.txt": "+untracked"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := "/api/threads/" + tc.id + "/diff?view="
+			summary := decodeResponse[struct{ Added, Deleted int }](t, env.do(t, http.MethodGet, path+"summary", nil, ""))
+			if summary.Added != len(tc.want) || summary.Deleted != 1 {
+				t.Errorf("summary = %+v, want +%d -1", summary, len(tc.want))
+			}
+			got := decodeResponse[struct{ Files []diffFile }](t, env.do(t, http.MethodGet, path+"files", nil, ""))
+			patches := make(map[string]string)
+			var added, deleted int
+			for _, file := range got.Files {
+				patches[file.Path] = file.Patch
+				added += file.Added
+				deleted += file.Deleted
+			}
+			if len(got.Files) != len(tc.want) || added != summary.Added || deleted != summary.Deleted {
+				t.Errorf("files = %+v, summary = %+v", got.Files, summary)
+			}
+			for name, line := range tc.want {
+				if !strings.Contains(patches[name], line) {
+					t.Errorf("%s patch = %q, want %q", name, patches[name], line)
+				}
+			}
+		})
+	}
+}
+
+func TestWorktreeLiveBranchAndMissingDirectory(t *testing.T) {
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{"cwd": newTestGitRepo(t), "createWorktree": true, "branch": "original"})
+	path := "/api/threads/" + thread.ID
+	check := func(branch string, missing bool) {
+		t.Helper()
+		resp := env.do(t, http.MethodGet, path, nil, "")
+		got := decodeResponse[struct {
+			Thread          store.Thread
+			WorktreeMissing bool
+		}](t, resp)
+		if resp.StatusCode != http.StatusOK || got.Thread.GitBranch != branch || got.WorktreeMissing != missing {
+			t.Fatalf("GET status %d, branch %q, missing %t; want %q, %t", resp.StatusCode, got.Thread.GitBranch, got.WorktreeMissing, branch, missing)
+		}
+	}
+	gitInDir(t, thread.CWD, "checkout", "-b", "switched")
+	check("switched", false)
+	if err := os.RemoveAll(thread.CWD); err != nil {
+		t.Fatal(err)
+	}
+	checkMissing := func() {
+		t.Helper()
+		check("original", true)
+		resp := env.do(t, http.MethodPost, path+"/messages", map[string]any{"content": "hello"}, "")
+		got := decodeResponse[struct{ Error string }](t, resp)
+		if resp.StatusCode != http.StatusConflict || got.Error != "Worktree directory is missing: "+thread.CWD {
+			t.Fatalf("send status %d, error %q", resp.StatusCode, got.Error)
+		}
+	}
+	checkMissing()
+	if err := os.WriteFile(thread.CWD, []byte("replacement"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkMissing()
+}
+
+func TestDeleteRemovesWorktreeWithIgnoredFiles(t *testing.T) {
+	repo := newTestGitRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("ignored.txt\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gitInDir(t, repo, "add", ".gitignore")
+	gitInDir(t, repo, "commit", "-m", "ignore generated file")
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{"cwd": repo, "createWorktree": true})
+	if err := os.WriteFile(filepath.Join(thread.CWD, "ignored.txt"), []byte("generated"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	resp := env.do(t, http.MethodDelete, "/api/threads/"+thread.ID, nil, "")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete status %d", resp.StatusCode)
+	}
+	if _, err := os.Stat(thread.CWD); !os.IsNotExist(err) {
+		t.Fatalf("expected worktree removal, stat error = %v", err)
+	}
+}
+
 func TestDeleteKeepsDirtyWorktree(t *testing.T) {
-	for _, name := range []string{"README.md", "draft.txt", "ignored.txt"} {
+	for _, name := range []string{"README.md", "draft.txt"} {
 		t.Run(name, func(t *testing.T) {
 			repo := newTestGitRepo(t)
-			if err := os.WriteFile(filepath.Join(repo, ".git", "info", "exclude"), []byte("ignored.txt\n"), 0600); err != nil {
-				t.Fatal(err)
-			}
 			env := newTestEnv(t, "")
 			thread := env.createThread(t, map[string]any{"cwd": repo, "provider": store.ProviderOpenCode, "model": store.DefaultOpenCodeModel, "createWorktree": true, "branch": "keep"})
 			path := filepath.Join(thread.CWD, name)

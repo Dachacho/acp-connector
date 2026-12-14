@@ -57,6 +57,7 @@ type Thread struct {
 	CWD               string  `json:"cwd"`
 	WorktreeBranch    *string `json:"worktreeBranch,omitempty"`
 	WorktreeRepo      *string `json:"worktreeRepo,omitempty"`
+	WorktreeBase      *string `json:"worktreeBase,omitempty"`
 	ParentThreadID    *string `json:"parentThreadId,omitempty"`
 	ActiveProvider    string  `json:"activeProvider"`
 	ActiveModel       string  `json:"activeModel"`
@@ -113,6 +114,7 @@ type CreateThreadParams struct {
 	CWD            string `json:"cwd"`
 	WorktreeBranch string `json:"worktreeBranch,omitempty"`
 	WorktreeRepo   string `json:"worktreeRepo,omitempty"`
+	WorktreeBase   string `json:"worktreeBase,omitempty"`
 	ParentThreadID string `json:"parentThreadId,omitempty"`
 	ActiveProvider string `json:"activeProvider,omitempty"`
 	ActiveModel    string `json:"activeModel,omitempty"`

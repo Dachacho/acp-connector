@@ -96,6 +96,7 @@ export const state = {
   currentThreadId: null,
   checkpoint: null,
   currentThread: null,
+  worktreeMissing: false,
   currentChildren: [],
   loadingId: null,
   loadPromise: null,

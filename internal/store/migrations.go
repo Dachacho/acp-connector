@@ -170,6 +170,12 @@ var migrations = []migration{
 			 WHERE codex_session_id IS NOT NULL OR codex_synced_seq > 0`,
 		},
 	},
+	{
+		version: 11,
+		statements: []string{
+			`ALTER TABLE threads ADD COLUMN worktree_base TEXT`,
+		},
+	},
 }
 
 func migrate(db *sql.DB) error {
