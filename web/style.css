@@ -3314,3 +3314,75 @@ summary.diff-row:hover, .diff-file[open] summary { background: var(--hover); }
 .checkpoint summary { cursor: pointer; padding-block: var(--sp-2); }
 .checkpoint-path { font-family: monospace; }
 .checkpoint small { flex-basis: 100%; font-size: inherit; color: var(--faint); }
+
+/* Keep the parent composer in its own column while inspecting a worker. */
+.app:has(> .agent-pane) {
+  grid-template-columns: var(--sidebar-w) minmax(0, 1.2fr) minmax(0, 1fr);
+}
+.app.is-sidebar-collapsed:has(> .agent-pane) {
+  grid-template-columns: 0 minmax(0, 1.2fr) minmax(0, 1fr);
+}
+.agent-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg);
+  border-left: 1px solid var(--line);
+  overflow: hidden;
+}
+.agent-pane-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+}
+.agent-pane-head button, .wait-agent {
+  flex: none;
+  padding: 5px 8px;
+  border-radius: 6px;
+  color: var(--dim);
+  font-size: var(--fs-sm);
+}
+.agent-pane-head .agent-close { font-size: 20px; line-height: 1; }
+.agent-pane-head button:hover, .wait-agent:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+.turn-wait-banner .wait-names { display: flex; flex-wrap: wrap; flex-basis: 160px; }
+.wait-agent { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.subagent-card.is-inspected { border-color: var(--accent-line); background: var(--hover); }
+.agent-pane > .subagent-body {
+  flex: 1;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 16px 20px;
+  overflow-wrap: anywhere;
+}
+.agent-pane .subagent-body > * { flex: none; }
+.agent-pane .subagent-live { order: 1; }
+.agent-pane :is(.subagent-messages, .subagent-summary) {
+  max-height: none;
+  overflow: visible;
+  border: 0;
+  padding: 0;
+}
+.agent-pane .subagent-tool-summary { white-space: normal; }
+@media (max-width: 1040px) {
+  .app:has(> .agent-pane) {
+    grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+    grid-template-rows: minmax(0, 3fr) minmax(0, 2fr);
+  }
+  .app:has(> .agent-pane) .sidebar { grid-row: 1 / -1; }
+  .agent-pane { border-left: 0; border-top: 1px solid var(--line); }
+}
+@media (min-width: 769px) and (max-width: 1040px) {
+  .app.is-sidebar-collapsed:has(> .agent-pane) {
+    grid-template-columns: 0 minmax(0, 1fr);
+  }
+}
+@media (max-width: 768px) {
+  .app:has(> .agent-pane), .app.is-sidebar-collapsed:has(> .agent-pane) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

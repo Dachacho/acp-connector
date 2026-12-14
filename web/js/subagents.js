@@ -1,5 +1,5 @@
 /* acp-connector web UI — subagents module. Native ES module, zero build step. */
-import { dom, el, isNearBottom, loadingNote, persistedSubCards, scrollToBottom, state, toast, svgIcon } from './state.js';
+import { dom, el, isNearBottom, loadingNote, persistedSubCards, scrollToBottom, state, svgIcon } from './state.js';
 import { closeThreadStream, openThreadStream } from './streams.js';
 import { isFinalToolStatus, liveHasContent, liveTurnFromSnapshot, mergeLiveTurn } from './live.js';
 import { mergeActiveTools, pick } from './normalize.js';
@@ -42,6 +42,7 @@ export function mergedSubagentsFor(threadId, explicitChildren) {
     byKey.set(key, {
       id: childId || prev?.id || '',
       taskId: taskId || prev?.taskId || '',
+      native: Boolean(item.native || prev?.native),
       title: item.title || prev?.title || childId || taskId || 'Subagent',
       status: item.status || prev?.status || 'running',
     });
@@ -77,7 +78,13 @@ export function syncTurnWaitingBanner(turn = state.turn) {
   turn.waitBanner.hidden = false;
   const count = running.length;
   turn.waitLabel.textContent = `Waiting on ${count} subagent${count === 1 ? '' : 's'}…`;
-  turn.waitNames.textContent = running.map((sub) => sub.title).filter(Boolean).join(' · ');
+  turn.waitNames.replaceChildren();
+  for (const sub of running) {
+    const button = el('button', 'wait-agent', sub.title);
+    button.type = 'button';
+    button.addEventListener('click', () => inspectAgent(sub));
+    turn.waitNames.appendChild(button);
+  }
 }
 
 export function syncCurrentChildStatus(event) {
@@ -126,11 +133,9 @@ export function renderSubagentBar(children) {
   dom.subagentBar.appendChild(pill);
 
   for (const child of running) {
-    const card = el(child.id ? 'button' : 'span', 'bar-card is-running');
-    if (child.id) {
-      card.type = 'button';
-      card.addEventListener('click', () => selectThread(child.id));
-    }
+    const card = el('button', 'bar-card is-running');
+    card.type = 'button';
+    card.addEventListener('click', () => inspectAgent(child));
     card.appendChild(el('span', 't', child.title || child.id));
     card.title = `${child.title || child.id} (running)`;
     dom.subagentBar.appendChild(card);
@@ -153,12 +158,12 @@ export async function resolveChildThreadId(title) {
   registerChildren(children, parentId);
   map = state.subagentChildren.get(parentId);
   if (key && map.has(key)) return map.get(key);
-  /* Delegation titles can drift from the card label; newest child is the best guess. */
-  return children.length ? children[children.length - 1].id : '';
+  return '';
 }
 
 export async function ensureSubagentDetail(card) {
-  if (!card || card.loading) return;
+  if (!card) return;
+  const request = ++card.request;
 
   /* Native ACP subagents live entirely on the parent session: there is no
      child thread to resolve, fetch, or stream. */
@@ -168,10 +173,10 @@ export async function ensureSubagentDetail(card) {
   }
 
   if (!card.childId) {
-    card.loading = true;
     card.detail.replaceChildren(loadingNote('Loading delegated thread…'));
-    try { card.childId = await resolveChildThreadId(card.title); } catch { card.childId = ''; }
-    card.loading = false;
+    const resolved = await resolveChildThreadId(card.title).catch(() => '');
+    if (request !== card.request) return;
+    card.childId = resolved;
   }
   if (!card.childId) {
     card.detail.replaceChildren(el('div', 'subagent-hint',
@@ -180,20 +185,21 @@ export async function ensureSubagentDetail(card) {
   }
 
   const childId = card.childId;
-  openThreadStream(childId);
-  if (card.loaded && card.loadedFor === childId) {
+  if (agentPane?.card === card) agentPane.pane.querySelector('.agent-full').hidden = false;
+  const running = card.root.classList.contains('is-running');
+  if (running) ensureSubagentStream(card);
+  if (!running && card.loaded && card.loadedFor === childId) {
     refreshSubagentLive(card);
     return;
   }
 
-  card.loading = true;
   card.detail.replaceChildren(loadingNote('Loading delegated thread…'));
 
   try {
     const { messages, thread, activeTurn } = await fetchThreadDetail(childId);
+    if (request !== card.request) return;
     card.loaded = true;
     card.loadedFor = childId;
-    card.loading = false;
 
     if (activeTurn) {
       const remote = liveTurnFromSnapshot(activeTurn, thread, childId);
@@ -215,8 +221,9 @@ export async function ensureSubagentDetail(card) {
       parts.push(wrap);
     }
     card.detail.replaceChildren(...parts);
+    if (agentPane?.card === card) card.body.scrollTop = card.body.scrollHeight;
   } catch (err) {
-    card.loading = false;
+    if (request !== card.request) return;
     card.detail.replaceChildren(el('div', 'error-note', err.message || 'Could not load the delegated thread.'));
   }
 }
@@ -246,11 +253,12 @@ export function createSubagentCard(seed = {}) {
   const inlineOpen = el('span', 'subagent-open-inline', 'Open →');
   inlineOpen.setAttribute('role', 'button');
   inlineOpen.tabIndex = 0;
-  inlineOpen.title = 'Open this child chat';
+  inlineOpen.title = 'Open in split view';
   inlineOpen.hidden = native;
   head.appendChild(inlineOpen);
   const badge = el('span', 'subagent-badge', 'running');
-  head.append(badge, svgIcon('chevron', 'ic agent-chevron'));
+  const chevron = svgIcon('chevron', 'ic agent-chevron');
+  head.append(badge, chevron);
 
   const body = el('div', 'subagent-body');
   const summary = el('div', 'subagent-summary md');
@@ -275,7 +283,7 @@ export function createSubagentCard(seed = {}) {
     title: String(seed.title || ''),
     native,
     tools: mergeActiveTools([], seed.tools, seed.subagentTool),
-    loading: false,
+    request: 0,
     loaded: false,
     loadedFor: '',
   };
@@ -285,15 +293,21 @@ export function createSubagentCard(seed = {}) {
     clickEvent.stopPropagation();
     openSubagentChat(card);
   };
+  // Keep the disclosure arrow for inline details, even after the task ends.
+  chevron.addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (agentPane?.card === card) closeAgentPane();
+  });
+  head.addEventListener('click', open);
   inlineOpen.addEventListener('click', open);
   inlineOpen.addEventListener('keydown', (keyEvent) => {
     if (keyEvent.key === 'Enter' || keyEvent.key === ' ') open(keyEvent);
   });
   root.addEventListener('toggle', () => {
     if (root.open) {
-      ensureSubagentStream(card);
       ensureSubagentDetail(card);
-    } else {
+    } else if (agentPane?.card !== card) {
+      card.request++;
       closeSubagentStream(card.childId);
     }
   });
@@ -322,6 +336,12 @@ export function setCardNative(card, native) {
 
 export function applySubagentCardState(card, event = {}) {
   if (!card?.root) return;
+  // A parent snapshot may have rebuilt the timeline since the pane opened.
+  const inspected = agentPane?.card;
+  if (inspected && inspected !== card && card.taskId === inspected.taskId
+      && (card.native || card.childId === inspected.childId)) {
+    applySubagentCardState(inspected, event);
+  }
   if (event.native) setCardNative(card, true);
 
   const childId = String(event.childThreadId || '');
@@ -345,14 +365,19 @@ export function applySubagentCardState(card, event = {}) {
     const nameEl = card.root.querySelector('.subagent-name');
     if (nameEl) nameEl.textContent = card.title;
   }
-  card.root.title = card.native
-    ? 'Click to inspect this subagent and its tool activity'
-    : 'Click to inspect the delegated thread';
+  card.root.title = 'Open subagent in split view';
 
   const text = String(event.summary || event.text || event.error || '');
   if (text && text !== card.lastText) {
     renderMarkdownInto(card.summary, text);
     card.lastText = text;
+  }
+  if (inspected === card) {
+    agentPane.title.textContent = card.title;
+    agentPane.status.textContent = card.badge.textContent;
+    if (statusClass === 'running' && !card.native && childId && !state.subagentStreams.has(childId)) {
+      ensureSubagentDetail(card);
+    }
   }
   if (card.root.open) {
     if (!card.native) ensureSubagentStream(card);
@@ -363,7 +388,7 @@ export function applySubagentCardState(card, event = {}) {
        inline instead of relying on the (now-cleared) live cache. */
     card.loaded = false;
     card.loadedFor = '';
-    if (card.root.open && !card.native) ensureSubagentDetail(card);
+    if ((card.root.open || agentPane?.card === card) && !card.native) ensureSubagentDetail(card);
   }
 }
 
@@ -497,21 +522,58 @@ export function handleSubagentUpdate(turn, event) {
   if (stick) scrollToBottom();
 }
 
-/* Open a delegated thread in the main chat pane, subscribing to its live
-   stream so thoughts/tools/output continue to render in real time. */
+let agentPane = null;
+
+function inspectAgent(sub) {
+  const card = state.turn?.subs.get(sub.taskId) || persistedSubCards.get(sub.taskId)
+    || persistedSubCards.get(sub.id)
+    || [...(state.turn?.subs.values() || [])].find(item => sub.id && item.childId === sub.id);
+  openSubagentChat(card || createSubagentCard({ ...sub, childThreadId: sub.id }));
+}
+
+export function closeAgentPane() {
+  if (!agentPane) return;
+  const { pane, card } = agentPane;
+  agentPane = null;
+  card.request++;
+  card.root.classList.remove('is-inspected');
+  card.root.appendChild(card.body);
+  pane.remove();
+  closeSubagentStream(card.childId);
+}
+
 export function openSubagentChat(card) {
-  if (!card || card.native) return;
-  const run = async () => {
-    let childId = card.childId;
-    if (!childId) childId = await resolveChildThreadId(card.title);
-    if (!childId) {
-      toast('This delegated thread has not been created yet.', 'error');
-      return;
-    }
-    card.childId = childId;
-    await selectThread(childId);
-  };
-  run().catch(() => { /* navigation is best-effort */ });
+  if (!card || agentPane?.card === card) return;
+  closeAgentPane();
+  const pane = el('aside', 'agent-pane');
+  pane.setAttribute('aria-label', 'Subagent activity');
+  const head = el('div', 'agent-pane-head');
+  const title = el('span', 'subagent-name', card.title || 'Subagent');
+  const status = el('span', 'subagent-badge', card.badge.textContent);
+  const close = el('button', 'agent-close', '×');
+  close.type = 'button';
+  close.setAttribute('aria-label', 'Close subagent view');
+  close.addEventListener('click', closeAgentPane);
+  head.append(svgIcon('branch', 'ic agent-icon'), title, status);
+  if (!card.native) {
+    const full = el('button', 'agent-full', 'Full chat');
+    full.type = 'button';
+    full.hidden = !card.childId;
+    full.addEventListener('click', () => selectThread(card.childId));
+    head.appendChild(full);
+  }
+  head.appendChild(close);
+  agentPane = { pane, card, title, status };
+  card.root.open = false;
+  card.root.classList.add('is-inspected');
+  pane.append(head, card.body);
+  dom.app.appendChild(pane);
+  ensureSubagentDetail(card);
+}
+
+export function finishAgentPane(threadId, status) {
+  if (agentPane?.card.childId !== threadId) return;
+  applySubagentCardState(agentPane.card, { status });
 }
 
 /* Expanding a card subscribes to the child's hub (deduped by state.streams)
@@ -533,13 +595,17 @@ export function closeSubagentStream(childId) {
 }
 
 export function closeSubagentStreams() {
+  closeAgentPane();
   for (const childId of [...state.subagentStreams]) closeSubagentStream(childId);
 }
 
 export function refreshSubagentLive(card) {
   if (!card?.liveWrap) return;
   const live = card.childId ? state.liveTurns.get(card.childId) : null;
+  const box = card.body;
+  const follow = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
   renderLiveInline(card.liveWrap, live);
+  if (follow && agentPane?.card === card) box.scrollTop = box.scrollHeight;
 }
 
 const PENDING_SUBAGENT_REFRESH = new Set();
@@ -547,6 +613,7 @@ const PENDING_SUBAGENT_REFRESH = new Set();
 let subagentRefreshFrame = 0;
 
 function flushOpenSubagentLive(threadId) {
+  if (agentPane?.card.childId === threadId) refreshSubagentLive(agentPane.card);
   const seen = new Set();
   const turn = state.turn;
   if (turn?.subs?.size) {

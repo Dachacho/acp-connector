@@ -1,7 +1,7 @@
 /* acp-connector web UI — streams module. Native ES module, zero build step. */
 import { OFFSET_GAP_RESYNCS, RESYNC_MIN_MS, STREAM_RETRY_MAX_MS, STREAM_RETRY_MS, STREAM_TYPES, isNearBottom, state } from './state.js';
 import { finishTurn, seedLiveTurn } from './timeline.js';
-import { refreshOpenSubagentLive } from './subagents.js';
+import { finishAgentPane, refreshOpenSubagentLive } from './subagents.js';
 import { renderThreads, setConn } from './sidebar.js';
 import { handleQuestionEvent } from './questions.js';
 import { renderContextMeter } from './composer.js';
@@ -332,10 +332,12 @@ export function refreshLiveFromDetail(threadId) {
       const remote = liveTurnFromSnapshot(activeTurn, thread, threadId);
       state.liveTurns.set(threadId, mergeLiveTurn(remote, state.liveTurns.get(threadId)));
       markThreadRunning(threadId);
+      refreshOpenSubagentLive(threadId);
       return;
     }
     state.liveTurns.delete(threadId);
     if (isThreadRunning(threadId)) endRunning(threadId, thread?.status === 'error' ? 'error' : 'idle');
+    finishAgentPane(threadId, thread?.status === 'error' ? 'error' : 'done');
   }).catch(() => { /* non-fatal */ });
 }
 
@@ -362,6 +364,7 @@ export function handleBackgroundStreamEvent(threadId, event) {
   if (type === 'done' || type === 'error') {
     if (isStaleTurnEvent(threadId, event)) return;
     endRunning(threadId, type === 'error' ? 'error' : 'idle');
+    finishAgentPane(threadId, type === 'error' ? 'error' : 'done');
     if (type === 'error') notifyTurnFinished(threadId, 'error', event.error || event.text || '');
     else notifyTurnFinished(threadId);
     return;
