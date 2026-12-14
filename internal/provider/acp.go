@@ -36,6 +36,8 @@ const (
 
 // ACPConfig configures the Antigravity ACP stdio adapter.
 type ACPConfig struct {
+	// Name identifies this provider instance. Defaults to "acp".
+	Name string
 	// Binary is the antigravity/agy executable. When empty, DetectACPBinary
 	// resolves it at spawn time.
 	Binary string
@@ -110,6 +112,7 @@ type ACPProvider struct {
 	usageCheckedAt time.Time
 	usageProbed    bool
 	commands       []CommandInfo
+	caps           Capabilities
 	broker         *sessionBroker[acpEnvelope]
 	activeTurns    int
 	idleTimer      *time.Timer
@@ -144,8 +147,19 @@ type rpcMessage struct {
 	Error  *ACPError       `json:"error"`
 }
 
+func defaultACPCapabilities() Capabilities {
+	return Capabilities{
+		SupportsMCP:        true,
+		PersistentSessions: false,
+		SupportsImages:     true,
+	}
+}
+
 // NewACP returns an ACP adapter. Call Send or Models to lazy-spawn the child.
 func NewACP(cfg ACPConfig) *ACPProvider {
+	if cfg.Name == "" {
+		cfg.Name = "acp"
+	}
 	if cfg.Args == nil {
 		cfg.Args = []string{"acp"}
 	}
@@ -171,13 +185,21 @@ func NewACP(cfg ACPConfig) *ACPProvider {
 		cfg:      cfg,
 		pending:  make(map[string]chan acpResponse),
 		sessions: make(map[string]string),
+		caps:     defaultACPCapabilities(),
 		broker:   newSessionBroker[acpEnvelope](),
 		closedCh: make(chan struct{}),
 	}
 }
 
 // Name implements Provider.
-func (o *ACPProvider) Name() string { return "acp" }
+func (o *ACPProvider) Name() string { return o.cfg.Name }
+
+// Capabilities implements CapableProvider.
+func (o *ACPProvider) Capabilities() Capabilities {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.caps
+}
 
 // DetectACPBinary prefers `agy` on PATH, then the newest vendored T3
 // antigravity binary. It returns "" when nothing usable is found.
@@ -281,13 +303,62 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 		return p.SessionID, "", nil, err
 	}
 
+	caps := o.Capabilities()
+	if len(p.Attachments) > 0 && !caps.SupportsImages {
+		return p.SessionID, "", nil, errors.New("acp: provider does not support image attachments")
+	}
+
+	mcpURL := ""
+	if caps.SupportsMCP {
+		mcpURL = p.MCPURL
+	}
+
 	sessionID = p.SessionID
 	o.mu.Lock()
 	currentModel, known := o.sessions[sessionID]
 	o.mu.Unlock()
 
-	if sessionID == "" || !known {
-		sid, createdModel, _, err := o.createSession(ctx, p.CWD, p.MCPURL)
+	promptText := p.Prompt
+	needCreate := false
+	loaded := false
+	switch {
+	case sessionID == "":
+		needCreate = true
+	case !known:
+		if caps.SupportsSessionLoad {
+			params := map[string]any{
+				"sessionId":  sessionID,
+				"cwd":        p.CWD,
+				"mcpServers": acpMCPServers(mcpURL),
+			}
+			if err := o.call(ctx, "session/load", params, nil); err == nil {
+				o.mu.Lock()
+				o.sessions[sessionID] = ""
+				o.mu.Unlock()
+				currentModel = ""
+				loaded = true
+			}
+		}
+		if !loaded {
+			if p.RecoverContext != nil {
+				recovered, err := p.RecoverContext()
+				if err != nil {
+					return sessionID, "", nil, fmt.Errorf("acp: recover context: %w", err)
+				}
+				if recovered != "" {
+					if promptText != "" {
+						promptText = recovered + "\n\n" + promptText
+					} else {
+						promptText = recovered
+					}
+				}
+			}
+			needCreate = true
+		}
+	}
+
+	if needCreate {
+		sid, createdModel, _, err := o.createSession(ctx, p.CWD, mcpURL)
 		if err != nil {
 			return sessionID, "", nil, err
 		}
@@ -315,7 +386,7 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 	// Prompt content blocks: a text block plus one image block per attachment.
 	// ACP `promptCapabilities.image: true` is verified in docs/PROTOCOL.md §2.3.
 	promptBlocks := make([]map[string]any, 0, 1+len(p.Attachments))
-	promptBlocks = append(promptBlocks, map[string]any{"type": "text", "text": p.Prompt})
+	promptBlocks = append(promptBlocks, map[string]any{"type": "text", "text": promptText})
 	for _, att := range p.Attachments {
 		data, err := attachmentBase64(att)
 		if err != nil {
@@ -482,6 +553,7 @@ func (o *ACPProvider) Close() error {
 		o.transport = nil
 		o.initialized = false
 		o.procDone = nil
+		o.caps = defaultACPCapabilities()
 		o.transportGen++
 		o.mu.Unlock()
 
@@ -492,10 +564,7 @@ func (o *ACPProvider) Close() error {
 	return nil
 }
 
-func (o *ACPProvider) createSession(ctx context.Context, cwd, mcpURL string) (string, string, []struct {
-	ModelID string `json:"modelId"`
-	Name    string `json:"name"`
-}, error) {
+func acpMCPServers(mcpURL string) []any {
 	servers := []any{}
 	if mcpURL != "" {
 		servers = append(servers, map[string]any{
@@ -505,6 +574,14 @@ func (o *ACPProvider) createSession(ctx context.Context, cwd, mcpURL string) (st
 			"headers": []any{},
 		})
 	}
+	return servers
+}
+
+func (o *ACPProvider) createSession(ctx context.Context, cwd, mcpURL string) (string, string, []struct {
+	ModelID string `json:"modelId"`
+	Name    string `json:"name"`
+}, error) {
+	servers := acpMCPServers(mcpURL)
 	var result struct {
 		SessionID string `json:"sessionId"`
 		Models    struct {

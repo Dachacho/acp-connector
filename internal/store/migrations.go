@@ -144,6 +144,32 @@ var migrations = []migration{
 			)`,
 		},
 	},
+	{
+		version: 10,
+		statements: []string{
+			`CREATE TABLE IF NOT EXISTS thread_sessions (
+				thread_id  TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+				provider   TEXT NOT NULL,
+				session_id TEXT,
+				synced_seq INTEGER NOT NULL DEFAULT 0,
+				updated_at INTEGER NOT NULL,
+				PRIMARY KEY (thread_id, provider)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_thread_sessions_lookup ON thread_sessions(provider, session_id) WHERE session_id IS NOT NULL`,
+			`INSERT OR IGNORE INTO thread_sessions (thread_id, provider, session_id, synced_seq, updated_at)
+			 SELECT id, 'opencode', opencode_session_id, opencode_synced_seq, updated_at
+			 FROM threads
+			 WHERE opencode_session_id IS NOT NULL OR opencode_synced_seq > 0`,
+			`INSERT OR IGNORE INTO thread_sessions (thread_id, provider, session_id, synced_seq, updated_at)
+			 SELECT id, 'acp', acp_session_id, acp_synced_seq, updated_at
+			 FROM threads
+			 WHERE acp_session_id IS NOT NULL OR acp_synced_seq > 0`,
+			`INSERT OR IGNORE INTO thread_sessions (thread_id, provider, session_id, synced_seq, updated_at)
+			 SELECT id, 'codex', codex_session_id, codex_synced_seq, updated_at
+			 FROM threads
+			 WHERE codex_session_id IS NOT NULL OR codex_synced_seq > 0`,
+		},
+	},
 }
 
 func migrate(db *sql.DB) error {

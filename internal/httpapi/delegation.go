@@ -20,6 +20,9 @@ const (
 	// number of provider turns on a low-RAM machine.
 	maxActiveDelegationsGlobal    = 8
 	maxActiveDelegationsPerParent = 4
+	// Prevent recursive delegation chains (e.g. ACP -> ACP -> ACP) from
+	// fork-bombing when MCP-capable providers are used as delegation targets.
+	maxDelegationDepth = 2
 )
 
 // --- delegation (mcp.Delegator) ----------------------------------------
@@ -27,6 +30,7 @@ const (
 type delegateTask struct {
 	id        string
 	parentID  string
+	provider  string
 	title     string
 	createdAt time.Time
 	// cancel is installed once at reservation and never replaced, so Close and
@@ -52,10 +56,11 @@ type delegateTask struct {
 
 // newDelegateTask reserves a task slot in the running state. The caller must
 // publish it under s.mu before doing any slow work.
-func newDelegateTask(parentID, title string) *delegateTask {
+func newDelegateTask(parentID, providerName, title string) *delegateTask {
 	task := &delegateTask{
 		id:        "task_" + shortID(),
 		parentID:  parentID,
+		provider:  providerName,
 		title:     title,
 		createdAt: time.Now(),
 		done:      make(chan struct{}),
@@ -171,7 +176,7 @@ func (t *delegateTask) snapshot() mcp.DelegateStatus {
 // publishes a running placeholder for the new task. The placeholder is what
 // makes the reservation visible to concurrent delegates; it is removed again by
 // releaseDelegation if the child thread or its turn cannot be created.
-func (s *Server) reserveDelegation(parentID, title string) (*delegateTask, error) {
+func (s *Server) reserveDelegation(parentID, providerName, title string) (*delegateTask, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -201,9 +206,29 @@ func (s *Server) reserveDelegation(parentID, title string) (*delegateTask, error
 		return nil, fmt.Errorf("delegation limit reached: %d tasks already running for this thread", maxActiveDelegationsPerParent)
 	}
 
-	task := newDelegateTask(parentID, title)
+	task := newDelegateTask(parentID, providerName, title)
 	s.tasks[task.id] = task
 	return task, nil
+}
+
+// delegationDepth counts how many ancestor threads parentID sits beneath.
+func (s *Server) delegationDepth(parentID string) int {
+	depth := 0
+	cur := strings.TrimSpace(parentID)
+	seen := make(map[string]struct{}, maxDelegationDepth+1)
+	for cur != "" && depth <= maxDelegationDepth {
+		if _, dup := seen[cur]; dup {
+			break
+		}
+		seen[cur] = struct{}{}
+		t, err := s.store.GetThread(cur)
+		if err != nil || t.ParentThreadID == nil || strings.TrimSpace(*t.ParentThreadID) == "" {
+			break
+		}
+		depth++
+		cur = strings.TrimSpace(*t.ParentThreadID)
+	}
+	return depth
 }
 
 // releaseDelegation discards a reservation that never became a real task and
@@ -241,7 +266,19 @@ func (s *Server) DelegateTask(ctx context.Context, req mcp.DelegateRequest) (mcp
 		return mcp.DelegateStatus{}, errors.New("cwd is required")
 	}
 
-	model := firstNonEmpty(req.Model, store.DefaultOpenCodeModel)
+	if parentID != "" && s.delegationDepth(parentID) >= maxDelegationDepth {
+		return mcp.DelegateStatus{}, fmt.Errorf("delegation depth limit reached (max %d)", maxDelegationDepth)
+	}
+
+	targetProvider := strings.TrimSpace(req.Provider)
+	if targetProvider == "" {
+		targetProvider = store.ProviderOpenCode
+	}
+	if s.providers[targetProvider] == nil {
+		return mcp.DelegateStatus{}, fmt.Errorf("provider %q unavailable", targetProvider)
+	}
+
+	model := firstNonEmpty(req.Model, defaultModel(targetProvider))
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
 		title = truncateText(firstLine(taskText), 60)
@@ -249,7 +286,7 @@ func (s *Server) DelegateTask(ctx context.Context, req mcp.DelegateRequest) (mcp
 
 	// Check the caps and reserve the slot in one critical section so racing
 	// delegates cannot both observe a free slot and overshoot the limit.
-	task, err := s.reserveDelegation(parentID, title)
+	task, err := s.reserveDelegation(parentID, targetProvider, title)
 	if err != nil {
 		return mcp.DelegateStatus{}, err
 	}
@@ -258,7 +295,7 @@ func (s *Server) DelegateTask(ctx context.Context, req mcp.DelegateRequest) (mcp
 		Title:          title,
 		CWD:            cwd,
 		ParentThreadID: parentID,
-		ActiveProvider: store.ProviderOpenCode,
+		ActiveProvider: targetProvider,
 		ActiveModel:    model,
 		Status:         store.StatusRunning,
 	})
@@ -267,7 +304,7 @@ func (s *Server) DelegateTask(ctx context.Context, req mcp.DelegateRequest) (mcp
 		return mcp.DelegateStatus{}, err
 	}
 
-	taskCtx, turn, err := s.beginTurn(child.ID, store.ProviderOpenCode, model)
+	taskCtx, turn, err := s.beginTurn(child.ID, targetProvider, model)
 	if err != nil {
 		s.releaseDelegation(task)
 		_ = s.store.SetThreadStatus(child.ID, store.StatusIdle)
@@ -325,6 +362,7 @@ func (s *Server) runDelegated(ctx context.Context, turn *turnState, task *delega
 	defer func() { s.dispatchAfterTurn(child.ID, clean) }()
 	defer close(task.done)
 	defer s.endTurn(child.ID, turn)
+	defer s.finishNativeMirrors(child.ID)
 	defer func() {
 		if r := recover(); r != nil {
 			s.logger.Printf("delegated task %s panic: %v\n%s", task.id, r, debug.Stack())
@@ -366,16 +404,17 @@ func (s *Server) runDelegated(ctx context.Context, turn *turnState, task *delega
 		s.finishTurn(h, turn, child.ID, provider.StreamEvent{Type: provider.EventError, ThreadID: child.ID, Error: err.Error()})
 	}
 
-	p := s.providers[store.ProviderOpenCode]
+	targetProvider := firstNonEmpty(task.provider, child.ActiveProvider, store.ProviderOpenCode)
+	p := s.providers[targetProvider]
 	if p == nil {
-		fail(errors.New("opencode provider unavailable"))
+		fail(fmt.Errorf("%s provider unavailable", targetProvider))
 		return
 	}
 
 	userMsg, err := s.store.AppendMessage(store.AppendMessageParams{
 		ThreadID: child.ID,
 		Role:     store.RoleUser,
-		Provider: store.ProviderOpenCode,
+		Provider: targetProvider,
 		Model:    model,
 		Content:  taskText,
 	})
@@ -399,8 +438,14 @@ func (s *Server) runDelegated(ctx context.Context, turn *turnState, task *delega
 			s.startMirroredChild(child, event)
 			return
 		}
+		if event.Type == provider.EventSubagent && event.Native {
+			if childID := s.mirrorNativeSubagent(child, targetProvider, event); childID != "" {
+				event.ChildThreadID = childID
+				event.Native = false
+			}
+		}
 		if event.Type == provider.EventUsage && event.Usage != nil {
-			s.trackUsage(child.ID, store.ProviderOpenCode, model, event.Usage)
+			s.trackUsage(child.ID, targetProvider, model, event.Usage)
 		}
 		s.trackProviderQuestion(child.ID, p, event)
 		// Child turns stream through the same hub + snapshot path as normal
@@ -429,23 +474,31 @@ func (s *Server) runDelegated(ctx context.Context, turn *turnState, task *delega
 		s.publishSubagent(task, "running", text)
 	}
 
+	savedSessionID, _ := s.providerSession(child, targetProvider)
 	params := provider.SendParams{
 		ThreadID:  child.ID,
-		SessionID: sessionIDFor(child, store.ProviderOpenCode),
+		SessionID: savedSessionID,
 		CWD:       child.CWD,
 		Model:     model,
 		Prompt:    taskText,
 	}
+	if cp, ok := p.(provider.CapableProvider); ok {
+		if cp.Capabilities().SupportsMCP {
+			params.MCPURL = s.mcpURL(child.ID)
+		}
+	} else if targetProvider == store.ProviderACP {
+		params.MCPURL = s.mcpURL(child.ID)
+	}
 	sessionID, finalText, summaries, err := s.sendWithCheckpoint(ctx, p, params, emit, userMsg.Seq)
 	if sessionID != "" {
-		_ = s.store.SetProviderSession(child.ID, store.ProviderOpenCode, sessionID)
+		_ = s.store.SetProviderSession(child.ID, targetProvider, sessionID)
 	}
 	if err != nil {
 		fail(err)
 		return
 	}
 
-	s.persistTurnOutput(child.ID, store.ProviderOpenCode, model, userMsg.Seq, finalText, summaries)
+	s.persistTurnOutput(child.ID, targetProvider, model, userMsg.Seq, finalText, summaries)
 	_ = s.store.SetThreadStatus(child.ID, store.StatusIdle)
 	terminalStatus := "done"
 	if task.finish("done", truncateText(finalText, summaryLimit), "") {
@@ -519,10 +572,12 @@ func (s *Server) CancelTask(_ context.Context, taskID string) (mcp.DelegateStatu
 		// status as soon as the turn starts.
 		return task.snapshot(), nil
 	}
-	if p := s.providers[store.ProviderOpenCode]; p != nil {
+	targetProvider := firstNonEmpty(task.provider, store.ProviderOpenCode)
+	if p := s.providers[targetProvider]; p != nil {
 		if child, err := s.store.GetThread(childID); err == nil {
+			sid, _ := s.providerSession(child, targetProvider)
 			ctx, cancel := context.WithTimeout(context.Background(), cancelProviderWait)
-			_ = p.Cancel(ctx, sessionIDFor(child, store.ProviderOpenCode))
+			_ = p.Cancel(ctx, sid)
 			cancel()
 		}
 	}

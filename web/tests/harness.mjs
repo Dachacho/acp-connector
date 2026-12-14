@@ -323,7 +323,7 @@ export function loadApp() {
     'renderNotifyButton', 'toggleNotifications', 'toggleSettingsPop', 'closeSettingsPop', 'setConn',
     'normalizeThread', 'normalizeThreads',
     'handleQuestionEvent', 'playChime', 'notifyQuestion', 'shouldNotifyTurn', 'notifyTurnFinished',
-    'logoMark', 'renderEmptyState', 'sortProjectsByActivity', 'tildePath', 'projectCard',
+    'logoMark', 'renderEmptyState', 'sortProjectsByActivity', 'tildePath', 'projectCard', 'changeModel',
   ];
   const trailer = `\n;globalThis.__testApp = { ${exposure.join(', ')} };\n`;
 

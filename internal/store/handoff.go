@@ -37,9 +37,8 @@ func (s *Store) BuildDeltaHandoff(threadID, targetProvider string, maxChars int)
 	if strings.TrimSpace(threadID) == "" {
 		return "", errors.New("store: thread id is required")
 	}
-	sessionCol, seqCol, err := providerColumns(targetProvider)
-	if err != nil {
-		return "", err
+	if !validProvider(targetProvider) {
+		return "", fmt.Errorf("store: unknown provider %q", targetProvider)
 	}
 	if maxChars <= 0 {
 		maxChars = DefaultHandoffChars
@@ -53,19 +52,14 @@ func (s *Store) BuildDeltaHandoff(threadID, targetProvider string, maxChars int)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var (
-		sessionID sql.NullString
-		syncedSeq int
-	)
-	err = tx.QueryRow(`SELECT `+sessionCol+`, `+seqCol+` FROM threads WHERE id = ?`,
-		threadID).Scan(&sessionID, &syncedSeq)
+	sessionID, syncedSeq, err := loadProviderSession(tx, threadID, targetProvider)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", sql.ErrNoRows
 		}
 		return "", fmt.Errorf("store: load handoff cursor: %w", err)
 	}
-	if !sessionID.Valid || strings.TrimSpace(sessionID.String) == "" {
+	if strings.TrimSpace(sessionID) == "" {
 		syncedSeq = 0
 	}
 	return buildHandoffTx(tx, threadID, syncedSeq, 0, maxChars)

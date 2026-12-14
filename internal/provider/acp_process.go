@@ -16,6 +16,60 @@ import (
 
 var errNoProcess = errors.New("acp: process not started")
 
+// acpInitializeResult is the subset of the initialize response needed to
+// negotiate optional agent features. ACP agents duplicate capability fields in
+// camelCase and snake_case (docs/PROTOCOL.md §2.3); accept either.
+type acpInitializeResult struct {
+	AgentCapabilities      acpAgentCapabilities `json:"agentCapabilities"`
+	AgentCapabilitiesSnake acpAgentCapabilities `json:"agent_capabilities"`
+}
+
+type acpAgentCapabilities struct {
+	LoadSession             *bool                 `json:"loadSession"`
+	LoadSessionSnake        *bool                 `json:"load_session"`
+	PromptCapabilities      acpPromptCapabilities `json:"promptCapabilities"`
+	PromptCapabilitiesSnake acpPromptCapabilities `json:"prompt_capabilities"`
+	MCPCapabilities         acpMCPCapabilities    `json:"mcpCapabilities"`
+	MCPCapabilitiesSnake    acpMCPCapabilities    `json:"mcp_capabilities"`
+}
+
+type acpPromptCapabilities struct {
+	Image *bool `json:"image"`
+}
+
+type acpMCPCapabilities struct {
+	HTTP *bool `json:"http"`
+}
+
+func firstBool(values ...*bool) *bool {
+	for _, v := range values {
+		if v != nil {
+			return v
+		}
+	}
+	return nil
+}
+
+func (a acpAgentCapabilities) applyTo(caps *Capabilities) {
+	if v := firstBool(a.MCPCapabilities.HTTP, a.MCPCapabilitiesSnake.HTTP); v != nil {
+		caps.SupportsMCP = *v
+	}
+	if v := firstBool(a.PromptCapabilities.Image, a.PromptCapabilitiesSnake.Image); v != nil {
+		caps.SupportsImages = *v
+	}
+	if v := firstBool(a.LoadSession, a.LoadSessionSnake); v != nil {
+		caps.SupportsSessionLoad = *v
+	}
+}
+
+func (r acpInitializeResult) applyCapabilities(base Capabilities) Capabilities {
+	caps := base
+	// Snake_case fills any omitted fields; camelCase wins when both exist.
+	r.AgentCapabilitiesSnake.applyTo(&caps)
+	r.AgentCapabilities.applyTo(&caps)
+	return caps
+}
+
 func (o *ACPProvider) beginTurn() error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -58,6 +112,7 @@ func (o *ACPProvider) reap() {
 	transport := o.transport
 	o.transport = nil
 	o.initialized = false
+	o.caps = defaultACPCapabilities()
 	o.sessions = make(map[string]string)
 	o.modelCache = nil
 	// Forget the current process handle so its readLoop's exit is not treated
@@ -104,10 +159,19 @@ func (o *ACPProvider) ensureStarted(ctx context.Context) error {
 		return fmt.Errorf("acp: initialize: %w", err)
 	}
 
+	caps := defaultACPCapabilities()
+	if len(result) > 0 {
+		var parsed acpInitializeResult
+		if err := json.Unmarshal(result, &parsed); err == nil {
+			caps = parsed.applyCapabilities(caps)
+		}
+	}
+
 	o.mu.Lock()
 	closed := o.closed
 	if !closed {
 		o.initialized = true
+		o.caps = caps
 	}
 	o.mu.Unlock()
 	if closed {
@@ -148,6 +212,7 @@ func (o *ACPProvider) spawnLocked() error {
 	}
 	o.transport = transport
 	o.initialized = false
+	o.caps = defaultACPCapabilities()
 	o.procDone = done
 	o.transportGen++
 	gen := o.transportGen

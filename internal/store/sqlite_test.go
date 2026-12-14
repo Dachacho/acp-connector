@@ -216,7 +216,7 @@ func TestCreateThreadDefaults(t *testing.T) {
 			wantStatus:   StatusIdle,
 		},
 		{name: "missing cwd", params: CreateThreadParams{}, wantErr: true},
-		{name: "unknown provider", params: CreateThreadParams{CWD: "/work", ActiveProvider: "gemini"}, wantErr: true},
+		{name: "invalid provider with whitespace", params: CreateThreadParams{CWD: "/work", ActiveProvider: "bad provider"}, wantErr: true},
 		{name: "unknown status", params: CreateThreadParams{CWD: "/work", Status: "sleeping"}, wantErr: true},
 	}
 
@@ -349,7 +349,7 @@ func TestGetAndUpdateThread(t *testing.T) {
 		t.Errorf("UpdateThread(missing) error = %v, want sql.ErrNoRows", err)
 	}
 
-	badProvider := "gemini"
+	badProvider := "bad provider"
 	if _, err := s.UpdateThread(th.ID, UpdateThreadParams{ActiveProvider: &badProvider}); err == nil {
 		t.Errorf("UpdateThread(unknown provider) error = nil, want error")
 	}
@@ -649,11 +649,11 @@ func TestProviderSessionsAndSyncedSeq(t *testing.T) {
 		name string
 		call func() error
 	}{
-		{name: "unknown session provider", call: func() error {
-			return s.SetProviderSession(th.ID, "gemini", "x")
+		{name: "invalid session provider", call: func() error {
+			return s.SetProviderSession(th.ID, "bad provider", "x")
 		}},
-		{name: "unknown seq provider", call: func() error {
-			return s.SetSyncedSeq(th.ID, "gemini", 1)
+		{name: "invalid seq provider", call: func() error {
+			return s.SetSyncedSeq(th.ID, "bad provider", 1)
 		}},
 		{name: "negative seq", call: func() error {
 			return s.SetSyncedSeq(th.ID, ProviderOpenCode, -1)
@@ -882,10 +882,10 @@ func TestBuildDeltaHandoff(t *testing.T) {
 			maxRunes: 90,
 		},
 		{
-			name: "unknown provider",
+			name: "invalid provider",
 			build: func(t *testing.T, s *Store) (string, string, int) {
 				th := mustCreateThread(t, s, CreateThreadParams{CWD: "/work"})
-				return th.ID, "gemini", 0
+				return th.ID, "bad provider", 0
 			},
 			wantErr: true,
 		},
@@ -1567,8 +1567,8 @@ func TestGetThreadByProviderSession(t *testing.T) {
 	if _, err := s.GetThreadByProviderSession(ProviderOpenCode, "ses_missing"); err != sql.ErrNoRows {
 		t.Errorf("missing session error = %v, want sql.ErrNoRows", err)
 	}
-	if _, err := s.GetThreadByProviderSession("gemini", "ses_child"); err == nil {
-		t.Error("unknown provider error = nil, want error")
+	if _, err := s.GetThreadByProviderSession("bad provider", "ses_child"); err == nil {
+		t.Error("invalid provider error = nil, want error")
 	}
 }
 

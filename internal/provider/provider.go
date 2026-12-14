@@ -344,6 +344,37 @@ type SendParams struct {
 	Attachments []ImageAttachment
 }
 
+// Capabilities describes optional runtime features a provider supports so the
+// orchestrator and delegation layer can route without hardcoding provider names.
+type Capabilities struct {
+	// SupportsMCP reports whether the provider accepts SendParams.MCPURL.
+	SupportsMCP bool
+	// PersistentSessions reports whether saved provider session IDs survive
+	// a daemon restart. Ephemeral stdio providers set this false so startup
+	// clears stale session IDs.
+	PersistentSessions bool
+	// SupportsImages reports whether SendParams.Attachments can be sent.
+	SupportsImages bool
+	// SupportsSessionLoad reports whether the provider can reload a saved
+	// session ID into a new process (e.g. ACP session/load).
+	SupportsSessionLoad bool
+}
+
+// CapableProvider is an optional Provider capability interface. Providers that
+// do not implement it fall back to conservative defaults.
+type CapableProvider interface {
+	Capabilities() Capabilities
+}
+
+// CapabilitiesOf returns p's declared capabilities, or conservative defaults
+// when p does not implement CapableProvider.
+func CapabilitiesOf(p Provider) Capabilities {
+	if cp, ok := p.(CapableProvider); ok {
+		return cp.Capabilities()
+	}
+	return Capabilities{}
+}
+
 type Provider interface {
 	Name() string
 	Models(ctx context.Context, cwd string) ([]ModelInfo, error)

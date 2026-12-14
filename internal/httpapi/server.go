@@ -725,18 +725,36 @@ func removeWorktree(dest string) error {
 	return err
 }
 
-func knownProvider(name string) bool {
+func (s *Server) knownProvider(name string) bool {
+	if s != nil && s.providers[name] != nil {
+		return true
+	}
 	return name == store.ProviderOpenCode || name == store.ProviderACP || name == store.ProviderCodex
 }
 
 func defaultModel(providerName string) string {
-	if providerName == store.ProviderCodex {
+	switch providerName {
+	case store.ProviderCodex:
 		return store.DefaultCodexModel
-	}
-	if providerName == store.ProviderACP {
+	case store.ProviderACP:
 		return store.DefaultACPModel
+	case store.ProviderOpenCode:
+		return store.DefaultOpenCodeModel
+	default:
+		return "default"
 	}
-	return store.DefaultOpenCodeModel
+}
+
+func (s *Server) providerSession(thread *store.Thread, providerName string) (string, int) {
+	if thread == nil {
+		return "", 0
+	}
+	if s != nil && s.store != nil {
+		if sid, seq, err := s.store.GetProviderSession(thread.ID, providerName); err == nil {
+			return sid, seq
+		}
+	}
+	return sessionIDFor(thread, providerName), 0
 }
 
 func sessionIDFor(thread *store.Thread, providerName string) string {

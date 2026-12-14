@@ -73,6 +73,7 @@ func (o *ACPProvider) transportExited(done chan struct{}, gen uint64) {
 		o.procDone = nil
 		o.transport = nil
 		o.initialized = false
+		o.caps = defaultACPCapabilities()
 		// The child process died: every session id handed out by it is dead too.
 		// Dropping them makes the next turn cleanly call session/new, and the
 		// model cache is invalidated with the process that produced it.

@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
 
 	sqlite "modernc.org/sqlite"
 )
@@ -338,7 +339,10 @@ func stringPtr(ns sql.NullString) *string {
 }
 
 func validProvider(provider string) bool {
-	return provider == ProviderOpenCode || provider == ProviderACP || provider == ProviderCodex
+	if provider == "" || provider != strings.TrimSpace(provider) {
+		return false
+	}
+	return !strings.ContainsFunc(provider, unicode.IsSpace)
 }
 
 func validStatus(status string) bool {
@@ -360,24 +364,29 @@ func validRole(role string) bool {
 }
 
 func defaultModel(provider string) string {
-	if provider == ProviderCodex {
+	switch provider {
+	case ProviderCodex:
 		return DefaultCodexModel
-	}
-	if provider == ProviderACP {
+	case ProviderACP:
 		return DefaultACPModel
+	case ProviderOpenCode:
+		return DefaultOpenCodeModel
+	default:
+		return "default"
 	}
-	return DefaultOpenCodeModel
 }
 
-func providerColumns(provider string) (sessionCol, seqCol string, err error) {
+// legacyProviderColumns maps a built-in provider to its legacy columns on
+// threads. Generic providers only live in thread_sessions.
+func legacyProviderColumns(provider string) (sessionCol, seqCol string, ok bool) {
 	switch provider {
 	case ProviderOpenCode:
-		return "opencode_session_id", "opencode_synced_seq", nil
+		return "opencode_session_id", "opencode_synced_seq", true
 	case ProviderCodex:
-		return "codex_session_id", "codex_synced_seq", nil
+		return "codex_session_id", "codex_synced_seq", true
 	case ProviderACP:
-		return "acp_session_id", "acp_synced_seq", nil
+		return "acp_session_id", "acp_synced_seq", true
 	default:
-		return "", "", fmt.Errorf("store: unknown provider %q", provider)
+		return "", "", false
 	}
 }

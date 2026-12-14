@@ -144,7 +144,7 @@ func (s *Server) dispatchLocked(id string, q *promptQueue, index int) {
 	thread, err := s.store.GetThread(id)
 	var msg store.Message
 	if err == nil {
-		name, model := resolveThreadProviderModel(thread, item.Provider, item.Model)
+		name, model := s.resolveThreadProviderModel(thread, item.Provider, item.Model)
 		if s.providers[name] == nil {
 			err = fmt.Errorf("provider %q unavailable", name)
 		} else {
@@ -258,7 +258,7 @@ func (s *Server) handlePatchQueueItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	providerName := strings.TrimSpace(req.Provider)
-	if providerName != "" && !knownProvider(providerName) {
+	if providerName != "" && !s.knownProvider(providerName) {
 		writeError(w, http.StatusBadRequest, "unknown provider: "+providerName)
 		return
 	}

@@ -185,6 +185,98 @@ func TestCodexCollabBecomesNativeSubagent(t *testing.T) {
 	}
 }
 
+func TestCodexCapabilities(t *testing.T) {
+	var c Provider = NewCodex("codex")
+	got := CapabilitiesOf(c)
+	want := Capabilities{SupportsMCP: false, PersistentSessions: true, SupportsImages: true, SupportsSessionLoad: false}
+	if got != want {
+		t.Fatalf("Capabilities() = %+v, want %+v", got, want)
+	}
+	if got := c.(CapableProvider).Capabilities(); got != want {
+		t.Fatalf("direct Capabilities() = %+v, want %+v", got, want)
+	}
+}
+
+// Tool items on a spawned child thread stream as native subagent tool updates.
+// Child text, errors and completion must never leak into or end the parent turn.
+func TestCodexChildThreadToolsStreamAsSubagent(t *testing.T) {
+	r := codexFixture(`{"method":"item/started","params":{"threadId":"s","turnId":"t","item":{"type":"collabAgentToolCall","id":"call1","status":"inProgress","prompt":"inspect repo","agentPath":"explore","receiverThreadIds":["child-1"]}}}
+{"method":"item/started","params":{"threadId":"child-1","turnId":"child-t","item":{"type":"commandExecution","id":"cmd1","command":"ls -la"}}}
+{"method":"item/completed","params":{"threadId":"child-1","turnId":"child-t","item":{"type":"commandExecution","id":"cmd1","command":"ls -la","status":"completed"}}}
+{"method":"item/started","params":{"threadId":"child-1","turnId":"child-t","item":{"type":"fileChange","id":"fc1"}}}
+{"method":"item/completed","params":{"threadId":"child-1","turnId":"child-t","item":{"type":"webSearch","id":"ws1","status":"failed"}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"child-1","turnId":"child-t","itemId":"child-msg","delta":"CHILD TEXT"}}
+{"method":"item/completed","params":{"threadId":"child-1","turnId":"child-t","item":{"type":"agentMessage","id":"child-msg","text":"CHILD TEXT"}}}
+{"method":"turn/completed","params":{"threadId":"child-1","turn":{"id":"child-t","status":"failed","error":{"message":"child boom"}}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"s","turnId":"t","itemId":"parent-msg","delta":"parent answer"}}
+{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"completed"}}}`)
+	var events []StreamEvent
+	text, tools, err := (&Codex{}).stream(r, "s", "t", func(e StreamEvent) { events = append(events, e) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text != "parent answer" {
+		t.Fatalf("text = %q, want parent answer", text)
+	}
+	if len(tools) != 0 {
+		t.Fatalf("tools = %v, child tools leaked into parent", tools)
+	}
+	var childTools []StreamEvent
+	for _, e := range events {
+		switch e.Type {
+		case EventToolStart, EventToolEnd:
+			t.Fatalf("child tool leaked into parent tool event: %+v", e)
+		case EventTextDelta:
+			if strings.Contains(e.Text, "CHILD") {
+				t.Fatalf("child text leaked into parent: %+v", e)
+			}
+		case EventSubagent:
+			if e.SubagentTool != nil {
+				childTools = append(childTools, e)
+			}
+		}
+	}
+	if len(childTools) != 4 {
+		t.Fatalf("child tool updates = %d, want 4: %+v", len(childTools), childTools)
+	}
+	first := childTools[0]
+	if !first.Native || first.ToolID != "child-1" || first.ToolName != "explore" || first.Status != "running" ||
+		first.Summary != "commandExecution: ls -la" || first.SubagentTool == nil ||
+		first.SubagentTool.ID != "cmd1" || first.SubagentTool.Name != "commandExecution" ||
+		first.SubagentTool.Status != "running" || first.SubagentTool.Summary != "ls -la" {
+		t.Fatalf("first child tool = %+v", first)
+	}
+	second := childTools[1]
+	if second.SubagentTool == nil || second.SubagentTool.ID != "cmd1" || second.SubagentTool.Status != "completed" {
+		t.Fatalf("second child tool = %+v", second)
+	}
+	last := childTools[3]
+	if last.SubagentTool == nil || last.SubagentTool.ID != "ws1" || last.SubagentTool.Name != "webSearch" ||
+		last.SubagentTool.Status != "failed" || last.SubagentTool.Summary != "Web search" {
+		t.Fatalf("last child tool = %+v", last)
+	}
+}
+
+// A later activity notification without an agent path must keep the specific
+// title learned from the collaborative spawn, not downgrade it to "subagent".
+func TestCodexChildThreadTitleNotOverwrittenByGeneric(t *testing.T) {
+	r := codexFixture(`{"method":"item/started","params":{"threadId":"s","turnId":"t","item":{"type":"collabAgentToolCall","id":"call1","status":"inProgress","prompt":"review","agentPath":"reviewer","receiverThreadIds":["child-2"]}}}
+{"method":"item/started","params":{"threadId":"s","turnId":"t","item":{"type":"subAgentActivity","id":"act1","agentThreadId":"child-2","kind":"running"}}}
+{"method":"item/started","params":{"threadId":"child-2","turnId":"child-t","item":{"type":"mcpToolCall","id":"mcp1","tool":"lookup"}}}
+{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"completed"}}}`)
+	var updates []StreamEvent
+	if _, _, err := (&Codex{}).stream(r, "s", "t", func(e StreamEvent) {
+		if e.SubagentTool != nil {
+			updates = append(updates, e)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(updates) != 1 || updates[0].ToolName != "reviewer" || updates[0].Summary != "mcpToolCall: lookup" {
+		t.Fatalf("updates = %+v", updates)
+	}
+}
+
 func TestCodexQuotaWindows(t *testing.T) {
 	quota := codexQuotaFromSnapshot("plus",
 		&codexRateWindow{UsedPercent: 93, WindowDurationMins: 300, ResetsAt: 1797207697},

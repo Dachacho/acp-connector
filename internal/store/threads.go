@@ -19,6 +19,10 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
+type queryRower interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
 func scanThread(sc rowScanner) (Thread, error) {
 	var (
 		th           Thread
@@ -118,11 +122,24 @@ func (s *Store) GetThread(id string) (*Thread, error) {
 // id (for example an OpenCode child session). It returns sql.ErrNoRows when no
 // thread has claimed the session yet.
 func (s *Store) GetThreadByProviderSession(provider, sessionID string) (*Thread, error) {
-	sessionCol, _, err := providerColumns(provider)
-	if err != nil {
-		return nil, err
+	if !validProvider(provider) {
+		return nil, fmt.Errorf("store: unknown provider %q", provider)
 	}
 	th, err := scanThread(s.db.QueryRow(
+		threadSelect+` JOIN thread_sessions ts ON ts.thread_id = t.id
+			WHERE ts.provider = ? AND ts.session_id = ?
+			ORDER BY t.created_at ASC, t.id ASC LIMIT 1`, provider, sessionID))
+	if err == nil {
+		return &th, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("store: get thread by session %q: %w", sessionID, err)
+	}
+	sessionCol, _, ok := legacyProviderColumns(provider)
+	if !ok {
+		return nil, sql.ErrNoRows
+	}
+	th, err = scanThread(s.db.QueryRow(
 		threadSelect+` WHERE t.`+sessionCol+` = ? ORDER BY t.created_at ASC, t.id ASC LIMIT 1`, sessionID))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -350,39 +367,184 @@ func (s *Store) ResetRunningThreads() (int64, error) {
 	return affected, nil
 }
 
+// GetProviderSession returns the cached session id and synced cursor for a
+// provider on a thread. It falls back to the legacy threads columns for
+// built-in providers when no thread_sessions row exists yet. A missing thread
+// returns sql.ErrNoRows; an existing thread with no session returns "", 0, nil.
+func (s *Store) GetProviderSession(threadID, provider string) (string, int, error) {
+	if !validProvider(provider) {
+		return "", 0, fmt.Errorf("store: unknown provider %q", provider)
+	}
+	return loadProviderSession(s.db, threadID, provider)
+}
+
+func loadProviderSession(q queryRower, threadID, provider string) (string, int, error) {
+	var (
+		sessionID sql.NullString
+		syncedSeq int
+	)
+	err := q.QueryRow(`SELECT session_id, synced_seq FROM thread_sessions
+		WHERE thread_id = ? AND provider = ?`, threadID, provider).Scan(&sessionID, &syncedSeq)
+	if err == nil {
+		if !sessionID.Valid || strings.TrimSpace(sessionID.String) == "" {
+			return "", 0, nil
+		}
+		return sessionID.String, syncedSeq, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", 0, fmt.Errorf("store: get provider session: %w", err)
+	}
+
+	sessionCol, seqCol, ok := legacyProviderColumns(provider)
+	if ok {
+		err = q.QueryRow(`SELECT `+sessionCol+`, `+seqCol+` FROM threads WHERE id = ?`, threadID).Scan(&sessionID, &syncedSeq)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return "", 0, sql.ErrNoRows
+			}
+			return "", 0, fmt.Errorf("store: get provider session: %w", err)
+		}
+		if !sessionID.Valid || strings.TrimSpace(sessionID.String) == "" {
+			return "", 0, nil
+		}
+		return sessionID.String, syncedSeq, nil
+	}
+
+	var exists int
+	if err := q.QueryRow(`SELECT 1 FROM threads WHERE id = ?`, threadID).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", 0, sql.ErrNoRows
+		}
+		return "", 0, fmt.Errorf("store: get provider session: %w", err)
+	}
+	return "", 0, nil
+}
+
 // SetProviderSession stores (or clears, when sessionID is empty) the cached
 // provider session id for a thread.
 func (s *Store) SetProviderSession(threadID, provider, sessionID string) error {
-	sessionCol, _, err := providerColumns(provider)
+	if !validProvider(provider) {
+		return fmt.Errorf("store: unknown provider %q", provider)
+	}
+	tx, err := s.db.Begin()
 	if err != nil {
+		return fmt.Errorf("store: set provider session: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := requireThreadTx(tx, threadID); err != nil {
 		return err
 	}
-	return s.execThreadUpdate(`UPDATE threads SET `+sessionCol+` = ?, updated_at = ? WHERE id = ?`,
-		nullText(sessionID), nowMillis(), threadID)
+	now := nowMillis()
+	session := nullText(sessionID)
+	if _, err := tx.Exec(`INSERT INTO thread_sessions (thread_id, provider, session_id, synced_seq, updated_at)
+		VALUES (?, ?, ?, 0, ?)
+		ON CONFLICT(thread_id, provider) DO UPDATE SET
+			session_id = excluded.session_id,
+			updated_at = excluded.updated_at`,
+		threadID, provider, session, now); err != nil {
+		return fmt.Errorf("store: set provider session: %w", err)
+	}
+	if sessionCol, _, ok := legacyProviderColumns(provider); ok {
+		if _, err := tx.Exec(`UPDATE threads SET `+sessionCol+` = ?, updated_at = ? WHERE id = ?`,
+			session, now, threadID); err != nil {
+			return fmt.Errorf("store: set provider session: %w", err)
+		}
+	} else if _, err := tx.Exec(`UPDATE threads SET updated_at = ? WHERE id = ?`, now, threadID); err != nil {
+		return fmt.Errorf("store: set provider session: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: set provider session: %w", err)
+	}
+	return nil
 }
 
 // SetSyncedSeq records how far targetProvider has seen the transcript.
 func (s *Store) SetSyncedSeq(threadID, provider string, seq int) error {
-	_, seqCol, err := providerColumns(provider)
-	if err != nil {
-		return err
+	if !validProvider(provider) {
+		return fmt.Errorf("store: unknown provider %q", provider)
 	}
 	if seq < 0 {
 		return fmt.Errorf("store: synced seq must be >= 0, got %d", seq)
 	}
-	return s.execThreadUpdate(`UPDATE threads SET `+seqCol+` = ?, updated_at = ? WHERE id = ?`,
-		seq, nowMillis(), threadID)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: set synced seq: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := requireThreadTx(tx, threadID); err != nil {
+		return err
+	}
+	now := nowMillis()
+	if _, err := tx.Exec(`INSERT INTO thread_sessions (thread_id, provider, session_id, synced_seq, updated_at)
+		VALUES (?, ?, NULL, ?, ?)
+		ON CONFLICT(thread_id, provider) DO UPDATE SET
+			synced_seq = excluded.synced_seq,
+			updated_at = excluded.updated_at`,
+		threadID, provider, seq, now); err != nil {
+		return fmt.Errorf("store: set synced seq: %w", err)
+	}
+	if _, seqCol, ok := legacyProviderColumns(provider); ok {
+		if _, err := tx.Exec(`UPDATE threads SET `+seqCol+` = ?, updated_at = ? WHERE id = ?`,
+			seq, now, threadID); err != nil {
+			return fmt.Errorf("store: set synced seq: %w", err)
+		}
+	} else if _, err := tx.Exec(`UPDATE threads SET updated_at = ? WHERE id = ?`, now, threadID); err != nil {
+		return fmt.Errorf("store: set synced seq: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: set synced seq: %w", err)
+	}
+	return nil
+}
+
+func requireThreadTx(tx *sql.Tx, threadID string) error {
+	var exists int
+	if err := tx.QueryRow(`SELECT 1 FROM threads WHERE id = ?`, threadID).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return sql.ErrNoRows
+		}
+		return fmt.Errorf("store: verify thread %q: %w", threadID, err)
+	}
+	return nil
+}
+
+// ClearProviderSessions drops every cached session id for provider while
+// keeping synced_seq values: BuildDeltaHandoff treats an empty session as
+// synced_seq 0, so the next turn re-handoffs the transcript.
+func (s *Store) ClearProviderSessions(provider string) error {
+	if !validProvider(provider) {
+		return fmt.Errorf("store: unknown provider %q", provider)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: clear %s sessions: %w", provider, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := nowMillis()
+	if _, err := tx.Exec(`UPDATE thread_sessions SET session_id = NULL, updated_at = ?
+		WHERE provider = ? AND session_id IS NOT NULL`, now, provider); err != nil {
+		return fmt.Errorf("store: clear %s sessions: %w", provider, err)
+	}
+	if sessionCol, _, ok := legacyProviderColumns(provider); ok {
+		if _, err := tx.Exec(`UPDATE threads SET `+sessionCol+` = NULL, updated_at = ?
+			WHERE `+sessionCol+` IS NOT NULL`, now); err != nil {
+			return fmt.Errorf("store: clear %s sessions: %w", provider, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: clear %s sessions: %w", provider, err)
+	}
+	return nil
 }
 
 // ClearACPSessions drops every cached ACP session id (used by the idle reaper).
 // Synced seq values are kept: BuildDeltaHandoff treats an empty session as
 // synced_seq 0, so the next ACP turn re-handoffs the transcript.
 func (s *Store) ClearACPSessions() error {
-	if _, err := s.db.Exec(`UPDATE threads SET acp_session_id = NULL, updated_at = ? WHERE acp_session_id IS NOT NULL`,
-		nowMillis()); err != nil {
-		return fmt.Errorf("store: clear acp sessions: %w", err)
-	}
-	return nil
+	return s.ClearProviderSessions(ProviderACP)
 }
 
 func (s *Store) execThreadUpdate(query string, args ...any) error {

@@ -119,7 +119,7 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 	}
 
 	providerName := firstNonEmpty(req.Provider, req.ActiveProvider, store.ProviderOpenCode)
-	if !knownProvider(providerName) {
+	if !s.knownProvider(providerName) {
 		writeError(w, http.StatusBadRequest, "unknown provider: "+providerName)
 		return
 	}
@@ -301,7 +301,7 @@ func (s *Server) handlePatchThread(w http.ResponseWriter, r *http.Request) {
 
 	if provider := firstStringPtr(req.ActiveProvider, req.ActiveProviderCamel); provider != nil {
 		name := strings.TrimSpace(*provider)
-		if !knownProvider(name) {
+		if !s.knownProvider(name) {
 			writeError(w, http.StatusBadRequest, "unknown provider: "+name)
 			return
 		}

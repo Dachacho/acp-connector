@@ -1865,3 +1865,334 @@ func TestACPSendFinalizesRunningSubagents(t *testing.T) {
 		assertFinalSubagentStatus(t, collector, "error")
 	})
 }
+
+func (f *fakeACPConn) handleInitializeWithCapabilities(t *testing.T, caps map[string]any) {
+	t.Helper()
+	msg := f.next(t)
+	if msg.Method != "initialize" {
+		t.Fatalf("request method = %q, want initialize", msg.Method)
+	}
+	f.reply(msg.ID, map[string]any{
+		"protocolVersion":   1,
+		"agentCapabilities": caps,
+		"agentInfo":         map[string]any{"name": "fake-acp", "version": "1.0.0"},
+	})
+}
+
+func TestACPName(t *testing.T) {
+	t.Run("defaults to acp", func(t *testing.T) {
+		prov := NewACP(ACPConfig{})
+		defer func() { _ = prov.Close() }()
+		if got := prov.Name(); got != "acp" {
+			t.Fatalf("Name() = %q, want acp", got)
+		}
+	})
+
+	t.Run("custom name", func(t *testing.T) {
+		prov := NewACP(ACPConfig{Name: "gemini-acp"})
+		defer func() { _ = prov.Close() }()
+		if got := prov.Name(); got != "gemini-acp" {
+			t.Fatalf("Name() = %q, want gemini-acp", got)
+		}
+	})
+}
+
+func TestACPInitializeCapabilityParsing(t *testing.T) {
+	tests := []struct {
+		name string
+		caps map[string]any
+		want Capabilities
+	}{
+		{
+			name: "empty result keeps backward-compatible defaults",
+			caps: map[string]any{},
+			want: Capabilities{SupportsMCP: true, SupportsImages: true},
+		},
+		{
+			name: "camelCase false overrides defaults",
+			caps: map[string]any{
+				"mcpCapabilities":    map[string]any{"http": false},
+				"promptCapabilities": map[string]any{"image": false},
+				"loadSession":        false,
+			},
+			want: Capabilities{},
+		},
+		{
+			name: "snake_case aliases are accepted",
+			caps: map[string]any{
+				"mcp_capabilities":    map[string]any{"http": true},
+				"prompt_capabilities": map[string]any{"image": true},
+				"load_session":        true,
+			},
+			want: Capabilities{SupportsMCP: true, SupportsImages: true, SupportsSessionLoad: true},
+		},
+		{
+			name: "loadSession true disables other defaults only when present",
+			caps: map[string]any{"loadSession": true},
+			want: Capabilities{SupportsMCP: true, SupportsImages: true, SupportsSessionLoad: true},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newFakeACPConn(t)
+			prov := NewACP(ACPConfig{
+				CommandFactory: func() (*ACPTransport, error) { return conn.transport(), nil },
+				IdleTimeout:    time.Hour,
+			})
+			defer func() { _ = prov.Close() }()
+
+			started := make(chan error, 1)
+			go func() { started <- prov.ensureStarted(context.Background()) }()
+			conn.handleInitializeWithCapabilities(t, tc.caps)
+
+			select {
+			case err := <-started:
+				if err != nil {
+					t.Fatalf("ensureStarted: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("ensureStarted did not return")
+			}
+			if got := prov.Capabilities(); got != tc.want {
+				t.Fatalf("Capabilities() = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestACPSendOmitsMCPServersWhenHTTPUnsupported(t *testing.T) {
+	conn := newFakeACPConn(t)
+	prov := NewACP(ACPConfig{
+		CommandFactory: func() (*ACPTransport, error) { return conn.transport(), nil },
+		IdleTimeout:    time.Hour,
+	})
+	defer func() { _ = prov.Close() }()
+
+	_, resultCh := startACPSend(prov, SendParams{
+		CWD:    "/tmp/no-mcp",
+		Prompt: "hi",
+		MCPURL: "http://127.0.0.1:7337/mcp",
+	})
+	conn.handleInitializeWithCapabilities(t, map[string]any{
+		"mcpCapabilities": map[string]any{"http": false},
+	})
+	conn.handleSessionNew(t, "/tmp/no-mcp", "")
+
+	prompt := conn.next(t)
+	if prompt.Method != "session/prompt" {
+		t.Fatalf("request method = %q, want session/prompt", prompt.Method)
+	}
+	conn.reply(prompt.ID, map[string]any{"stopReason": "end_turn"})
+
+	if res := waitACPResult(t, resultCh); res.err != nil {
+		t.Fatalf("Send: %v", res.err)
+	}
+}
+
+func TestACPSendRejectsImagesWhenImageUnsupported(t *testing.T) {
+	conn := newFakeACPConn(t)
+	prov := NewACP(ACPConfig{
+		CommandFactory: func() (*ACPTransport, error) { return conn.transport(), nil },
+		IdleTimeout:    time.Hour,
+	})
+	defer func() { _ = prov.Close() }()
+
+	imagePath := filepath.Join(t.TempDir(), "shot.png")
+	if err := os.WriteFile(imagePath, []byte("not-really-a-png"), 0o600); err != nil {
+		t.Fatalf("write image: %v", err)
+	}
+	_, resultCh := startACPSend(prov, SendParams{
+		CWD:    "/tmp/no-images",
+		Prompt: "describe",
+		Attachments: []ImageAttachment{
+			{Name: "shot.png", MimeType: "image/png", Path: imagePath},
+		},
+	})
+	conn.handleInitializeWithCapabilities(t, map[string]any{
+		"promptCapabilities": map[string]any{"image": false},
+	})
+
+	res := waitACPResult(t, resultCh)
+	if res.err == nil || res.err.Error() != "acp: provider does not support image attachments" {
+		t.Fatalf("Send error = %v, want unsupported image attachments", res.err)
+	}
+
+	// Send must fail before opening a session; the next wire message is the
+	// explicit cancel notification, not a leaked session/new.
+	if err := prov.Cancel(context.Background(), "sess-none"); err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+	if msg := conn.next(t); msg.Method != "session/cancel" {
+		t.Fatalf("next wire message = %q, want session/cancel (a leaked session/new?)", msg.Method)
+	}
+}
+
+func TestACPSendLoadsUnknownSessionWhenSupported(t *testing.T) {
+	conn := newFakeACPConn(t)
+	prov := NewACP(ACPConfig{
+		CommandFactory: func() (*ACPTransport, error) { return conn.transport(), nil },
+		IdleTimeout:    time.Hour,
+	})
+	defer func() { _ = prov.Close() }()
+
+	recoverCalls := 0
+	_, resultCh := startACPSend(prov, SendParams{
+		ThreadID:  "thr_load",
+		SessionID: "sess-saved",
+		CWD:       "/tmp/saved",
+		Model:     "claude-sonnet-5-5-low",
+		Prompt:    "continue",
+		MCPURL:    "http://127.0.0.1:7337/mcp",
+		RecoverContext: func() (string, error) {
+			recoverCalls++
+			return "RECOVERED", nil
+		},
+	})
+	conn.handleInitializeWithCapabilities(t, map[string]any{"loadSession": true})
+
+	loadMsg := conn.next(t)
+	if loadMsg.Method != "session/load" {
+		t.Fatalf("request method = %q, want session/load", loadMsg.Method)
+	}
+	var loadParams struct {
+		SessionID  string `json:"sessionId"`
+		CWD        string `json:"cwd"`
+		MCPServers []struct {
+			Type string `json:"type"`
+			Name string `json:"name"`
+			URL  string `json:"url"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(loadMsg.Params, &loadParams); err != nil {
+		t.Fatalf("decode session/load params: %v", err)
+	}
+	if loadParams.SessionID != "sess-saved" || loadParams.CWD != "/tmp/saved" {
+		t.Errorf("session/load params = %#v", loadParams)
+	}
+	if len(loadParams.MCPServers) != 1 || loadParams.MCPServers[0].URL != "http://127.0.0.1:7337/mcp" {
+		t.Errorf("session/load mcpServers = %#v", loadParams.MCPServers)
+	}
+	conn.reply(loadMsg.ID, map[string]any{})
+
+	modelMsg := conn.next(t)
+	if modelMsg.Method != "session/set_model" {
+		t.Fatalf("request method = %q, want session/set_model", modelMsg.Method)
+	}
+	var modelParams struct {
+		SessionID string `json:"sessionId"`
+		ModelID   string `json:"modelId"`
+	}
+	if err := json.Unmarshal(modelMsg.Params, &modelParams); err != nil {
+		t.Fatalf("decode set_model params: %v", err)
+	}
+	if modelParams.SessionID != "sess-saved" || modelParams.ModelID != "claude-sonnet-5-5-low" {
+		t.Errorf("set_model params = %#v", modelParams)
+	}
+	conn.reply(modelMsg.ID, map[string]any{})
+
+	promptMsg := conn.next(t)
+	if promptMsg.Method != "session/prompt" {
+		t.Fatalf("request method = %q, want session/prompt", promptMsg.Method)
+	}
+	var promptParams struct {
+		SessionID string `json:"sessionId"`
+		Prompt    []struct {
+			Text string `json:"text"`
+		} `json:"prompt"`
+	}
+	if err := json.Unmarshal(promptMsg.Params, &promptParams); err != nil {
+		t.Fatalf("decode prompt params: %v", err)
+	}
+	if promptParams.SessionID != "sess-saved" || len(promptParams.Prompt) != 1 || promptParams.Prompt[0].Text != "continue" {
+		t.Errorf("session/prompt params = %#v", promptParams)
+	}
+	conn.reply(promptMsg.ID, map[string]any{"stopReason": "end_turn"})
+
+	res := waitACPResult(t, resultCh)
+	if res.err != nil {
+		t.Fatalf("Send: %v", res.err)
+	}
+	if res.sessionID != "sess-saved" {
+		t.Errorf("sessionID = %q, want sess-saved", res.sessionID)
+	}
+	if recoverCalls != 0 {
+		t.Errorf("RecoverContext called %d times after successful session/load, want 0", recoverCalls)
+	}
+}
+
+func TestACPSendRecoversUnknownSessionIntoFreshSession(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		initCaps   map[string]any
+		loadResult bool
+	}{
+		{name: "loadSession unsupported", initCaps: map[string]any{}},
+		{name: "loadSession fails", initCaps: map[string]any{"loadSession": true}, loadResult: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newFakeACPConn(t)
+			prov := NewACP(ACPConfig{
+				CommandFactory: func() (*ACPTransport, error) { return conn.transport(), nil },
+				IdleTimeout:    time.Hour,
+			})
+			defer func() { _ = prov.Close() }()
+
+			recoverCalls := 0
+			_, resultCh := startACPSend(prov, SendParams{
+				ThreadID:  "thr_recover",
+				SessionID: "sess-gone",
+				CWD:       "/tmp/recover",
+				Prompt:    "what did we decide?",
+				RecoverContext: func() (string, error) {
+					recoverCalls++
+					return "EARLIER TRANSCRIPT", nil
+				},
+			})
+			conn.handleInitializeWithCapabilities(t, tc.initCaps)
+
+			if tc.loadResult {
+				loadMsg := conn.next(t)
+				if loadMsg.Method != "session/load" {
+					t.Fatalf("request method = %q, want session/load", loadMsg.Method)
+				}
+				conn.replyError(loadMsg.ID, -32602, "session not found")
+			}
+
+			conn.handleSessionNew(t, "/tmp/recover", "")
+			promptMsg := conn.next(t)
+			if promptMsg.Method != "session/prompt" {
+				t.Fatalf("request method = %q, want session/prompt", promptMsg.Method)
+			}
+			var promptParams struct {
+				SessionID string `json:"sessionId"`
+				Prompt    []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"prompt"`
+			}
+			if err := json.Unmarshal(promptMsg.Params, &promptParams); err != nil {
+				t.Fatalf("decode prompt params: %v", err)
+			}
+			if promptParams.SessionID != "sess-1" || len(promptParams.Prompt) != 1 {
+				t.Fatalf("session/prompt params = %#v", promptParams)
+			}
+			got := promptParams.Prompt[0].Text
+			if got != "EARLIER TRANSCRIPT\n\nwhat did we decide?" {
+				t.Errorf("prepended prompt = %q, want recovered context followed by the user prompt", got)
+			}
+			conn.reply(promptMsg.ID, map[string]any{"stopReason": "end_turn"})
+
+			res := waitACPResult(t, resultCh)
+			if res.err != nil {
+				t.Fatalf("Send: %v", res.err)
+			}
+			if res.sessionID != "sess-1" {
+				t.Errorf("sessionID = %q, want fresh session sess-1", res.sessionID)
+			}
+			if recoverCalls != 1 {
+				t.Errorf("RecoverContext calls = %d, want 1", recoverCalls)
+			}
+		})
+	}
+}

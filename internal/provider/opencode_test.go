@@ -2076,3 +2076,232 @@ func TestOpenCodeQuotaServiceUnavailableDegrades(t *testing.T) {
 		t.Errorf("upstream requests = %d after negative TTL, want 2", got)
 	}
 }
+
+func TestOpenCodeCapabilities(t *testing.T) {
+	p := NewOpenCode(OpenCodeConfig{})
+	defer p.Close()
+
+	want := Capabilities{
+		SupportsMCP:        false,
+		PersistentSessions: true,
+		SupportsImages:     true,
+	}
+	if got := p.Capabilities(); got != want {
+		t.Fatalf("Capabilities() = %+v, want %+v", got, want)
+	}
+	if got := CapabilitiesOf(p); got != want {
+		t.Fatalf("CapabilitiesOf(p) = %+v, want %+v", got, want)
+	}
+}
+
+func TestOpenCodeSendRecoversLostSession(t *testing.T) {
+	const (
+		password        = "pw"
+		oldSessionID    = "ses_lost"
+		newSessionID    = "ses_recovered"
+		recoveredPrefix = "Prior transcript:\n"
+		originalPrompt  = "continue"
+		wantFinalText   = "recovered reply"
+	)
+
+	for _, stage := range []string{"model", "prompt"} {
+		t.Run(stage, func(t *testing.T) {
+			eventCh := make(chan string, 16)
+			var mu sync.Mutex
+			var promptText string
+			promptAttempts := 0
+			var recoverCalls atomic.Int32
+			var createCalls atomic.Int32
+			modelCalls := map[string]int{}
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !ocRequireAuth(t, w, r, password) {
+					return
+				}
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/api/session":
+					createCalls.Add(1)
+					ocWriteJSON(w, map[string]any{"data": map[string]any{"id": newSessionID}})
+				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/model"):
+					mu.Lock()
+					modelCalls[r.URL.Path]++
+					mu.Unlock()
+					if stage == "model" && r.URL.Path == "/api/session/"+oldSessionID+"/model" {
+						http.Error(w, `{"message":"session not found"}`, http.StatusNotFound)
+						return
+					}
+					w.WriteHeader(http.StatusOK)
+				case r.Method == http.MethodGet && r.URL.Path == "/api/session/"+oldSessionID+"/message":
+					ocWriteJSON(w, map[string]any{"data": []any{}})
+				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/prompt"):
+					var body map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Errorf("decode prompt body: %v", err)
+					}
+					mu.Lock()
+					promptAttempts++
+					mu.Unlock()
+					if stage == "prompt" && r.URL.Path == "/api/session/"+oldSessionID+"/prompt" {
+						http.Error(w, `{"message":"session not found"}`, http.StatusNotFound)
+						return
+					}
+					if r.URL.Path != "/api/session/"+newSessionID+"/prompt" {
+						t.Errorf("prompt posted to unexpected path %s", r.URL.Path)
+						http.NotFound(w, r)
+						return
+					}
+					text, _ := body["text"].(string)
+					mu.Lock()
+					promptText = text
+					mu.Unlock()
+					ocWriteJSON(w, map[string]any{"data": map[string]any{"id": "msg_user"}})
+					eventCh <- ocSSE("session.text.delta", newSessionID, map[string]any{
+						"assistantMessageID": "msg_a", "ordinal": 0, "delta": wantFinalText,
+					})
+					eventCh <- ocSSE("session.execution.succeeded", newSessionID, nil)
+				case r.Method == http.MethodGet && r.URL.Path == "/api/event":
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					flusher, ok := w.(http.Flusher)
+					if !ok {
+						t.Error("response writer is not a flusher")
+						return
+					}
+					flusher.Flush()
+					for {
+						select {
+						case ev := <-eventCh:
+							if _, err := fmt.Fprintf(w, "data: %s\n\n", ev); err != nil {
+								return
+							}
+							flusher.Flush()
+						case <-r.Context().Done():
+							return
+						}
+					}
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			p := NewOpenCode(OpenCodeConfig{BaseURL: srv.URL, Password: password})
+			defer p.Close()
+
+			sessionID, finalText, _, err := p.Send(context.Background(), SendParams{
+				ThreadID:  "thr_lost",
+				SessionID: oldSessionID,
+				CWD:       t.TempDir(),
+				Model:     "opencode-go/deepseek-v4.1-flash",
+				Prompt:    originalPrompt,
+				RecoverContext: func() (string, error) {
+					recoverCalls.Add(1)
+					return recoveredPrefix, nil
+				},
+			}, func(StreamEvent) {})
+			if err != nil {
+				t.Fatalf("Send: %v", err)
+			}
+			if sessionID != newSessionID {
+				t.Fatalf("sessionID = %q, want %q", sessionID, newSessionID)
+			}
+			if finalText != wantFinalText {
+				t.Fatalf("finalText = %q, want %q", finalText, wantFinalText)
+			}
+			if got := recoverCalls.Load(); got != 1 {
+				t.Errorf("RecoverContext calls = %d, want 1", got)
+			}
+			if got := createCalls.Load(); got != 1 {
+				t.Errorf("session creates = %d, want 1", got)
+			}
+
+			mu.Lock()
+			gotPrompt := promptText
+			attempts := promptAttempts
+			gotModelCalls := make(map[string]int, len(modelCalls))
+			for path, n := range modelCalls {
+				gotModelCalls[path] = n
+			}
+			mu.Unlock()
+
+			wantPrompt := recoveredPrefix + originalPrompt
+			if gotPrompt != wantPrompt {
+				t.Errorf("prompt text = %q, want %q", gotPrompt, wantPrompt)
+			}
+			if gotModelCalls["/api/session/"+oldSessionID+"/model"] != 1 ||
+				gotModelCalls["/api/session/"+newSessionID+"/model"] != 1 {
+				t.Errorf("model calls = %#v, want one on old and one on new", gotModelCalls)
+			}
+			if stage == "prompt" && attempts != 2 {
+				t.Errorf("prompt attempts = %d, want 2 (initial 404 + retry)", attempts)
+			}
+			if stage == "model" && attempts != 1 {
+				t.Errorf("prompt attempts = %d, want 1", attempts)
+			}
+		})
+	}
+}
+
+func TestOpenCodeWatchSessionReconcilesFinishedChild(t *testing.T) {
+	const (
+		password = "pw"
+		childID  = "ses_child_done"
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ocRequireAuth(t, w, r, password) {
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/session/"+childID+"/message":
+			// Newest first, matching the server's default ordering.
+			ocWriteJSON(w, map[string]any{"data": []map[string]any{
+				{
+					"id": "msg_idle", "type": "idle", "outcome": "succeeded",
+					"time": map[string]any{"created": time.Now().UnixMilli()},
+				},
+				{
+					"id": "msg_asst_2", "type": "assistant",
+					"time":    map[string]any{"created": time.Now().UnixMilli()},
+					"content": []map[string]any{{"type": "text", "text": "done"}},
+				},
+				{
+					"id": "msg_asst_1", "type": "assistant",
+					"time": map[string]any{"created": time.Now().UnixMilli()},
+					"content": []map[string]any{
+						{"type": "text", "text": "working "},
+						{
+							"type": "tool", "id": "call_1", "name": "bash",
+							"input": map[string]any{"command": "echo hi"},
+							"state": map[string]any{"status": "completed", "output": "hi"},
+						},
+					},
+				},
+			}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/event":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := NewOpenCode(OpenCodeConfig{BaseURL: srv.URL, Password: password})
+	defer p.Close()
+
+	text, summaries, err := p.WatchSession(context.Background(), childID, "thr_child_done", "prov/model", func(StreamEvent) {})
+	if err != nil {
+		t.Fatalf("WatchSession: %v", err)
+	}
+	if text != "working done" {
+		t.Fatalf("text = %q, want %q", text, "working done")
+	}
+	if len(summaries) != 1 || !strings.Contains(summaries[0], "bash") || !strings.Contains(summaries[0], "echo hi") {
+		t.Fatalf("summaries = %#v, want a bash summary with echo hi", summaries)
+	}
+}

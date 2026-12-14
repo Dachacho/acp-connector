@@ -1147,6 +1147,7 @@ export function wireEvents() {
 
 export async function changeModel(selection) {
   if (!selection?.provider || !selection?.model) return;
+  const previous = { ...state.selection };
   state.selection = { provider: selection.provider, model: selection.model };
   writeStored(LAST_MODEL_KEY, JSON.stringify(state.selection));
   renderModelPill();
@@ -1154,6 +1155,14 @@ export async function changeModel(selection) {
 
   const threadId = state.currentThreadId;
   if (!threadId) return;
+
+  /* Switching providers while a turn is running cannot PATCH the active turn
+     (the server returns 409), but the composer can still target the new
+     provider for the next queued or steered prompt. */
+  if (isThreadRunning(threadId) && state.currentThread?.provider && selection.provider !== state.currentThread.provider) {
+    toast(`Next prompt: ${providerLabel(selection.provider)} · ${modelLabel(selection.provider, selection.model)}`, 'info', 2200);
+    return;
+  }
 
   try {
     await patchThread(threadId, { active_provider: selection.provider, active_model: selection.model });
@@ -1164,8 +1173,12 @@ export async function changeModel(selection) {
     renderThreads();
     toast(`${providerLabel(selection.provider)} · ${modelLabel(selection.provider, selection.model)}`, 'info', 2200);
   } catch (err) {
+    if (state.currentThreadId === threadId) {
+      state.selection = previous;
+      renderModelPill();
+      renderThreadMeta();
+    }
     toast(err.message || 'Could not switch model.', 'error');
-    renderModelPill();
   }
 }
 

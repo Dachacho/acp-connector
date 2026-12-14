@@ -68,6 +68,10 @@ func NewCodex(binary string) *Codex {
 
 func (*Codex) Name() string { return "codex" }
 
+func (*Codex) Capabilities() Capabilities {
+	return Capabilities{SupportsMCP: false, PersistentSessions: true, SupportsImages: true}
+}
+
 func (*Codex) Close() error { return nil }
 
 // Cancel is intentionally empty: the orchestrator cancels the Send context
@@ -811,6 +815,19 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 	// completed item can only add content that was never emitted. Codex sends
 	// the same reasoning as deltas and again on item/completed.
 	thoughts := make(codexThoughts, 4)
+	// childThreads maps spawned sub-agent thread IDs to their display title so
+	// their item notifications can stream as native subagent tool updates
+	// instead of leaking into the parent turn.
+	childThreads := make(map[string]string)
+	recordChild := func(id, title string) {
+		if id == "" {
+			return
+		}
+		if prev, ok := childThreads[id]; ok && prev != "subagent" && title == "subagent" {
+			return
+		}
+		childThreads[id] = title
+	}
 
 	finish := func() (string, []string, error) {
 		return text.String(), tools, nil
@@ -897,6 +914,47 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 				return "", nil, err
 			}
 			if u.ThreadID != "" && u.ThreadID != thread {
+				if childTitle, isChild := childThreads[u.ThreadID]; isChild {
+					if f.Method == "item/started" || f.Method == "item/completed" {
+						item := u.Item
+						switch item.Type {
+						case "commandExecution", "fileChange", "mcpToolCall", "webSearch":
+							var summary string
+							switch item.Type {
+							case "commandExecution":
+								summary = item.Command
+							case "fileChange":
+								summary = "Edit files"
+							case "mcpToolCall":
+								summary = item.Tool
+							case "webSearch":
+								summary = "Web search"
+							}
+							summary = truncate(oneLine(summary), codexToolSummaryMax)
+							status := "running"
+							if f.Method == "item/completed" {
+								status = firstNonEmpty(item.Status, "completed")
+							}
+							emit(StreamEvent{
+								Type:     EventSubagent,
+								Native:   true,
+								ToolID:   u.ThreadID,
+								ToolName: childTitle,
+								Status:   "running",
+								Summary:  truncate(oneLine(item.Type+": "+summary), codexSubagentMax),
+								SubagentTool: &SubagentToolUpdate{
+									ID:      item.ID,
+									Name:    item.Type,
+									Status:  status,
+									Summary: summary,
+								},
+							})
+						}
+					}
+				}
+				// Child notifications are surfaced only above; everything else
+				// for a child thread (and all foreign threads) must not touch the
+				// parent turn's text, tools, errors or completion state.
 				continue
 			}
 			if u.TurnID != "" && u.TurnID != turn {
@@ -957,6 +1015,10 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 					if len(agentIDs) == 0 {
 						agentIDs = []string{item.ID}
 					}
+					title := firstNonEmpty(item.AgentPath, "subagent")
+					for _, id := range item.ReceiverThreadIDs {
+						recordChild(id, title)
+					}
 					for _, agentID := range agentIDs {
 						status := codexCollabStatus(item.Status)
 						summary := item.Prompt
@@ -970,7 +1032,7 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 							Type:     EventSubagent,
 							Native:   true,
 							ToolID:   agentID,
-							ToolName: firstNonEmpty(item.AgentPath, "subagent"),
+							ToolName: title,
 							Status:   status,
 							Summary:  truncate(oneLine(summary), codexSubagentMax),
 						})
@@ -978,11 +1040,13 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 				case "subAgentActivity":
 					// Summary ends up as the mirror thread's assistant message, so
 					// it must carry the prompt (if any), never the raw thread UUID.
+					title := firstNonEmpty(item.AgentPath, "subagent")
+					recordChild(item.AgentThreadID, title)
 					emit(StreamEvent{
 						Type:     EventSubagent,
 						Native:   true,
 						ToolID:   firstNonEmpty(item.AgentThreadID, item.ID),
-						ToolName: firstNonEmpty(item.AgentPath, "subagent"),
+						ToolName: title,
 						Status:   codexActivityStatus(item.Kind),
 						Summary:  truncate(oneLine(item.Prompt), codexSubagentMax),
 					})

@@ -2,8 +2,10 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -14,12 +16,21 @@ type openCodeMessage struct {
 	Time    struct {
 		Created int64 `json:"created"`
 	} `json:"time"`
-	Content []struct {
-		Type  string `json:"type"`
-		State struct {
-			Status string `json:"status"`
-		} `json:"state"`
-	} `json:"content"`
+	Content []openCodeMessagePart `json:"content"`
+}
+
+type openCodeMessagePart struct {
+	Type  string          `json:"type"`
+	Text  string          `json:"text"`
+	ID    string          `json:"id"`
+	Name  string          `json:"name"`
+	Input json.RawMessage `json:"input"`
+	State struct {
+		Status  string          `json:"status"`
+		Input   json.RawMessage `json:"input"`
+		Output  json.RawMessage `json:"output"`
+		Content json.RawMessage `json:"content"`
+	} `json:"state"`
 }
 
 // sessionMessages fetches the persisted message list (newest first). It decodes
@@ -34,6 +45,95 @@ func (o *OpenCodeProvider) sessionMessages(ctx context.Context, sessionID string
 		return nil, err
 	}
 	return payload.Data, nil
+}
+
+// reconcileFinishedTranscript reconstructs a fast-finishing child session's
+// assistant text and tool summaries from the persisted message list. The list
+// is newest-first, so messages are walked oldest-first to preserve the
+// chronological order in which assistant output was produced.
+func (o *OpenCodeProvider) reconcileFinishedTranscript(ctx context.Context, sessionID string) (string, []string, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	messages, err := o.sessionMessages(reqCtx, sessionID)
+	if err != nil {
+		return "", nil, err
+	}
+	outcome := ""
+	for _, msg := range messages {
+		if msg.Type == "idle" && msg.Outcome != "" {
+			outcome = msg.Outcome
+			break
+		}
+	}
+	var text strings.Builder
+	var summaries []string
+	for i := len(messages) - 1; i >= 0; i-- {
+		msg := messages[i]
+		if msg.Type != "assistant" {
+			continue
+		}
+		for _, part := range msg.Content {
+			switch part.Type {
+			case "text":
+				text.WriteString(part.Text)
+			case "tool":
+				summaries = append(summaries, openCodePersistedToolSummary(part))
+			}
+		}
+	}
+	if outcome == "" {
+		outcome = "succeeded"
+	}
+	return text.String(), summaries, openCodeOutcomeError(outcome)
+}
+
+// persistedToolOutput extracts a readable one-line tool result from the
+// persisted state, which may be a plain string or a content-part array.
+func persistedToolOutput(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err == nil {
+		return text
+	}
+	if out := firstContentText(raw); out != "" {
+		return out
+	}
+	var obj struct {
+		Text    string          `json:"text"`
+		Output  json.RawMessage `json:"output"`
+		Content json.RawMessage `json:"content"`
+	}
+	if err := json.Unmarshal(raw, &obj); err == nil {
+		if obj.Text != "" {
+			return obj.Text
+		}
+		if text := persistedToolOutput(obj.Output); text != "" {
+			return text
+		}
+		if out := firstContentText(obj.Content); out != "" {
+			return out
+		}
+	}
+	return oneLine(string(raw))
+}
+
+// openCodePersistedToolSummary renders one persisted tool part the same way
+// the live stream does: "name: input-or-output summary".
+func openCodePersistedToolSummary(part openCodeMessagePart) string {
+	input := part.Input
+	if len(input) == 0 {
+		input = part.State.Input
+	}
+	name := openCodeToolName(part.Name, input)
+	start := summarizeToolInput(input)
+	output := persistedToolOutput(part.State.Output)
+	if output == "" {
+		output = persistedToolOutput(part.State.Content)
+	}
+	line := toolCompletionLine(start, oneLine(output))
+	return truncate(name+": "+line, 200)
 }
 
 // latestIdleMessageID returns the newest persisted idle record, used as the

@@ -630,7 +630,7 @@ func TestPruneIdleRuntimeState(t *testing.T) {
 		Text:     "old",
 	})
 
-	task := newDelegateTask(thread.ID, "finished")
+	task := newDelegateTask(thread.ID, store.ProviderOpenCode, "finished")
 	task.finish("done", "ok", "")
 	env.server.mu.Lock()
 	env.server.tasks[task.id] = task
@@ -898,7 +898,7 @@ func TestCancelTaskDuringReservationWindow(t *testing.T) {
 
 	// Publish a reservation exactly as reserveDelegation does, but leave the
 	// turn unarmed to model a cancellation landing inside that window.
-	task := newDelegateTask(parent.ID, "reserved")
+	task := newDelegateTask(parent.ID, store.ProviderOpenCode, "reserved")
 	env.server.mu.Lock()
 	env.server.tasks[task.id] = task
 	env.server.mu.Unlock()
@@ -975,5 +975,112 @@ func TestDeleteRacingDelegateLeavesNoOrphan(t *testing.T) {
 		if len(children) != 0 {
 			t.Fatalf("iteration %d left %d orphaned child threads", i, len(children))
 		}
+	}
+}
+
+func TestDelegateTaskTargetsAnyProviderAndEnforcesDepth(t *testing.T) {
+	env := newTestEnv(t, "")
+	cwd := t.TempDir()
+	acpCalled := make(chan provider.SendParams, 1)
+	env.acp.setSend(func(_ context.Context, p provider.SendParams, _ func(provider.StreamEvent)) (string, string, []string, error) {
+		acpCalled <- p
+		return "acp-child-sess", "acp child reply", nil, nil
+	})
+
+	parent := env.createThread(t, map[string]any{
+		"cwd":      cwd,
+		"provider": store.ProviderOpenCode,
+	})
+
+	status, err := env.server.DelegateTask(context.Background(), mcp.DelegateRequest{
+		ParentThreadID: parent.ID,
+		Title:          "ask acp",
+		Task:           "review plan",
+		Provider:       store.ProviderACP,
+		Model:          "gemini-4-neon-high",
+		Wait:           true,
+	})
+	if err != nil {
+		t.Fatalf("DelegateTask(acp) error = %v", err)
+	}
+	if status.Status != "done" || status.Summary != "acp child reply" {
+		t.Fatalf("status = %+v, want done / acp child reply", status)
+	}
+	gotParams := <-acpCalled
+	if gotParams.Model != "gemini-4-neon-high" {
+		t.Errorf("acp delegated model = %q, want gemini-4-neon-high", gotParams.Model)
+	}
+	if gotParams.MCPURL == "" {
+		t.Error("expected ACP delegated child to receive MCPURL")
+	}
+
+	// Build a depth-2 thread (parent -> child -> grandchild) and verify a 3rd level is rejected.
+	grandchild, err := env.store.CreateThread(store.CreateThreadParams{
+		Title:          "grandchild",
+		CWD:            cwd,
+		ParentThreadID: status.ChildThreadID,
+		ActiveProvider: store.ProviderOpenCode,
+	})
+	if err != nil {
+		t.Fatalf("CreateThread(grandchild): %v", err)
+	}
+	if _, err := env.server.DelegateTask(context.Background(), mcp.DelegateRequest{
+		ParentThreadID: grandchild.ID,
+		Task:           "too deep",
+	}); err == nil || !strings.Contains(err.Error(), "depth") {
+		t.Fatalf("DelegateTask at max depth error = %v, want depth limit error", err)
+	}
+}
+
+func TestRunTurnProvidesRecoverContextForAllProviders(t *testing.T) {
+	env := newTestEnv(t, "")
+	cwd := t.TempDir()
+	recoveredCh := make(chan string, 1)
+	env.opencode.setSend(func(_ context.Context, p provider.SendParams, _ func(provider.StreamEvent)) (string, string, []string, error) {
+		if p.RecoverContext != nil {
+			txt, err := p.RecoverContext()
+			if err != nil {
+				return "", "", nil, err
+			}
+			recoveredCh <- txt
+		}
+		return "oc-sess-1", "ok", nil, nil
+	})
+
+	thread := env.createThread(t, map[string]any{
+		"cwd":      cwd,
+		"provider": store.ProviderOpenCode,
+	})
+
+	events, cancelStream := env.openSSE(t, thread.ID)
+	defer cancelStream()
+
+	// Turn 1: establishes opencode_session_id and opencode_synced_seq.
+	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{
+		"content": "first turn",
+	}, "")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("turn 1 status = %d", resp.StatusCode)
+	}
+	readUntil(t, events, isDone)
+
+	// Turn 2: RecoverContext must now be wired for OpenCode too.
+	resp = env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{
+		"content": "second turn",
+	}, "")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("turn 2 status = %d", resp.StatusCode)
+	}
+	readUntil(t, events, isDone)
+
+	select {
+	case recovered := <-recoveredCh:
+		if !strings.Contains(recovered, "first turn") {
+			t.Errorf("RecoverContext = %q, want it to include 'first turn'", recovered)
+		}
+	default:
+		t.Fatal("expected RecoverContext to be provided on second OpenCode turn")
 	}
 }

@@ -116,3 +116,30 @@ test('redirect targets the visible turn, preserves a rejected draft and excludes
   assert.equal(dom.cancelBtn.hidden, true);
   app.state.liveTurns.delete(id);
 });
+
+test('changeModel rolls back selection on PATCH failure and defers PATCH on running provider switch', async () => {
+  const dom = setupComposer();
+  dom.toasts = document.createElement('div');
+  dom.threadTitle = document.createElement('div');
+  dom.topbarTrail = document.createElement('div');
+  const id = app.state.currentThreadId;
+  app.state.currentThread = { id, provider: 'acp', model: 'gemini-4-neon-high', status: 'idle' };
+  app.state.selection = { provider: 'acp', model: 'gemini-4-neon-high' };
+
+  let calls = 0;
+  app.setFetch(async () => {
+    calls += 1;
+    return { ok: false, status: 409, headers: { get: () => '' }, text: async () => 'cannot switch provider' };
+  });
+  await app.changeModel({ provider: 'opencode', model: 'opencode-go/deepseek-v4.1-flash' });
+  assert.equal(calls, 1);
+  assert.deepEqual({ ...app.state.selection }, { provider: 'acp', model: 'gemini-4-neon-high' });
+
+  // While running, switching provider targets the next/queued prompt without firing a 409 PATCH.
+  app.state.threads = [{ id, provider: 'acp', model: 'gemini-4-neon-high', status: 'running' }];
+  app.syncRunningFromList();
+  calls = 0;
+  await app.changeModel({ provider: 'codex', model: 'default' });
+  assert.equal(calls, 0);
+  assert.deepEqual({ ...app.state.selection }, { provider: 'codex', model: 'default' });
+});

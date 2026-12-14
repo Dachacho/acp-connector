@@ -47,8 +47,8 @@ type sendMessageRequest struct {
 
 // resolveThreadProviderModel falls back to the thread's active provider and
 // model when a request or queued item leaves them unset.
-func resolveThreadProviderModel(thread *store.Thread, providerName, model string) (string, string) {
-	if !knownProvider(providerName) {
+func (s *Server) resolveThreadProviderModel(thread *store.Thread, providerName, model string) (string, string) {
+	if !s.knownProvider(providerName) {
 		providerName = thread.ActiveProvider
 	}
 	if model == "" {
@@ -83,12 +83,12 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	providerName := firstNonEmpty(req.Provider, req.ActiveProvider, req.ActiveProviderCamel, thread.ActiveProvider)
-	if !knownProvider(providerName) {
+	if !s.knownProvider(providerName) {
 		writeError(w, http.StatusBadRequest, "unknown provider: "+providerName)
 		return
 	}
 	model := firstNonEmpty(req.Model, req.ActiveModel, req.ActiveModelCamel)
-	providerName, model = resolveThreadProviderModel(thread, providerName, model)
+	providerName, model = s.resolveThreadProviderModel(thread, providerName, model)
 	if s.providers[providerName] == nil {
 		writeError(w, http.StatusServiceUnavailable, "provider unavailable: "+providerName)
 		return
@@ -500,29 +500,34 @@ func (s *Server) runTurn(
 		s.publishTurnEvent(h, turn, event, thread.ID)
 	}
 
+	p := s.providers[providerName]
+	savedSessionID, syncedSeq := s.providerSession(thread, providerName)
 	params := provider.SendParams{
 		ThreadID:    thread.ID,
-		SessionID:   sessionIDFor(thread, providerName),
+		SessionID:   savedSessionID,
 		CWD:         thread.CWD,
 		Model:       model,
 		Prompt:      prompt,
 		Attachments: attachments,
 	}
-	if providerName == store.ProviderACP {
+	if cp, ok := p.(provider.CapableProvider); ok {
+		if cp.Capabilities().SupportsMCP {
+			params.MCPURL = s.mcpURL(thread.ID)
+		}
+	} else if providerName == store.ProviderACP {
 		params.MCPURL = s.mcpURL(thread.ID)
 	}
-	if providerName == store.ProviderCodex && recoveryBudget > 0 {
-		// A vanished Codex rollout must regain the context it had already
-		// consumed. The synced cursor splits the transcript: this prefix is
-		// replayed from SQLite, while the delta handoff already carries the rest.
-		// Both blocks stay inside the shared 16k handoff budget.
-		upTo := thread.CodexSyncedSeq
+	if recoveryBudget > 0 && syncedSeq > 0 {
+		// Any provider whose saved session vanished (vanished Codex rollout,
+		// restarted ACP child, purged OpenCode session) can lazily replay the
+		// prefix it had already consumed while staying inside the 16k budget.
+		upTo := syncedSeq
 		params.RecoverContext = func() (string, error) {
 			return s.store.BuildHistoryHandoff(thread.ID, upTo, recoveryBudget)
 		}
 	}
 
-	sessionID, finalText, summaries, err := s.sendWithCheckpoint(ctx, s.providers[providerName], params, emit, userSeq)
+	sessionID, finalText, summaries, err := s.sendWithCheckpoint(ctx, p, params, emit, userSeq)
 	if sessionID != "" {
 		_ = s.store.SetProviderSession(thread.ID, providerName, sessionID)
 	}
@@ -603,8 +608,9 @@ func (s *Server) handleCancelTurn(w http.ResponseWriter, r *http.Request) {
 		turn.cancel()
 	}
 	if p := s.providers[thread.ActiveProvider]; p != nil {
+		sid, _ := s.providerSession(thread, thread.ActiveProvider)
 		cancelCtx, cancel := context.WithTimeout(context.Background(), cancelProviderWait)
-		_ = p.Cancel(cancelCtx, sessionIDFor(thread, thread.ActiveProvider))
+		_ = p.Cancel(cancelCtx, sid)
 		cancel()
 	}
 	if turn != nil {

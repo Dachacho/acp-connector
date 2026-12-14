@@ -46,6 +46,7 @@ type DelegateRequest struct {
 	ParentThreadID string
 	Title          string
 	Task           string
+	Provider       string
 	Model          string
 	CWD            string
 	Wait           bool
@@ -248,11 +249,12 @@ func (s *Server) handleToolCall(ctx context.Context, raw json.RawMessage, parent
 
 func (s *Server) callDelegateTask(ctx context.Context, raw json.RawMessage, parentThreadID string) (any, *rpcError) {
 	var args struct {
-		Title string `json:"title"`
-		Task  string `json:"task"`
-		Model string `json:"model"`
-		CWD   string `json:"cwd"`
-		Wait  bool   `json:"wait"`
+		Title    string `json:"title"`
+		Task     string `json:"task"`
+		Provider string `json:"provider"`
+		Model    string `json:"model"`
+		CWD      string `json:"cwd"`
+		Wait     bool   `json:"wait"`
 	}
 	if err := decodeArguments(raw, &args); err != nil {
 		return nil, invalidParams("invalid delegate_task arguments: " + err.Error())
@@ -268,6 +270,7 @@ func (s *Server) callDelegateTask(ctx context.Context, raw json.RawMessage, pare
 		ParentThreadID: parentThreadID,
 		Title:          args.Title,
 		Task:           args.Task,
+		Provider:       args.Provider,
 		Model:          args.Model,
 		CWD:            args.CWD,
 		Wait:           args.Wait,
@@ -421,6 +424,10 @@ func buildToolDefinitions() []map[string]any {
 					"task": map[string]any{
 						"type":        "string",
 						"description": "Full instruction for the child agent.",
+					},
+					"provider": map[string]any{
+						"type":        "string",
+						"description": "Optional target provider name (for example opencode, acp, or codex). Defaults to opencode.",
 					},
 					"model": map[string]any{
 						"type":        "string",

@@ -130,6 +130,17 @@ func run() error {
 		defer codex.Close()
 		providers[store.ProviderCodex] = codex
 	}
+
+	// Clear cached sessions for ephemeral providers (such as stdio ACP) so a
+	// daemon restart forces a full context handoff instead of assuming an
+	// in-memory session survived the previous process.
+	for name, p := range providers {
+		if p != nil && !provider.CapabilitiesOf(p).PersistentSessions {
+			if err := st.ClearProviderSessions(name); err != nil {
+				logger.Printf("clear %s sessions on startup: %v", name, err)
+			}
+		}
+	}
 	api := httpapi.New(httpapi.Config{
 		Store:      st,
 		Providers:  providers,

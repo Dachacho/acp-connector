@@ -77,6 +77,41 @@ func (st *openCodeStreamState) joinParts() string {
 	return b.String()
 }
 
+// createSession creates a fresh OpenCode session scoped to cwd.
+func (o *OpenCodeProvider) createSession(ctx context.Context, cwd string) (string, error) {
+	var created struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	body := map[string]any{
+		"title":    "acp-connector",
+		"location": map[string]string{"directory": cwd},
+	}
+	if err := o.request(ctx, http.MethodPost, "/api/session", body, &created); err != nil {
+		return "", err
+	}
+	if created.Data.ID == "" {
+		return "", errors.New("opencode: session create returned no id")
+	}
+	return created.Data.ID, nil
+}
+
+// selectModel switches the session's model. A blank model leaves the default.
+func (o *OpenCodeProvider) selectModel(ctx context.Context, sessionID, model string) error {
+	if model == "" {
+		return nil
+	}
+	providerID, modelID, err := splitModelRef(model)
+	if err != nil {
+		return err
+	}
+	body := map[string]any{
+		"model": map[string]string{"providerID": providerID, "id": modelID},
+	}
+	return o.request(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/model", body, nil)
+}
+
 // Send creates/selects a session, streams the turn's SSE events, and returns
 // when the turn reaches a terminal execution event.
 func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(StreamEvent)) (string, string, []string, error) {
@@ -90,38 +125,55 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 		return "", "", nil, err
 	}
 
+	reusedSession := p.SessionID != ""
 	sessionID := p.SessionID
 	createdNew := sessionID == ""
 	if createdNew {
-		var created struct {
-			Data struct {
-				ID string `json:"id"`
-			} `json:"data"`
-		}
-		body := map[string]any{
-			"title":    "acp-connector",
-			"location": map[string]string{"directory": p.CWD},
-		}
-		if err := o.request(ctx, http.MethodPost, "/api/session", body, &created); err != nil {
+		id, err := o.createSession(ctx, p.CWD)
+		if err != nil {
 			return "", "", nil, err
 		}
-		sessionID = created.Data.ID
-		if sessionID == "" {
-			return "", "", nil, errors.New("opencode: session create returned no id")
-		}
+		sessionID = id
 	}
 
-	if p.Model != "" {
-		providerID, modelID, err := splitModelRef(p.Model)
+	// A saved session can vanish between turns (server restart, deleted
+	// session). Recover lazily: the local transcript prefix is re-injected
+	// only after a verified 404 so healthy turns never pay for the query.
+	promptText := p.Prompt
+	recoveryAttempted := false
+	recoverLostSession := func() (string, error) {
+		recoveryAttempted = true
+		if p.RecoverContext != nil {
+			recovered, err := p.RecoverContext()
+			if err != nil {
+				return "", fmt.Errorf("opencode: rebuild context: %w", err)
+			}
+			if recovered != "" {
+				promptText = recovered + promptText
+			}
+		}
+		newID, err := o.createSession(ctx, p.CWD)
 		if err != nil {
+			return "", err
+		}
+		if err := o.selectModel(ctx, newID, p.Model); err != nil {
+			return newID, err
+		}
+		return newID, nil
+	}
+
+	if err := o.selectModel(ctx, sessionID, p.Model); err != nil {
+		if !reusedSession || !isOpenCodeNotFound(err) {
 			return sessionID, "", nil, err
 		}
-		body := map[string]any{
-			"model": map[string]string{"providerID": providerID, "id": modelID},
+		newID, recoverErr := recoverLostSession()
+		if newID != "" {
+			sessionID = newID
 		}
-		if err := o.request(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/model", body, nil); err != nil {
-			return sessionID, "", nil, err
+		if recoverErr != nil {
+			return sessionID, "", nil, recoverErr
 		}
+		createdNew = true
 	}
 
 	// Remember the newest idle record before prompting. If the stream drops and
@@ -137,14 +189,18 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 	// for the shared SSE stream to be live so early events are not lost to a
 	// connection that has not been established yet.
 	events, unsubscribe := o.subscribe(sessionID)
-	defer unsubscribe()
+	defer func() {
+		if unsubscribe != nil {
+			unsubscribe()
+		}
+	}()
 	// activeForms are the Form API prompts this turn is still waiting on. They
 	// are forgotten (and dismissed in the UI) when the turn ends for any reason.
 	activeForms := make(map[string]struct{})
 	defer o.cleanupActiveForms(p.ThreadID, activeForms, emit)
 	o.waitForConnect(ctx, openCodeConnectWait)
 
-	prompt := map[string]any{"text": p.Prompt}
+	prompt := map[string]any{"text": promptText}
 	if len(p.Attachments) > 0 {
 		// OpenCode v2 PromptInput.FileAttachment: each file is a data URI plus a
 		// display name. `files` must be omitted entirely when empty
@@ -160,7 +216,28 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 		prompt["files"] = files
 	}
 	promptedAt := time.Now().UnixMilli()
-	if err := o.request(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/prompt", prompt, nil); err != nil {
+	err := o.request(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/prompt", prompt, nil)
+	if err != nil && reusedSession && !recoveryAttempted && isOpenCodeNotFound(err) {
+		newID, recoverErr := recoverLostSession()
+		if newID != "" {
+			sessionID = newID
+		}
+		if recoverErr != nil {
+			return sessionID, "", nil, recoverErr
+		}
+		// The old session is gone; mirror the fresh session's events instead.
+		// A brand-new session has no prior idle record, so drop the baseline.
+		if unsubscribe != nil {
+			unsubscribe()
+			unsubscribe = nil
+		}
+		events, unsubscribe = o.subscribe(sessionID)
+		baselineIdle = ""
+		prompt["text"] = promptText
+		promptedAt = time.Now().UnixMilli()
+		err = o.request(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/prompt", prompt, nil)
+	}
+	if err != nil {
 		if ctx.Err() != nil {
 			// The prompt may have been queued before the context was
 			// cancelled; stop the run instead of leaking it.
@@ -444,7 +521,7 @@ func (o *OpenCodeProvider) WatchSession(ctx context.Context, sessionID, threadID
 	// exists means it finished before this watch subscribed.
 	baselineIdle := o.latestIdleMessageID(ctx, sessionID)
 	if baselineIdle != "" {
-		return "", nil, nil
+		return o.reconcileFinishedTranscript(ctx, sessionID)
 	}
 
 	idle := time.NewTimer(o.turnIdle)

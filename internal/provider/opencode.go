@@ -154,6 +154,36 @@ func NewOpenCode(cfg OpenCodeConfig) *OpenCodeProvider {
 // Name implements Provider.
 func (o *OpenCodeProvider) Name() string { return "opencode" }
 
+// Capabilities implements CapableProvider.
+func (o *OpenCodeProvider) Capabilities() Capabilities {
+	return Capabilities{
+		SupportsMCP:        false,
+		PersistentSessions: true,
+		SupportsImages:     true,
+	}
+}
+
+// openCodeHTTPError is a non-2xx response from the OpenCode HTTP API. The
+// typed status lets callers distinguish a vanished session (404) from other
+// failures without parsing the error string.
+type openCodeHTTPError struct {
+	Method     string
+	Path       string
+	Status     string
+	Body       string
+	StatusCode int
+}
+
+func (e *openCodeHTTPError) Error() string {
+	return fmt.Sprintf("opencode: %s %s: %s: %s", e.Method, e.Path, e.Status, e.Body)
+}
+
+// isOpenCodeNotFound reports whether err is an HTTP 404 from the OpenCode API.
+func isOpenCodeNotFound(err error) bool {
+	var httpErr *openCodeHTTPError
+	return errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusNotFound
+}
+
 // start launches the shared SSE subscriber. It is idempotent and is also
 // called lazily by Send.
 func (o *OpenCodeProvider) start(ctx context.Context) error {
@@ -232,7 +262,13 @@ func (o *OpenCodeProvider) request(ctx context.Context, method, path string, bod
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("opencode: %s %s: %s: %s", method, path, resp.Status, strings.TrimSpace(string(msg)))
+		return &openCodeHTTPError{
+			Method:     method,
+			Path:       path,
+			Status:     resp.Status,
+			Body:       strings.TrimSpace(string(msg)),
+			StatusCode: resp.StatusCode,
+		}
 	}
 	if out == nil {
 		_, _ = io.Copy(io.Discard, resp.Body)
