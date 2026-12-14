@@ -254,7 +254,7 @@ Vanilla HTML + CSS + native ES modules (`web/index.html`, `web/style.css`, `web/
   - Unified model dropdown (`Gemini 4 Neon` / `DeepSeek V4.1 Flash` / `DeepSeek V4 Pro`) that switches provider mid-thread seamlessly
   - Streaming markdown renderer (lightweight inline parser for code blocks, inline code, bold, lists, links—zero heavy CDN deps)
   - Collapsible tool-call pills + live subagent status cards
-  - During a turn, press Enter to queue, choose Stop to interrupt, or choose Redirect to interrupt and send the draft next.
+  - During a turn, press Enter to queue, choose Stop to interrupt, or choose Steer on a queued prompt to interrupt and send it next. ⌘/Ctrl+Enter steers with the current draft. Click the Queue heading to collapse multiple prompts.
   - Stop/Cancel button + quick Git Diff drawer + live server RSS badge in the sidebar footer!
   - Prompt queue while a turn streams: compact queue bar with pause badge, resume/clear, per-item send-now/edit/remove, and live hydration across tabs.
   - Image paste/drop attachments: up to 4 images per message, persisted on disk and rendered as thumbnails with a lightbox.

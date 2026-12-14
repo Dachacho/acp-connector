@@ -289,6 +289,22 @@ export function scheduleThreadsRefresh() {
   runtime.threadsRefreshTimer = setTimeout(() => { loadThreads(); }, 450);
 }
 
+export function handlePromptKey(event) {
+  if (handleSlashKey(event)) return;
+  if (event.key !== 'Enter' || event.shiftKey || event.isComposing || runtime.composing) return;
+  event.preventDefault();
+  if (dom.sendBtn.disabled || event.repeat) return;
+  const id = state.currentThreadId;
+  if ((event.metaKey || event.ctrlKey) && isThreadRunning(id)) {
+    if (state.cancelling.has(id) || !state.liveTurns.get(id)?.turnId) {
+      toast('Wait for the active turn before steering.', 'info');
+      return;
+    }
+    return sendMessage({ redirect: true });
+  }
+  return sendMessage();
+}
+
 export function setRunningUI() {
   const threadId = state.currentThreadId;
   const hasThread = Boolean(threadId);
@@ -303,21 +319,19 @@ export function setRunningUI() {
   /* The composer stays usable while a turn streams: Enter queues a follow-up. */
   const hasAttachments = state.pendingAttachments.length > 0;
   dom.sendBtn.disabled = !canCompose || state.creating || (!dom.prompt.value.trim() && !hasAttachments);
-  if (dom.redirectBtn) {
-    dom.redirectBtn.hidden = !running || !live?.turnId || Boolean(mirrored);
-    dom.redirectBtn.disabled = cancelling || dom.sendBtn.disabled;
-  }
   dom.prompt.disabled = !canCompose;
   if (dom.attachBtn) dom.attachBtn.disabled = !canCompose;
-  if (dom.cancelBtnText) dom.cancelBtnText.textContent = cancelling ? 'Stopping…' : 'Stop';
+  dom.cancelBtn.title = cancelling ? 'Stopping…' : 'Stop current turn';
+  dom.cancelBtn.setAttribute('aria-label', dom.cancelBtn.title);
+  dom.prompt.setAttribute('aria-keyshortcuts', running && !mirrored ? 'Enter Meta+Enter Control+Enter' : 'Enter');
   if (state.drafting) {
     dom.prompt.placeholder = 'What do you want to work on?';
     dom.sendBtn.title = 'Create thread and send';
     dom.sendBtn.setAttribute('aria-label', 'Create thread and send');
   } else if (hasThread) {
     dom.prompt.placeholder = mirrored ? 'Viewing a mirrored agent…'
-      : running ? 'Enter to queue, or redirect to stop and send now…' : 'Ask a question or request changes…';
-    dom.sendBtn.title = running ? 'Queue follow-up' : 'Send message';
+      : running ? 'Queue a follow-up…' : 'Ask a question or request changes…';
+    dom.sendBtn.title = running ? 'Enter to queue · ⌘/Ctrl + Enter to interrupt and steer' : 'Send message';
     dom.sendBtn.setAttribute('aria-label', running ? 'Queue follow-up' : 'Send message');
   } else {
     dom.prompt.placeholder = 'Select or create a thread to start…';
@@ -699,7 +713,7 @@ export function cacheDom() {
     'threadList', 'threadEmpty', 'resolvedFoot', 'resolvedPop', 'resolvedList', 'rssBadge', 'rssText', 'providerChips',
     'threadSearch', 'threadSearchKbd', 'sidebarFoot',
     'threadTitle', 'crumbRepo', 'crumbRepoSep', 'crumbBranch', 'crumbBranchName', 'crumbBranchSep',
-    'cancelBtn', 'redirectBtn',
+    'cancelBtn',
     'modelPicker', 'modelPillBtn', 'modelPillLabel', 'modelPillEffort',
     'modelPop', 'modelSearch', 'modelList', 'modelCount',
     'messages', 'messagesInner', 'subagentBar', 'childBanner', 'composer', 'queueBar', 'promptInput', 'sendBtn',
@@ -721,7 +735,6 @@ export function cacheDom() {
   for (const key of Object.keys(dom)) delete dom[key];
   for (const id of ids) dom[id] = document.getElementById(id);
   dom.prompt = dom.promptInput;
-  dom.cancelBtnText = dom.cancelBtn?.querySelector('span') || null;
   if (dom.brandMark) dom.brandMark.replaceChildren(logoMark(21));
 }
 
@@ -929,15 +942,9 @@ export function wireEvents() {
   dom.prompt.addEventListener('compositionstart', () => { runtime.composing = true; });
   dom.prompt.addEventListener('compositionend', () => { runtime.composing = false; });
 
-  dom.prompt.addEventListener('keydown', (event) => {
-    if (handleSlashKey(event)) return;
-    if (event.key !== 'Enter' || event.shiftKey || event.isComposing || runtime.composing) return;
-    event.preventDefault();
-    if (!dom.sendBtn.disabled) sendMessage();
-  });
+  dom.prompt.addEventListener('keydown', handlePromptKey);
 
   dom.cancelBtn.addEventListener('click', cancelTurn);
-  dom.redirectBtn.addEventListener('click', () => sendMessage({ redirect: true }));
 
   dom.submitQuestionBtn?.addEventListener('click', submitQuestion);
   dom.cancelQuestionBtn?.addEventListener('click', cancelQuestion);

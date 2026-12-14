@@ -280,7 +280,7 @@ export async function sendMessage({ redirect = false } = {}) {
     });
     if (raw?.redirected) {
       revokeAttachmentUrls(pendingAttachments);
-      toast('Redirect accepted. Your instruction runs next.', 'info', 1800);
+      toast('Your instruction runs next.', 'info', 1800);
       return;
     }
     if (raw && typeof raw === 'object' && raw.queued) {

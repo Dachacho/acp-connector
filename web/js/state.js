@@ -169,6 +169,7 @@ export const runtime = {
   localAttachmentSeq: 0,
   collectingPersistedSubs: false,
   queueEditId: '',
+  collapsedQueueId: '',
 };
 
 export const slashPick = { open: false, active: 0, rows: [], query: '' };
@@ -189,6 +190,9 @@ export function el(tag, className, text) {
 }
 
 export const ICONS = {
+  queue: ['M3 6h2m4 0h12M3 12h2m4 0h12M3 18h2m4 0h8'],
+  pencil: ['m15 5 4 4M4 20l4-1L21 6l-4-4L4 15z'],
+  cross: ['M6 6l12 12M18 6 6 18'],
   folder: ['M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z'],
   copy: ['M9 9h12v12H9zM5 15H3V3h12v2'],
   wrap: ['M3 5h18M3 11h14a4 4 0 0 1 0 8h-6m3-3-3 3 3 3M3 18h3'],

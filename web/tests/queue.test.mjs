@@ -76,3 +76,19 @@ test('pruneThreadState drops cached queues and pending user echoes', () => {
   assert.equal(state.pendingUserEchoes[0].threadId, 'other');
   assert.equal(state.pendingUserEchoes[0].text, 'x');
 });
+
+test('multiple prompts collapse and expand without losing queue actions', () => {
+  const app = loadApp();
+  const bar = app.dom.queueBar = app.document.createElement('div');
+  app.state.currentThreadId = 'a';
+  app.state.queues.set('a', { items: [{ id: '1', content: 'first' }, { id: '2', content: 'second' }] });
+  app.renderQueueBar();
+  const title = bar.querySelector('.queue-title');
+  assert.equal(title.getAttribute('aria-expanded'), 'true');
+  title.dispatch('click');
+  app.renderQueueBar();
+  assert.equal(bar.querySelector('.queue-list').hidden, true);
+  bar.querySelector('.queue-title').dispatch('click');
+  assert.equal(bar.querySelector('.queue-list').hidden, false);
+  assert.equal(bar.querySelector('.queue-btn-send').textContent, 'Steer');
+});

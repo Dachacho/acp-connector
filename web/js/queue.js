@@ -1,5 +1,5 @@
 /* acp-connector web UI — queue module. Native ES module, zero build step. */
-import { dom, el, state, toast, runtime } from './state.js';
+import { dom, el, svgIcon, state, toast, runtime } from './state.js';
 import { api } from './api.js';
 import { normalizeAttachments, normalizeQueueState, normalizeQueuedItems } from './normalize.js';
 import { appendUserMessage, renderUserAttachments } from './timeline.js';
@@ -56,6 +56,13 @@ export function applyUserMessageEvent(threadId, event) {
 export function queueButton(label, kind, handler) {
   const button = el('button', `queue-btn queue-btn-${kind}`, label);
   button.type = 'button';
+  const icon = { edit: 'pencil', remove: 'cross' }[kind];
+  if (icon) {
+    button.replaceChildren(svgIcon(icon));
+    button.title = label + ' queued prompt';
+    button.setAttribute('aria-label', button.title);
+  }
+  if (kind === 'send') button.title = 'Interrupt current turn and send this next';
   button.addEventListener('click', (event) => {
     event.preventDefault();
     event.stopPropagation();
@@ -104,7 +111,7 @@ export function queueRow(threadId, item) {
   }
   const actions = el('div', 'queue-actions');
   actions.append(
-    queueButton('Send now', 'send', () => queueRequest(threadId, 'send-now', item.id)),
+    queueButton('Steer', 'send', () => queueRequest(threadId, 'send-now', item.id)),
     queueButton('Edit', 'edit', () => { runtime.queueEditId = item.id; renderQueueBar(); }),
     queueButton('Remove', 'remove', () => queueRequest(threadId, 'remove', item.id)),
   );
@@ -121,24 +128,46 @@ export function renderQueueBar() {
     bar.hidden = true;
     bar.replaceChildren();
     runtime.queueEditId = '';
+    runtime.collapsedQueueId = '';
     return;
   }
 
   const frag = document.createDocumentFragment();
   const head = el('div', 'queue-head');
-  head.appendChild(el('span', 'queue-title', `Queued (${queue.items.length})`));
+  const multiple = queue.items.length > 1;
+  if (!multiple) runtime.collapsedQueueId = '';
+  const title = el(multiple ? 'button' : 'span', 'queue-title');
+  title.append(svgIcon('queue'), el('span', '', 'Queue'), el('span', 'queue-count', queue.items.length));
+  if (multiple) {
+    title.type = 'button';
+    title.appendChild(svgIcon('chevron'));
+  }
+  head.appendChild(title);
   if (queue.paused) head.appendChild(el('span', 'queue-badge', 'Paused'));
   head.appendChild(el('span', 'queue-spacer'));
   if (queue.paused) {
     head.appendChild(queueButton('Resume', 'resume', () => queueRequest(threadId, 'resume')));
   }
-  const clear = queueButton('Clear', 'clear', () => queueRequest(threadId, 'clear'));
+  const clear = queueButton('Clear all', 'clear', () => queueRequest(threadId, 'clear'));
   clear.disabled = queue.items.length === 0;
   head.appendChild(clear);
   frag.appendChild(head);
 
   if (queue.items.length) {
     const list = el('div', 'queue-list');
+    if (multiple) {
+      list.id = 'queuedPrompts';
+      title.setAttribute('aria-controls', list.id);
+      const sync = () => {
+        list.hidden = runtime.collapsedQueueId === threadId;
+        title.setAttribute('aria-expanded', String(!list.hidden));
+      };
+      title.addEventListener('click', () => {
+        runtime.collapsedQueueId = list.hidden ? '' : threadId;
+        sync();
+      });
+      sync();
+    }
     for (const item of queue.items) list.appendChild(queueRow(threadId, item));
     frag.appendChild(list);
   } else {
