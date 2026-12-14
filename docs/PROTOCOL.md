@@ -943,10 +943,16 @@ to inspect the installed protocol.
   using the model and displayName fields from visible data entries.
   CLI 0.177.4 advertises each model’s supportedReasoningEfforts[].reasoningEffort
   and defaultReasoningEffort. Pass the selected value as effort in turn/start
-  on both new and resumed threads. Keep the model field free of picker suffixes.
+  on both new and resumed threads, and pass the selected model on turn/start
+  as well when it is not empty or `default` so mid-thread model switches take
+  effect on resumed threads. Keep the model field free of picker suffixes.
 - Use `thread/start` or `thread/resume` with cwd, modelProvider=openai,
   sandbox=danger-full-access, approvalPolicy=never and optional model. Resume
   takes threadId and excludeTurns=true. Save the returned thread.id.
+- MCP servers are passed as `config.mcp_servers.<name>.url` on
+  `thread/start` and `thread/resume` (the connector registers `acp-connector`
+  with its local `/mcp` URL); omit `config` entirely when no MCP URL is
+  configured.
 - `turn/start` takes threadId and input entries of type text (text) or
   localImage (path). Match notifications to the returned turn.id.
   Stream `item/agentMessage/delta`, handle tool items via `item/started`
@@ -960,9 +966,12 @@ to inspect the installed protocol.
   `account/rateLimits/updated`; if critical frames still exceed the bounds,
   fail explicitly rather than returning a truncated successful turn. Terminal
   `error`, `thread/status/changed` and `turn/completed` notifications queued
-  before the `turn/start` response belong to the previous turn and must be
-  discarded both before and after that call, or a stale `idle` can turn a
-  partial EOF into a false success.
+  before `turn/start` belong to the previous turn and are discarded. After
+  `turn/start` returns the new `turn.id`, keep frames once a `turn/started` or
+  a frame carrying that turn id appears, dropping only pre-turn terminals or
+  terminals explicitly belonging to a different turn. Otherwise stale `idle`
+  can turn a partial EOF into a false success, while fast new turns and
+  immediate errors must not be discarded.
 - **`idle` is a precursor, not a terminal signal.** `thread/status/changed`
   with `status.type == "idle"` arrives *before* `turn/completed` on every
   observed turn, so ending the turn there looks harmless — but a following
@@ -971,8 +980,10 @@ to inspect the installed protocol.
   `turn/completed`, bounded by a watchdog (~3s, then close stdin) so a turn
   that never sends one cannot block the reader forever.
 - `systemError` **is** terminal and has no `turn/completed` on the auth and
-  transport failure paths; fail with the last `error` message. Emit token
-  usage exactly once, on whichever terminal path actually ends the turn.
+  transport failure paths; fail with the last `error` message. Stream
+  non-final token/context usage on every `thread/tokenUsage/updated` so the UI
+  context meter moves live, and emit the single `Final: true` usage snapshot on
+  whichever terminal path actually ends the turn.
 - `error` notifications carry `{error:{message}, willRetry}` retry progress
   (`Reconnecting... 2/5`). `willRetry == false` is fatal. Keep the last
   message: it is the only explanation attached to a later `systemError`.
@@ -982,7 +993,16 @@ to inspect the installed protocol.
   `userMessage` items, so decoding every item into one struct fails the turn.
   Decode those fields as raw JSON. Item types observed: userMessage,
   agentMessage, reasoning, commandExecution, fileChange, mcpToolCall,
-  webSearch, plan, collabAgentToolCall, subAgentActivity.
+  webSearch, plan, collabAgentToolCall, subAgentActivity. Normalize tool items
+  for both parent tools and child subagent tools: `commandExecution` →
+  `run_command` (unwrap leading `/bin/zsh -lc '...'` or `/bin/sh -c '...'`),
+  `fileChange` → `edit_file` (unique `changes[].path` joined by comma),
+  `mcpToolCall` → `call_mcp_tool` (`server/tool`, else tool or server), and
+  `webSearch` → `web_search` (`query`, action query, action URL, then
+  `Web search`). Parent completed tools persist `toolName: summary` rows.
+  An in-flight `mcpToolCall` (between `item/started` and its matching
+  `item/completed`) suppresses the turn idle timeout, so long blocking MCP
+  calls such as `delegate_task`/`wait_tasks` do not abort the turn.
 - Reasoning streams as `item/reasoning/summaryTextDelta` (human-readable) and
   `item/reasoning/textDelta` (raw). Prefer the summary and use the text only
   when no summary was seen for that item. Not every model emits summaries:
@@ -992,7 +1012,11 @@ to inspect the installed protocol.
 - Subagents appear as `collabAgentToolCall` (with `receiverThreadIds` and
   `agentsStates`) and `subAgentActivity` (with `agentThreadId`). Key the card
   on the agent thread id, not on the collab call id, or every follow-up call
-  duplicates the card. The agent thread id is a real Codex thread id.
+  duplicates the card. The agent thread id is a real Codex thread id. A
+  completed `collabAgentToolCall` only means the call (spawnAgent/sendInput)
+  finished, not that the subagent did: derive per-agent terminal status from
+  `agentsStates[agentId].status`, a completed `closeAgent`, or a
+  `failed`/`interrupted` call, otherwise keep the agent `running`.
 - `account/rateLimits/updated` streams during a turn and
   `account/rateLimits/read` returns the same snapshot on demand:
   `primary`/`secondary` windows with `usedPercent`, `windowDurationMins`
@@ -1001,9 +1025,12 @@ to inspect the installed protocol.
 - Attachments: `localImage` with an absolute `path` is accepted by
   `turn/start` even though the generated schema only advertises `url` and
   `fileId`. A `data:` URL also works.
-- Cancellation: write `turn/interrupt` with threadId and turnId, allow ~1s for
-  the server to persist the partial rollout, then kill the process group.
-  A thread interrupted this way resumes correctly on the next turn.
+- Cancellation: write `turn/interrupt` with threadId and turnId, allow up to
+  ~1s for the server to persist the partial rollout, but stop waiting as soon
+  as the turn stream finishes, then kill the process group. A thread
+  interrupted this way resumes correctly on the next turn. Capture up to 4 KiB
+  of bounded stderr and append its trimmed tail to an unexpected close error
+  for crash diagnostics.
 - `thread/resume` failures are not interchangeable. Only a vanished thread
   is safe to recover from by starting a new one: CLI 0.164.0 reports
   `no rollout found for thread id <id>` (code -32600) for a deleted, archived,
@@ -1012,4 +1039,14 @@ to inspect the installed protocol.
   resume error — `invalid session id`, `-32603 internal error`, a thread busy
   in another client — must surface: falling back silently starts a fresh
   thread and drops the conversation.
-- Close stdin on completion. Unsupported server requests receive error -32601.
+- Process pool: keep a 1-slot warm app-server process after a clean turn
+  (checkout/checkin resets the turn target and pending frames, drains stale
+  frames, and discards failed, cancelled, or idle-closed processes); an idle
+  timer closes it after 2 minutes so idle RAM returns to zero while follow-up
+  turns skip the cold spawn plus `initialize`/`account/read` tax. A single
+  persistent stdout reader goroutine per process owns `bufio.Scanner.Scan()` so
+  the warm process can be reused across turns; a dead cached process is
+  replaced once on a pre-turn transport failure.
+- Close stdin when discarding a process or after idle reaping; a clean turn
+  returns the process to the warm pool instead. Unsupported server requests
+  receive error -32601.

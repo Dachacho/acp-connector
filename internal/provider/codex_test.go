@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func codexFixture(lines string) *codexRPC {
@@ -37,10 +38,13 @@ func TestCodexStream(t *testing.T) {
 {"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"completed"}}}`)
 	var events []StreamEvent
 	text, tools, err := (&Codex{}).stream(r, "s", "t", func(e StreamEvent) { events = append(events, e) })
-	if err != nil || text != "OK" || len(tools) != 1 || tools[0] != "pwd" {
+	if err != nil || text != "OK" || len(tools) != 1 || tools[0] != "run_command: pwd" {
 		t.Fatalf("text %q tools %v error %v", text, tools, err)
 	}
-	if len(events) != 4 || events[0].Type != EventToolStart || events[1].Type != EventToolEnd || events[2].Text != "OK" || events[3].Usage == nil || events[3].Usage.TotalTokens != 25 {
+	if len(events) != 6 || events[0].Type != EventToolStart || events[1].Type != EventToolEnd ||
+		events[0].ToolName != "run_command" || events[0].Summary != "pwd" ||
+		events[2].Text != "OK" || events[3].Usage == nil || events[3].Usage.Final ||
+		events[5].Usage == nil || !events[5].Usage.Final || events[5].Usage.TotalTokens != 25 {
 		t.Fatalf("events %+v", events)
 	}
 }
@@ -85,8 +89,11 @@ echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","stat
 	if err != nil || len(models) != 1 || models[0].DefaultEffort != "low" || strings.Join(models[0].ReasoningEfforts, ",") != "low,ultra" {
 		t.Fatalf("models %+v, err %v", models, err)
 	}
-	for _, tc := range []struct{ session, selection, effort string }{
-		{"", "test#effort=ultra", "ultra"}, {"s", "test#effort=low", "low"}, {"s", "test", ""},
+	for _, tc := range []struct{ session, selection, effort, model string }{
+		{"", "test#effort=ultra", "ultra", "test"},
+		{"s", "test#effort=low", "low", "test"},
+		{"s", "test", "", "test"},
+		{"s", "default", "", ""},
 	} {
 		if err := os.WriteFile(os.Getenv("REQUESTS"), nil, 0600); err != nil {
 			t.Fatal(err)
@@ -100,12 +107,23 @@ echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","stat
 			t.Fatal(err)
 		}
 		lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-		if len(lines) != 5 || !strings.Contains(lines[3], `"model":"test"`) || !strings.Contains(lines[3], `"sandbox":"danger-full-access"`) {
+		if len(lines) != 5 || !strings.Contains(lines[3], `"sandbox":"danger-full-access"`) {
 			t.Fatalf("requests %s", data)
 		}
-		var turn struct{ Params struct{ Effort string } }
+		if tc.model != "" && !strings.Contains(lines[3], `"model":"`+tc.model+`"`) {
+			t.Fatalf("thread/start missing model %q: %s", tc.model, lines[3])
+		}
+		if tc.model == "" && strings.Contains(lines[3], `"model"`) {
+			t.Fatalf("thread/start unexpectedly has model: %s", lines[3])
+		}
+		var turn struct {
+			Params struct{ Effort, Model string }
+		}
 		if err := json.Unmarshal([]byte(lines[4]), &turn); err != nil || turn.Params.Effort != tc.effort {
 			t.Fatalf("turn %s, want effort %q", lines[4], tc.effort)
+		}
+		if turn.Params.Model != tc.model {
+			t.Fatalf("turn %s model = %q, want %q", lines[4], turn.Params.Model, tc.model)
 		}
 	}
 }
@@ -188,12 +206,179 @@ func TestCodexCollabBecomesNativeSubagent(t *testing.T) {
 func TestCodexCapabilities(t *testing.T) {
 	var c Provider = NewCodex("codex")
 	got := CapabilitiesOf(c)
-	want := Capabilities{SupportsMCP: false, PersistentSessions: true, SupportsImages: true, SupportsSessionLoad: false}
+	want := Capabilities{SupportsMCP: true, PersistentSessions: true, SupportsImages: true, SupportsSessionLoad: false}
 	if got != want {
 		t.Fatalf("Capabilities() = %+v, want %+v", got, want)
 	}
 	if got := c.(CapableProvider).Capabilities(); got != want {
 		t.Fatalf("direct Capabilities() = %+v, want %+v", got, want)
+	}
+}
+
+func TestCodexSendMCPConfig(t *testing.T) {
+	const mcpURL = "http://127.0.0.1:7337/mcp"
+	for _, tc := range []struct {
+		name       string
+		sessionID  string
+		mcpURL     string
+		missing    bool
+		wantThread []string
+	}{
+		{"new thread with mcp", "", " " + mcpURL + " ", false, []string{"thread/start"}},
+		{"resume with mcp", "s", mcpURL, false, []string{"thread/resume"}},
+		{"missing rollout fallback with mcp", "s", mcpURL, true, []string{"thread/resume", "thread/start"}},
+		{"empty mcp omits config", "", "", false, []string{"thread/start"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			binary := filepath.Join(dir, "codex")
+			t.Setenv("REQUESTS", filepath.Join(dir, "requests"))
+			if tc.missing {
+				t.Setenv("MISSING", "1")
+			} else {
+				t.Setenv("MISSING", "0")
+			}
+			script := `#!/bin/sh
+id=0
+reply() { id=$((id+1)); printf '{"id":%d,%s}\n' "$id" "$1"; }
+read_request() { IFS= read -r request || exit 1; printf '%s\n' "$request" >> "$REQUESTS"; }
+read_request
+reply '"result":{}'
+read_request
+read_request
+reply '"result":{"account":{"type":"chatgpt"}}'
+read_request
+case "$request" in
+  *'"method":"thread/resume"'*)
+    if [ "$MISSING" = 1 ]; then
+      reply '"error":{"code":-32600,"message":"no rollout found for thread id s"}'
+      read_request
+      reply '"result":{"thread":{"id":"s"}}'
+    else
+      reply '"result":{"thread":{"id":"s"}}'
+    fi;;
+  *)
+    reply '"result":{"thread":{"id":"s"}}';;
+esac
+read_request
+reply '"result":{"turn":{"id":"t"}}'
+echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"completed"}}}'
+`
+			if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			_, _, _, err := NewCodex(binary).Send(t.Context(), SendParams{
+				SessionID: tc.sessionID, CWD: dir, Prompt: "hi", MCPURL: tc.mcpURL,
+			}, func(StreamEvent) {})
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(os.Getenv("REQUESTS"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var threadCalls []string
+			for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+				var req struct {
+					Method string
+					Params map[string]any
+				}
+				if err := json.Unmarshal([]byte(line), &req); err != nil {
+					t.Fatalf("request %s: %v", line, err)
+				}
+				if req.Method != "thread/start" && req.Method != "thread/resume" {
+					continue
+				}
+				threadCalls = append(threadCalls, req.Method)
+				config, hasConfig := req.Params["config"]
+				if tc.mcpURL == "" {
+					if hasConfig {
+						t.Fatalf("%s unexpectedly includes config: %s", req.Method, line)
+					}
+					continue
+				}
+				if !hasConfig {
+					t.Fatalf("%s missing config: %s", req.Method, line)
+				}
+				configMap, ok := config.(map[string]any)
+				if !ok {
+					t.Fatalf("%s config = %#v", req.Method, config)
+				}
+				servers, ok := configMap["mcp_servers"].(map[string]any)
+				if !ok {
+					t.Fatalf("%s mcp_servers = %#v", req.Method, configMap["mcp_servers"])
+				}
+				server, ok := servers["acp-connector"].(map[string]any)
+				if !ok {
+					t.Fatalf("%s acp-connector server = %#v", req.Method, servers["acp-connector"])
+				}
+				if url, _ := server["url"].(string); url != mcpURL {
+					t.Fatalf("%s mcp url = %q, want %q", req.Method, url, mcpURL)
+				}
+			}
+			if strings.Join(threadCalls, ",") != strings.Join(tc.wantThread, ",") {
+				t.Fatalf("thread calls = %v, want %v", threadCalls, tc.wantThread)
+			}
+		})
+	}
+}
+
+// A blocking MCP call keeps the turn alive even when no app-server event
+// arrives for longer than TurnIdleTimeout.
+func TestCodexInFlightMCPCallSurvivesIdleTimeout(t *testing.T) {
+	pr, pw := io.Pipe()
+	r := &codexRPC{in: pw, enc: json.NewEncoder(pw), lines: bufio.NewScanner(pr), done: make(chan struct{})}
+	const turnIdle = 40 * time.Millisecond
+	c := &Codex{TurnIdleTimeout: turnIdle}
+	started := make(chan struct{})
+	var once sync.Once
+	type result struct {
+		text string
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		text, _, err := c.stream(r, "s", "t", func(e StreamEvent) {
+			if e.Type == EventToolStart && e.ToolID == "mcp1" {
+				once.Do(func() { close(started) })
+			}
+		})
+		done <- result{text, err}
+	}()
+	if _, err := io.WriteString(pw, `{"method":"item/started","params":{"threadId":"s","turnId":"t","item":{"type":"mcpToolCall","id":"mcp1","server":"acp-connector","tool":"wait_tasks"}}}`+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case res := <-done:
+		t.Fatalf("turn ended before MCP call started: text=%q err=%v", res.text, res.err)
+	}
+	timer := time.NewTimer(3 * turnIdle)
+	defer timer.Stop()
+	select {
+	case res := <-done:
+		t.Fatalf("turn ended while mcpToolCall was in flight: text=%q err=%v", res.text, res.err)
+	case <-timer.C:
+	}
+	if _, err := io.WriteString(pw, `{"method":"item/completed","params":{"threadId":"s","turnId":"t","item":{"type":"mcpToolCall","id":"mcp1","server":"acp-connector","tool":"wait_tasks","status":"completed"}}}`+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(pw, `{"method":"item/agentMessage/delta","params":{"threadId":"s","turnId":"t","itemId":"a","delta":"ok"}}`+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(pw, `{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"completed"}}}`+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case res := <-done:
+		if res.err != nil || res.text != "ok" {
+			t.Fatalf("text %q error %v, want ok", res.text, res.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stream did not finish after turn/completed")
 	}
 }
 
@@ -241,8 +426,8 @@ func TestCodexChildThreadToolsStreamAsSubagent(t *testing.T) {
 	}
 	first := childTools[0]
 	if !first.Native || first.ToolID != "child-1" || first.ToolName != "explore" || first.Status != "running" ||
-		first.Summary != "commandExecution: ls -la" || first.SubagentTool == nil ||
-		first.SubagentTool.ID != "cmd1" || first.SubagentTool.Name != "commandExecution" ||
+		first.Summary != "run_command: ls -la" || first.SubagentTool == nil ||
+		first.SubagentTool.ID != "cmd1" || first.SubagentTool.Name != "run_command" ||
 		first.SubagentTool.Status != "running" || first.SubagentTool.Summary != "ls -la" {
 		t.Fatalf("first child tool = %+v", first)
 	}
@@ -251,7 +436,7 @@ func TestCodexChildThreadToolsStreamAsSubagent(t *testing.T) {
 		t.Fatalf("second child tool = %+v", second)
 	}
 	last := childTools[3]
-	if last.SubagentTool == nil || last.SubagentTool.ID != "ws1" || last.SubagentTool.Name != "webSearch" ||
+	if last.SubagentTool == nil || last.SubagentTool.ID != "ws1" || last.SubagentTool.Name != "web_search" ||
 		last.SubagentTool.Status != "failed" || last.SubagentTool.Summary != "Web search" {
 		t.Fatalf("last child tool = %+v", last)
 	}
@@ -272,7 +457,7 @@ func TestCodexChildThreadTitleNotOverwrittenByGeneric(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if len(updates) != 1 || updates[0].ToolName != "reviewer" || updates[0].Summary != "mcpToolCall: lookup" {
+	if len(updates) != 1 || updates[0].ToolName != "reviewer" || updates[0].Summary != "call_mcp_tool: lookup" {
 		t.Fatalf("updates = %+v", updates)
 	}
 }
@@ -636,11 +821,17 @@ func TestCodexTerminalFailuresEmitUsageOnce(t *testing.T) {
 			case !tc.wantCancel && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
 				t.Fatalf("error = %v, want %q", err, tc.wantErr)
 			}
-			if len(usages) != 1 {
-				t.Fatalf("usage events = %d, want exactly 1", len(usages))
+			var finals []*UsageInfo
+			for _, usage := range usages {
+				if usage.Final {
+					finals = append(finals, usage)
+				}
 			}
-			if usages[0].ContextSize != 475000 || usages[0].TotalTokens != 10 {
-				t.Fatalf("usage = %+v", usages[0])
+			if len(finals) != 1 {
+				t.Fatalf("final usage events = %d, want exactly 1 (all: %+v)", len(finals), usages)
+			}
+			if finals[0].ContextSize != 475000 || finals[0].TotalTokens != 10 {
+				t.Fatalf("usage = %+v", finals[0])
 			}
 		})
 	}
@@ -863,7 +1054,7 @@ func TestCodexDiscardPreTurnTerminals(t *testing.T) {
 		{Method: "turn/completed"},
 		{Method: "account/rateLimits/updated"},
 	}}
-	r.discardPreTurnTerminals()
+	r.discardPreTurnTerminals("")
 	if len(r.pending) != 1 || r.pending[0].Method != "account/rateLimits/updated" {
 		t.Fatalf("pending = %+v, want only the rate-limit notification", r.pending)
 	}
@@ -990,5 +1181,602 @@ echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","stat
 	}
 	if _, text, _, err := NewCodex(binary).Send(t.Context(), SendParams{CWD: dir, Prompt: "hi"}, nil); err != nil || text != "ok" {
 		t.Fatalf("text %q error %v", text, err)
+	}
+}
+
+func TestCodexToolDisplayNormalization(t *testing.T) {
+	for _, tc := range []struct {
+		name, item            string
+		wantName, wantSummary string
+	}{
+		{
+			name:        "zsh wrapper",
+			item:        `{"type":"commandExecution","command":"/bin/zsh -lc 'git status && ls'"} `,
+			wantName:    "run_command",
+			wantSummary: "git status && ls",
+		},
+		{
+			name:        "sh wrapper",
+			item:        `{"type":"commandExecution","command":"/bin/sh -c 'pwd'"} `,
+			wantName:    "run_command",
+			wantSummary: "pwd",
+		},
+		{
+			name:        "escaped single quote",
+			item:        `{"type":"commandExecution","command":"/bin/zsh -lc 'echo '\\''hi'\\'''"} `,
+			wantName:    "run_command",
+			wantSummary: "echo 'hi'",
+		},
+		{
+			name:        "plain command",
+			item:        `{"type":"commandExecution","command":"ls -la"} `,
+			wantName:    "run_command",
+			wantSummary: "ls -la",
+		},
+		{
+			name:        "command action fallback",
+			item:        `{"type":"commandExecution","commandActions":[{"type":"read","path":"/tmp/a"}]} `,
+			wantName:    "run_command",
+			wantSummary: "/tmp/a",
+		},
+		{
+			name:        "file changes unique",
+			item:        `{"type":"fileChange","changes":[{"path":"a.go"},{"path":"b.go"},{"path":"a.go"},{"path":""}]} `,
+			wantName:    "edit_file",
+			wantSummary: "a.go, b.go",
+		},
+		{
+			name:        "file changes fallback",
+			item:        `{"type":"fileChange"} `,
+			wantName:    "edit_file",
+			wantSummary: "Edit files",
+		},
+		{
+			name:        "mcp server and tool",
+			item:        `{"type":"mcpToolCall","server":"fs","tool":"read"} `,
+			wantName:    "call_mcp_tool",
+			wantSummary: "fs/read",
+		},
+		{
+			name:        "mcp tool only",
+			item:        `{"type":"mcpToolCall","tool":"lookup"} `,
+			wantName:    "call_mcp_tool",
+			wantSummary: "lookup",
+		},
+		{
+			name:        "mcp server only",
+			item:        `{"type":"mcpToolCall","server":"srv"} `,
+			wantName:    "call_mcp_tool",
+			wantSummary: "srv",
+		},
+		{
+			name:        "web search query",
+			item:        `{"type":"webSearch","query":"golang tests"} `,
+			wantName:    "web_search",
+			wantSummary: "golang tests",
+		},
+		{
+			name:        "web search action query",
+			item:        `{"type":"webSearch","action":{"query":"from action","url":"https://ignored"}} `,
+			wantName:    "web_search",
+			wantSummary: "from action",
+		},
+		{
+			name:        "web search action url",
+			item:        `{"type":"webSearch","action":{"url":"https://example.com"}} `,
+			wantName:    "web_search",
+			wantSummary: "https://example.com",
+		},
+		{
+			name:        "web search fallback",
+			item:        `{"type":"webSearch"} `,
+			wantName:    "web_search",
+			wantSummary: "Web search",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var item codexItem
+			if err := json.Unmarshal([]byte(tc.item), &item); err != nil {
+				t.Fatal(err)
+			}
+			name, summary := codexToolDisplay(item)
+			if name != tc.wantName || summary != tc.wantSummary {
+				t.Fatalf("codexToolDisplay = (%q, %q), want (%q, %q)", name, summary, tc.wantName, tc.wantSummary)
+			}
+		})
+	}
+}
+
+func TestCodexParentToolsUseCanonicalNamesAndPersistedSummary(t *testing.T) {
+	r := codexFixture(`{"method":"item/started","params":{"threadId":"s","turnId":"t","item":{"type":"commandExecution","id":"c1","command":"/bin/zsh -lc 'git status'"}}}
+{"method":"item/completed","params":{"threadId":"s","turnId":"t","item":{"type":"commandExecution","id":"c1","command":"/bin/zsh -lc 'git status'","status":"completed"}}}
+{"method":"item/started","params":{"threadId":"s","turnId":"t","item":{"type":"fileChange","id":"f1","changes":[{"path":"a.go"},{"path":"b.go"},{"path":"a.go"}]}}}
+{"method":"item/completed","params":{"threadId":"s","turnId":"t","item":{"type":"fileChange","id":"f1","changes":[{"path":"a.go"},{"path":"b.go"},{"path":"a.go"}],"status":"completed"}}}
+{"method":"item/started","params":{"threadId":"s","turnId":"t","item":{"type":"mcpToolCall","id":"m1","server":"fs","tool":"read"}}}
+{"method":"item/completed","params":{"threadId":"s","turnId":"t","item":{"type":"mcpToolCall","id":"m1","server":"fs","tool":"read","status":"completed"}}}
+{"method":"item/started","params":{"threadId":"s","turnId":"t","item":{"type":"webSearch","id":"w1","action":{"url":"https://example.com"}}}}
+{"method":"item/completed","params":{"threadId":"s","turnId":"t","item":{"type":"webSearch","id":"w1","action":{"url":"https://example.com"},"status":"completed"}}}
+{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"completed"}}}`)
+	var toolsEvents []StreamEvent
+	_, tools, err := (&Codex{}).stream(r, "s", "t", func(e StreamEvent) {
+		if e.Type == EventToolStart || e.Type == EventToolEnd {
+			toolsEvents = append(toolsEvents, e)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantName := []string{"run_command", "edit_file", "call_mcp_tool", "web_search"}
+	wantSummary := []string{"git status", "a.go, b.go", "fs/read", "https://example.com"}
+	if len(toolsEvents) != 2*len(wantName) {
+		t.Fatalf("tool events = %+v", toolsEvents)
+	}
+	for i := range wantName {
+		start, end := toolsEvents[2*i], toolsEvents[2*i+1]
+		if start.Type != EventToolStart || start.ToolName != wantName[i] || start.Summary != wantSummary[i] {
+			t.Fatalf("tool start %d = %+v", i, start)
+		}
+		if end.Type != EventToolEnd || end.ToolName != wantName[i] || end.Summary != wantSummary[i] {
+			t.Fatalf("tool end %d = %+v", i, end)
+		}
+	}
+	wantTools := []string{
+		"run_command: git status",
+		"edit_file: a.go, b.go",
+		"call_mcp_tool: fs/read",
+		"web_search: https://example.com",
+	}
+	if strings.Join(tools, "\n") != strings.Join(wantTools, "\n") {
+		t.Fatalf("tools = %q, want %q", tools, wantTools)
+	}
+}
+
+func TestCodexDiscardPreTurnTerminalsKeepsCurrentTurn(t *testing.T) {
+	r := &codexRPC{pending: []codexFrame{
+		{Method: "error", Params: json.RawMessage(`{"turnId":"old","error":{"message":"stale"},"willRetry":false}`)},
+		{Method: "thread/status/changed", Params: json.RawMessage(`{"status":{"type":"idle"}}`)},
+		{Method: "turn/completed", Params: json.RawMessage(`{"turn":{"id":"old","status":"failed"}}`)},
+		{Method: "account/rateLimits/updated", Params: json.RawMessage(`{}`)},
+		{Method: "turn/started", Params: json.RawMessage(`{"turn":{"id":"t"}}`)},
+		{Method: "thread/status/changed", Params: json.RawMessage(`{"status":{"type":"idle"}}`)},
+		{Method: "error", Params: json.RawMessage(`{"turnId":"t","error":{"message":"boom"},"willRetry":false}`)},
+		{Method: "turn/completed", Params: json.RawMessage(`{"turn":{"id":"other","status":"failed"}}`)},
+		{Method: "turn/completed", Params: json.RawMessage(`{"turn":{"id":"t","status":"completed"}}`)},
+	}}
+	r.discardPreTurnTerminals("t")
+	var got []string
+	for _, f := range r.pending {
+		got = append(got, f.Method)
+	}
+	want := []string{
+		"account/rateLimits/updated",
+		"turn/started",
+		"thread/status/changed",
+		"error",
+		"turn/completed",
+	}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("pending methods = %v, want %v", got, want)
+	}
+}
+
+func TestCodexFastNewTurnTerminalSurvivesBeforeResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		notify    string
+		wantText  string
+		wantError string
+	}{
+		{
+			name: "fast completion",
+			notify: `echo '{"method":"turn/started","params":{"threadId":"s","turn":{"id":"t"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"completed","items":[{"type":"agentMessage","id":"m","text":"fast"}]}}}'`,
+			wantText: "fast",
+		},
+		{
+			name: "immediate error",
+			notify: `echo '{"method":"turn/started","params":{"threadId":"s","turn":{"id":"t"}}}'
+echo '{"method":"error","params":{"threadId":"s","turnId":"t","error":{"message":"immediate boom"},"willRetry":false}}'`,
+			wantError: "immediate boom",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			binary := filepath.Join(dir, "codex")
+			t.Setenv("REQUESTS", filepath.Join(dir, "requests"))
+			script := fmt.Sprintf(`#!/bin/sh
+read_request() { IFS= read -r request || exit 1; printf '%%s\n' "$request" >> "$REQUESTS"; }
+read_request
+echo '{"id":1,"result":{}}'
+read_request
+read_request
+echo '{"id":2,"result":{"account":{"type":"chatgpt"}}}'
+read_request
+echo '{"method":"thread/status/changed","params":{"threadId":"s","status":{"type":"idle"}}}'
+echo '{"id":3,"result":{"thread":{"id":"s"}}}'
+read_request
+%s
+echo '{"id":4,"result":{"turn":{"id":"t"}}}'
+`, tc.notify)
+			if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			_, text, _, err := NewCodex(binary).Send(t.Context(), SendParams{SessionID: "s", CWD: dir, Prompt: "hi"}, func(StreamEvent) {})
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("error = %v, want %q", err, tc.wantError)
+				}
+				return
+			}
+			if err != nil || text != tc.wantText {
+				t.Fatalf("text %q error %v, want %q", text, err, tc.wantText)
+			}
+		})
+	}
+}
+
+func TestCodexDoneClosesOnStreamReturnAndCloseStdin(t *testing.T) {
+	r := &codexRPC{done: make(chan struct{})}
+	r.closeStdin()
+	select {
+	case <-r.done:
+	default:
+		t.Fatal("done not closed by closeStdin")
+	}
+
+	r = codexFixture(`{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"completed"}}}`)
+	r.done = make(chan struct{})
+	if _, _, err := (&Codex{}).stream(r, "s", "t", nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-r.done:
+	default:
+		t.Fatal("done not closed when stream returned")
+	}
+}
+
+func TestCodexCancelStopsWaitingOnceDone(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "codex")
+	script := `#!/bin/sh
+read_request() { IFS= read -r request || exit 0; }
+read_request
+echo '{"id":1,"result":{}}'
+read_request
+read_request
+echo '{"id":2,"result":{"account":{"type":"chatgpt"}}}'
+while read_request; do
+  case "$request" in
+    *turn/interrupt*)
+      echo '{"method":"account/rateLimits/updated","params":{}}';;
+  esac
+done
+`
+	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewCodex(binary).open(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.close()
+	if r.cmd.Stderr != &r.stderr {
+		t.Fatal("stderr is not wired to the bounded capture buffer")
+	}
+	r.setTarget("s", "t")
+	ctx, cancel := context.WithCancel(context.Background())
+	turnDone := make(chan struct{})
+	stop := r.watchContext(ctx, turnDone)
+	cancel()
+	// Wait until the server received turn/interrupt, then finish the turn.
+	if _, err := r.read(); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	close(turnDone)
+	stop()
+	elapsed := time.Since(start)
+	limit := codexInterruptGrace / 2
+	if elapsed >= limit {
+		t.Fatalf("cancel waited %s after turnDone closed, want < %s", elapsed, limit)
+	}
+}
+
+func TestCodexLiveUsageDuringTurn(t *testing.T) {
+	r := codexFixture(`{"method":"thread/tokenUsage/updated","params":{"threadId":"s","turnId":"t","tokenUsage":{"last":{"totalTokens":7},"total":{"totalTokens":14},"modelContextWindow":1000}}}
+{"method":"thread/tokenUsage/updated","params":{"threadId":"s","turnId":"t","tokenUsage":{"last":{"totalTokens":11},"total":{"totalTokens":18},"modelContextWindow":1000}}}
+{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"completed"}}}`)
+	var usages []*UsageInfo
+	if _, _, err := (&Codex{}).stream(r, "s", "t", func(e StreamEvent) {
+		if e.Type == EventUsage && e.Usage != nil {
+			usages = append(usages, e.Usage)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(usages) != 3 {
+		t.Fatalf("usage events = %d, want 3: %+v", len(usages), usages)
+	}
+	if usages[0].Final || usages[0].TotalTokens != 7 || usages[0].ContextUsed != 7 || usages[0].ContextSize != 1000 {
+		t.Fatalf("first live usage = %+v", usages[0])
+	}
+	if usages[1].Final || usages[1].TotalTokens != 11 || usages[1].ContextUsed != 11 || usages[1].ContextSize != 1000 {
+		t.Fatalf("second live usage = %+v", usages[1])
+	}
+	if !usages[2].Final || usages[2].TotalTokens != 11 || usages[2].ContextUsed != 11 || usages[2].ContextSize != 1000 {
+		t.Fatalf("final usage = %+v", usages[2])
+	}
+}
+
+func TestCodexCollabCompletionDoesNotFinishRunningAgent(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		item       string
+		wantStatus string
+	}{
+		{
+			name:       "spawn call completed but agent running",
+			item:       `{"type":"collabAgentToolCall","id":"call1","tool":"spawnAgent","status":"completed","prompt":"work","receiverThreadIds":["agent-1"],"agentsStates":{"agent-1":{"status":"running"}}}`,
+			wantStatus: "running",
+		},
+		{
+			name:       "send input completed with no state",
+			item:       `{"type":"collabAgentToolCall","id":"call1","tool":"sendInput","status":"completed","prompt":"more","receiverThreadIds":["agent-1"]}`,
+			wantStatus: "running",
+		},
+		{
+			name:       "close agent completed",
+			item:       `{"type":"collabAgentToolCall","id":"call1","tool":"closeAgent","status":"completed","receiverThreadIds":["agent-1"]}`,
+			wantStatus: "done",
+		},
+		{
+			name:       "failed call",
+			item:       `{"type":"collabAgentToolCall","id":"call1","tool":"sendInput","status":"failed","receiverThreadIds":["agent-1"]}`,
+			wantStatus: "error",
+		},
+		{
+			name:       "interrupted call",
+			item:       `{"type":"collabAgentToolCall","id":"call1","tool":"sendInput","status":"interrupted","receiverThreadIds":["agent-1"]}`,
+			wantStatus: "cancelled",
+		},
+		{
+			name:       "agent state completed",
+			item:       `{"type":"collabAgentToolCall","id":"call1","tool":"sendInput","status":"completed","receiverThreadIds":["agent-1"],"agentsStates":{"agent-1":{"status":"completed"}}}`,
+			wantStatus: "done",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := codexFixture(fmt.Sprintf(`{"method":"item/completed","params":{"threadId":"s","turnId":"t","item":%s}}
+{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"completed"}}}`, tc.item))
+			var got string
+			if _, _, err := (&Codex{}).stream(r, "s", "t", func(e StreamEvent) {
+				if e.Type == EventSubagent && e.ToolID == "agent-1" {
+					got = e.Status
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.wantStatus {
+				t.Fatalf("subagent status = %q, want %q", got, tc.wantStatus)
+			}
+		})
+	}
+}
+
+func TestCodexWarmProcessReuse(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "codex")
+	spawns := filepath.Join(dir, "spawns")
+	t.Setenv("SPAWNS", spawns)
+	script := `#!/bin/sh
+printf 'spawn\n' >> "$SPAWNS"
+read_request() { IFS= read -r request || exit 0; }
+reply() {
+  id=$(printf '%s\n' "$request" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  printf '{"id":%s,"result":%s}\n' "$id" "$1"
+}
+read_request
+reply '{}'
+read_request
+read_request
+reply '{"account":{"type":"chatgpt"}}'
+turns=0
+while read_request; do
+  case "$request" in
+    *'"method":"thread/start"'*|*'"method":"thread/resume"'*)
+      reply '{"thread":{"id":"s"}}';;
+    *'"method":"turn/start"'*)
+      turns=$((turns+1))
+      case "$turns" in
+        1)
+          reply '{"turn":{"id":"t1"}}'
+          echo '{"method":"item/agentMessage/delta","params":{"threadId":"s","turnId":"t1","itemId":"a","delta":"one"}}'
+          echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t1","status":"completed"}}}';;
+        2)
+          reply '{"turn":{"id":"t2"}}'
+          echo '{"method":"item/agentMessage/delta","params":{"threadId":"s","turnId":"t2","itemId":"a","delta":"two"}}'
+          echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t2","status":"completed"}}}';;
+        3)
+          reply '{"turn":{"id":"t3"}}'
+          echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t3","status":"failed","error":{"message":"dirty failure"}}}}';;
+        *)
+          reply '{"turn":{"id":"t4"}}'
+          echo '{"method":"item/agentMessage/delta","params":{"threadId":"s","turnId":"t4","itemId":"a","delta":"four"}}'
+          echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t4","status":"completed"}}}';;
+      esac;;
+  esac
+done
+`
+	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	spawnCount := func() int {
+		data, err := os.ReadFile(spawns)
+		if errors.Is(err, os.ErrNotExist) {
+			return 0
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		trimmed := strings.TrimSpace(string(data))
+		if trimmed == "" {
+			return 0
+		}
+		return len(strings.Split(trimmed, "\n"))
+	}
+	c := NewCodex(binary)
+	t.Cleanup(func() { _ = c.Close() })
+
+	send := func(session string) (string, error) {
+		_, text, _, err := c.Send(t.Context(), SendParams{SessionID: session, CWD: dir, Prompt: "hi"}, func(StreamEvent) {})
+		return text, err
+	}
+	if text, err := send(""); err != nil || text != "one" {
+		t.Fatalf("first send text %q error %v", text, err)
+	}
+	if got := spawnCount(); got != 1 {
+		t.Fatalf("spawns after first send = %d, want 1", got)
+	}
+	if text, err := send("s"); err != nil || text != "two" {
+		t.Fatalf("second send text %q error %v", text, err)
+	}
+	if got := spawnCount(); got != 1 {
+		t.Fatalf("spawns after warm reuse = %d, want 1", got)
+	}
+	if _, err := send("s"); err == nil || !strings.Contains(err.Error(), "dirty failure") {
+		t.Fatalf("failed turn error = %v", err)
+	}
+	if text, err := send("s"); err != nil || text != "one" {
+		t.Fatalf("send after failed turn text %q error %v", text, err)
+	}
+	if got := spawnCount(); got != 2 {
+		t.Fatalf("spawns after dirty turn = %d, want 2", got)
+	}
+}
+
+func waitCodexMarker(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for marker %s", path)
+		}
+	}
+}
+
+func TestCodexWarmIdleReapAndClose(t *testing.T) {
+	script := `#!/bin/sh
+read_request() { IFS= read -r request; }
+read_request
+echo '{"id":1,"result":{}}'
+read_request
+read_request
+echo '{"id":2,"result":{"account":{"type":"chatgpt"}}}'
+read_request
+echo '{"id":3,"result":{"thread":{"id":"s"}}}'
+read_request
+echo '{"id":4,"result":{"turn":{"id":"t"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"completed","items":[{"type":"agentMessage","id":"m","text":"ok"}]}}}'
+while read_request; do :; done
+printf 'exited\n' > "$MARKER"
+`
+	for _, tc := range []struct {
+		name        string
+		idleTimeout time.Duration
+		closeManual bool
+	}{
+		{name: "idle reap", idleTimeout: 40 * time.Millisecond},
+		{name: "explicit close", idleTimeout: time.Hour, closeManual: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			binary := filepath.Join(dir, "codex")
+			if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			marker := filepath.Join(dir, "exited")
+			t.Setenv("MARKER", marker)
+			c := NewCodex(binary)
+			c.IdleTimeout = tc.idleTimeout
+			if _, text, _, err := c.Send(t.Context(), SendParams{CWD: dir, Prompt: "hi"}, func(StreamEvent) {}); err != nil || text != "ok" {
+				t.Fatalf("send text %q error %v", text, err)
+			}
+			if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("warm process exited early: %v", err)
+			}
+			c.poolMu.Lock()
+			warm := c.warm
+			c.poolMu.Unlock()
+			if warm == nil {
+				t.Fatal("clean turn did not leave a warm process")
+			}
+			if tc.closeManual {
+				if err := c.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(marker); err != nil {
+					t.Fatalf("Close did not close warm process immediately: %v", err)
+				}
+				c.poolMu.Lock()
+				stillWarm := c.warm
+				c.poolMu.Unlock()
+				if stillWarm != nil {
+					t.Fatal("warm process still cached after Close")
+				}
+				return
+			}
+			waitCodexMarker(t, marker)
+			c.poolMu.Lock()
+			stillWarm := c.warm
+			c.poolMu.Unlock()
+			if stillWarm != nil {
+				t.Fatal("idle warm process still cached after reap")
+			}
+			if err := c.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestCodexStderrBoundedAndReportedOnEOF(t *testing.T) {
+	var stderr codexStderr
+	tail := "TAIL-" + strings.Repeat("z", 60)
+	payload := strings.Repeat("a", codexStderrMax) + tail
+	if n, err := stderr.Write([]byte(payload)); err != nil || n != len(payload) {
+		t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, len(payload))
+	}
+	got := stderr.String()
+	if len(got) != codexStderrMax || !strings.HasSuffix(got, tail) {
+		t.Fatalf("stderr length %d suffix %q, want last %d bytes ending in %q", len(got), got[max(0, len(got)-len(tail)):], codexStderrMax, tail)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				_, _ = stderr.Write([]byte("x"))
+				_ = stderr.String()
+			}
+		}()
+	}
+	wg.Wait()
+
+	r := &codexRPC{lines: bufio.NewScanner(strings.NewReader(""))}
+	_, _ = r.stderr.Write([]byte("  fatal crash detail  \n"))
+	_, err := r.read()
+	if err == nil || !strings.Contains(err.Error(), "closed unexpectedly") || !strings.HasSuffix(err.Error(), ": fatal crash detail") {
+		t.Fatalf("read error = %v, want unexpected close with trimmed stderr tail", err)
 	}
 }

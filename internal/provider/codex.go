@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"slices"
 	"strings"
@@ -15,15 +16,22 @@ import (
 	"time"
 )
 
-// Each request owns one app-server process. Codex persists the thread on disk,
-// so idle conversations need neither a process nor a connection pool. A cold
-// spawn plus initialize costs ~75ms on an M-series laptop, which is far below
-// the model's own first-token latency.
+// Codex keeps one warm app-server process after a clean turn so follow-up
+// turns skip the cold spawn, initialize and account/read tax. Idle warm
+// processes are reaped after IdleTimeout so idle conversations use no RAM.
 type Codex struct {
 	binary string
 	// TurnIdleTimeout aborts a turn that receives no app-server events for
 	// this long. Defaults to 4m; tests inject short values.
 	TurnIdleTimeout time.Duration
+	// IdleTimeout closes a warm app-server process after this long unused.
+	// Defaults to 2m; tests inject short values.
+	IdleTimeout time.Duration
+
+	poolMu    sync.Mutex
+	warm      *codexRPC
+	warmTimer *time.Timer
+	closed    bool
 
 	// quota caches the rate-limit snapshot reported during a turn, so the
 	// usage drawer does not spawn a process for numbers we already saw.
@@ -60,23 +68,73 @@ const (
 	// fails explicitly instead of losing content.
 	codexPendingMax      = 256
 	codexPendingMaxBytes = 8 << 20
+	codexStderrMax       = 4 << 10
+	codexIdleTimeout     = 2 * time.Minute
+	codexReadBuffer      = 64
 )
 
+// codexStderr keeps the most recent bytes of the child's stderr so an
+// unexpected EOF can explain the crash without unbounded memory use.
+type codexStderr struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (s *codexStderr) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(p) >= codexStderrMax {
+		s.buf = append(s.buf[:0], p[len(p)-codexStderrMax:]...)
+	} else {
+		s.buf = append(s.buf, p...)
+		if len(s.buf) > codexStderrMax {
+			s.buf = append(s.buf[:0], s.buf[len(s.buf)-codexStderrMax:]...)
+		}
+	}
+	return len(p), nil
+}
+
+func (s *codexStderr) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return string(s.buf)
+}
+
 func NewCodex(binary string) *Codex {
-	return &Codex{binary: binary, TurnIdleTimeout: defaultTurnIdleTimeout}
+	return &Codex{binary: binary, TurnIdleTimeout: defaultTurnIdleTimeout, IdleTimeout: codexIdleTimeout}
 }
 
 func (*Codex) Name() string { return "codex" }
 
 func (*Codex) Capabilities() Capabilities {
-	return Capabilities{SupportsMCP: false, PersistentSessions: true, SupportsImages: true}
+	return Capabilities{SupportsMCP: true, PersistentSessions: true, SupportsImages: true}
 }
 
-func (*Codex) Close() error { return nil }
+// Close shuts down any warm app-server process immediately.
+func (c *Codex) Close() error {
+	c.poolMu.Lock()
+	c.closed = true
+	if c.warmTimer != nil {
+		c.warmTimer.Stop()
+		c.warmTimer = nil
+	}
+	w := c.warm
+	c.warm = nil
+	c.poolMu.Unlock()
+	if w != nil {
+		w.close()
+	}
+	return nil
+}
 
 // Cancel is intentionally empty: the orchestrator cancels the Send context
 // first, and that cancellation is what interrupts the turn inside stream.
 func (*Codex) Cancel(context.Context, string) error { return nil }
+
+type codexReadResult struct {
+	frame codexFrame
+	err   error
+}
 
 type codexRPC struct {
 	cmd   *exec.Cmd
@@ -84,6 +142,9 @@ type codexRPC struct {
 	enc   *json.Encoder
 	lines *bufio.Scanner
 	seq   int
+	// reused is true when checkout handed back a warm process, so a dead
+	// process can be replaced once before surfacing a transport error.
+	reused bool
 
 	// writeMu guards enc/in and the closed flag: a cancellation writes while the
 	// turn goroutine may already be closing stdin, and encoding on a closed pipe
@@ -98,14 +159,55 @@ type codexRPC struct {
 	// threadID/turnID identify the turn to interrupt when the context dies.
 	threadID string
 	turnID   string
+	// turnDone closes when the current turn finishes, bounding the interrupt
+	// grace after a cancellation.
+	turnDone chan struct{}
 	// pending holds notifications read while call waits for a response. Dropping
 	// them would lose quota snapshots or turn progress that arrives before the
 	// matching response.
 	pending      []codexFrame
 	pendingBytes int
-	pumpStop     chan struct{}
-	pumpDone     chan struct{}
-	pumpOnce     sync.Once
+	// reads is fed by the single persistent stdout reader goroutine. Reusing a
+	// warm process across turns is only safe when one goroutine owns Scan().
+	reads      chan codexReadResult
+	readerStop chan struct{}
+	readerDone chan struct{}
+	readerOnce sync.Once
+	// done closes once the stream finishes or stdin closes.
+	done     chan struct{}
+	doneOnce sync.Once
+	stderr   codexStderr
+}
+
+func (r *codexRPC) markDone() {
+	r.doneOnce.Do(func() {
+		if r.done != nil {
+			close(r.done)
+		}
+	})
+}
+
+func (r *codexRPC) startTurn() chan struct{} {
+	turnDone := make(chan struct{})
+	r.stateMu.Lock()
+	r.turnDone = turnDone
+	r.stateMu.Unlock()
+	return turnDone
+}
+
+func (r *codexRPC) finishTurn(turnDone chan struct{}) {
+	close(turnDone)
+	r.stateMu.Lock()
+	if r.turnDone == turnDone {
+		r.turnDone = nil
+	}
+	r.stateMu.Unlock()
+}
+
+func (r *codexRPC) isClosed() bool {
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	return r.closed
 }
 
 type codexFrame struct {
@@ -118,7 +220,11 @@ type codexFrame struct {
 type codexParams map[string]any
 
 func (c *Codex) open(ctx context.Context) (*codexRPC, error) {
-	cmd := exec.CommandContext(ctx, c.binary, "app-server", "-c", `model_provider="openai"`)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Do not use CommandContext: the warm process outlives the first turn's ctx.
+	cmd := exec.Command(c.binary, "app-server", "-c", `model_provider="openai"`)
 	// The npm launcher may spawn a native child.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// Abandoned pipes must not wedge Wait once the child is signalled.
@@ -132,33 +238,32 @@ func (c *Codex) open(ctx context.Context) (*codexRPC, error) {
 		in.Close()
 		return nil, err
 	}
-	rpc := &codexRPC{cmd: cmd, in: in, enc: json.NewEncoder(in), lines: bufio.NewScanner(out)}
-	rpc.lines.Buffer(make([]byte, 65536), 8<<20)
-	// Cancelling a turn kills the whole process group. Ask the server to
-	// interrupt first so it can persist the partial rollout: without this a
-	// cancelled thread loses everything after its last completed item. Only a
-	// turn that was actually asked to stop earns the grace period, so cancelling
-	// Models/Quota/pre-turn Send does not sleep for nothing.
-	cmd.Cancel = func() error {
-		// Writing turn/interrupt takes writeMu and can block forever if the
-		// child's stdin pipe is full. Bound that write so killGroup always runs.
-		delivered := make(chan bool, 1)
-		go func() { delivered <- rpc.interrupt() }()
-		writeTimer := time.NewTimer(codexInterruptWriteTimeout)
-		defer writeTimer.Stop()
-		select {
-		case ok := <-delivered:
-			if ok {
-				time.Sleep(codexInterruptGrace)
-			}
-		case <-writeTimer.C:
-		}
-		return rpc.killGroup()
+	rpc := &codexRPC{
+		cmd:        cmd,
+		in:         in,
+		enc:        json.NewEncoder(in),
+		lines:      bufio.NewScanner(out),
+		done:       make(chan struct{}),
+		reads:      make(chan codexReadResult, codexReadBuffer),
+		readerStop: make(chan struct{}),
+		readerDone: make(chan struct{}),
 	}
+	rpc.lines.Buffer(make([]byte, 65536), 8<<20)
+	cmd.Stderr = &rpc.stderr
 	if err = cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start Codex: %w", err)
 	}
-	if err = rpc.initialize(); err != nil {
+	go rpc.readLoop()
+	// Watch cancellation during startup too: a cancel before turn/start kills
+	// the process group so initialize cannot hang.
+	stopStartup := rpc.watchContext(ctx, nil)
+	err = rpc.initialize()
+	stopStartup()
+	if err != nil {
+		rpc.close()
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		rpc.close()
 		return nil, err
 	}
@@ -189,6 +294,53 @@ func (r *codexRPC) interrupt() bool {
 	return err == nil
 }
 
+// watchContext interrupts and then kills the process group if ctx is cancelled
+// before the turn finishes. Calling the returned stop func before ctx is dead
+// simply stops the watcher. turnDone may be nil when no turn is in progress.
+func (r *codexRPC) watchContext(ctx context.Context, turnDone <-chan struct{}) func() {
+	watchStop := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-ctx.Done():
+		case <-watchStop:
+			return
+		}
+		// Writing turn/interrupt takes writeMu and can block forever if the
+		// child's stdin pipe is full. Bound that write so killGroup always runs.
+		delivered := make(chan bool, 1)
+		go func() { delivered <- r.interrupt() }()
+		writeTimer := time.NewTimer(codexInterruptWriteTimeout)
+		defer writeTimer.Stop()
+		ok := false
+		select {
+		case ok = <-delivered:
+		case <-writeTimer.C:
+		}
+		if ok {
+			graceTimer := time.NewTimer(codexInterruptGrace)
+			defer graceTimer.Stop()
+			if turnDone != nil {
+				select {
+				case <-turnDone:
+				case <-graceTimer.C:
+				}
+			} else {
+				<-graceTimer.C
+			}
+		}
+		_ = r.killGroup()
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			close(watchStop)
+			<-watchDone
+		})
+	}
+}
+
 func (r *codexRPC) send(value any) error {
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
@@ -202,14 +354,14 @@ func (r *codexRPC) send(value any) error {
 // mutually exclusive with send, so no encoder write can race the close.
 func (r *codexRPC) closeStdin() {
 	r.writeMu.Lock()
-	defer r.writeMu.Unlock()
-	if r.closed {
-		return
+	if !r.closed {
+		r.closed = true
+		if r.in != nil {
+			_ = r.in.Close()
+		}
 	}
-	r.closed = true
-	if r.in != nil {
-		_ = r.in.Close()
-	}
+	r.writeMu.Unlock()
+	r.markDone()
 }
 
 // killGroup SIGKILLs the process group unless Wait already reaped it.
@@ -222,26 +374,23 @@ func (r *codexRPC) killGroup() error {
 	return syscall.Kill(-r.cmd.Process.Pid, syscall.SIGKILL)
 }
 
-func (r *codexRPC) stopPump() {
-	if r.pumpStop == nil {
-		return
-	}
-	r.pumpOnce.Do(func() { close(r.pumpStop) })
-}
-
 func (r *codexRPC) close() {
-	// Close stdin first: the server sees EOF and can flush its session. Going
-	// through cmd.Cancel here would write to the just-closed pipe and then sleep
-	// through the interrupt grace period for no reason.
+	// Close stdin first: the server sees EOF and can flush its session.
 	r.closeStdin()
-	r.stopPump()
+	r.readerOnce.Do(func() {
+		if r.readerStop != nil {
+			close(r.readerStop)
+		}
+	})
 	// Give the server a chance to flush its session on EOF before the group is
 	// killed; the timer is stopped once Wait returns.
 	timer := time.AfterFunc(2*time.Second, func() { _ = r.killGroup() })
-	if r.pumpDone != nil {
-		<-r.pumpDone
+	if r.readerDone != nil {
+		<-r.readerDone
 	}
-	_ = r.cmd.Wait()
+	if r.cmd != nil {
+		_ = r.cmd.Wait()
+	}
 	r.killMu.Lock()
 	r.reaped = true
 	r.killMu.Unlock()
@@ -269,7 +418,71 @@ func (r *codexRPC) initialize() error {
 	}
 }
 
+func (r *codexRPC) closeError(err error) error {
+	if err != nil {
+		return err
+	}
+	msg := "Codex app-server closed unexpectedly"
+	if tail := strings.TrimSpace(r.stderr.String()); tail != "" {
+		msg += ": " + tail
+	}
+	return errors.New(msg)
+}
+
+func (r *codexRPC) readLoop() {
+	defer close(r.readerDone)
+	defer close(r.reads)
+	for r.lines.Scan() {
+		var f codexFrame
+		if err := json.Unmarshal(r.lines.Bytes(), &f); err != nil {
+			r.sendReadResult(codexReadResult{err: fmt.Errorf("Codex response: %w", err)})
+			return
+		}
+		// Never leave a server request pending or silently grant permissions.
+		if f.Method != "" && len(f.ID) > 0 {
+			if err := r.send(codexParams{"id": f.ID, "error": codexParams{"code": -32601, "message": "unsupported client request"}}); err != nil {
+				r.sendReadResult(codexReadResult{frame: f, err: err})
+				return
+			}
+		}
+		if !r.sendReadResult(codexReadResult{frame: f}) {
+			return
+		}
+	}
+	r.sendReadResult(codexReadResult{err: r.closeError(r.lines.Err())})
+}
+
+func (r *codexRPC) sendReadResult(res codexReadResult) bool {
+	if r.readerStop != nil {
+		select {
+		case <-r.readerStop:
+			return false
+		default:
+		}
+	}
+	select {
+	case r.reads <- res:
+		return true
+	case <-r.readerStop:
+		return false
+	}
+}
+
+func (r *codexRPC) frameFromRead(res codexReadResult, ok bool) (codexFrame, error) {
+	if !ok {
+		return codexFrame{}, r.closeError(nil)
+	}
+	if res.err != nil {
+		return codexFrame{}, res.err
+	}
+	return res.frame, nil
+}
+
 func (r *codexRPC) read() (codexFrame, error) {
+	if r.reads != nil {
+		res, ok := <-r.reads
+		return r.frameFromRead(res, ok)
+	}
 	for r.lines.Scan() {
 		var f codexFrame
 		if err := json.Unmarshal(r.lines.Bytes(), &f); err != nil {
@@ -283,10 +496,7 @@ func (r *codexRPC) read() (codexFrame, error) {
 			return f, err
 		}
 	}
-	if err := r.lines.Err(); err != nil {
-		return codexFrame{}, err
-	}
-	return codexFrame{}, errors.New("Codex app-server closed unexpectedly")
+	return codexFrame{}, r.closeError(r.lines.Err())
 }
 
 func (r *codexRPC) call(method string, params codexParams, dst any) error {
@@ -461,14 +671,51 @@ func codexPreTurnTerminal(method string) bool {
 	}
 }
 
+// codexFrameTurnID extracts the turn id a notification belongs to, if any.
+func codexFrameTurnID(f codexFrame) string {
+	if len(f.Params) == 0 {
+		return ""
+	}
+	var params struct {
+		TurnID string
+		Turn   struct{ ID string }
+	}
+	if err := json.Unmarshal(f.Params, &params); err != nil {
+		return ""
+	}
+	return firstNonEmpty(params.TurnID, params.Turn.ID)
+}
+
 // discardPreTurnTerminals drops queued terminal state from the session setup
-// calls. Rate-limit and other non-terminal notifications are preserved.
-func (r *codexRPC) discardPreTurnTerminals() {
+// calls. Before turn/start (currentTurnID == "") every terminal frame is stale.
+// After turn/start, frames from the new turn are kept once its start or a frame
+// carrying its turn id appears, so fast turns and immediate errors are not lost.
+func (r *codexRPC) discardPreTurnTerminals(currentTurnID string) {
 	if len(r.pending) == 0 {
 		return
 	}
 	kept := make([]codexFrame, 0, len(r.pending))
+	seenCurrent := false
 	for _, f := range r.pending {
+		turnID := codexFrameTurnID(f)
+		if currentTurnID == "" {
+			if !codexPreTurnTerminal(f.Method) {
+				kept = append(kept, f)
+			}
+			continue
+		}
+		if !seenCurrent {
+			if turnID == currentTurnID || (f.Method == "turn/started" && turnID == "") {
+				seenCurrent = true
+			}
+		}
+		if seenCurrent {
+			if codexPreTurnTerminal(f.Method) && turnID != "" && turnID != currentTurnID {
+				continue
+			}
+			kept = append(kept, f)
+			continue
+		}
 		if !codexPreTurnTerminal(f.Method) {
 			kept = append(kept, f)
 		}
@@ -483,16 +730,137 @@ func (r *codexRPC) discardPreTurnTerminals() {
 // next returns a notification queued during an RPC call before reading further
 // from the wire, preserving the order the server emitted it.
 func (r *codexRPC) next() (codexFrame, error) {
-	if len(r.pending) > 0 {
-		f := r.pending[0]
-		r.pending = r.pending[1:]
-		r.pendingBytes -= codexFrameSize(f)
-		if r.pendingBytes < 0 {
-			r.pendingBytes = 0
-		}
+	if f, ok := r.popPending(); ok {
 		return f, nil
 	}
 	return r.read()
+}
+
+func (r *codexRPC) popPending() (codexFrame, bool) {
+	if len(r.pending) == 0 {
+		return codexFrame{}, false
+	}
+	f := r.pending[0]
+	r.pending = r.pending[1:]
+	r.pendingBytes -= codexFrameSize(f)
+	if r.pendingBytes < 0 {
+		r.pendingBytes = 0
+	}
+	return f, true
+}
+
+var errCodexReadStopped = errors.New("codex read stopped")
+
+// nextStoppable is next for the turn pump: a warm process reuses its persistent
+// stdout reader, so the pump must be able to exit without consuming the next
+// turn's frame when the stream returns.
+func (r *codexRPC) nextStoppable(stop <-chan struct{}) (codexFrame, error) {
+	if f, ok := r.popPending(); ok {
+		return f, nil
+	}
+	if r.reads != nil {
+		select {
+		case res, ok := <-r.reads:
+			return r.frameFromRead(res, ok)
+		case <-stop:
+			return codexFrame{}, errCodexReadStopped
+		}
+	}
+	return r.read()
+}
+
+// checkout returns the warm process when available, otherwise spawns one.
+func (c *Codex) checkout(ctx context.Context) (*codexRPC, error) {
+	c.poolMu.Lock()
+	if c.warm != nil && !c.closed {
+		r := c.warm
+		if c.warmTimer != nil {
+			c.warmTimer.Stop()
+			c.warmTimer = nil
+		}
+		c.warm = nil
+		r.reused = true
+		c.poolMu.Unlock()
+		return r, nil
+	}
+	c.poolMu.Unlock()
+	return c.open(ctx)
+}
+
+// codexTransportDead reports a broken pipe or closed stdout, as opposed to a
+// protocol-level error returned by a live server.
+func codexTransportDead(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, os.ErrClosed) ||
+		errors.Is(err, syscall.EPIPE) ||
+		strings.Contains(err.Error(), "closed unexpectedly") ||
+		strings.Contains(err.Error(), "broken pipe")
+}
+
+// checkin returns a clean process to the 1-slot warm pool, or closes it when
+// the process is dirty, dead, or another warm process already exists.
+func (c *Codex) checkin(r *codexRPC) {
+	if r == nil {
+		return
+	}
+	if r.isClosed() {
+		r.close()
+		return
+	}
+	r.setTarget("", "")
+	r.pending = nil
+	r.pendingBytes = 0
+	if err := r.drainStaleReads(); err != nil {
+		r.close()
+		return
+	}
+	idleTimeout := c.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = codexIdleTimeout
+	}
+	c.poolMu.Lock()
+	if c.closed || c.warm != nil {
+		c.poolMu.Unlock()
+		r.close()
+		return
+	}
+	c.warm = r
+	c.warmTimer = time.AfterFunc(idleTimeout, func() { c.reapWarm(r) })
+	c.poolMu.Unlock()
+}
+
+func (r *codexRPC) drainStaleReads() error {
+	if r.reads == nil {
+		return nil
+	}
+	for {
+		select {
+		case res, ok := <-r.reads:
+			if !ok {
+				return r.closeError(nil)
+			}
+			if res.err != nil {
+				return res.err
+			}
+		default:
+			return nil
+		}
+	}
+}
+
+func (c *Codex) reapWarm(target *codexRPC) {
+	c.poolMu.Lock()
+	if c.warm == target {
+		c.warm = nil
+		c.warmTimer = nil
+		c.poolMu.Unlock()
+		target.close()
+		return
+	}
+	c.poolMu.Unlock()
 }
 
 func (c *Codex) Models(ctx context.Context, _ string) ([]ModelInfo, error) {
@@ -536,11 +904,40 @@ func (c *Codex) Models(ctx context.Context, _ string) ([]ModelInfo, error) {
 }
 
 func (c *Codex) fetchModels(ctx context.Context) ([]ModelInfo, error) {
-	r, err := c.open(ctx)
-	if err != nil {
-		return nil, err
+	retried := false
+	for {
+		r, err := c.checkout(ctx)
+		if err != nil {
+			return nil, err
+		}
+		models, err := c.fetchModelsOn(ctx, r)
+		if r.reused && !retried && ctx.Err() == nil && codexTransportDead(err) {
+			retried = true
+			r.close()
+			continue
+		}
+		if err == nil && ctx.Err() == nil && !r.isClosed() {
+			c.checkin(r)
+		} else {
+			r.close()
+		}
+		return models, err
 	}
-	defer r.close()
+}
+
+func (c *Codex) fetchModelsOn(ctx context.Context, r *codexRPC) ([]ModelInfo, error) {
+	turnDone := r.startTurn()
+	stopWatch := r.watchContext(ctx, turnDone)
+	defer func() {
+		r.finishTurn(turnDone)
+		stopWatch()
+	}()
+	finish := func(models []ModelInfo) ([]ModelInfo, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return models, nil
+	}
 	var models []ModelInfo
 	params := codexParams{}
 	seenCursor := make(map[string]struct{}, 2)
@@ -568,11 +965,11 @@ func (c *Codex) fetchModels(ctx context.Context) ([]ModelInfo, error) {
 			}
 		}
 		if page.NextCursor == "" {
-			return models, nil
+			return finish(models)
 		}
 		if _, dup := seenCursor[page.NextCursor]; dup {
 			// A repeated cursor would page forever.
-			return models, nil
+			return finish(models)
 		}
 		seenCursor[page.NextCursor] = struct{}{}
 		params["cursor"] = page.NextCursor
@@ -583,16 +980,51 @@ func (c *Codex) Send(ctx context.Context, p SendParams, emit func(StreamEvent)) 
 	if emit == nil {
 		emit = func(StreamEvent) {}
 	}
-	r, err := c.open(ctx)
-	if err != nil {
-		return "", "", nil, err
+	retried := false
+	for {
+		r, err := c.checkout(ctx)
+		if err != nil {
+			return "", "", nil, err
+		}
+		emitted := false
+		id, text, tools, err := c.sendOn(ctx, r, p, func(e StreamEvent) {
+			emitted = true
+			emit(e)
+		})
+		if r.reused && !retried && !emitted && ctx.Err() == nil && codexTransportDead(err) {
+			retried = true
+			r.close()
+			continue
+		}
+		if err == nil && ctx.Err() == nil && !r.isClosed() {
+			c.checkin(r)
+		} else {
+			r.close()
+		}
+		return id, text, tools, err
 	}
-	defer r.close()
+}
 
+func (c *Codex) sendOn(ctx context.Context, r *codexRPC, p SendParams, emit func(StreamEvent)) (string, string, []string, error) {
+	turnDone := r.startTurn()
+	stopWatch := r.watchContext(ctx, turnDone)
+	defer func() {
+		r.finishTurn(turnDone)
+		stopWatch()
+	}()
+
+	var err error
 	params := codexParams{"cwd": p.CWD, "sandbox": "danger-full-access", "approvalPolicy": "never", "modelProvider": "openai"}
 	model, effort, _ := strings.Cut(p.Model, "#effort=")
 	if model != "" && model != "default" {
 		params["model"] = model
+	}
+	if mcpURL := strings.TrimSpace(p.MCPURL); mcpURL != "" {
+		params["config"] = codexParams{
+			"mcp_servers": codexParams{
+				"acp-connector": codexParams{"url": mcpURL},
+			},
+		}
 	}
 	var session struct{ Thread struct{ ID string } }
 	recovered := ""
@@ -642,11 +1074,14 @@ func (c *Codex) Send(ctx context.Context, p SendParams, emit func(StreamEvent)) 
 	}
 	// A failed/idle status queued while resuming the thread describes the
 	// previous turn; it must not be mistaken for this turn's terminal state.
-	r.discardPreTurnTerminals()
+	r.discardPreTurnTerminals("")
 	var started struct{ Turn struct{ ID string } }
 	turn := codexParams{"threadId": id, "input": input}
 	if effort != "" {
 		turn["effort"] = effort
+	}
+	if model != "" && model != "default" {
+		turn["model"] = model
 	}
 	if err = r.call("turn/start", turn, &started); err != nil {
 		return "", "", nil, err
@@ -655,8 +1090,8 @@ func (c *Codex) Send(ctx context.Context, p SendParams, emit func(StreamEvent)) 
 		return "", "", nil, errors.New("Codex returned no turn ID")
 	}
 	// A stale idle/failure can also sit behind the resume response and ahead of
-	// the turn/start response. It is still pre-turn state, not this turn's end.
-	r.discardPreTurnTerminals()
+	// the turn/start response. Keep anything already belonging to this turn.
+	r.discardPreTurnTerminals(started.Turn.ID)
 	r.setTarget(id, started.Turn.ID)
 
 	text, tools, err := c.stream(r, id, started.Turn.ID, func(e StreamEvent) { e.ThreadID = p.ThreadID; emit(e) })
@@ -671,21 +1106,28 @@ type codexTokens struct {
 	ReasoningOutputTokens, TotalTokens int64
 }
 
+// codexItem is one item payload in the Codex item union. Missing fields simply
+// decode empty.
+type codexItem = struct {
+	ID, Type, Text, Status, Command, Tool, Server, Query string
+	Prompt, AgentPath, AgentThreadID                     string
+	Kind                                                 string
+	// Content and Summary are polymorphic: reasoning items carry []string,
+	// userMessage content carries objects. Decode them per item type.
+	Content, Summary  json.RawMessage
+	ReceiverThreadIDs []string
+	AgentsStates      map[string]struct{ Status, Message string }
+	Changes           []struct{ Path string }
+	Action            *struct{ Query, URL string }
+	CommandActions    []struct{ Type, Command, Path, Query string }
+}
+
 // codexUpdate is the union of every notification payload stream reads. Missing
 // fields simply decode empty.
 type codexUpdate struct {
 	ThreadID, TurnID, Delta, ItemID string
-	Item                            struct {
-		ID, Type, Text, Status, Command, Tool string
-		Prompt, AgentPath, AgentThreadID      string
-		Kind                                  string
-		// Content and Summary are polymorphic: reasoning items carry []string,
-		// userMessage content carries objects. Decode them per item type.
-		Content, Summary  json.RawMessage
-		ReceiverThreadIDs []string
-		AgentsStates      map[string]struct{ Status, Message string }
-	}
-	Turn struct {
+	Item                            codexItem
+	Turn                            struct {
 		ID, Status string
 		Error      struct{ Message string }
 		Items      []struct{ Type, ID, Text string }
@@ -766,6 +1208,7 @@ func (t codexThoughts) complete(id, body string) string {
 }
 
 func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent)) (string, []string, error) {
+	defer r.markDone()
 	if emit == nil {
 		emit = func(StreamEvent) {}
 	}
@@ -819,6 +1262,9 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 	// their item notifications can stream as native subagent tool updates
 	// instead of leaking into the parent turn.
 	childThreads := make(map[string]string)
+	// activeMCP tracks in-flight parent MCP tool calls so long blocking calls
+	// (delegate_task wait, wait_tasks, ask_question) do not trip TurnIdleTimeout.
+	activeMCP := make(map[string]struct{})
 	recordChild := func(id, title string) {
 		if id == "" {
 			return
@@ -846,21 +1292,19 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 	}
 
 	// Read in a dedicated pump so the select loop can enforce a turn idle
-	// timeout even while the scanner blocks waiting for the next record.
-	// Track pumpDone on codexRPC so r.close() always waits for the pipe reader
-	// to exit before calling cmd.Wait() (exec.Cmd.StdoutPipe contract).
+	// timeout even while the reader is blocked waiting for the next record.
 	frames := make(chan codexFrame)
 	readErr := make(chan error, 1)
 	stopPump := make(chan struct{})
 	pumpDone := make(chan struct{})
-	r.pumpStop = stopPump
-	r.pumpDone = pumpDone
-	defer r.stopPump()
 	go func() {
 		defer close(pumpDone)
 		for {
-			f, err := r.next()
+			f, err := r.nextStoppable(stopPump)
 			if err != nil {
+				if errors.Is(err, errCodexReadStopped) {
+					return
+				}
 				select {
 				case readErr <- err:
 				case <-stopPump:
@@ -874,6 +1318,12 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 			}
 		}
 	}()
+	defer func() {
+		close(stopPump)
+		if r.reads != nil {
+			<-pumpDone
+		}
+	}()
 
 	idle := time.NewTimer(turnIdle)
 	defer idle.Stop()
@@ -881,6 +1331,10 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 	for {
 		select {
 		case <-idle.C:
+			if len(activeMCP) > 0 {
+				idle.Reset(turnIdle)
+				continue
+			}
 			r.closeStdin()
 			_ = r.killGroup()
 			return "", nil, fmt.Errorf("Codex turn idle for %s with no events", turnIdle)
@@ -919,17 +1373,7 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 						item := u.Item
 						switch item.Type {
 						case "commandExecution", "fileChange", "mcpToolCall", "webSearch":
-							var summary string
-							switch item.Type {
-							case "commandExecution":
-								summary = item.Command
-							case "fileChange":
-								summary = "Edit files"
-							case "mcpToolCall":
-								summary = item.Tool
-							case "webSearch":
-								summary = "Web search"
-							}
+							toolName, summary := codexToolDisplay(item)
 							summary = truncate(oneLine(summary), codexToolSummaryMax)
 							status := "running"
 							if f.Method == "item/completed" {
@@ -941,10 +1385,10 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 								ToolID:   u.ThreadID,
 								ToolName: childTitle,
 								Status:   "running",
-								Summary:  truncate(oneLine(item.Type+": "+summary), codexSubagentMax),
+								Summary:  truncate(oneLine(toolName+": "+summary), codexSubagentMax),
 								SubagentTool: &SubagentToolUpdate{
 									ID:      item.ID,
-									Name:    item.Type,
+									Name:    toolName,
 									Status:  status,
 									Summary: summary,
 								},
@@ -984,6 +1428,13 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 				// An item frame is forward progress after a retryable error.
 				lastErr = ""
 				item := u.Item
+				if item.Type == "mcpToolCall" && item.ID != "" {
+					if f.Method == "item/started" {
+						activeMCP[item.ID] = struct{}{}
+					} else {
+						delete(activeMCP, item.ID)
+					}
+				}
 				switch item.Type {
 				case "agentMessage":
 					if f.Method == "item/completed" && lastItem != item.ID {
@@ -1020,13 +1471,23 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 						recordChild(id, title)
 					}
 					for _, agentID := range agentIDs {
-						status := codexCollabStatus(item.Status)
+						// A completed collab tool call only means the call itself
+						// finished (spawnAgent/sendInput); the subagent may still run.
+						status := "running"
 						summary := item.Prompt
 						if state, ok := item.AgentsStates[agentID]; ok {
 							if state.Status != "" {
 								status = codexCollabStatus(state.Status)
 							}
 							summary = firstNonEmpty(state.Message, item.Prompt)
+						}
+						if status == "running" {
+							switch {
+							case item.Tool == "closeAgent" && item.Status == "completed":
+								status = "done"
+							case item.Status == "failed" || item.Status == "interrupted":
+								status = codexCollabStatus(item.Status)
+							}
 						}
 						emit(StreamEvent{
 							Type:     EventSubagent,
@@ -1051,23 +1512,13 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 						Summary:  truncate(oneLine(item.Prompt), codexSubagentMax),
 					})
 				case "commandExecution", "fileChange", "mcpToolCall", "webSearch":
-					var summary string
-					switch item.Type {
-					case "commandExecution":
-						summary = item.Command
-					case "fileChange":
-						summary = "Edit files"
-					case "mcpToolCall":
-						summary = item.Tool
-					case "webSearch":
-						summary = "Web search"
-					}
+					toolName, summary := codexToolDisplay(item)
 					summary = truncate(oneLine(summary), codexToolSummaryMax)
-					e := StreamEvent{Type: EventToolStart, ToolID: item.ID, ToolName: item.Type, Summary: summary, Status: "running"}
+					e := StreamEvent{Type: EventToolStart, ToolID: item.ID, ToolName: toolName, Summary: summary, Status: "running"}
 					if f.Method == "item/completed" {
 						e.Type = EventToolEnd
 						e.Status = firstNonEmpty(item.Status, "completed")
-						tools = append(tools, summary)
+						tools = append(tools, truncate(toolName+": "+summary, codexToolSummaryMax))
 					}
 					emit(e)
 				}
@@ -1088,6 +1539,18 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 				total = usage.Total
 				window = usage.ModelContextWindow
 				used = usage.Last.TotalTokens
+				emit(StreamEvent{Type: EventUsage, Usage: &UsageInfo{
+					Provider:          "codex",
+					Final:             false,
+					InputTokens:       total.InputTokens - first.InputTokens,
+					OutputTokens:      total.OutputTokens - first.OutputTokens,
+					CachedReadTokens:  total.CachedInputTokens - first.CachedInputTokens,
+					CachedWriteTokens: total.CacheWriteInputTokens - first.CacheWriteInputTokens,
+					ThoughtTokens:     total.ReasoningOutputTokens - first.ReasoningOutputTokens,
+					TotalTokens:       total.TotalTokens - first.TotalTokens,
+					ContextUsed:       used,
+					ContextSize:       window,
+				}})
 			case "account/rateLimits/updated":
 				c.cacheQuota(codexQuotaFromSnapshot(u.RateLimits.PlanType, u.RateLimits.Primary, u.RateLimits.Secondary))
 			case "error":
@@ -1171,6 +1634,73 @@ func codexStrings(raw json.RawMessage) []string {
 	return out
 }
 
+// codexToolDisplay normalizes one Codex tool item into the canonical tool name
+// and human summary shared by parent tool events, persisted tool rows, and
+// native subagent tool updates.
+func codexToolDisplay(item codexItem) (toolName, summary string) {
+	switch item.Type {
+	case "commandExecution":
+		command := codexShellCommand(item.Command)
+		if command == "" {
+			for _, action := range item.CommandActions {
+				if command = firstNonEmpty(action.Command, action.Path, action.Query); command != "" {
+					break
+				}
+			}
+		}
+		return "run_command", command
+	case "fileChange":
+		paths := make([]string, 0, len(item.Changes))
+		seen := make(map[string]struct{}, len(item.Changes))
+		for _, change := range item.Changes {
+			path := strings.TrimSpace(change.Path)
+			if path == "" {
+				continue
+			}
+			if _, ok := seen[path]; ok {
+				continue
+			}
+			seen[path] = struct{}{}
+			paths = append(paths, path)
+		}
+		if len(paths) == 0 {
+			return "edit_file", "Edit files"
+		}
+		return "edit_file", strings.Join(paths, ", ")
+	case "mcpToolCall":
+		if item.Server != "" && item.Tool != "" {
+			return "call_mcp_tool", item.Server + "/" + item.Tool
+		}
+		return "call_mcp_tool", firstNonEmpty(item.Tool, item.Server)
+	case "webSearch":
+		query := item.Query
+		if item.Action != nil {
+			query = firstNonEmpty(item.Query, item.Action.Query, item.Action.URL)
+		}
+		return "web_search", firstNonEmpty(query, "Web search")
+	}
+	return item.Type, firstNonEmpty(item.Command, item.Tool, item.Type)
+}
+
+// codexShellCommand unwraps Codex's shell wrapper, keeping the inner command
+// readable in tool summaries.
+func codexShellCommand(command string) string {
+	trimmed := strings.TrimSpace(command)
+	for _, prefix := range []string{"/bin/zsh -lc ", "/bin/sh -c "} {
+		if !strings.HasPrefix(trimmed, prefix) {
+			continue
+		}
+		inner := strings.TrimSpace(strings.TrimPrefix(trimmed, prefix))
+		if len(inner) >= 2 && inner[0] == '\'' && inner[len(inner)-1] == '\'' {
+			inner = strings.ReplaceAll(inner[1:len(inner)-1], `'\''`, `'`)
+		}
+		if inner = strings.TrimSpace(inner); inner != "" {
+			return inner
+		}
+	}
+	return command
+}
+
 func codexCollabStatus(status string) string {
 	switch status {
 	case "completed":
@@ -1238,15 +1768,38 @@ func (c *Codex) Quota(ctx context.Context) (*QuotaInfo, error) {
 		return quota, err
 	}
 
-	r, err := c.open(ctx)
-	if err != nil {
-		if ctx.Err() != nil {
+	retried := false
+	for {
+		r, err := c.checkout(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, err
+			}
+			c.markQuotaNegative(err)
 			return nil, err
 		}
-		c.markQuotaNegative(err)
-		return nil, err
+		quota, err := c.quotaOn(ctx, r)
+		if r.reused && !retried && ctx.Err() == nil && codexTransportDead(err) {
+			retried = true
+			r.close()
+			continue
+		}
+		if err == nil && ctx.Err() == nil && !r.isClosed() {
+			c.checkin(r)
+		} else {
+			r.close()
+		}
+		return quota, err
 	}
-	defer r.close()
+}
+
+func (c *Codex) quotaOn(ctx context.Context, r *codexRPC) (*QuotaInfo, error) {
+	turnDone := r.startTurn()
+	stopWatch := r.watchContext(ctx, turnDone)
+	defer func() {
+		r.finishTurn(turnDone)
+		stopWatch()
+	}()
 	var out struct {
 		RateLimits          codexRateLimits            `json:"rateLimits"`
 		RateLimitsByLimitID map[string]codexRateLimits `json:"rateLimitsByLimitId"`
@@ -1278,6 +1831,9 @@ func (c *Codex) Quota(ctx context.Context) (*QuotaInfo, error) {
 				}
 			}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	quota := codexQuotaFromSnapshot(plan, primary, secondary)
 	if quota == nil {

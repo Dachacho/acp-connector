@@ -29,8 +29,9 @@ import (
 // --- fake provider ------------------------------------------------------
 
 type fakeProvider struct {
-	name   string
-	models []provider.ModelInfo
+	name         string
+	models       []provider.ModelInfo
+	capabilities provider.Capabilities
 
 	mu          sync.Mutex
 	calls       []provider.SendParams
@@ -47,10 +48,30 @@ type fakeProvider struct {
 }
 
 func newFakeProvider(name string, models []provider.ModelInfo) *fakeProvider {
-	return &fakeProvider{name: name, models: models}
+	caps := provider.Capabilities{}
+	switch name {
+	case store.ProviderACP:
+		caps.SupportsMCP = true
+	case store.ProviderCodex:
+		caps.PersistentSessions = true
+		caps.SupportsImages = true
+	}
+	return &fakeProvider{name: name, models: models, capabilities: caps}
 }
 
 func (f *fakeProvider) Name() string { return f.name }
+
+func (f *fakeProvider) Capabilities() provider.Capabilities {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.capabilities
+}
+
+func (f *fakeProvider) setCapabilities(caps provider.Capabilities) {
+	f.mu.Lock()
+	f.capabilities = caps
+	f.mu.Unlock()
+}
 
 func (f *fakeProvider) Models(context.Context, string) ([]provider.ModelInfo, error) {
 	f.mu.Lock()

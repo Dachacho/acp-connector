@@ -1084,3 +1084,128 @@ func TestRunTurnProvidesRecoverContextForAllProviders(t *testing.T) {
 		t.Fatal("expected RecoverContext to be provided on second OpenCode turn")
 	}
 }
+
+func TestCodexParentReceivesMCPURLAndDelegatesToAllProviders(t *testing.T) {
+	codex := newFakeProvider(store.ProviderCodex, []provider.ModelInfo{
+		{Provider: store.ProviderCodex, ID: store.DefaultCodexModel, Label: "Codex"},
+	})
+	codex.setCapabilities(provider.Capabilities{
+		SupportsMCP:        true,
+		PersistentSessions: true,
+		SupportsImages:     true,
+	})
+	env := newTestEnvWith(t, "", func(cfg *Config) {
+		cfg.Providers[store.ProviderCodex] = codex
+	})
+
+	parent := env.createThread(t, map[string]any{
+		"title":    "Codex parent",
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderCodex,
+		"model":    store.DefaultCodexModel,
+	})
+
+	scanner, closeSSE := env.openSSE(t, parent.ID)
+	defer closeSSE()
+
+	resp := env.do(t, http.MethodPost, "/api/threads/"+parent.ID+"/messages", map[string]any{
+		"content": "delegate the work",
+	}, "")
+	if resp.StatusCode != http.StatusAccepted {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("send status = %d: %s", resp.StatusCode, payload)
+	}
+	resp.Body.Close()
+
+	events := readUntil(t, scanner, isDone)
+	if last := events[len(events)-1]; last.Type != provider.EventDone {
+		t.Fatalf("parent turn ended with %+v", last)
+	}
+
+	parentCall := codex.lastCall(t)
+	wantParentURL := env.server.mcpURL(parent.ID)
+	if parentCall.MCPURL != wantParentURL {
+		t.Fatalf("parent codex MCPURL = %q, want %q", parentCall.MCPURL, wantParentURL)
+	}
+	if !strings.Contains(parentCall.MCPURL, "/mcp?thread_id="+parent.ID) ||
+		!strings.Contains(parentCall.MCPURL, "key="+env.server.mcpKey) {
+		t.Errorf("parent codex MCPURL = %q, want thread-scoped /mcp with key", parentCall.MCPURL)
+	}
+
+	delegate := func(targetProvider string) mcp.DelegateStatus {
+		t.Helper()
+		resp := env.do(t, http.MethodPost, env.mcpPath(parent.ID), map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "delegate_task",
+				"arguments": map[string]any{
+					"title":    "delegate to " + targetProvider,
+					"task":     "work for " + targetProvider,
+					"provider": targetProvider,
+					"wait":     true,
+				},
+			},
+		}, "")
+		status := toolStatus(t, decodeResponse[map[string]any](t, resp))
+		if status.Status != "done" {
+			t.Fatalf("delegate to %s status = %+v, want done", targetProvider, status)
+		}
+		if status.ChildThreadID == "" {
+			t.Fatalf("delegate to %s missing childThreadId: %+v", targetProvider, status)
+		}
+
+		child, err := env.store.GetThread(status.ChildThreadID)
+		if err != nil {
+			t.Fatalf("get %s child thread: %v", targetProvider, err)
+		}
+		if child.ParentThreadID == nil || *child.ParentThreadID != parent.ID {
+			t.Errorf("%s child parent = %v, want %s", targetProvider, child.ParentThreadID, parent.ID)
+		}
+		if child.ActiveProvider != targetProvider {
+			t.Errorf("%s child provider = %q, want %q", targetProvider, child.ActiveProvider, targetProvider)
+		}
+		return status
+	}
+
+	childIDs := make(map[string]string, 3)
+	var codexChildID string
+	for _, targetProvider := range []string{store.ProviderOpenCode, store.ProviderACP, store.ProviderCodex} {
+		status := delegate(targetProvider)
+		childIDs[targetProvider] = status.ChildThreadID
+		if targetProvider == store.ProviderCodex {
+			codexChildID = status.ChildThreadID
+		}
+	}
+
+	codexChildCall := codex.lastCall(t)
+	wantChildURL := env.server.mcpURL(codexChildID)
+	if codexChildCall.ThreadID != codexChildID {
+		t.Errorf("codex child SendParams.ThreadID = %q, want %q", codexChildCall.ThreadID, codexChildID)
+	}
+	if codexChildCall.MCPURL != wantChildURL {
+		t.Errorf("codex child MCPURL = %q, want %q", codexChildCall.MCPURL, wantChildURL)
+	}
+
+	children, err := env.store.ListChildThreads(parent.ID)
+	if err != nil {
+		t.Fatalf("ListChildThreads(%s): %v", parent.ID, err)
+	}
+	if len(children) != 3 {
+		t.Fatalf("child threads = %d, want 3", len(children))
+	}
+	for _, child := range children {
+		found := false
+		for _, wantID := range childIDs {
+			if child.ID == wantID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("unexpected child thread %s", child.ID)
+		}
+	}
+}
