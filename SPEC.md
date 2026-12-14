@@ -217,6 +217,7 @@ Exposes 4 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1
 - `PATCH /api/threads/{id}` — update `title`, `active_provider`, `active_model`, `resolved`; rejects blank/invalid values, client-forced `status: "running"`, and provider switches while a turn runs (`409`).
 - `DELETE /api/threads/{id}` — deletes the thread tree recursively, cancels its turns, pending questions, delegated tasks, and queued prompts. Removes clean managed worktrees only. Returns 204 when cleanup succeeds or 200 with `keptWorktrees` paths when local changes, untracked or ignored files, or Git errors prevent removal.
 - `POST /api/threads/{id}/messages` — `{ content, provider?, model? }` (camelCase `activeProvider`/`activeModel` accepted) → starts turn (triggers delta handoff if provider changed). While a turn is running it enqueues instead, returning `202 { queued: true, item, queue, queuePaused }`; a full queue (20 items) returns `400`.
+- Include `redirectTurnId` on a message to stop the specified turn and run this prompt next, preserving the rest of the FIFO. Use the `turnId` from `user_message` or `activeTurn`. Returns `202 { redirected: true, item }` or `409` if the target changed, ended, is mirrored, already has a priority prompt, or the queue is full. Each redirect starts a separate turn with its own checkpoint. A delegated task reports its original outcome to the parent and follow-ups run in the child thread. Passive mirrors (`activeTurn.mirrored`) reject queued messages and redirects.
 - `POST /api/threads/{id}/cancel` — cancels active turn.
 - `GET /api/threads/{id}/queue` — `{ items, paused }` for the in-memory FIFO.
 - `PATCH /api/threads/{id}/queue/{qid}` — edits a queued prompt's `content` (required) and optional `provider`/`model`.
@@ -253,6 +254,7 @@ Vanilla HTML + CSS + native ES modules (`web/index.html`, `web/style.css`, `web/
   - Unified model dropdown (`Gemini 4 Neon` / `DeepSeek V4.1 Flash` / `DeepSeek V4 Pro`) that switches provider mid-thread seamlessly
   - Streaming markdown renderer (lightweight inline parser for code blocks, inline code, bold, lists, links—zero heavy CDN deps)
   - Collapsible tool-call pills + live subagent status cards
+  - During a turn, press Enter to queue, choose Stop to interrupt, or choose Redirect to interrupt and send the draft next.
   - Stop/Cancel button + quick Git Diff drawer + live server RSS badge in the sidebar footer!
   - Prompt queue while a turn streams: compact queue bar with pause badge, resume/clear, per-item send-now/edit/remove, and live hydration across tabs.
   - Image paste/drop attachments: up to 4 images per message, persisted on disk and rendered as thumbnails with a lightbox.

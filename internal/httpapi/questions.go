@@ -245,6 +245,10 @@ func (s *Server) cancelPendingQuestion(threadID string) {
 	st := s.questions[threadID]
 	delete(s.questions, threadID)
 	s.mu.Unlock()
+	s.cancelQuestionState(st)
+}
+
+func (s *Server) cancelQuestionState(st *pendingQuestionState) {
 	if st == nil {
 		return
 	}

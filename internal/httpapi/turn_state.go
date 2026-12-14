@@ -38,6 +38,7 @@ type ActiveSubagent struct {
 // from another thread, or reloads the page) can hydrate the exact in-flight
 // stream without replaying SSE.
 type ActiveTurnSnapshot struct {
+	Mirrored  bool             `json:"mirrored,omitempty"`
 	Text      string           `json:"text"`
 	Thought   string           `json:"thought"`
 	Tools     []ActiveTool     `json:"tools"`

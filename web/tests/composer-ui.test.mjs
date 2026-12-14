@@ -16,6 +16,7 @@ function setupComposer() {
     prompt: 'textarea',
     sendBtn: 'button',
     cancelBtn: 'button',
+    redirectBtn: 'button',
     attachBtn: 'button',
   };
   for (const [key, tag] of Object.entries(nodes)) app.dom[key] = document.createElement(tag);
@@ -78,4 +79,38 @@ test('while a turn runs, Stop is shown and the send button becomes Queue', () =>
   assert.equal(dom.sendBtn.disabled, false);
   assert.equal(dom.sendBtn.title, 'Queue follow-up');
   assert.equal(dom.sendBtn.getAttribute('aria-label'), 'Queue follow-up');
+});
+
+test('redirect targets the visible turn, preserves a rejected draft and excludes mirrors', async () => {
+  const dom = setupComposer();
+  dom.toasts = document.createElement('div');
+  const id = app.state.currentThreadId;
+  app.state.selection = { provider: 'opencode', model: 'test' };
+  app.state.threads = [{ id, status: 'running' }];
+  app.syncRunningFromList();
+  assert.equal(dom.redirectBtn.hidden, true);
+  const live = app.liveTurnFromSnapshot(app.normalizeActiveTurn({ turnId: 'turn-1' }), {}, id);
+  app.state.liveTurns.set(id, live);
+  dom.prompt.dispatch('input');
+  assert.equal(dom.redirectBtn.hidden, false);
+  assert.equal(dom.redirectBtn.disabled, true);
+  dom.prompt.value = 'change course';
+  dom.prompt.dispatch('input');
+  assert.equal(dom.redirectBtn.disabled, false);
+  const requests = [];
+  app.setFetch(async (url, init) => {
+    requests.push([url, JSON.parse(init.body)]);
+    return { ok: false, status: 409, headers: { get: () => '' }, text: async () => 'Turn changed' };
+  });
+  await app.sendMessage({ redirect: true });
+  assert.deepEqual(requests, [[`/api/threads/${id}/messages`, {
+    content: 'change course', provider: 'opencode', model: 'test', redirectTurnId: 'turn-1',
+  }]]);
+  assert.equal(dom.prompt.value, 'change course');
+  live.mirrored = true;
+  dom.prompt.dispatch('input');
+  assert.equal(dom.redirectBtn.hidden, true);
+  assert.equal(dom.sendBtn.disabled, true);
+  assert.equal(dom.cancelBtn.hidden, true);
+  app.state.liveTurns.delete(id);
 });

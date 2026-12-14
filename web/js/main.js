@@ -292,15 +292,21 @@ export function scheduleThreadsRefresh() {
 export function setRunningUI() {
   const threadId = state.currentThreadId;
   const hasThread = Boolean(threadId);
-  const canCompose = hasThread || state.drafting;
-  dom.app?.classList.toggle('is-no-thread', !canCompose);
+  const live = state.liveTurns.get(threadId);
   const running = isThreadRunning(threadId);
+  const mirrored = running && live?.mirrored;
+  const canCompose = (hasThread || state.drafting) && !mirrored;
+  dom.app?.classList.toggle('is-no-thread', !hasThread && !state.drafting);
   const cancelling = hasThread && state.cancelling.has(threadId);
-  dom.cancelBtn.hidden = !running;
+  dom.cancelBtn.hidden = !running || Boolean(mirrored && live.provider !== 'opencode');
   dom.cancelBtn.disabled = cancelling;
   /* The composer stays usable while a turn streams: Enter queues a follow-up. */
   const hasAttachments = state.pendingAttachments.length > 0;
   dom.sendBtn.disabled = !canCompose || state.creating || (!dom.prompt.value.trim() && !hasAttachments);
+  if (dom.redirectBtn) {
+    dom.redirectBtn.hidden = !running || !live?.turnId || Boolean(mirrored);
+    dom.redirectBtn.disabled = cancelling || dom.sendBtn.disabled;
+  }
   dom.prompt.disabled = !canCompose;
   if (dom.attachBtn) dom.attachBtn.disabled = !canCompose;
   if (dom.cancelBtnText) dom.cancelBtnText.textContent = cancelling ? 'Stopping…' : 'Stop';
@@ -309,7 +315,8 @@ export function setRunningUI() {
     dom.sendBtn.title = 'Create thread and send';
     dom.sendBtn.setAttribute('aria-label', 'Create thread and send');
   } else if (hasThread) {
-    dom.prompt.placeholder = running ? 'Queue a follow-up…' : 'Ask a question or request changes…';
+    dom.prompt.placeholder = mirrored ? 'Viewing a mirrored agent…'
+      : running ? 'Enter to queue, or redirect to stop and send now…' : 'Ask a question or request changes…';
     dom.sendBtn.title = running ? 'Queue follow-up' : 'Send message';
     dom.sendBtn.setAttribute('aria-label', running ? 'Queue follow-up' : 'Send message');
   } else {
@@ -692,7 +699,7 @@ export function cacheDom() {
     'threadList', 'threadEmpty', 'resolvedFoot', 'resolvedPop', 'resolvedList', 'rssBadge', 'rssText', 'providerChips',
     'threadSearch', 'threadSearchKbd', 'sidebarFoot',
     'threadTitle', 'crumbRepo', 'crumbRepoSep', 'crumbBranch', 'crumbBranchName', 'crumbBranchSep',
-    'cancelBtn',
+    'cancelBtn', 'redirectBtn',
     'modelPicker', 'modelPillBtn', 'modelPillLabel', 'modelPillEffort',
     'modelPop', 'modelSearch', 'modelList', 'modelCount',
     'messages', 'messagesInner', 'subagentBar', 'childBanner', 'composer', 'queueBar', 'promptInput', 'sendBtn',
@@ -930,6 +937,7 @@ export function wireEvents() {
   });
 
   dom.cancelBtn.addEventListener('click', cancelTurn);
+  dom.redirectBtn.addEventListener('click', () => sendMessage({ redirect: true }));
 
   dom.submitQuestionBtn?.addEventListener('click', submitQuestion);
   dom.cancelQuestionBtn?.addEventListener('click', cancelQuestion);

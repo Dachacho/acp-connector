@@ -323,6 +323,8 @@ func (s *Server) DelegateTask(ctx context.Context, req mcp.DelegateRequest) (mcp
 }
 
 func (s *Server) runDelegated(ctx context.Context, turn *turnState, task *delegateTask, child *store.Thread, taskText, model string) {
+	clean := false
+	defer func() { s.dispatchAfterTurn(child.ID, clean) }()
 	defer close(task.done)
 	defer s.endTurn(child.ID, turn)
 	defer func() {
@@ -483,6 +485,7 @@ func (s *Server) runDelegated(ctx context.Context, turn *turnState, task *delega
 		// A cancellation won the race while the provider was finishing.
 		terminalStatus = "cancelled"
 	}
+	clean = terminalStatus == "done"
 	s.finishTurn(h, turn, child.ID, provider.StreamEvent{Type: provider.EventDone, ThreadID: child.ID, Status: terminalStatus})
 }
 

@@ -291,7 +291,7 @@ export function loadApp() {
   sandbox.window.document = document;
 
   const exposure = [
-    'renderMarkdown', 'renderMarkdownInto', 'renderInline', 'renderListBlock',
+    'sendMessage', 'renderMarkdown', 'renderMarkdownInto', 'renderInline', 'renderListBlock',
     'splitTableRow', 'highlightCode', 'codeBlock', 'shouldHighlightLine',
     'prettifyModelId', 'modelGroups', 'normalizeModels', 'modelEffortBadge', 'groupDefaultModel', 'resolveModels', 'loadModels', 'modelsWantedByHealth', 'newLiveTurn', 'liveTurnFromSnapshot',
     'mergeLiveTurn', 'upsertLiveTool', 'upsertLiveSub', 'applyLiveEvent',

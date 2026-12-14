@@ -218,6 +218,7 @@ export function normalizeActiveTurn(raw) {
     : (Array.isArray(raw.subs) ? raw.subs : [])).map(normalizeActiveSubagent).filter(Boolean);
   return {
     turnId: String(pick(raw, 'turnId', 'turn_id') || ''),
+    mirrored: Boolean(raw.mirrored),
     seq: Number(pick(raw, 'seq', 'sequence') || 0),
     text: contentText(pick(raw, 'text', 'content') || ''),
     thought: contentText(pick(raw, 'thought', 'thinking') || ''),

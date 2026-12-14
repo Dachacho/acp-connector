@@ -234,7 +234,7 @@ export function routeStreamEvent(streamId, event) {
      not on screen. Terminal events clear it (the transcript is persisted). */
   if (type !== 'thread_updated' && type !== 'done' && type !== 'error'
     && type !== 'question' && type !== 'question_resolved'
-    && type !== 'queue_updated' && type !== 'user_message') {
+    && type !== 'queue_updated' && (type !== 'user_message' || event.turnId)) {
     let live = liveTurnFor(threadId);
     const eventTurn = String(event.turnId || '');
     if (eventTurn && live.turnId && live.turnId !== eventTurn) {

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -84,25 +85,50 @@ func (s *Server) pruneQueueLocked(threadID string) {
 	}
 }
 
-// enqueueIfBusy appends an item only while a turn is actually running. If the
-// slot freed between the failed beginTurn and this call it reports queued=false
-// so the caller can retry starting the turn instead of stranding the prompt.
-func (s *Server) enqueueIfBusy(threadID string, item provider.QueuedPrompt) (queued, full bool) {
+var errQueueFull = fmt.Errorf("queue is full (max %d prompts)", maxQueuedPrompts)
+
+// Validate the target and arm the replacement under the same lock. A slow
+// upload or stale tab must never interrupt the next turn.
+func (s *Server) enqueueIfBusy(threadID string, item provider.QueuedPrompt, redirectID string) (bool, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || s.turns[threadID] == nil {
-		return false, false
-	}
+	turn := s.turns[threadID]
 	q := s.queues[threadID]
+	switch {
+	case s.closed || turn == nil:
+		s.mu.Unlock()
+		return false, nil
+	case turn.snap.Mirrored:
+		s.mu.Unlock()
+		return false, errors.New("cannot queue or redirect a mirrored turn")
+	case redirectID != "" && turn.turnID != redirectID:
+		s.mu.Unlock()
+		return false, errors.New("the active turn changed")
+	case redirectID != "" && q != nil && q.sendNow != "":
+		s.mu.Unlock()
+		return false, errors.New("another prompt is already scheduled to run next")
+	case q != nil && len(q.items) >= maxQueuedPrompts:
+		s.mu.Unlock()
+		return false, errQueueFull
+	}
 	if q == nil {
 		q = &promptQueue{}
 		s.queues[threadID] = q
 	}
-	if len(q.items) >= maxQueuedPrompts {
-		return false, true
-	}
 	q.items = append(q.items, item)
-	return true, false
+	var question *pendingQuestionState
+	if redirectID != "" {
+		q.sendNow = item.ID
+		question = s.questions[threadID]
+		delete(s.questions, threadID)
+	}
+	s.mu.Unlock()
+
+	s.publishQueue(threadID)
+	if redirectID != "" {
+		s.cancelQuestionState(question)
+		turn.cancel()
+	}
+	return true, nil
 }
 
 // nextQueuedLocked removes and returns the item to dispatch. An armed send-now

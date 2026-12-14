@@ -187,7 +187,10 @@ export function dropPendingUserEcho(threadId, content) {
   return false;
 }
 
-export async function sendMessage() {
+export async function sendMessage({ redirect = false } = {}) {
+  const live = state.liveTurns.get(state.currentThreadId);
+  const redirectTurnId = redirect && live?.turnId;
+  if (redirect && (!redirectTurnId || live.mirrored || state.drafting)) return;
   if (state.drafting) return sendDraftMessage();
   const threadId = state.currentThreadId;
   /* Guard per thread, not globally: another thread streaming must not block us. */
@@ -215,6 +218,11 @@ export async function sendMessage() {
     }
   }
 
+  if (state.currentThreadId !== threadId) return;
+  if (redirect && (!isThreadRunning(threadId) || state.liveTurns.get(threadId)?.turnId !== redirectTurnId)) {
+    toast('The turn changed. Your draft is still here.', 'info');
+    return;
+  }
   removeQuickReplies();
 
   let selection = state.selection;
@@ -264,11 +272,17 @@ export async function sendMessage() {
 
   try {
     const body = { content, provider: selection.provider, model: selection.model };
+    if (redirect) body.redirectTurnId = redirectTurnId;
     if (uploads.length) body.attachments = uploads;
     const raw = await api(`/api/threads/${encodeURIComponent(threadId)}/messages`, {
       method: 'POST',
       body,
     });
+    if (raw?.redirected) {
+      revokeAttachmentUrls(pendingAttachments);
+      toast('Redirect accepted. Your instruction runs next.', 'info', 1800);
+      return;
+    }
     if (raw && typeof raw === 'object' && raw.queued) {
       /* The turn ended in the race window and the server queued it instead. */
       if (!wasRunning) {

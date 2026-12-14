@@ -81,7 +81,7 @@ func (s *Server) mirrorNativeSubagent(parent *store.Thread, providerName string,
 		if err := s.store.SetProviderSession(child.ID, providerName, subID); err != nil {
 			s.logger.Printf("mirror native subagent %s: set session id: %v", subID, err)
 		}
-		_, turn, err := s.beginTurn(child.ID, providerName, child.ActiveModel)
+		_, turn, err := s.reserveTurn(child.ID, providerName, child.ActiveModel, true)
 		if err != nil {
 			s.logger.Printf("mirror native subagent %s: begin turn: %v", subID, err)
 			_ = s.store.SetThreadStatus(child.ID, store.StatusIdle)

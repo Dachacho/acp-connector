@@ -34,6 +34,7 @@ const (
 )
 
 type sendMessageRequest struct {
+	RedirectTurnID      string            `json:"redirectTurnId"`
 	Content             string            `json:"content"`
 	Provider            string            `json:"provider"`
 	ActiveProvider      string            `json:"active_provider"`
@@ -99,6 +100,22 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	if req.RedirectTurnID != "" {
+		item := queuedPrompt(content, providerName, model, attachmentMetas(attachments))
+		queued, err := s.enqueueIfBusy(id, item, req.RedirectTurnID)
+		if err != nil {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		if !queued {
+			writeError(w, http.StatusConflict, "turn has ended")
+			return
+		}
+		keepAttachments = true
+		writeJSON(w, http.StatusAccepted, map[string]any{"redirected": true, "item": item})
+		return
+	}
+
 	// A running turn turns this POST into an enqueue. If the slot frees in the
 	// race window, retry the start instead of stranding the prompt in a queue.
 	for attempt := 0; attempt < 3; attempt++ {
@@ -134,10 +151,13 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		}
 
 		item := queuedPrompt(content, providerName, model, attachmentMetas(attachments))
-		queued, full := s.enqueueIfBusy(id, item)
-		if full {
-			writeError(w, http.StatusBadRequest,
-				fmt.Sprintf("queue is full (max %d prompts)", maxQueuedPrompts))
+		queued, queueErr := s.enqueueIfBusy(id, item, "")
+		if queueErr != nil {
+			status := http.StatusConflict
+			if errors.Is(queueErr, errQueueFull) {
+				status = http.StatusBadRequest
+			}
+			writeError(w, status, queueErr.Error())
 			return
 		}
 		if !queued {
@@ -152,7 +172,6 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		}
 		keepAttachments = true
 		state := s.queueState(id)
-		s.publishQueueState(id, state)
 		writeJSON(w, http.StatusAccepted, map[string]any{
 			"queued":      true,
 			"item":        item,
@@ -267,6 +286,7 @@ func (s *Server) launchTurn(reqCtx context.Context, thread *store.Thread, provid
 	// The initiating tab dedupes its optimistic bubble by text/message id.
 	s.hubFor(threadID).publish(provider.StreamEvent{
 		Type:        provider.EventUserMessage,
+		TurnID:      turn.turnID,
 		ThreadID:    threadID,
 		Text:        content,
 		ToolID:      userMsg.ID,
@@ -300,6 +320,10 @@ func (s *Server) launchTurn(reqCtx context.Context, thread *store.Thread, provid
 // threads run and stream fully in parallel. A server that is shutting down
 // rejects new turns.
 func (s *Server) beginTurn(threadID, providerName, model string) (context.Context, *turnState, error) {
+	return s.reserveTurn(threadID, providerName, model, false)
+}
+
+func (s *Server) reserveTurn(threadID, providerName, model string, mirrored bool) (context.Context, *turnState, error) {
 	s.checkpoints.gate.RLock()
 	defer s.checkpoints.gate.RUnlock()
 	s.mu.Lock()
@@ -317,6 +341,7 @@ func (s *Server) beginTurn(threadID, providerName, model string) (context.Contex
 		cancel:  cancel,
 		release: make(chan struct{}),
 		snap: ActiveTurnSnapshot{
+			Mirrored:  mirrored,
 			Tools:     make([]ActiveTool, 0, 4),
 			Subagents: make([]ActiveSubagent, 0, 2),
 			Provider:  providerName,

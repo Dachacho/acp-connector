@@ -51,7 +51,7 @@ func (s *Server) startMirroredChild(parent *store.Thread, event provider.StreamE
 		s.logger.Printf("mirror child session %s: set session id: %v", sessionID, err)
 	}
 
-	ctx, turn, err := s.beginTurn(child.ID, store.ProviderOpenCode, child.ActiveModel)
+	ctx, turn, err := s.reserveTurn(child.ID, store.ProviderOpenCode, child.ActiveModel, true)
 	if err != nil {
 		s.logger.Printf("mirror child session %s: begin turn: %v", sessionID, err)
 		_ = s.store.SetThreadStatus(child.ID, store.StatusIdle)

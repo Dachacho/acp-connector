@@ -144,6 +144,7 @@ export function liveTurnFromSnapshot(snapshot, thread, threadId) {
   const live = newLiveTurn(threadId, snapshot?.provider || thread?.provider || '', snapshot?.model || thread?.model || '');
   if (snapshot?.startedAt) live.startedAt = snapshot.startedAt;
   live.turnId = snapshot?.turnId || '';
+  live.mirrored = Boolean(snapshot?.mirrored);
   live.seq = Number(snapshot?.seq) || 0;
   live.text = snapshot?.text || '';
   live.thought = snapshot?.thought || '';

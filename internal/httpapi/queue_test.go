@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dachacho/acp-connector/internal/mcp"
 	"github.com/Dachacho/acp-connector/internal/provider"
 	"github.com/Dachacho/acp-connector/internal/store"
 )
@@ -419,6 +420,12 @@ func TestQueueEditRemoveClear(t *testing.T) {
 }
 
 func TestQueueSendNowCancelsAndDispatches(t *testing.T) {
+	for _, mode := range []string{"send-now", "redirect", "delegated redirect"} {
+		t.Run(mode, func(t *testing.T) { testPriorityPrompt(t, mode) })
+	}
+}
+
+func testPriorityPrompt(t *testing.T, mode string) {
 	env := newTestEnv(t, "")
 
 	started := make(chan struct{}, 4)
@@ -452,34 +459,54 @@ func TestQueueSendNowCancelsAndDispatches(t *testing.T) {
 		return p.ThreadID, "reply", nil, nil
 	})
 
-	thread := env.createThread(t, map[string]any{
-		"cwd": t.TempDir(), "provider": store.ProviderOpenCode, "model": store.DefaultOpenCodeModel,
-	})
-	scanner, closeSSE := env.openSSE(t, thread.ID)
-	defer closeSSE()
-
-	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{"content": "first"}, "")
-	resp.Body.Close()
-	waitStarted(t, started, "first turn")
-
-	var ids []string
-	for _, content := range []string{"alpha", "beta"} {
-		resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{"content": content}, "")
-		out := decodeResponse[struct {
-			Item provider.QueuedPrompt `json:"item"`
-		}](t, resp)
-		ids = append(ids, out.Item.ID)
+	var id string
+	if mode == "delegated redirect" {
+		task, err := env.server.DelegateTask(t.Context(), mcp.DelegateRequest{CWD: t.TempDir(), Task: "first"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id = task.ChildThreadID
+	} else {
+		id = env.createThread(t, map[string]any{
+			"cwd": t.TempDir(), "provider": store.ProviderOpenCode, "model": store.DefaultOpenCodeModel,
+		}).ID
 	}
-
-	resp = env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/queue/"+ids[1]+"/send-now", nil, "")
+	scanner, closeSSE := env.openSSE(t, id)
+	defer closeSSE()
+	path := "/api/threads/" + id
+	post := func(content, redirectID string) *http.Response {
+		return env.do(t, http.MethodPost, path+"/messages", map[string]any{"content": content, "redirectTurnId": redirectID}, "")
+	}
+	if mode != "delegated redirect" {
+		post("first", "").Body.Close()
+	}
+	waitStarted(t, started, "first turn")
+	target := env.server.activeTurn(id).TurnID
+	queue := func(content string) string {
+		return decodeResponse[struct {
+			Item provider.QueuedPrompt `json:"item"`
+		}](t, post(content, "")).Item.ID
+	}
+	alpha := queue("alpha")
+	var resp *http.Response
+	if mode == "send-now" {
+		resp = env.do(t, http.MethodPost, path+"/queue/"+queue("beta")+"/send-now", nil, "")
+	} else {
+		resp = post("beta", target)
+	}
 	if resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("send-now = %d, want 202", resp.StatusCode)
 	}
 	resp.Body.Close()
 
 	waitStarted(t, started, "send-now turn")
-	q := env.getQueue(t, thread.ID)
-	if len(q.Items) != 1 || q.Items[0].ID != ids[0] {
+	stale := post("wrong turn", target)
+	stale.Body.Close()
+	if stale.StatusCode != http.StatusConflict {
+		t.Fatalf("stale redirect = %d", stale.StatusCode)
+	}
+	q := env.getQueue(t, id)
+	if len(q.Items) != 1 || q.Items[0].ID != alpha {
 		t.Fatalf("queue after send-now = %+v, want alpha preserved", q)
 	}
 	mu.Lock()

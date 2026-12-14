@@ -3131,6 +3131,8 @@ button.bar-card:hover { border-color: var(--accent-line); color: var(--text); }
   line-height: var(--lh-none);
   transition: background 120ms var(--ease-out), color 120ms var(--ease-out), filter 120ms var(--ease-out);
 }
+.btn-redirect { color: var(--accent-strong); border-color: var(--accent-line); padding: 0 var(--sp-4); }
+.composer-right:has(.btn-redirect:not([hidden])) { gap: var(--sp-2); }
 .btn-stop:hover:not(:disabled) { filter: brightness(1.08); }
 .btn-stop:active:not(:disabled) { filter: brightness(.95); }
 .btn-stop:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
