@@ -594,3 +594,47 @@ func (s *Server) TaskResult(_ context.Context, taskID string) (mcp.DelegateStatu
 	}
 	return task.snapshot(), nil
 }
+
+// WaitTask implements mcp.TaskWaiter by blocking until the task finishes or the
+// wait context is cancelled.
+func (s *Server) WaitTask(ctx context.Context, taskID string) (mcp.DelegateStatus, error) {
+	s.mu.Lock()
+	task := s.tasks[strings.TrimSpace(taskID)]
+	s.mu.Unlock()
+	if task == nil {
+		return mcp.DelegateStatus{}, fmt.Errorf("unknown task: %s", taskID)
+	}
+	select {
+	case <-task.done:
+		return task.snapshot(), nil
+	case <-ctx.Done():
+		return mcp.DelegateStatus{}, ctx.Err()
+	}
+}
+
+// WaitTasks implements mcp.TaskWaiter by blocking until every listed task
+// finishes or the wait context is cancelled, returning snapshots in request order.
+func (s *Server) WaitTasks(ctx context.Context, taskIDs []string) ([]mcp.DelegateStatus, error) {
+	tasks := make([]*delegateTask, len(taskIDs))
+	s.mu.Lock()
+	for i, id := range taskIDs {
+		task := s.tasks[strings.TrimSpace(id)]
+		if task == nil {
+			s.mu.Unlock()
+			return nil, fmt.Errorf("unknown task: %s", id)
+		}
+		tasks[i] = task
+	}
+	s.mu.Unlock()
+
+	results := make([]mcp.DelegateStatus, len(tasks))
+	for i, task := range tasks {
+		select {
+		case <-task.done:
+			results[i] = task.snapshot()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return results, nil
+}

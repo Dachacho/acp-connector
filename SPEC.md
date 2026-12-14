@@ -191,16 +191,20 @@ workspace write access and cannot request elevated permissions in the UI.
 
 Served directly at `POST /mcp` (Streamable HTTP JSON-RPC 2.0) inside the same Go binary.
 Every request must carry the per-process secret in `?key=...` (the URL placed in `session/new` `mcpServers`) or an `X-MCP-Key` header; otherwise the endpoint returns `401`. Browser cross-site writes are rejected before dispatch.
-Exposes 4 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1 Flash workers):
+Exposes 5 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1 Flash workers):
 1. `delegate_task({ title, task, model?, cwd?, wait? })`:
    - Creates a child thread (`parent_thread_id` set), defaults to `opencode` + `opencode-go/deepseek-v4.1-flash`.
    - Runs the child turn asynchronously in a goroutine, emits `subagent_update` events to the parent thread's SSE stream, and returns `{ taskId, childThreadId, status: "running" }` immediately (or supports `wait: true` to block and return the child's final summary directly!).
+   - For parallel work, dispatch multiple tasks without `wait` and collect them with `wait_tasks`.
    - At most 4 active tasks per parent thread and 8 globally; extra calls return a tool error instead of forking more provider turns.
 2. `cancel_task({ taskId })`:
    - Cancels the running child turn via `provider.Cancel` and returns the task's actual status; the first terminal transition (done/error/cancelled) wins.
-3. `task_result({ taskId })`:
-   - Returns `{ status, summary }` for a delegated child task.
-4. `ask_question({ questions: [{ question, options, is_multi_select? }] })`:
+3. `task_result({ taskId, wait? })`:
+   - Returns `{ status, summary }` for a delegated child task immediately, or blocks until the task finishes when `wait` is true.
+4. `wait_tasks({ taskIds })`:
+   - Blocks until every listed delegated task finishes (or the request is cancelled), then returns `{"results": [...]}` with each status and summary in the requested order.
+   - Bounded to 16 task ids; every id must be known and non-empty.
+5. `ask_question({ questions: [{ question, options, is_multi_select? }] })`:
    - Publishes `question` on the parent SSE stream and blocks until the UI answers, the turn is cancelled, or the thread is deleted.
    - Bounded to 8 questions, 12 options each, 2000-byte question text, and 500-byte options.
    - JSON-RPC envelopes, ids, and tool arguments are validated strictly (`additionalProperties: false`).

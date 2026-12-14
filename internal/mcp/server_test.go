@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type fakeDelegator struct {
@@ -81,6 +82,66 @@ func (f *fakeAsker) asks() []AskQuestionRequest {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]AskQuestionRequest(nil), f.askRequests...)
+}
+
+// fakeWaiter is a Delegator that also implements TaskWaiter.
+type fakeWaiter struct {
+	fakeDelegator
+	mu                sync.Mutex
+	waitTaskIDs       []string
+	waitTaskStatus    DelegateStatus
+	waitTaskErr       error
+	waitTasksCalls    [][]string
+	waitTasksStatuses []DelegateStatus
+	waitTasksErr      error
+}
+
+func (f *fakeWaiter) WaitTask(_ context.Context, taskID string) (DelegateStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.waitTaskIDs = append(f.waitTaskIDs, taskID)
+	return f.waitTaskStatus, f.waitTaskErr
+}
+
+func (f *fakeWaiter) WaitTasks(_ context.Context, taskIDs []string) ([]DelegateStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.waitTasksCalls = append(f.waitTasksCalls, append([]string(nil), taskIDs...))
+	return append([]DelegateStatus(nil), f.waitTasksStatuses...), f.waitTasksErr
+}
+
+func (f *fakeWaiter) waitedTaskIDs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.waitTaskIDs...)
+}
+
+func (f *fakeWaiter) waitedTaskLists() [][]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	calls := make([][]string, len(f.waitTasksCalls))
+	for i, ids := range f.waitTasksCalls {
+		calls[i] = append([]string(nil), ids...)
+	}
+	return calls
+}
+
+// blockingWaiter blocks both waits until the request context is cancelled.
+type blockingWaiter struct {
+	fakeDelegator
+	started chan struct{}
+}
+
+func (b *blockingWaiter) WaitTask(ctx context.Context, _ string) (DelegateStatus, error) {
+	b.started <- struct{}{}
+	<-ctx.Done()
+	return DelegateStatus{}, ctx.Err()
+}
+
+func (b *blockingWaiter) WaitTasks(ctx context.Context, _ []string) ([]DelegateStatus, error) {
+	b.started <- struct{}{}
+	<-ctx.Done()
+	return nil, ctx.Err()
 }
 
 func postRPC(t *testing.T, h http.Handler, target, body string, headers map[string]string) *httptest.ResponseRecorder {
@@ -274,8 +335,8 @@ func TestToolsList(t *testing.T) {
 	if !ok {
 		t.Fatalf("tools = %v, want array", result["tools"])
 	}
-	if len(tools) != 4 {
-		t.Fatalf("tools len = %d, want 4", len(tools))
+	if len(tools) != 5 {
+		t.Fatalf("tools len = %d, want 5", len(tools))
 	}
 
 	byName := make(map[string]map[string]any, len(tools))
@@ -287,7 +348,7 @@ func TestToolsList(t *testing.T) {
 		name, _ := tool["name"].(string)
 		byName[name] = tool
 	}
-	for _, want := range []string{"delegate_task", "cancel_task", "task_result", "ask_question"} {
+	for _, want := range []string{"delegate_task", "cancel_task", "task_result", "wait_tasks", "ask_question"} {
 		tool, ok := byName[want]
 		if !ok {
 			t.Fatalf("missing tool %q", want)
@@ -321,6 +382,48 @@ func TestToolsList(t *testing.T) {
 	waitSchema, _ := props["wait"].(map[string]any)
 	if kind, _ := waitSchema["type"].(string); kind != "boolean" {
 		t.Errorf("wait schema type = %q, want boolean", kind)
+	}
+
+	resultSchema := byName["task_result"]["inputSchema"].(map[string]any)
+	resultProps, ok := resultSchema["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("task_result schema properties = %v, want object", resultSchema["properties"])
+	}
+	resultWait, _ := resultProps["wait"].(map[string]any)
+	if kind, _ := resultWait["type"].(string); kind != "boolean" {
+		t.Errorf("task_result wait type = %q, want boolean", kind)
+	}
+	if _, ok := resultProps["taskId"].(map[string]any); !ok {
+		t.Errorf("task_result schema missing taskId")
+	}
+
+	waitTasksSchema, ok := byName["wait_tasks"]["inputSchema"].(map[string]any)
+	if !ok {
+		t.Fatalf("wait_tasks inputSchema = %v, want object", byName["wait_tasks"]["inputSchema"])
+	}
+	waitTasksProps, ok := waitTasksSchema["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("wait_tasks schema properties = %v, want object", waitTasksSchema["properties"])
+	}
+	taskIDsSchema, ok := waitTasksProps["taskIds"].(map[string]any)
+	if !ok {
+		t.Fatalf("wait_tasks taskIds = %v, want object", waitTasksProps["taskIds"])
+	}
+	if kind, _ := taskIDsSchema["type"].(string); kind != "array" {
+		t.Errorf("wait_tasks taskIds type = %q, want array", kind)
+	}
+	if min, _ := taskIDsSchema["minItems"].(float64); min != 1 {
+		t.Errorf("wait_tasks taskIds minItems = %v, want 1", taskIDsSchema["minItems"])
+	}
+	if max, _ := taskIDsSchema["maxItems"].(float64); max != maxWaitTasks {
+		t.Errorf("wait_tasks taskIds maxItems = %v, want %d", taskIDsSchema["maxItems"], maxWaitTasks)
+	}
+	taskIDItem, _ := taskIDsSchema["items"].(map[string]any)
+	if kind, _ := taskIDItem["type"].(string); kind != "string" {
+		t.Errorf("wait_tasks taskIds items type = %q, want string", kind)
+	}
+	if additional, ok := waitTasksSchema["additionalProperties"].(bool); !ok || additional {
+		t.Errorf("wait_tasks additionalProperties = %v, want false", waitTasksSchema["additionalProperties"])
 	}
 
 	askSchema, _ := byName["ask_question"]["inputSchema"].(map[string]any)
@@ -511,6 +614,335 @@ func TestTaskResult(t *testing.T) {
 	status := decodeStatus(t, text)
 	if status.Status != "done" || status.Summary != "all tests pass" {
 		t.Errorf("status = %+v, want done/all tests pass", status)
+	}
+}
+
+func TestTaskResultWait(t *testing.T) {
+	t.Run("wait false polls task_result", func(t *testing.T) {
+		fake := &fakeWaiter{
+			fakeDelegator: fakeDelegator{resultStatus: DelegateStatus{
+				TaskID:        "task_3",
+				ChildThreadID: "thr_child",
+				Status:        "running",
+			}},
+			waitTaskStatus: DelegateStatus{TaskID: "task_3", Status: "done", Summary: "waited"},
+		}
+		h := NewServer(fake)
+		rec := postRPC(t, h, "/mcp", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_result","arguments":{"taskId":"task_3","wait":false}}}`, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		text, isError := toolResultOf(t, decodeBody(t, rec))
+		if isError {
+			t.Fatalf("task_result isError = true, text = %q", text)
+		}
+		if got := decodeStatus(t, text); got.Status != "running" {
+			t.Errorf("status = %+v, want running", got)
+		}
+		if got := fake.resultIDs(); len(got) != 1 || got[0] != "task_3" {
+			t.Errorf("TaskResult calls = %v, want [task_3]", got)
+		}
+		if got := fake.waitedTaskIDs(); len(got) != 0 {
+			t.Errorf("WaitTask calls = %v, want none", got)
+		}
+	})
+
+	t.Run("wait true calls WaitTask", func(t *testing.T) {
+		fake := &fakeWaiter{
+			fakeDelegator: fakeDelegator{resultStatus: DelegateStatus{TaskID: "task_3", Status: "running"}},
+			waitTaskStatus: DelegateStatus{
+				TaskID:        "task_3",
+				ChildThreadID: "thr_child",
+				Status:        "done",
+				Summary:       "finished",
+			},
+		}
+		h := NewServer(fake)
+		rec := postRPC(t, h, "/mcp", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_result","arguments":{"taskId":"task_3","wait":true}}}`, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		text, isError := toolResultOf(t, decodeBody(t, rec))
+		if isError {
+			t.Fatalf("task_result isError = true, text = %q", text)
+		}
+		status := decodeStatus(t, text)
+		if status.Status != "done" || status.Summary != "finished" {
+			t.Errorf("status = %+v, want done/finished", status)
+		}
+		if got := fake.waitedTaskIDs(); len(got) != 1 || got[0] != "task_3" {
+			t.Errorf("WaitTask calls = %v, want [task_3]", got)
+		}
+		if got := fake.resultIDs(); len(got) != 0 {
+			t.Errorf("TaskResult calls = %v, want none", got)
+		}
+	})
+
+	t.Run("wait true falls back when TaskWaiter unsupported", func(t *testing.T) {
+		fake := &fakeDelegator{resultStatus: DelegateStatus{
+			TaskID:  "task_3",
+			Status:  "done",
+			Summary: "fallback",
+		}}
+		h := NewServer(fake)
+		rec := postRPC(t, h, "/mcp", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_result","arguments":{"taskId":"task_3","wait":true}}}`, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		text, isError := toolResultOf(t, decodeBody(t, rec))
+		if isError {
+			t.Fatalf("task_result isError = true, text = %q", text)
+		}
+		if got := decodeStatus(t, text); got.Summary != "fallback" {
+			t.Errorf("status = %+v, want fallback summary", got)
+		}
+		if got := fake.resultIDs(); len(got) != 1 || got[0] != "task_3" {
+			t.Errorf("TaskResult calls = %v, want [task_3]", got)
+		}
+	})
+
+	t.Run("wait runtime error", func(t *testing.T) {
+		fake := &fakeWaiter{waitTaskErr: context.Canceled}
+		h := NewServer(fake)
+		rec := postRPC(t, h, "/mcp", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_result","arguments":{"taskId":"task_3","wait":true}}}`, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		body := decodeBody(t, rec)
+		if _, ok := body["error"]; ok {
+			t.Fatalf("response error = %v, want tool result", body["error"])
+		}
+		text, isError := toolResultOf(t, body)
+		if !isError {
+			t.Errorf("isError = false, want true, text = %q", text)
+		}
+	})
+
+	t.Run("unknown wait field value rejected", func(t *testing.T) {
+		fake := &fakeWaiter{}
+		h := NewServer(fake)
+		rec := postRPC(t, h, "/mcp", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_result","arguments":{"taskId":"task_3","wait":"yes"}}}`, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		if code := errorCode(t, decodeBody(t, rec)); code != codeInvalidParams {
+			t.Fatalf("error code = %d, want %d", code, codeInvalidParams)
+		}
+		if got := fake.resultIDs(); len(got) != 0 {
+			t.Errorf("TaskResult calls = %v, want none", got)
+		}
+		if got := fake.waitedTaskIDs(); len(got) != 0 {
+			t.Errorf("WaitTask calls = %v, want none", got)
+		}
+	})
+}
+
+func waitTasksArgs(t *testing.T, ids []string) string {
+	t.Helper()
+	data, err := json.Marshal(map[string]any{"taskIds": ids})
+	if err != nil {
+		t.Fatalf("marshal taskIds: %v", err)
+	}
+	return string(data)
+}
+
+func TestWaitTasks(t *testing.T) {
+	t.Run("returns results in requested order", func(t *testing.T) {
+		fake := &fakeWaiter{
+			waitTasksStatuses: []DelegateStatus{
+				{TaskID: "task_b", Status: "done", Summary: "second"},
+				{TaskID: "task_a", Status: "error", Error: "boom"},
+			},
+		}
+		h := NewServer(fake)
+		payload := `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"wait_tasks","arguments":` +
+			waitTasksArgs(t, []string{" task_b ", "task_a"}) + `}}`
+		rec := postRPC(t, h, "/mcp", payload, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		text, isError := toolResultOf(t, decodeBody(t, rec))
+		if isError {
+			t.Fatalf("wait_tasks isError = true, text = %q", text)
+		}
+		var out struct {
+			Results []DelegateStatus `json:"results"`
+		}
+		if err := json.Unmarshal([]byte(text), &out); err != nil {
+			t.Fatalf("decode wait_tasks result %q: %v", text, err)
+		}
+		if len(out.Results) != 2 {
+			t.Fatalf("results = %+v, want 2", out.Results)
+		}
+		if out.Results[0].TaskID != "task_b" || out.Results[0].Summary != "second" {
+			t.Errorf("results[0] = %+v, want task_b/second", out.Results[0])
+		}
+		if out.Results[1].TaskID != "task_a" || out.Results[1].Status != "error" || out.Results[1].Error != "boom" {
+			t.Errorf("results[1] = %+v, want task_a/error/boom", out.Results[1])
+		}
+		calls := fake.waitedTaskLists()
+		if len(calls) != 1 {
+			t.Fatalf("WaitTasks calls = %v, want 1", calls)
+		}
+		if len(calls[0]) != 2 || calls[0][0] != "task_b" || calls[0][1] != "task_a" {
+			t.Errorf("WaitTasks ids = %v, want [task_b task_a]", calls[0])
+		}
+	})
+
+	t.Run("unsupported delegator degrades to tool error", func(t *testing.T) {
+		fake := &fakeDelegator{}
+		h := NewServer(fake)
+		payload := `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"wait_tasks","arguments":{"taskIds":["task_1"]}}}`
+		rec := postRPC(t, h, "/mcp", payload, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		body := decodeBody(t, rec)
+		if _, ok := body["error"]; ok {
+			t.Fatalf("response error = %v, want tool result", body["error"])
+		}
+		text, isError := toolResultOf(t, body)
+		if !isError {
+			t.Errorf("isError = false, want true")
+		}
+		if text == "" {
+			t.Errorf("tool error text is empty")
+		}
+	})
+
+	t.Run("runtime error becomes tool error", func(t *testing.T) {
+		fake := &fakeWaiter{waitTasksErr: context.Canceled}
+		h := NewServer(fake)
+		payload := `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"wait_tasks","arguments":{"taskIds":["task_1"]}}}`
+		rec := postRPC(t, h, "/mcp", payload, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		body := decodeBody(t, rec)
+		if _, ok := body["error"]; ok {
+			t.Fatalf("response error = %v, want tool result", body["error"])
+		}
+		text, isError := toolResultOf(t, body)
+		if !isError {
+			t.Errorf("isError = false, want true, text = %q", text)
+		}
+	})
+
+	validation := []struct {
+		name string
+		args string
+	}{
+		{name: "missing taskIds", args: `{}`},
+		{name: "empty array", args: `{"taskIds":[]}`},
+		{name: "empty string id", args: `{"taskIds":["task_1",""]}`},
+		{name: "whitespace id", args: `{"taskIds":["task_1","   "]}`},
+		{name: "too many ids", args: waitTasksArgs(t, repeatStrings(maxWaitTasks+1, "task_1"))},
+		{name: "unknown field", args: `{"taskIds":["task_1"],"bogus":true}`},
+		{name: "wrong type", args: `{"taskIds":"task_1"}`},
+		{name: "non-string item", args: `{"taskIds":[1]}`},
+		{name: "malformed arguments", args: `"nope"`},
+	}
+	for _, tt := range validation {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeWaiter{}
+			h := NewServer(fake)
+			payload := `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"wait_tasks","arguments":` + tt.args + `}}`
+			rec := postRPC(t, h, "/mcp", payload, nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rec.Code)
+			}
+			body := decodeBody(t, rec)
+			if code := errorCode(t, body); code != codeInvalidParams {
+				t.Fatalf("error code = %d, want %d", code, codeInvalidParams)
+			}
+			if calls := fake.waitedTaskLists(); len(calls) != 0 {
+				t.Errorf("WaitTasks calls = %v, want none", calls)
+			}
+		})
+	}
+
+	t.Run("at limit accepted", func(t *testing.T) {
+		ids := make([]string, maxWaitTasks)
+		statuses := make([]DelegateStatus, maxWaitTasks)
+		for i := range ids {
+			ids[i] = "task_" + string(rune('a'+i))
+			statuses[i] = DelegateStatus{TaskID: ids[i], Status: "done"}
+		}
+		fake := &fakeWaiter{waitTasksStatuses: statuses}
+		h := NewServer(fake)
+		payload := `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"wait_tasks","arguments":` +
+			waitTasksArgs(t, ids) + `}}`
+		rec := postRPC(t, h, "/mcp", payload, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		body := decodeBody(t, rec)
+		if _, ok := body["error"]; ok {
+			t.Fatalf("response error = %v, want result", body["error"])
+		}
+		if calls := fake.waitedTaskLists(); len(calls) != 1 || len(calls[0]) != maxWaitTasks {
+			t.Errorf("WaitTasks calls = %v, want 1 call with %d ids", calls, maxWaitTasks)
+		}
+	})
+}
+
+func TestWaitToolsRespectContextCancellation(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "task_result wait",
+			body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"task_result","arguments":{"taskId":"task_1","wait":true}}}`,
+		},
+		{
+			name: "wait_tasks",
+			body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"wait_tasks","arguments":{"taskIds":["task_1","task_2"]}}}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			waiter := &blockingWaiter{started: make(chan struct{}, 1)}
+			h := NewServer(waiter)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(tt.body)).WithContext(ctx)
+			req.Header.Set("Content-Type", "application/json")
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				done <- rec
+			}()
+
+			select {
+			case <-waiter.started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("wait handler never blocked")
+			}
+			cancel()
+
+			var rec *httptest.ResponseRecorder
+			select {
+			case rec = <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("wait handler did not return after cancellation")
+			}
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rec.Code)
+			}
+			body := decodeBody(t, rec)
+			if _, ok := body["error"]; ok {
+				t.Fatalf("response error = %v, want tool result", body["error"])
+			}
+			text, isError := toolResultOf(t, body)
+			if !isError {
+				t.Errorf("isError = false, want true")
+			}
+			if !strings.Contains(text, "context canceled") {
+				t.Errorf("tool error text = %q, want context canceled", text)
+			}
+		})
 	}
 }
 

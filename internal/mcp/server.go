@@ -39,6 +39,7 @@ const (
 	maxOptionsPerQuestion = 12
 	maxQuestionBytes      = 2000
 	maxOptionBytes        = 500
+	maxWaitTasks          = 16
 )
 
 // DelegateRequest asks a Delegator to run a child task.
@@ -100,6 +101,15 @@ type Delegator interface {
 // degrade by returning a tool error.
 type QuestionAsker interface {
 	AskQuestion(ctx context.Context, req AskQuestionRequest) (AskQuestionResult, error)
+}
+
+// TaskWaiter is an optional capability of a Delegator: it blocks until the
+// listed delegated tasks finish or the wait context is cancelled. Delegators
+// that do not implement it keep compiling unchanged; callers degrade by
+// returning a tool error (or falling back to TaskResult for task_result wait).
+type TaskWaiter interface {
+	WaitTask(ctx context.Context, taskID string) (DelegateStatus, error)
+	WaitTasks(ctx context.Context, taskIDs []string) ([]DelegateStatus, error)
 }
 
 // Server is an http.Handler serving the delegation MCP endpoint.
@@ -240,6 +250,8 @@ func (s *Server) handleToolCall(ctx context.Context, raw json.RawMessage, parent
 		return s.callCancelTask(ctx, params.Arguments)
 	case "task_result":
 		return s.callTaskResult(ctx, params.Arguments)
+	case "wait_tasks":
+		return s.callWaitTasks(ctx, params.Arguments)
 	case "ask_question":
 		return s.callAskQuestion(ctx, params.Arguments, parentThreadID)
 	default:
@@ -298,19 +310,87 @@ func (s *Server) callCancelTask(ctx context.Context, raw json.RawMessage) (any, 
 }
 
 func (s *Server) callTaskResult(ctx context.Context, raw json.RawMessage) (any, *rpcError) {
-	taskID, rpcErr := taskIDArgument(raw, "task_result")
-	if rpcErr != nil {
-		return nil, rpcErr
+	var args struct {
+		TaskID string `json:"taskId"`
+		Wait   bool   `json:"wait"`
+	}
+	if err := decodeArguments(raw, &args); err != nil {
+		return nil, invalidParams("invalid task_result arguments: " + err.Error())
+	}
+	taskID := strings.TrimSpace(args.TaskID)
+	if taskID == "" {
+		return nil, invalidParams("taskId is required")
 	}
 	if s.delegator == nil {
 		return nil, &rpcError{Code: codeInternalError, Message: "delegation is not configured"}
 	}
 
-	status, err := s.delegator.TaskResult(ctx, taskID)
+	var status DelegateStatus
+	var err error
+	if args.Wait {
+		if waiter, ok := s.delegator.(TaskWaiter); ok {
+			status, err = waiter.WaitTask(ctx, taskID)
+		} else {
+			status, err = s.delegator.TaskResult(ctx, taskID)
+		}
+	} else {
+		status, err = s.delegator.TaskResult(ctx, taskID)
+	}
 	if err != nil {
 		return errorToolResult(err), nil
 	}
 	return statusToolResult(status)
+}
+
+func (s *Server) callWaitTasks(ctx context.Context, raw json.RawMessage) (any, *rpcError) {
+	var args struct {
+		TaskIDs []string `json:"taskIds"`
+	}
+	if err := decodeArguments(raw, &args); err != nil {
+		return nil, invalidParams("invalid wait_tasks arguments: " + err.Error())
+	}
+	taskIDs, err := validateTaskIDs(args.TaskIDs)
+	if err != nil {
+		return nil, invalidParams(err.Error())
+	}
+
+	waiter, ok := s.delegator.(TaskWaiter)
+	if !ok {
+		return errorToolResult(errors.New("wait_tasks is not supported by this delegator")), nil
+	}
+
+	results, err := waiter.WaitTasks(ctx, taskIDs)
+	if err != nil {
+		return errorToolResult(err), nil
+	}
+	if results == nil {
+		results = []DelegateStatus{}
+	}
+	data, err := json.Marshal(struct {
+		Results []DelegateStatus `json:"results"`
+	}{Results: results})
+	if err != nil {
+		return nil, &rpcError{Code: codeInternalError, Message: "encode task results: " + err.Error()}
+	}
+	return toolResult{Content: []toolContent{{Type: "text", Text: string(data)}}}, nil
+}
+
+func validateTaskIDs(taskIDs []string) ([]string, error) {
+	if len(taskIDs) == 0 {
+		return nil, errors.New("taskIds is required")
+	}
+	if len(taskIDs) > maxWaitTasks {
+		return nil, fmt.Errorf("taskIds must contain at most %d items", maxWaitTasks)
+	}
+	cleaned := make([]string, len(taskIDs))
+	for i, id := range taskIDs {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" {
+			return nil, fmt.Errorf("taskIds[%d] must not be empty", i)
+		}
+		cleaned[i] = trimmed
+	}
+	return cleaned, nil
 }
 
 func (s *Server) callAskQuestion(ctx context.Context, raw json.RawMessage, parentThreadID string) (any, *rpcError) {
@@ -413,7 +493,7 @@ func buildToolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "delegate_task",
-			"description": "Create a child thread and run a task on another model. Returns immediately unless wait is true.",
+			"description": "Create a child thread and run a task on another model. Returns immediately unless wait is true. For parallel work, dispatch multiple tasks without wait and collect them with wait_tasks.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -463,7 +543,7 @@ func buildToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "task_result",
-			"description": "Return the current status and summary of a delegated task.",
+			"description": "Return the current status and summary of a delegated task. Set wait to true to block until the task finishes or the request is cancelled.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -471,8 +551,32 @@ func buildToolDefinitions() []map[string]any {
 						"type":        "string",
 						"description": "Task id returned by delegate_task.",
 					},
+					"wait": map[string]any{
+						"type":        "boolean",
+						"description": "Block until the task finishes before returning its status and summary.",
+					},
 				},
 				"required":             []string{"taskId"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			"name":        "wait_tasks",
+			"description": "Block until all listed delegated tasks finish (or the request is cancelled) and return their statuses and summaries in order.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"taskIds": map[string]any{
+						"type":        "array",
+						"minItems":    1,
+						"maxItems":    maxWaitTasks,
+						"description": "Task ids returned by delegate_task.",
+						"items": map[string]any{
+							"type": "string",
+						},
+					},
+				},
+				"required":             []string{"taskIds"},
 				"additionalProperties": false,
 			},
 		},
