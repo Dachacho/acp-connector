@@ -6,7 +6,97 @@ import { mergeActiveTools, pick } from './normalize.js';
 import { renderMarkdownInto } from './markdown.js';
 import { renderThreads } from './sidebar.js';
 import { fetchThreadDetail, isThreadRunning, markThreadRunning, selectThread } from './main.js';
-import { createStreamMarkdownCache, renderMarkdownIncremental, renderMessage, flushTextBoundary, createToolPill, toolStateFromStatus } from './timeline.js';
+import { createStreamMarkdownCache, renderMarkdownIncremental, renderMessage, flushTextBoundary, createToolPill, toolStateFromStatus, syncToolGroupHeader } from './timeline.js';
+import { appendToolToGroup, renderPersistedToolGroup, shortenToolDetail } from './tools.js';
+
+const SUBAGENT_SUMMARY_LIMIT = 280;
+
+/* Server summaries keep only the newest 280 runes. That slice can begin in
+   the middle of a line, table row, or code fence, so repair the leading
+   fragment when the summary is shown as a fallback preview. */
+function summaryMarkdown(text) {
+  const source = String(text ?? '').replace(/\r\n?/g, '\n').trim();
+  if (!source) return '';
+  if ([...source].length < SUBAGENT_SUMMARY_LIMIT) return source;
+  let body = source;
+  const firstBreak = body.indexOf('\n');
+  if (firstBreak > 0) body = body.slice(firstBreak + 1);
+  const lines = body.split('\n');
+  let open = null;
+  let openIndex = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    const match = /^\s{0,3}(```+|~~~+)\s*(.*)$/.exec(lines[i]);
+    if (!match) continue;
+    const char = match[1][0];
+    const length = match[1].length;
+    const info = match[2].trim();
+    if (!open) {
+      open = { char, length, info };
+      openIndex = i;
+    } else if (char === open.char && length >= open.length && !info) {
+      open = null;
+      openIndex = -1;
+    }
+  }
+  if (open) {
+    if (open.info) {
+      lines.push(open.char.repeat(open.length));
+    } else if (openIndex > 0) {
+      /* A bare fence closing a block whose opener was truncated away. */
+      lines.unshift(open.char.repeat(open.length));
+    } else {
+      lines.splice(openIndex, 1);
+    }
+    body = lines.join('\n');
+  }
+  return body.trimStart();
+}
+
+function syncSubagentSummaryVisibility(card) {
+  if (!card?.summary) return;
+  if (!card.summaryHasContent) {
+    card.summary.hidden = true;
+    return;
+  }
+  if (card.native) {
+    card.summary.hidden = false;
+    return;
+  }
+  const live = card.childId ? state.liveTurns.get(card.childId) : null;
+  card.summary.hidden = Boolean(card.hasTranscript || liveHasContent(live));
+}
+
+function renderSubagentSummary(card, text) {
+  if (!card?.summary) return;
+  const raw = String(text || '');
+  if (!raw || raw === card.lastText) return;
+  const markdown = summaryMarkdown(raw);
+  renderMarkdownInto(card.summary, markdown);
+  card.lastText = raw;
+  card.summaryHasContent = Boolean(markdown.trim());
+  card.summary.classList.toggle('is-truncated', [...raw.trim()].length >= SUBAGENT_SUMMARY_LIMIT);
+  syncSubagentSummaryVisibility(card);
+}
+
+function renderSubagentTranscript(messages, provider) {
+  const wrap = el('div', 'subagent-messages');
+  let toolBatch = [];
+  const flushToolBatch = () => {
+    if (!toolBatch.length) return;
+    wrap.appendChild(renderPersistedToolGroup(toolBatch));
+    toolBatch = [];
+  };
+  for (const message of messages || []) {
+    if (message.role === 'tool_summary' || message.role === 'tool') {
+      toolBatch.push(message);
+      continue;
+    }
+    flushToolBatch();
+    wrap.appendChild(renderMessage(message, provider, false));
+  }
+  flushToolBatch();
+  return wrap;
+}
 
 export function subStatusClass(status) {
   const value = String(status || '').toLowerCase();
@@ -163,18 +253,23 @@ export async function ensureSubagentDetail(card) {
      child thread to resolve, fetch, or stream. */
   if (card.native) {
     renderSubagentToolList(card);
+    syncSubagentSummaryVisibility(card);
     return;
   }
 
   if (!card.childId) {
+    card.hasTranscript = false;
     card.detail.replaceChildren(loadingNote('Loading delegated thread…'));
+    syncSubagentSummaryVisibility(card);
     const resolved = await resolveChildThreadId(card.title).catch(() => '');
     if (request !== card.request) return;
     card.childId = resolved;
   }
   if (!card.childId) {
+    card.hasTranscript = false;
     card.detail.replaceChildren(el('div', 'subagent-hint',
       'This child thread has not been created yet. Reopen the pane in a moment.'));
+    syncSubagentSummaryVisibility(card);
     return;
   }
 
@@ -187,13 +282,13 @@ export async function ensureSubagentDetail(card) {
     return;
   }
 
+  card.hasTranscript = false;
   card.detail.replaceChildren(loadingNote('Loading delegated thread…'));
+  syncSubagentSummaryVisibility(card);
 
   try {
     const { messages, thread, activeTurn } = await fetchThreadDetail(childId);
     if (request !== card.request) return;
-    card.finalReply = messages.findLast(message => message.role === 'assistant')?.content || '';
-    card.summary.hidden = Boolean(card.finalReply && card.finalReply === card.lastText);
     card.loaded = true;
     card.loadedFor = childId;
 
@@ -206,21 +301,27 @@ export async function ensureSubagentDetail(card) {
 
     const live = state.liveTurns.get(childId);
     if (!messages.length && !liveHasContent(live)) {
+      card.hasTranscript = false;
       card.detail.replaceChildren(el('div', 'subagent-hint', 'The delegated thread has no messages yet.'));
+      syncSubagentSummaryVisibility(card);
       return;
     }
 
     const parts = [];
     if (messages.length) {
-      const wrap = el('div', 'subagent-messages');
-      for (const message of messages) wrap.appendChild(renderMessage(message, thread?.provider || 'opencode', false));
-      parts.push(wrap);
+      parts.push(renderSubagentTranscript(messages, thread?.provider || 'opencode'));
+      card.hasTranscript = true;
+    } else {
+      card.hasTranscript = false;
     }
     card.detail.replaceChildren(...parts);
+    syncSubagentSummaryVisibility(card);
     if (agentPane?.card === card) card.body.scrollTop = card.body.scrollHeight;
   } catch (err) {
     if (request !== card.request) return;
+    card.hasTranscript = false;
     card.detail.replaceChildren(el('div', 'error-note', err.message || 'Could not load the delegated thread.'));
+    syncSubagentSummaryVisibility(card);
   }
 }
 
@@ -272,6 +373,8 @@ export function createSubagentCard(seed = {}) {
     head,
     childId: String(seed.childThreadId || ''),
     lastText: '',
+    summaryHasContent: false,
+    hasTranscript: false,
     title: String(seed.title || ''),
     native,
     tools: mergeActiveTools([], seed.tools, seed.subagentTool),
@@ -279,6 +382,7 @@ export function createSubagentCard(seed = {}) {
     loaded: false,
     loadedFor: '',
   };
+  summary.hidden = true;
 
   head.addEventListener('click', () => {
     if (agentPane?.card === card) closeAgentPane();
@@ -335,11 +439,8 @@ export function applySubagentCardState(card, event = {}) {
   if (inspected !== card) card.root.title = 'Open subagent in split view';
 
   const text = String(event.summary || event.text || event.error || '');
-  if (text && text !== card.lastText) {
-    renderMarkdownInto(card.summary, text);
-    card.lastText = text;
-    card.summary.hidden = text === card.finalReply;
-  }
+  renderSubagentSummary(card, text);
+  syncSubagentSummaryVisibility(card);
   renderSubagentToolList(card);
   if (inspected === card) {
     agentPane.title.textContent = card.title;
@@ -541,6 +642,7 @@ export function openSubagentChat(card) {
   card.root.title = 'Close subagent view';
   pane.append(head, card.body);
   dom.app.appendChild(pane);
+  syncSubagentSummaryVisibility(card);
   close.focus?.({ preventScroll: true });
   ensureSubagentDetail(card);
 }
@@ -578,6 +680,7 @@ export function refreshSubagentLive(card) {
   const box = card.body;
   const follow = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
   renderLiveInline(card.liveWrap, live);
+  syncSubagentSummaryVisibility(card);
   if (follow && agentPane?.card === card) box.scrollTop = box.scrollHeight;
 }
 
@@ -618,6 +721,13 @@ function applyLiveToolState(pill, tool) {
   pill.details.classList.add(`is-${cls}`);
   pill.status.textContent = tool.status || cls;
   pill.output.textContent = tool.summary || '';
+  if (pill.detailEl) {
+    const detail = tool.summary || '';
+    pill.detailEl.textContent = shortenToolDetail(detail);
+    if (detail) pill.detailEl.title = detail;
+    else pill.detailEl.removeAttribute?.('title');
+  }
+  return cls;
 }
 
 export function renderLiveInline(container, live) {
@@ -644,8 +754,9 @@ export function renderLiveInline(container, live) {
       thoughtBody: null,
       thoughtText: '',
       thoughtOpen: thoughtWasOpen,
-      tools: null,
-      toolPills: new Map(),
+      toolsWrap: null,
+      toolEntries: new Map(),
+      toolOrder: [],
       md: null,
       mdCache: createStreamMarkdownCache(),
     };
@@ -657,7 +768,7 @@ export function renderLiveInline(container, live) {
       const thought = el('details', 'thought');
       thought.open = view.thoughtOpen;
       const summary = el('summary');
-      summary.append(el('span', 'chev'), el('span', 'thought-label', 'Live thought'));
+      summary.append(el('span', 'chev'), el('span', 'thought-label', 'Thinking…'));
       const body = el('div', 'thought-body');
       thought.append(summary, body);
       view.wrap.insertBefore(thought, view.wrap.firstChild);
@@ -679,30 +790,61 @@ export function renderLiveInline(container, live) {
 
   const tools = Array.isArray(live.tools) ? live.tools : [];
   if (tools.length) {
-    if (!view.tools) {
-      view.tools = el('div', 'tools-list');
-      if (view.md) view.wrap.insertBefore(view.tools, view.md);
-      else view.wrap.appendChild(view.tools);
+    if (!view.toolsWrap) {
+      const group = el('details', 'tool-group is-running');
+      const head = el('summary', 'tool-group-head');
+      const label = el('span', 'tool-group-label', 'Working…');
+      head.append(svgIcon('pulse', 'ic activity-icon'), label, svgIcon('chevron', 'ic tool-group-chev'));
+      const body = el('div', 'tool-group-body');
+      group.append(head, body);
+      if (view.md) view.wrap.insertBefore(group, view.md);
+      else view.wrap.appendChild(group);
+      view.toolsWrap = { group, label, body, items: [], runs: [] };
+      view.toolEntries = new Map();
+      view.toolOrder = [];
     }
-    const nextPills = new Map();
-    const ordered = [];
+
+    const keys = [];
+    let rebuild = false;
     tools.forEach((tool, index) => {
       const key = String(tool?.id || `${tool?.name || 'tool'}:${index}`);
-      const name = String(tool?.name || '');
-      let entry = view.toolPills.get(key);
-      if (!entry || entry.name !== name) {
-        entry = { name, pill: createToolPill(tool?.name) };
-      }
-      applyLiveToolState(entry.pill, tool || {});
-      nextPills.set(key, entry);
-      ordered.push(entry.pill.details);
+      const name = String(tool?.name || 'tool');
+      const previous = view.toolEntries.get(key);
+      if (previous && previous.name !== name) rebuild = true;
+      keys.push(key);
     });
-    view.toolPills = nextPills;
-    view.tools.replaceChildren(...ordered);
-  } else if (view.tools) {
-    view.tools.remove();
-    view.tools = null;
-    view.toolPills = new Map();
+    const sameOrder = !rebuild && view.toolOrder.every((key, index) => keys[index] === key);
+    if (!sameOrder) {
+      view.toolsWrap.body.replaceChildren();
+      view.toolsWrap.items = [];
+      view.toolsWrap.runs = [];
+      view.toolEntries = new Map();
+      view.toolOrder = [];
+    }
+
+    const nextEntries = new Map();
+    tools.forEach((tool, index) => {
+      const key = String(tool?.id || `${tool?.name || 'tool'}:${index}`);
+      const name = String(tool?.name || 'tool');
+      const detail = tool?.summary || '';
+      let entry = view.toolEntries.get(key) || nextEntries.get(key);
+      if (!entry) {
+        const pill = createToolPill(name, detail);
+        entry = { ...pill, name, detail, state: 'running', wrap: view.toolsWrap };
+        appendToolToGroup(view.toolsWrap, entry);
+      }
+      entry.detail = detail;
+      entry.state = applyLiveToolState(entry, tool || {});
+      nextEntries.set(key, entry);
+    });
+    view.toolEntries = nextEntries;
+    view.toolOrder = keys;
+    syncToolGroupHeader(view.toolsWrap);
+  } else if (view.toolsWrap) {
+    view.toolsWrap.group.remove();
+    view.toolsWrap = null;
+    view.toolEntries = new Map();
+    view.toolOrder = [];
   }
 
   if (live.text) {

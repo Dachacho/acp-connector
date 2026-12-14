@@ -395,3 +395,257 @@ test('renderLiveInline keeps completed markdown blocks and thought state across 
   app.renderLiveInline(container, null);
   assert.equal(container.childNodes.length, 0);
 });
+
+test('split pane hides truncated tail summaries once full transcript or live content exists', async () => {
+  const app = loadApp();
+  app.dom.app = app.el('div');
+  app.state.currentThreadId = 'parent';
+  const longReply = `# Summary\n\n${'A'.repeat(400)}`;
+  const truncated = longReply.slice(-280);
+  app.setFetch(async () => new Response(JSON.stringify({
+    thread: { id: 'child', provider: 'opencode' },
+    messages: [
+      { role: 'user', content: 'Do the work', seq: 1 },
+      { role: 'assistant', content: longReply, seq: 2 },
+    ],
+  })));
+  const card = app.createSubagentCard({
+    taskId: 'task-truncated',
+    childThreadId: 'child',
+    title: 'Worker',
+    status: 'done',
+    summary: truncated,
+  });
+  assert.equal(card.summary.hidden, false);
+  assert.equal(card.summary.classList.contains('is-truncated'), true);
+
+  click(card.head);
+  await new Promise(setImmediate);
+  const pane = app.dom.app.querySelector('.agent-pane');
+  const messages = pane.querySelector('.subagent-messages');
+  assert.ok(messages);
+  assert.ok(messages.querySelector('.msg-assistant'));
+  assert.equal(card.summary.hidden, true);
+
+  const liveCard = app.createSubagentCard({
+    taskId: 'task-live',
+    childThreadId: 'child-live',
+    title: 'Streamer',
+    status: 'done',
+    summary: truncated,
+  });
+  app.setFetch(async () => new Response(JSON.stringify({
+    thread: { id: 'child-live', provider: 'opencode' },
+    messages: [],
+  })));
+  app.state.liveTurns.set('child-live', {
+    text: '# Live output\n\nStill streaming',
+    thought: '',
+    tools: [],
+    subs: [],
+  });
+  click(liveCard.head);
+  await new Promise(setImmediate);
+  const livePane = app.dom.app.querySelector('.agent-pane');
+  assert.ok(livePane.querySelector('.subagent-live-body'));
+  assert.ok(livePane.querySelector('.subagent-live-body').querySelector('.md'));
+  assert.equal(liveCard.summary.hidden, true);
+
+  app.state.liveTurns.delete('child-live');
+  app.refreshOpenSubagentLive('child-live');
+  app.flushTimers();
+  assert.equal(liveCard.summary.hidden, false);
+});
+
+test('truncated fallback summaries repair a stray fence instead of swallowing markdown', () => {
+  const app = loadApp();
+  const broken = `${'x'.repeat(300)}\n\`\`\`\nAfter **bold**`;
+  const card = app.createSubagentCard({
+    taskId: 'task-fence',
+    childThreadId: 'child',
+    title: 'Worker',
+    status: 'done',
+    summary: broken,
+  });
+  assert.equal(card.summary.hidden, false);
+  assert.equal(card.summary.querySelectorAll('.code-block').length, 0);
+  assert.equal(textOf(card.summary.querySelector('strong')), 'bold');
+});
+
+test('subagent split view batches consecutive persisted tool messages like the main chat', async () => {
+  const app = loadApp();
+  app.dom.app = app.el('div');
+  app.state.currentThreadId = 'parent';
+  app.setFetch(async () => new Response(JSON.stringify({
+    thread: { id: 'child', provider: 'opencode' },
+    messages: [
+      { role: 'user', content: 'Inspect files', seq: 1 },
+      { role: 'tool_summary', content: 'read_file: a.go', seq: 2 },
+      { role: 'tool_summary', content: 'read_file: b.go', seq: 3 },
+      { role: 'tool', content: 'grep: needle', seq: 4 },
+      { role: 'assistant', content: 'Done', seq: 5 },
+      { role: 'tool_summary', content: 'edit_file: c.go', seq: 6 },
+    ],
+  })));
+  const card = app.createSubagentCard({
+    taskId: 'task-batch',
+    childThreadId: 'child',
+    title: 'Worker',
+    status: 'done',
+  });
+
+  click(card.head);
+  await new Promise(setImmediate);
+  const pane = app.dom.app.querySelector('.agent-pane');
+  const wrap = pane.querySelector('.subagent-messages');
+  assert.ok(wrap);
+  const groups = wrap.children.filter((node) => node.classList.contains('tool-group'));
+  assert.equal(groups.length, 2);
+  assert.equal(wrap.querySelectorAll('.msg-user').length, 1);
+  assert.equal(wrap.querySelectorAll('.msg-assistant').length, 1);
+  assert.equal(wrap.querySelectorAll('.msg').length, 2);
+  assert.equal(groups[0].querySelectorAll('.msg').length, 0);
+
+  const first = groups[0];
+  assert.equal(first.querySelectorAll('.tool-row-static').length, 3);
+  assert.match(textOf(first), /Read ×2/);
+  assert.match(textOf(first), /Searched/);
+  assert.match(textOf(first), /needle/);
+  assert.match(textOf(first), /Read 2 files · 1 search/);
+
+  const second = groups[1];
+  assert.equal(second.querySelectorAll('.tool-row-static').length, 1);
+  assert.match(textOf(second), /Edited c\.go/);
+});
+
+test('persisted subagent messages render markdown with main-chat structure', async () => {
+  const app = loadApp();
+  app.dom.app = app.el('div');
+  app.state.currentThreadId = 'parent';
+  const markdown = [
+    '# Report',
+    '',
+    '- first',
+    '- second',
+    '',
+    '| Name | Value |',
+    '| --- | --- |',
+    '| one | `inline` |',
+    '',
+    '> quoted line',
+    '',
+    'See [timeline](web/js/timeline.js) and **bold**.',
+    '',
+    '```js',
+    'const answer = 42;',
+    '```',
+  ].join('\n');
+  app.setFetch(async () => new Response(JSON.stringify({
+    thread: { id: 'child', provider: 'opencode' },
+    messages: [
+      { role: 'user', content: 'Prompt **bold**', seq: 1 },
+      { role: 'assistant', content: markdown, seq: 2 },
+    ],
+  })));
+  const card = app.createSubagentCard({
+    taskId: 'task-md',
+    childThreadId: 'child',
+    title: 'Worker',
+    status: 'done',
+  });
+
+  click(card.head);
+  await new Promise(setImmediate);
+  const pane = app.dom.app.querySelector('.agent-pane');
+  const messages = pane.querySelector('.subagent-messages');
+  const userBody = messages.querySelector('.msg-user').querySelector('.md');
+  assert.equal(textOf(userBody.querySelector('strong')), 'bold');
+  const assistant = messages.querySelector('.msg-assistant');
+  const md = assistant.querySelector('.md');
+  assert.ok(md);
+  assert.equal(textOf(md.querySelector('h1')), 'Report');
+  assert.equal(md.querySelectorAll('li').length, 2);
+  assert.ok(md.querySelector('.md-table-wrap').querySelector('th'));
+  assert.equal(md.querySelectorAll('.inline-code').length, 1);
+  assert.ok(md.querySelector('blockquote'));
+  assert.equal(md.querySelector('a.md-file-link').dataset.openTarget, 'web/js/timeline.js');
+  assert.equal(textOf(md.querySelector('strong')), 'bold');
+  assert.ok(md.querySelector('.code-block').querySelector('pre').querySelector('code'));
+});
+
+test('live subagent split view matches main-chat markdown and grouped tools', () => {
+  const app = loadApp();
+  app.dom.app = app.el('div');
+  app.state.currentThreadId = 'parent';
+  app.setFetch(() => new Promise(() => {}));
+  const summary = `${'s'.repeat(300)}`;
+  const card = app.createSubagentCard({
+    taskId: 'task-live-md',
+    childThreadId: 'child',
+    title: 'Worker',
+    status: 'done',
+    summary,
+  });
+  click(card.head);
+  const pane = app.dom.app.querySelector('.agent-pane');
+  const live = {
+    text: [
+      '# Live Heading',
+      '',
+      '- alpha',
+      '- beta',
+      '',
+      '| Name | Value |',
+      '| --- | --- |',
+      '| one | `code` |',
+      '',
+      '> quoted text',
+      '',
+      'See [timeline](web/js/timeline.js).',
+      '',
+      '```js',
+      'const answer = 42;',
+      '```',
+    ].join('\n'),
+    thought: 'Planning',
+    tools: [
+      { id: 'tool-1', name: 'read_file', status: 'running', summary: 'a.go' },
+      { id: 'tool-2', name: 'read_file', status: 'done', summary: 'b.go' },
+    ],
+    subs: [],
+  };
+  app.state.liveTurns.set('child', live);
+  app.refreshOpenSubagentLive('child');
+  app.flushTimers();
+
+  const liveRoot = pane.querySelector('.subagent-live-body');
+  assert.ok(liveRoot);
+  assert.equal(card.summary.hidden, true);
+  assert.match(textOf(liveRoot.querySelector('.thought')), /Planning/);
+  const md = liveRoot.querySelector('.md');
+  const heading = md.querySelector('h1');
+  assert.equal(textOf(heading), 'Live Heading');
+  assert.equal(md.querySelectorAll('li').length, 2);
+  assert.ok(md.querySelector('.md-table-wrap').querySelector('th'));
+  assert.equal(md.querySelectorAll('.inline-code').length, 1);
+  assert.ok(md.querySelector('blockquote'));
+  assert.equal(md.querySelector('a.md-file-link').dataset.openTarget, 'web/js/timeline.js');
+  assert.ok(md.querySelector('.code-block').querySelector('pre').querySelector('code'));
+
+  const group = liveRoot.querySelector('.tool-group');
+  assert.ok(group);
+  assert.equal(group.querySelectorAll('.tool-pill').length, 2);
+  assert.match(textOf(group), /Read ×2/);
+  const tool = group.querySelector('.tool-pill');
+  assert.equal(tool.classList.contains('is-running'), true);
+
+  live.text += '\n\nFinal **tail**';
+  live.tools[0] = { id: 'tool-1', name: 'read_file', status: 'done', summary: 'a.go done' };
+  app.refreshOpenSubagentLive('child');
+  app.flushTimers();
+  assert.equal(md.querySelector('h1'), heading);
+  assert.equal(textOf(md.querySelector('strong')).endsWith('tail'), true);
+  assert.equal(liveRoot.querySelector('.tool-pill'), tool);
+  assert.equal(tool.classList.contains('is-done'), true);
+  assert.match(textOf(tool), /a\.go done/);
+});

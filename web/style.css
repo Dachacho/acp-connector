@@ -956,7 +956,7 @@ kbd {
   pointer-events: none;
 }
 
-.md-table-wrap { margin: 0 0 var(--sp-7); overflow-x: auto; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface); scrollbar-width: thin; }
+.md-table-wrap { min-width: 0; max-width: 100%; margin: 0 0 var(--sp-7); overflow-x: auto; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface); scrollbar-width: thin; }
 .md-table { width: 100%; border-collapse: collapse; font-size: var(--fs-base); line-height: var(--lh-base); }
 .md-table th, .md-table td {
   padding: var(--sp-4) var(--sp-6);
@@ -1005,6 +1005,8 @@ kbd {
 }
 
 .code-block {
+  min-width: 0;
+  max-width: 100%;
   margin: 16px 0;
   border: 1px solid #ffffff12;
   border-radius: 14px;
@@ -1055,6 +1057,8 @@ kbd {
   margin: 0;
   display: flex;
   gap: 20px;
+  min-width: 0;
+  max-width: 100%;
   padding: 16px 18px 18px;
   overflow-x: auto;
   scrollbar-width: thin;
@@ -1302,6 +1306,7 @@ kbd {
 .subagent-head .subagent-badge { margin-left: auto; }
 .subagent-card.is-error .subagent-badge { color: var(--danger); }
 .subagent-card.is-cancelled .subagent-badge { color: var(--warn); }
+.subagent-summary { min-width: 0; }
 .subagent-summary:empty { display: none; }
 .subagent-tools { display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; }
 .subagent-tools:empty { display: none; }
@@ -1321,10 +1326,12 @@ kbd {
 .subagent-detail { display: flex; flex-direction: column; gap: var(--sp-4); min-width: 0; }
 .subagent-detail:empty { display: none; }
 .subagent-hint { font-size: var(--fs-sm); color: var(--faint); }
-.subagent-messages { display: flex; flex-direction: column; gap: 24px; }
+.subagent-messages { display: flex; flex-direction: column; gap: 28px; min-width: 0; }
+.subagent-messages > .msg-user { margin-top: var(--sp-8); }
+.subagent-messages > .msg-user:first-child { margin-top: 0; }
 .subagent-live { display: flex; flex-direction: column; gap: var(--sp-3); min-width: 0; }
 .subagent-live:empty { display: none; }
-.subagent-live-body { display: flex; flex-direction: column; gap: var(--sp-4); min-width: 0; }
+.subagent-live-body { display: flex; flex-direction: column; gap: var(--sp-5); min-width: 0; padding: 0 var(--sp-1); }
 
 .error-note {
   border: 1px solid rgba(212, 106, 106, 0.3);
@@ -3316,16 +3323,27 @@ summary.diff-row:hover, .diff-file[open] summary { background: var(--hover); }
   flex: 1;
   display: flex;
   flex-direction: column;
-  gap: 24px;
+  gap: 28px;
   overflow: auto;
   overscroll-behavior: contain;
-  padding: 32px clamp(20px, 2vw, 36px);
-  overflow-wrap: anywhere;
+  -webkit-overflow-scrolling: touch;
+  padding: 32px 20px 30px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
 }
-.agent-pane .subagent-body > * { flex: none; min-width: 0; }
-.agent-pane .subagent-live { order: 1; }
-.agent-pane .subagent-summary { order: 2; }
-.agent-pane .subagent-tool-summary { white-space: normal; }
+.agent-pane .subagent-body > * {
+  flex: none;
+  min-width: 0;
+  width: 100%;
+  max-width: calc(var(--maxw) - 40px);
+  margin-inline: auto;
+}
+.agent-pane .subagent-summary { order: 0; }
+.agent-pane .subagent-tools { order: 0; }
+.agent-pane .subagent-detail { order: 1; }
+.agent-pane .subagent-live { order: 2; }
+.agent-pane .subagent-tool-summary { white-space: normal; overflow-wrap: anywhere; }
+.agent-pane .md table { max-width: 100%; }
 @media (max-width: 1040px) {
   .app:not(.is-sidebar-collapsed):has(> .agent-pane) .main { display: none; }
   .app:not(.is-sidebar-collapsed) .agent-pane { border: 0; border-radius: 15px; }
@@ -3335,5 +3353,9 @@ summary.diff-row:hover, .diff-file[open] summary { background: var(--hover); }
   .app .agent-pane, .app:not(.is-sidebar-collapsed) .agent-pane { border: 0; border-radius: 0; }
   .agent-pane-head { padding-top: env(safe-area-inset-top); height: calc(52px + env(safe-area-inset-top)); }
   .agent-close { width: 40px; height: 40px; }
-  .agent-pane > .subagent-body { padding: 18px 16px calc(24px + env(safe-area-inset-bottom)); }
+  .agent-pane > .subagent-body {
+    gap: var(--sp-6);
+    padding: var(--sp-8) var(--sp-7) calc(var(--sp-8) + env(safe-area-inset-bottom));
+  }
+  .agent-pane .subagent-messages { gap: var(--sp-6); }
 }

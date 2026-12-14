@@ -882,9 +882,13 @@ export function wireEvents() {
   });
   dom.modelSearch.addEventListener('keydown', handleModelSearchKey);
 
-  dom.messages.addEventListener('click', (event) => {
-    const target = event.target instanceof Element ? event.target : null;
-    const link = target?.closest('a.md-file-link[data-open-target]');
+  /* File links render in both the main transcript and the subagent split
+     pane, which sits beside .main rather than inside .messages. */
+  dom.app?.addEventListener('click', (event) => {
+    const target = event.target;
+    const link = typeof target?.closest === 'function'
+      ? target.closest('a.md-file-link[data-open-target]')
+      : null;
     if (!link) return;
     event.preventDefault();
     openCodeTarget(link.dataset.openTarget);
