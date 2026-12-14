@@ -63,7 +63,23 @@ export function applyUserMessageEvent(threadId, event) {
     return;
   }
   if (threadId !== state.currentThreadId) return;
-  const node = appendUserMessage(text, false, attachments);
+  const activeTurnRoot = state.turn && !state.turn.finished && state.turn.root?.parentNode === dom.messagesInner
+    ? state.turn.root
+    : null;
+  const children = [...dom.messagesInner.children];
+  const turnIndex = activeTurnRoot ? children.indexOf(activeTurnRoot) : children.length;
+  const prevNode = turnIndex > 0 ? children[turnIndex - 1] : null;
+  if (prevNode?.classList?.contains('msg-user') && !prevNode.dataset?.messageId
+    && typeof prevNode._rawText === 'string' && prevNode._rawText.trim() === text.trim()) {
+    if (messageId && prevNode.dataset) prevNode.dataset.messageId = messageId;
+    if (attachments.length) {
+      const existing = prevNode.querySelector?.('.msg-attachments');
+      if (!existing) renderUserAttachments(prevNode, attachments);
+    }
+    if (messageId) attachEditButton(prevNode, { id: messageId, content: text, attachments });
+    return;
+  }
+  const node = appendUserMessage(text, false, attachments, activeTurnRoot);
   if (messageId && node?.dataset) node.dataset.messageId = messageId;
   if (messageId && node) {
     attachEditButton(node, { id: messageId, content: text, attachments });

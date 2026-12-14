@@ -185,3 +185,83 @@ test('keyboard reorder preserves focus while drag does not and rapid presses do 
   assert.equal(requests.length, 3);
   assert.deepEqual(requests[2][2], { before: ['3','2','1'], ids: ['2','3','1'] });
 });
+
+test('applyUserMessageEvent inserts before an active streaming turn instead of below it', () => {
+  const app = loadApp();
+  const inner = app.dom.messagesInner = app.document.createElement('div');
+  app.dom.messages = app.document.createElement('div');
+  app.state.currentThreadId = 't1';
+  app.state.pendingUserEchoes = [];
+
+  const turn = app.beginTurn({ provider: 'acp', model: 'gemini' });
+  app.applyUserMessageEvent('t1', {
+    type: 'user_message',
+    threadId: 't1',
+    turnId: 'turn_1',
+    toolId: 'msg_1',
+    text: 'hello from user',
+  });
+
+  assert.equal(inner.children.length, 2);
+  assert.ok(inner.children[0].classList.contains('msg-user'));
+  assert.equal(inner.children[0].dataset.messageId, 'msg_1');
+  assert.equal(inner.children[1], turn.root);
+});
+
+test('applyUserMessageEvent adopts an un-IDd optimistic bubble before an active turn without duplicating', () => {
+  const app = loadApp();
+  const inner = app.dom.messagesInner = app.document.createElement('div');
+  app.dom.messages = app.document.createElement('div');
+  app.state.currentThreadId = 't1';
+  app.state.pendingUserEchoes = [];
+
+  const opt = app.appendUserMessage('hello **world**', true, []);
+  const turn = app.beginTurn({ provider: 'acp', model: 'gemini' });
+  /* Simulate a mid-flight clearPendingUserEchoes before user_message arrives. */
+  app.clearPendingUserEchoes('t1');
+
+  app.applyUserMessageEvent('t1', {
+    type: 'user_message',
+    threadId: 't1',
+    turnId: 'turn_1',
+    toolId: 'msg_2',
+    text: 'hello **world**',
+  });
+
+  assert.equal(inner.children.length, 2);
+  assert.equal(inner.children[0], opt);
+  assert.equal(opt.dataset.messageId, 'msg_2');
+  assert.equal(inner.children[1], turn.root);
+});
+
+test('adoptServerAttachments keeps the pending echo so user_message does not duplicate below the turn', () => {
+  const app = loadApp();
+  const inner = app.dom.messagesInner = app.document.createElement('div');
+  app.dom.messages = app.document.createElement('div');
+  app.state.currentThreadId = 't1';
+  app.state.pendingUserEchoes = [];
+
+  const opt = app.appendUserMessage('check this screenshot', true, [
+    { id: 'tmp1', name: 'shot.png', mimeType: 'image/png', url: 'blob:local-1' },
+  ]);
+  const turn = app.beginTurn({ provider: 'acp', model: 'gemini' });
+
+  const adopted = app.adoptServerAttachments('t1', 'msg_att', [
+    { id: 'att_1', name: 'shot.png', mimeType: 'image/png', url: '/api/threads/t1/attachments/att_1' },
+  ]);
+  assert.equal(adopted, true);
+
+  app.applyUserMessageEvent('t1', {
+    type: 'user_message',
+    threadId: 't1',
+    turnId: 'turn_1',
+    toolId: 'msg_att',
+    text: 'check this screenshot',
+    attachments: [{ id: 'att_1', name: 'shot.png', mimeType: 'image/png', url: '/api/threads/t1/attachments/att_1' }],
+  });
+
+  assert.equal(inner.children.length, 2);
+  assert.equal(inner.children[0], opt);
+  assert.equal(opt.dataset.messageId, 'msg_att');
+  assert.equal(inner.children[1], turn.root);
+});

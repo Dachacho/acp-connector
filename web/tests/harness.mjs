@@ -297,7 +297,7 @@ export function loadApp() {
     'appendTurnText', 'scheduleTurnRender', 'finishTurn', 'flushTurnThought',
     'flushDraft', 'flushDrafts', 'initSidebarHints', 'refreshOpenSubagentLive', 'renderLiveInline',
     'renderCodeViewer', 'codeViewer', 'activateCodeTab', 'closeCodeTab', 'activeCodeTab',
-    'closeCodeViewer', 'openCodeTarget', 'reconcileLiveTurn', 'resyncThread', 'appendUserMessage', 'applyUserMessageEvent', 'attachEditButton',
+    'closeCodeViewer', 'openCodeTarget', 'reconcileLiveTurn', 'resyncThread', 'appendUserMessage', 'applyUserMessageEvent', 'attachEditButton', 'beginTurn', 'clearPendingUserEchoes', 'adoptServerAttachments',
     'prettifyModelId', 'modelGroups', 'normalizeModels', 'modelEffortBadge', 'groupDefaultModel', 'resolveModels', 'loadModels', 'modelsWantedByHealth', 'newLiveTurn', 'liveTurnFromSnapshot',
     'mergeLiveTurn', 'upsertLiveTool', 'upsertLiveSub', 'applyLiveEvent',
     'alignTextDelta', 'isFinalToolStatus', 'isStaleTurnEvent', 'liveHasContent',

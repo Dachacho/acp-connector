@@ -664,7 +664,7 @@ export function finishTurn(turn) {
   if (isNearBottom()) scrollToBottom();
 }
 
-export function appendUserMessage(content, optimistic = false, attachments = []) {
+export function appendUserMessage(content, optimistic = false, attachments = [], beforeNode = null) {
   const article = el('article', 'msg msg-user');
   if (content) {
     const body = el('div', 'md user-body');
@@ -672,9 +672,16 @@ export function appendUserMessage(content, optimistic = false, attachments = [])
     article.appendChild(body);
   }
   renderUserAttachments(article, attachments);
-  dom.messagesInner.appendChild(article);
-  if (optimistic && state.currentThreadId) {
-    state.pendingUserEchoes.push({ threadId: state.currentThreadId, text: content, node: article });
+  if (beforeNode && beforeNode.parentNode === dom.messagesInner) {
+    dom.messagesInner.insertBefore(article, beforeNode);
+  } else {
+    dom.messagesInner.appendChild(article);
+  }
+  if (optimistic) {
+    article._rawText = String(content || '');
+    if (state.currentThreadId) {
+      state.pendingUserEchoes.push({ threadId: state.currentThreadId, text: content, node: article });
+    }
   }
   scrollToBottom();
   return article;

@@ -163,7 +163,6 @@ export function adoptServerAttachments(threadId, messageId, attachments) {
   for (let i = state.pendingUserEchoes.length - 1; i >= 0; i--) {
     const entry = state.pendingUserEchoes[i];
     if (!entry.node || (threadId && entry.threadId !== threadId)) continue;
-    state.pendingUserEchoes.splice(i, 1);
     return swap(entry.node);
   }
   return false;
