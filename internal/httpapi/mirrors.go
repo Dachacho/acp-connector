@@ -58,11 +58,14 @@ func (s *Server) startMirroredChild(parent *store.Thread, event provider.StreamE
 		return
 	}
 
+	releaseWorkspace := s.watchWorkspace(child.CWD)
 	cardID := s.persistChildCard(parent.ID, sessionID, child.ID, title)
 	s.publishChildCard(parent.ID, sessionID, child.ID, title, "running", "")
 	if !s.spawn(func() {
+		defer releaseWorkspace()
 		s.watchChildSession(ctx, turn, child, sessionID, cardID, parent.ID, title)
 	}) {
+		releaseWorkspace()
 		s.endTurn(child.ID, turn)
 		_ = s.store.SetThreadStatus(child.ID, store.StatusIdle)
 	}

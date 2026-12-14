@@ -4270,3 +4270,16 @@ summary.diff-row:hover, .diff-file[open] summary { background: var(--hover); }
 .diff-patch .diff-add { background: rgb(110 200 155 / 10%); }
 .diff-patch .diff-del { background: var(--danger-soft); }
 .diff-hunk { color: #a7c9fd; background: rgb(125 170 255 / 9%); }
+
+.checkpoint {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: var(--sp-3);
+  font-size: var(--fs-xs);
+  color: var(--dim);
+  overflow-wrap: anywhere;
+}
+.checkpoint summary { cursor: pointer; padding-block: var(--sp-2); }
+.checkpoint-path { font-family: monospace; }
+.checkpoint small { flex-basis: 100%; font-size: inherit; color: var(--faint); }

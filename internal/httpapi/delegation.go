@@ -436,7 +436,7 @@ func (s *Server) runDelegated(ctx context.Context, turn *turnState, task *delega
 		Model:     model,
 		Prompt:    taskText,
 	}
-	sessionID, finalText, summaries, err := p.Send(ctx, params, emit)
+	sessionID, finalText, summaries, err := s.sendWithCheckpoint(ctx, p, params, emit, userMsg.Seq)
 	if sessionID != "" {
 		_ = s.store.SetProviderSession(child.ID, store.ProviderOpenCode, sessionID)
 	}

@@ -352,6 +352,7 @@ export function normalizeThreadDetail(raw, fallbackId) {
     pendingQuestion: normalizePendingQuestion(pendingQuestionRaw),
     queue: normalizeQueuedItems(queueRaw),
     queuePaused,
+    checkpoint: obj.checkpoint ?? null,
   };
 }
 

@@ -271,6 +271,7 @@ export function isThreadRunning(threadId) {
 
 export function markThreadRunning(threadId) {
   if (!threadId) return;
+  if (threadId === state.currentThreadId) dom.messagesInner?.querySelector('.checkpoint')?.remove();
   const changed = !state.runningThreads.has(threadId);
   state.runningThreads.add(threadId);
   const listed = state.threads.find((thread) => thread.id === threadId);
@@ -462,8 +463,52 @@ export async function fetchThreadDetail(id, before = 0) {
   return normalizeThreadDetail(raw, id);
 }
 
+async function refreshCheckpoint(id) {
+  try {
+    const result = await api(`/api/threads/${encodeURIComponent(id)}/checkpoint`);
+    renderCheckpoint(id, result.checkpoint);
+  } catch { /* Refresh on the next thread load. */ }
+}
+
+export function renderCheckpoint(id, checkpoint) {
+  if (!dom.messagesInner || state.currentThreadId !== id || isThreadRunning(id)) return;
+  dom.messagesInner.querySelector('.checkpoint')?.remove();
+  if (!checkpoint) return;
+  const bar = el('div', 'checkpoint');
+  if (checkpoint.notice) {
+    bar.appendChild(el('span', '', checkpoint.notice));
+  } else if (checkpoint.count) {
+    const details = el('details');
+    details.appendChild(el('summary', '', `${checkpoint.count} changed file${checkpoint.count === 1 ? '' : 's'}`));
+    for (const path of checkpoint.paths) details.appendChild(el('div', 'checkpoint-path', path));
+    if (checkpoint.count > checkpoint.paths.length) details.appendChild(el('div', '', 'Showing the first 100 paths.'));
+    bar.appendChild(details);
+    const label = checkpoint.pending ? 'Resume restore' : checkpoint.undo ? 'Undo revert' : 'Revert changes';
+    const button = el('button', 'quick-reply-btn', label);
+    button.type = 'button';
+    button.addEventListener('click', async () => {
+      if (button.disabled || state.currentThreadId !== id || isThreadRunning(id)) return;
+      button.disabled = true;
+      try {
+        await api(`/api/threads/${encodeURIComponent(id)}/revert`, { method: 'POST', body: { id: checkpoint.id } });
+        if (state.currentThreadId !== id) return;
+        refreshDiffBadge(true);
+        await loadThreadDetail(id);
+      } catch (error) {
+        toast(error.message, 'error');
+        button.disabled = false;
+        refreshCheckpoint(id);
+      }
+    });
+    bar.appendChild(button);
+    bar.appendChild(el('small', '', 'Includes edits you made during this turn. Available until the next turn in this worktree.'));
+  }
+  if (checkpoint.excluded) bar.appendChild(el('small', '', 'Some paths were excluded, including ignored, sensitive or unsupported files.'));
+  dom.messagesInner.appendChild(bar);
+}
+
 export async function loadThreadDetail(id) {
-  const { thread, messages, hasMore, children, activeTurn, usage, pendingQuestion, queue, queuePaused } = await fetchThreadDetail(id);
+  const { thread, messages, hasMore, children, activeTurn, usage, pendingQuestion, queue, queuePaused, checkpoint } = await fetchThreadDetail(id);
   if (state.currentThreadId !== id) return;
   if (!thread) throw new Error('Thread not found.');
 
@@ -514,6 +559,7 @@ export async function loadThreadDetail(id) {
   /* The snapshot replaces every bubble, so optimistic echoes are stale. */
   clearPendingUserEchoes(id);
   renderMessages(messages, hasMore);
+  renderCheckpoint(id, checkpoint);
   const live = state.liveTurns.get(id);
   if (live && (activeTurn || isThreadRunning(id))) seedLiveTurn(live);
   renderThreadMeta();
@@ -615,6 +661,7 @@ export function handleStreamEvent(event) {
         loadThreadDetail(threadId).catch(() => { /* keep streamed view */ });
       } else {
         renderQuickReplies();
+        refreshCheckpoint(threadId);
       }
       break;
     }
@@ -627,6 +674,7 @@ export function handleStreamEvent(event) {
         finishTurn(turn);
       }
       endRunning(state.currentThreadId, 'error');
+      refreshCheckpoint(state.currentThreadId);
       refreshDiffBadge();
       notifyTurnFinished(state.currentThreadId, 'error', message);
       toast(message, 'error');

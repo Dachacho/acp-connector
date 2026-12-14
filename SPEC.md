@@ -68,6 +68,12 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 ```
 
+### Checkpoints
+
+Migration 7 adds `checkpoints(root TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE, record BLOB NOT NULL)` with an index on `thread_id`. Each canonical Git worktree has one current checkpoint, shared across its threads. The JSON record holds a version ID, prompt sequence, Git state fingerprint, changed paths, content hashes, file permissions, restore direction and an in-progress flag.
+
+`internal/checkpoint` streams raw regular files to private, content-addressed storage under `<db>.checkpoints/<worktree-hash>/`. The database must be outside the worktree. A pre-turn manifest (`before.json`) remains available for manual recovery if the daemon exits during the provider call. A completed checkpoint keeps only the blobs needed for revert and undo. Starting another turn in that worktree replaces the checkpoint, including when a queued prompt dispatches. Deleting the owning thread removes its checkpoint.
+
 ### Mid-thread Handoff Rule (`BuildDeltaHandoff`)
 When sending a user message to `targetProvider` (`opencode`, `acp` or `codex`):
 1. If `targetProvider`'s session ID is empty (first use or after idle-reap), treat `synced_seq = 0`.
@@ -219,6 +225,8 @@ Exposes 4 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1
 - `POST /api/threads/{id}/queue/{qid}/send-now` — arms the chosen prompt for the next turn, cancels an active turn if needed, and dispatches immediately when idle.
 - `POST /api/threads/{id}/queue/resume` — clears `paused` and dispatches the head when idle.
 - `GET /api/threads/{id}/events` — SSE stream (`text_delta`, `thought_delta`, `tool_start`, `tool_end`, `subagent_update`, `queue_updated`, `user_message`, `done`, `error`). Each thread keeps a bounded replay ring; a slow client is disconnected and resumes from its `Last-Event-ID` (or `?after=`) cursor, receiving `snapshot_required` when the gap is no longer retained.
+- `GET /api/threads/{id}/checkpoint` returns `{checkpoint}`, also included in idle thread detail when available. A checkpoint lists its version ID, prompt sequence, changed file count, the first 100 paths, undo and pending flags, exclusions and any unavailability notice.
+- `POST /api/threads/{id}/revert` accepts `{id}` with the displayed checkpoint version. Success rotates the ID, reverses the direction for Undo Revert and appends a system message for provider handoff. Stale versions, newer edits on affected paths, active turns, changed Git state or damaged backups return 409. A journaled restore interrupted between files can resume with the same version.
 - `GET /api/threads/{id}/diff` — runs `git status --short` + `git diff` in thread `cwd`. With `?view=files`, returns `{files, truncated}` for up to 1,000 files. Tracked files include net line counts and unified patches against HEAD (empty tree before the first commit). Non-ignored untracked text files count as additions and include previews. Untracked reads are limited to 1 MiB per file and 4 MiB total. Tracked and untracked patches share a 1 MiB budget. Binary files, symlinks and nested repositories contribute no untracked lines. The top bar uses `?view=summary` for `{added, deleted, truncated}` without generating patches.
 - `POST /mcp` — MCP JSON-RPC endpoint for delegation (requires the per-process key).
 
@@ -251,6 +259,15 @@ Vanilla HTML + CSS + native ES modules (`web/index.html`, `web/style.css`, `web/
   - Live subscription quota meters (Antigravity tier, OpenCode Go windows/budgets) in the sidebar footer and usage drawer.
 
 
+
+### Revert changes
+
+Open the changed-file list under the latest turn to review what **Revert changes** will affect. **Undo revert** restores those files to their end-of-turn versions. This also works after a failed or cancelled provider call when both captures succeed. Chat history stays intact.
+
+- All edits made during the turn count, including manual saves. Avoid editing while a restore runs. The daemon checks all affected files before starting, then checks each file immediately before replacing it. Each replacement is atomic, but the whole set is not. External applications do not participate in the daemon’s lock.
+- Capture includes existing unstaged and eligible untracked files. The Git index stays untouched, preserving staged and partially staged edits. A changed HEAD, branch or index, overlapping agents, unresolved index entries, submodules or a missing first commit disable automatic revert.
+- Ignored untracked files, common sensitive filenames, symlinks, special files and files over 16 MiB are excluded. Filename rules cannot detect every secret. Snapshots are local and unencrypted. Each capture limits file listings to 4 MiB per Git command and 20,000 paths per list, with a 250 MiB limit on distinct file contents per checkpoint.
+- Revert covers working file contents and permission bits. It cannot reverse external actions, Git operations, directory metadata or extended attributes.
 
 ## History benchmark
 

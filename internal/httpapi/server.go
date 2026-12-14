@@ -74,11 +74,12 @@ type Config struct {
 
 // Server implements http.Handler and mcp.Delegator.
 type Server struct {
-	store     *store.Store
-	providers map[string]provider.Provider
-	token     string
-	mcpBase   string
-	worktrees string
+	checkpoints checkpointManager
+	store       *store.Store
+	providers   map[string]provider.Provider
+	token       string
+	mcpBase     string
+	worktrees   string
 	// attachmentsDir roots the per-thread image bytes on disk.
 	attachmentsDir string
 	logger         *log.Logger
@@ -232,6 +233,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/threads/{id}/queue/resume", s.handleResumeQueue)
 	s.mux.HandleFunc("POST /api/threads/{id}/queue/{qid}/send-now", s.handleSendNow)
 	s.mux.HandleFunc("GET /api/threads/{id}/events", s.handleEvents)
+	s.mux.HandleFunc("GET /api/threads/{id}/checkpoint", s.handleCheckpoint)
+	s.mux.HandleFunc("POST /api/threads/{id}/revert", s.handleRevert)
 	s.mux.HandleFunc("GET /api/threads/{id}/diff", s.handleDiff)
 	s.mux.HandleFunc("POST /api/threads/{id}/questions/{qid}", s.handleAnswerQuestion)
 	s.mux.HandleFunc("GET /api/commands", s.handleCommands)

@@ -19,6 +19,7 @@ go.work.sum
 # SQLite
 *.db
 *.db.lock
+*.checkpoints/
 *.sqlite.lock
 *.sqlite3.lock
 *.db-wal

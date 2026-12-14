@@ -109,6 +109,17 @@ var migrations = []migration{
 			`ALTER TABLE threads ADD COLUMN codex_synced_seq INTEGER NOT NULL DEFAULT 0`,
 		},
 	},
+	{
+		version: 7,
+		statements: []string{
+			`CREATE TABLE IF NOT EXISTS checkpoints (
+				root      TEXT PRIMARY KEY,
+				thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+				record    BLOB NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS checkpoints_thread ON checkpoints(thread_id)`,
+		},
+	},
 }
 
 func migrate(db *sql.DB) error {

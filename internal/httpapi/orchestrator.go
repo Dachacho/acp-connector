@@ -300,6 +300,8 @@ func (s *Server) launchTurn(reqCtx context.Context, thread *store.Thread, provid
 // threads run and stream fully in parallel. A server that is shutting down
 // rejects new turns.
 func (s *Server) beginTurn(threadID, providerName, model string) (context.Context, *turnState, error) {
+	s.checkpoints.gate.RLock()
+	defer s.checkpoints.gate.RUnlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -462,7 +464,7 @@ func (s *Server) runTurn(
 		}
 	}
 
-	sessionID, finalText, summaries, err := s.providers[providerName].Send(ctx, params, emit)
+	sessionID, finalText, summaries, err := s.sendWithCheckpoint(ctx, s.providers[providerName], params, emit, userSeq)
 	if sessionID != "" {
 		_ = s.store.SetProviderSession(thread.ID, providerName, sessionID)
 	}

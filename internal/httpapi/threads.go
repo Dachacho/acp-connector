@@ -228,6 +228,8 @@ func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {
 	// clients that switch back to (or reload on) this thread hydrate from here.
 	if active != nil {
 		response["activeTurn"] = active
+	} else if c := s.checkpointInfo(id); c != nil {
+		response["checkpoint"] = c
 	}
 	if question := s.pendingQuestion(id); question != nil {
 		response["pendingQuestion"] = question
@@ -330,6 +332,8 @@ var errThreadDeleted = errors.New("thread was deleted")
 func (s *Server) handleDeleteThread(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 
+	s.checkpoints.gate.RLock()
+	defer s.checkpoints.gate.RUnlock()
 	// One transaction removes the thread and every delegated descendant.
 	threads, err := s.store.DeleteThreadTree(id)
 	if err != nil {
@@ -404,6 +408,11 @@ func (s *Server) handleDeleteThread(w http.ResponseWriter, r *http.Request) {
 	var kept []string
 	for _, thread := range threads {
 		s.removeThreadAttachments(thread.ID)
+		if workspace, err := s.workspace(thread.CWD); err == nil {
+			s.checkpoints.mu.Lock()
+			s.removeOrphanedCheckpoint(workspace)
+			s.checkpoints.mu.Unlock()
+		}
 		if err := s.removeThreadWorktree(thread); err != nil {
 			s.logger.Printf("kept worktree %s: %v", thread.CWD, err)
 			kept = append(kept, thread.CWD)
