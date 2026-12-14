@@ -680,6 +680,23 @@ kbd {
   z-index: 60;
   animation: model-pop-in 120ms var(--ease-out);
 }
+.git-wrap:has(#gitMenuBtn[hidden]) { display: none; }
+#gitMenuPop {
+  right: -48px;
+  gap: 8px;
+  padding: 12px;
+  font-size: var(--fs-xs);
+  max-height: calc(100dvh - 72px);
+  overflow: auto;
+}
+.git-row { display: flex; align-items: center; gap: 8px; }
+.git-row .btn { flex: 1; min-width: 0; }
+.git-branch, .git-target { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.git-branch { flex: 1; font-family: monospace; }
+.git-status { border-radius: 12px; padding: 3px 7px; background: var(--hover); color: var(--dim); font-size: var(--fs-2xs); }
+.git-message { width: 100%; padding: 7px 9px; background: var(--surface); border: 1px solid var(--line-strong); border-radius: var(--r-sm); color: var(--text); font: inherit; }
+.git-squash { display: flex; gap: 4px; align-items: center; color: var(--dim); }
+#gitMenuPop a { text-decoration: none; }
 .settings-row { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-6); padding: var(--sp-3) var(--sp-4); }
 .settings-meta { display: flex; flex-direction: column; gap: var(--sp-1); min-width: 0; }
 .settings-label { font-size: var(--fs-sm); font-weight: 500; color: var(--text); }

@@ -19,7 +19,7 @@ import vm from 'node:vm';
 const here = dirname(fileURLToPath(import.meta.url));
 /* Topological order: dependencies first. Must stay in lockstep with the real
    /js/main.js import graph. */
-export const MODULE_ORDER = ['state', 'logo', 'notify', 'api', 'normalize', 'usage', 'models', 'live', 'streams', 'markdown', 'timeline', 'tools', 'subagents', 'sidebar', 'model-picker', 'commands', 'questions', 'composer', 'queue', 'draft', 'drawers', 'main'];
+export const MODULE_ORDER = ['state', 'logo', 'notify', 'api', 'normalize', 'usage', 'models', 'live', 'streams', 'markdown', 'timeline', 'tools', 'subagents', 'sidebar', 'model-picker', 'commands', 'questions', 'composer', 'queue', 'draft', 'drawers', 'git-menu', 'main'];
 
 function readModules() {
   const chunks = MODULE_ORDER.map((name) => (
@@ -318,7 +318,7 @@ export function loadApp() {
     'setDraftCwd', 'setDraftWorktree', 'setDraftBranch', 'openDraftFolderPop', 'closeDraftFolderPop', 'draftFolderOpen',
     'recentFolders', 'renderDraftProjects',
     'activitySummary', 'foldActivity', 'updateJumpButton', 'el',
-    'providerLabel', 'modelLabel', 'renderMessage', 'renderMessages', 'messageEditingBlocked', 'syncMessageEditState', 'refreshDiffBadge', 'renderDiff', 'loadDiff', 'renderWorktreeMissingBanner', 'renderCheckpoint', 'renderTopbarMeta', 'modelRow', 'activeGroupEffort',
+    'providerLabel', 'modelLabel', 'renderMessage', 'renderMessages', 'messageEditingBlocked', 'syncMessageEditState', 'syncGitMenu', 'toggleGitMenu', 'closeGitMenu', 'refreshDiffBadge', 'renderDiff', 'loadDiff', 'renderWorktreeMissingBanner', 'renderCheckpoint', 'renderTopbarMeta', 'modelRow', 'activeGroupEffort',
     'createAssistantTurn', 'appendTurnThought', 'handleToolStart', 'handleToolEnd', 'summarizeTools', 'renderPersistedToolGroup',
     'NATIVE_COMMANDS', 'isSupportedCommand', 'filterCommands',
     'notificationsEnabled', 'pendingAttentionCount', 'attentionTitle', 'refreshAttention',

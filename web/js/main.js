@@ -16,6 +16,7 @@ import { closeModelPicker, handleModelSearchKey, renderModelList, renderModelPil
 import { closeSlashPop, currentCommandCwd, handleSlashKey, loadCommands, syncCommandsForThread, updateSlashPop } from './commands.js';
 import { loadDiff, refreshDiffBadge, activeCodeTab, closeCodeViewer, closeUsageDrawer, loadUsage, openCodeTarget, openUsageDrawer, resetCodeViewer, scheduleUsageRefresh, toggleCodeWrap } from './drawers.js';
 import { closeSettingsPop, installAudioUnlock, isSubagentThread, notifyTurnFinished, refreshAttention, renderNotifyButton, toggleNotifications, toggleSettingsPop } from './notify.js';
+import { closeGitMenu, syncGitMenu, toggleGitMenu } from './git-menu.js';
 import { logoMark } from './logo.js';
 
 export async function loadModels() {
@@ -118,6 +119,7 @@ export function renderTopbarMeta() {
     dom.brandName.title = project || 'ACP Connector';
     dom.brandMark.replaceChildren(project ? svgIcon('folder') : logoMark(21));
   }
+  syncGitMenu();
   if (dom.diffBtn) dom.diffBtn.hidden = !thread || state.drafting;
   if (dom.crumbRepo) {
     dom.crumbRepo.textContent = repo;
@@ -777,7 +779,7 @@ export function cacheDom() {
     'questionOverlay', 'questionModal', 'questionTitle',
     'questionBody', 'submitQuestionBtn', 'cancelQuestionBtn', 'closeQuestionBtn',
     'slashPop', 'ctxMeter', 'ctxFill', 'ctxText',
-    'diffBtn', 'diffBadge', 'diffDrawer', 'diffBody', 'diffTotals', 'closeDiffBtn', 'refreshDiffBtn',
+    'gitMenuBtn', 'gitMenuPop', 'diffBtn', 'diffBadge', 'diffDrawer', 'diffBody', 'diffTotals', 'closeDiffBtn', 'refreshDiffBtn',
     'usageDrawer', 'usageBody',
     'refreshUsageBtn', 'closeUsageBtn',
   ];
@@ -818,7 +820,12 @@ export function wireEvents() {
     dom.threadSearch?.blur?.();
   });
   dom.notifySwitch?.addEventListener('click', toggleNotifications);
-  dom.settingsBtn?.addEventListener('click', (event) => { event.stopPropagation(); toggleSettingsPop(); });
+  dom.settingsBtn?.addEventListener('click', (event) => { event.stopPropagation(); closeGitMenu(); toggleSettingsPop(); });
+  dom.gitMenuBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    closeSettingsPop();
+    toggleGitMenu();
+  });
   dom.settingsPop?.addEventListener('click', (event) => event.stopPropagation());
 
   dom.menuBtn.addEventListener('click', toggleSidebar);
@@ -1073,10 +1080,16 @@ export function wireEvents() {
     if (modelPick.open && !(target && dom.modelPicker?.contains(target))) closeModelPicker();
     if (slashPick.open && !(target && (dom.slashPop?.contains(target) || dom.prompt?.contains(target)))) closeSlashPop();
     if (draftFolderOpen() && !(target && dom.draftBar?.contains(target))) closeDraftFolderPop();
+    if (!dom.gitMenuPop.hidden && !dom.gitMenuPop.contains(target)) closeGitMenu();
     if (dom.settingsPop && !dom.settingsPop.hidden && !(target && dom.settingsPop.contains(target))) closeSettingsPop();
   });
 
   document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !dom.gitMenuPop.hidden) {
+      closeGitMenu();
+      dom.gitMenuBtn.focus();
+      return;
+    }
     if (dom.diffDrawer.open) return;
     if (handleQuestionKey(event)) return;
     if (dom.usageDrawer?.classList.contains('is-open')) {
