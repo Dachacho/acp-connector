@@ -145,7 +145,8 @@ export function sumUsageBuckets(buckets) {
 export function usageWarning(summary, now = Date.now()) {
   let lowest = null;
   for (const name of PROVIDER_ORDER) {
-    for (const window of summary.providers[name]?.quota?.windows || []) {
+    for (const window of summary?.providers?.[name]?.quota?.windows || []) {
+      if (!window) continue;
       if (window.resetsAt && window.resetsAt <= now) continue;
       const remaining = window.limited ? 0 : window.remainingPercent;
       if (remaining < 20 && (!lowest || remaining < lowest.remaining)) {

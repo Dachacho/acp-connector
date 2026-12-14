@@ -187,6 +187,8 @@ test('sidebar warns only for the tightest active window below 20%', () => {
   assert.equal(app.usageWarning(summary, NOW), null);
   summary.providers.codex.quota.windows.push({ limited: true, remainingPercent: 50 });
   assert.equal(app.usageWarning(summary, NOW).remaining, 0);
+  assert.equal(app.usageWarning(null), null);
+  assert.equal(app.usageWarning({}), null);
 });
 
 test('provider details expand independently and survive a refresh', () => {

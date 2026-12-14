@@ -349,7 +349,7 @@ function usageCost(bucket) {
 }
 
 function buildUsageToday(summary) {
-  const total = sumUsageBuckets(PROVIDER_ORDER.map(name => summary.providers[name].today));
+  const total = sumUsageBuckets(PROVIDER_ORDER.map(name => summary?.providers?.[name]?.today));
   const strip = el('section', 'usage-today');
   strip.appendChild(el('h3', '', 'Today'));
   for (const [label, value] of [['Tokens', formatCompact(total.totalTokens)], ['Turns', formatCompact(total.turns)], ['Cost', usageCost(total)]]) {
@@ -389,7 +389,7 @@ export function buildUsageOverviewSection(summary) {
   const body = el('tbody');
   const tokens = (bucket) => formatCompact(bucketTotal(bucket));
   for (const name of PROVIDER_ORDER) {
-    const buckets = periods.map(([key]) => summary.providers[name][key]);
+    const buckets = periods.map(([key]) => summary?.providers?.[name]?.[key] || normalizeUsageBucket({}));
     const toggle = el('button', 'usage-toggle', providerLabel(name));
     toggle.type = 'button';
     toggle.dataset.provider = name;
@@ -417,7 +417,7 @@ export function buildUsageOverviewSection(summary) {
     syncExpanded();
   }
   const totals = periods.map(([key]) =>
-    sumUsageBuckets(PROVIDER_ORDER.map((name) => summary.providers[name]?.[key])));
+    sumUsageBuckets(PROVIDER_ORDER.map((name) => summary?.providers?.[name]?.[key])));
   const foot = el('tfoot');
   addRow(foot, 'Total tokens', totals, tokens);
   addRow(foot, 'Turns', totals, (bucket) => formatCompact(bucket.turns));
@@ -539,6 +539,7 @@ export function renderUsageDrawer() {
 }
 
 let usageRequest;
+let usageDrawerFrame = 0;
 let lastUpdated = 0;
 let usageClock;
 let warningTimer;
@@ -617,7 +618,10 @@ export function openUsageDrawer() {
   dom.usageDrawer.hidden = false;
   dom.drawerBackdrop.hidden = false;
   dom.usageDrawer.setAttribute('aria-hidden', 'false');
-  requestAnimationFrame(() => {
+  cancelAnimationFrame(usageDrawerFrame);
+  usageDrawerFrame = requestAnimationFrame(() => {
+    usageDrawerFrame = 0;
+    if (dom.usageDrawer.getAttribute('aria-hidden') !== 'false') return;
     dom.drawerBackdrop.classList.add('is-open');
     dom.usageDrawer.classList.add('is-open');
     dom.closeUsageBtn.focus();
@@ -631,6 +635,8 @@ export function openUsageDrawer() {
 
 export function closeUsageDrawer(keepBackdrop = false) {
   if (!dom.usageDrawer || dom.usageDrawer.hidden) return;
+  cancelAnimationFrame(usageDrawerFrame);
+  usageDrawerFrame = 0;
   clearInterval(usageClock);
   dom.app.inert = false;
   if (!keepBackdrop) returnFocus?.focus?.({ preventScroll: true });

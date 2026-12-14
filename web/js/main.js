@@ -1037,11 +1037,11 @@ export function wireEvents() {
 
   document.addEventListener('keydown', (event) => {
     if (dom.diffDrawer.open) return;
+    if (handleQuestionKey(event)) return;
     if (dom.usageDrawer?.classList.contains('is-open')) {
       if (event.key === 'Escape') closeUsageDrawer();
       return;
     }
-    if (handleQuestionKey(event)) return;
     if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey
       && String(event.key).toLowerCase() === 'n') {
       if (isEditableTarget(event.target)) return;
