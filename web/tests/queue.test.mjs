@@ -265,3 +265,40 @@ test('adoptServerAttachments keeps the pending echo so user_message does not dup
   assert.equal(opt.dataset.messageId, 'msg_att');
   assert.equal(inner.children[1], turn.root);
 });
+
+test('snapshot_required resets a stale pre-restart lastSeq so subsequent events are not dropped', () => {
+  const app = loadApp();
+  const inner = app.dom.messagesInner = app.document.createElement('div');
+  app.dom.messages = app.document.createElement('div');
+  app.dom.threadTitle = app.document.createElement('h1');
+  app.dom.threadList = app.document.createElement('ul');
+  app.dom.threadEmpty = app.document.createElement('p');
+  app.dom.cancelBtn = app.document.createElement('button');
+  app.dom.sendBtn = app.document.createElement('button');
+  app.dom.prompt = app.document.createElement('textarea');
+  app.dom.prompt.value = '';
+  app.state.currentThreadId = 't1';
+  app.state.lastSeq.set('t1', 450);
+
+  /* Server restarted and hub seq reset to 0, emitting snapshot_required. */
+  app.routeStreamEvent('t1', { type: 'snapshot_required', threadId: 't1', seq: 0 });
+  assert.equal(app.state.lastSeq.has('t1'), false);
+
+  /* Next live event starts at seq 1 and must not be dropped as <= 450. */
+  app.routeStreamEvent('t1', {
+    type: 'user_message',
+    threadId: 't1',
+    turnId: 'turn_new',
+    toolId: 'msg_new',
+    seq: 1,
+    text: 'after restart',
+  });
+  assert.equal(app.state.lastSeq.get('t1'), 1);
+  assert.equal(inner.children.length, 1);
+  assert.equal(inner.children[0].dataset.messageId, 'msg_new');
+
+  /* Also handle snapshot_required carrying a lower positive seq (e.g. 5 < 450). */
+  app.state.lastSeq.set('t1', 450);
+  app.routeStreamEvent('t1', { type: 'snapshot_required', threadId: 't1', seq: 5 });
+  assert.equal(app.state.lastSeq.get('t1'), 5);
+});

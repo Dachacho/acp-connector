@@ -186,8 +186,21 @@ export function routeStreamEvent(streamId, event) {
   const threadId = String(event.threadId || streamId || '');
   if (!threadId) return;
 
-  /* Idempotent resume: a replayed event must never be applied twice. */
   const seq = Number(event.seq) || 0;
+  /* A snapshot_required frame means the server evicted our cursor or restarted
+     (its seq may be 0 or lower than our pre-restart cursor). Always accept it
+     and reset lastSeq to the server's current seq so subsequent live events
+     are not silently dropped as stale. */
+  if (type === 'snapshot_required') {
+    if (seq > 0) state.lastSeq.set(threadId, seq);
+    else state.lastSeq.delete(threadId);
+    const rec = state.streams.get(streamId);
+    if (rec) rec.dropped = 0;
+    resyncThread(threadId, event.summary === 'edit');
+    return;
+  }
+
+  /* Idempotent resume: a replayed event must never be applied twice. */
   if (seq > 0) {
     const known = state.lastSeq.get(threadId) || 0;
     if (seq <= known) {
@@ -207,11 +220,6 @@ export function routeStreamEvent(streamId, event) {
     state.lastSeq.set(threadId, seq);
     const rec = state.streams.get(streamId);
     if (rec) rec.dropped = 0;
-  }
-
-  if (type === 'snapshot_required') {
-    resyncThread(threadId, event.summary === 'edit');
-    return;
   }
 
   /* Queue state is thread metadata: update the bar and never seed a turn. */

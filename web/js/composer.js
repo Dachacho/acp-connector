@@ -8,7 +8,7 @@ import { applyThreadTitle, renderThreads, titleFromResponse } from './sidebar.js
 import { endRunning, isThreadRunning, markThreadRunning, renderThreadMeta, setRunningUI } from './main.js';
 import { renderModelPill, rememberRecent } from './model-picker.js';
 import { removeQuickReplies } from './questions.js';
-import { updateQueueFromResponse } from './queue.js';
+import { applyUserMessageEvent, updateQueueFromResponse } from './queue.js';
 import { sendDraftMessage } from './draft.js';
 
 /* -------------------------------------------------------------- live turns */
@@ -302,6 +302,15 @@ export async function sendMessage({ redirect = false } = {}) {
     const persisted = normalizeAttachments(raw?.message?.attachments);
     if (persisted.length && raw?.message?.id) {
       adoptServerAttachments(threadId, String(raw.message.id), persisted);
+    }
+    /* If we skipped the optimistic bubble because wasRunning was stale (or the
+       SSE echo was missed), ensure the persisted user prompt is visible. */
+    if (raw?.message?.id && state.currentThreadId === threadId) {
+      applyUserMessageEvent(threadId, {
+        text: raw.message.content ?? content,
+        toolId: String(raw.message.id),
+        attachments: persisted,
+      });
     }
     revokeAttachmentUrls(pendingAttachments);
     const updatedTitle = titleFromResponse(raw);
