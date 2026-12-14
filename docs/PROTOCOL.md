@@ -945,7 +945,7 @@ to inspect the installed protocol.
   and defaultReasoningEffort. Pass the selected value as effort in turn/start
   on both new and resumed threads. Keep the model field free of picker suffixes.
 - Use `thread/start` or `thread/resume` with cwd, modelProvider=openai,
-  sandbox=workspace-write, approvalPolicy=never and optional model. Resume
+  sandbox=danger-full-access, approvalPolicy=never and optional model. Resume
   takes threadId and excludeTurns=true. Save the returned thread.id.
 - `turn/start` takes threadId and input entries of type text (text) or
   localImage (path). Match notifications to the returned turn.id.

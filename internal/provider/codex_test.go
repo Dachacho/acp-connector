@@ -100,7 +100,7 @@ echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","stat
 			t.Fatal(err)
 		}
 		lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-		if len(lines) != 5 || !strings.Contains(lines[3], `"model":"test"`) {
+		if len(lines) != 5 || !strings.Contains(lines[3], `"model":"test"`) || !strings.Contains(lines[3], `"sandbox":"danger-full-access"`) {
 			t.Fatalf("requests %s", data)
 		}
 		var turn struct{ Params struct{ Effort string } }
