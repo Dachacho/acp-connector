@@ -9,6 +9,11 @@ function reset() {
   app.state.threads = [];
   app.state.pendingQuestions.clear();
   app.state.runningThreads.clear();
+  app.state.subagentStreams.clear();
+  app.state.subagentChildren.clear();
+  app.state.liveTurns.clear();
+  app.state.queues.clear();
+  app.state.currentChildren = [];
   app.state.currentThreadId = null;
   app.state.currentThread = null;
   app.dom.threadList = app.document.createElement('ul');
@@ -271,6 +276,77 @@ test('notifyTurnFinished does not throw when AudioContext/Notification are absen
     assert.equal(app.notifyTurnFinished('t2'), true);
     assert.doesNotThrow(() => app.notifyTurnFinished('t2', 'error', 'boom'));
     assert.equal(app.notifyTurnFinished('t2', 'error', 'boom'), true);
+  } finally {
+    app.document.hidden = prevHidden;
+    if (app.notificationsEnabled() !== wasEnabled) app.toggleNotifications();
+  }
+});
+
+test('subagent threads never trigger turn or question notifications', () => {
+  reset();
+  const prevHidden = app.document.hidden;
+  const wasEnabled = app.notificationsEnabled();
+  try {
+    if (!app.notificationsEnabled()) app.toggleNotifications();
+    app.document.hidden = true;
+    app.state.currentThreadId = 'main-1';
+    app.state.threads = [thread({ id: 'main-1' }), thread({ id: 'main-2' })];
+
+    app.state.subagentStreams.add('sub-stream');
+    assert.equal(app.isSubagentThread('sub-stream'), true);
+    assert.equal(app.shouldNotifyTurn('sub-stream'), false);
+    assert.equal(app.notifyTurnFinished('sub-stream'), false);
+    assert.equal(app.notifyTurnFinished('sub-stream', 'error', 'boom'), false);
+    assert.equal(app.notifyQuestion('sub-stream', { questions: [{ question: 'Hi?' }] }), false);
+
+    app.state.currentChildren = [{ id: 'sub-child', title: 'Worker', status: 'running' }];
+    assert.equal(app.isSubagentThread('sub-child'), true);
+    assert.equal(app.notifyTurnFinished('sub-child'), false);
+
+    app.state.subagentChildren.set('main-1', new Map([['Worker', 'sub-map']]));
+    assert.equal(app.isSubagentThread('sub-map'), true);
+    assert.equal(app.notifyTurnFinished('sub-map'), false);
+
+    app.state.liveTurns.set('main-1', { subs: [{ childThreadId: 'sub-live', status: 'running' }] });
+    assert.equal(app.isSubagentThread('sub-live'), true);
+    assert.equal(app.notifyTurnFinished('sub-live'), false);
+
+    app.state.currentThread = { id: 'sub-open', parentId: 'main-1' };
+    assert.equal(app.isSubagentThread('sub-open'), true);
+    assert.equal(app.notifyTurnFinished('sub-open'), false);
+
+    /* Top-level main chats still notify when away. */
+    assert.equal(app.isSubagentThread('main-2'), false);
+    assert.equal(app.notifyTurnFinished('main-2'), true);
+    assert.equal(app.notifyQuestion('main-2', { questions: [{ question: 'Proceed?' }] }), true);
+  } finally {
+    app.document.hidden = prevHidden;
+    if (app.notificationsEnabled() !== wasEnabled) app.toggleNotifications();
+  }
+});
+
+test('notifyTurnFinished stays quiet for cancelled turns and unpaused queues, but chimes on error', () => {
+  reset();
+  const prevHidden = app.document.hidden;
+  const wasEnabled = app.notificationsEnabled();
+  try {
+    if (!app.notificationsEnabled()) app.toggleNotifications();
+    app.document.hidden = true;
+    app.state.currentThreadId = 't1';
+    app.state.threads = [thread({ id: 't1' })];
+
+    assert.equal(app.notifyTurnFinished('t1', 'cancelled'), false);
+
+    app.state.queues.set('t1', { items: [{ id: 'q1', content: 'next' }], paused: false });
+    assert.equal(app.hasPendingQueuedWork('t1'), true);
+    assert.equal(app.notifyTurnFinished('t1', 'done'), false);
+    /* An error pauses the queue, so it still alerts the user. */
+    assert.equal(app.notifyTurnFinished('t1', 'error', 'failed'), true);
+
+    /* A paused queue will not auto-dispatch, so finishing the turn notifies. */
+    app.state.queues.set('t1', { items: [{ id: 'q1', content: 'next' }], paused: true });
+    assert.equal(app.hasPendingQueuedWork('t1'), false);
+    assert.equal(app.notifyTurnFinished('t1', 'done'), true);
   } finally {
     app.document.hidden = prevHidden;
     if (app.notificationsEnabled() !== wasEnabled) app.toggleNotifications();

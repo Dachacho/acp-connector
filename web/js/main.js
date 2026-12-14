@@ -15,7 +15,7 @@ import { cancelQuestion, handleQuestionEvent, handleQuestionKey, removeQuickRepl
 import { closeModelPicker, handleModelSearchKey, renderModelList, renderModelPill, toggleModelPicker } from './model-picker.js';
 import { closeSlashPop, currentCommandCwd, handleSlashKey, loadCommands, syncCommandsForThread, updateSlashPop } from './commands.js';
 import { loadDiff, refreshDiffBadge, activeCodeTab, closeCodeViewer, closeUsageDrawer, loadUsage, openCodeTarget, openUsageDrawer, resetCodeViewer, scheduleUsageRefresh, toggleCodeWrap } from './drawers.js';
-import { closeSettingsPop, installAudioUnlock, notifyTurnFinished, refreshAttention, renderNotifyButton, toggleNotifications, toggleSettingsPop } from './notify.js';
+import { closeSettingsPop, installAudioUnlock, isSubagentThread, notifyTurnFinished, refreshAttention, renderNotifyButton, toggleNotifications, toggleSettingsPop } from './notify.js';
 import { logoMark } from './logo.js';
 
 export async function loadModels() {
@@ -692,10 +692,12 @@ export function handleStreamEvent(event) {
       const turn = state.turn && !state.turn.finished ? state.turn : null;
       const empty = !turn || (!turn.fullText.trim() && turn.tools.size === 0 && turn.subs.size === 0);
       const threadId = state.currentThreadId;
+      const isSubagent = isSubagentThread(threadId);
+      const wasActive = isThreadRunning(threadId) || Boolean(state.liveTurns.get(threadId)) || Boolean(turn);
       if (turn) finishTurn(turn);
       endRunning(threadId);
       refreshDiffBadge();
-      notifyTurnFinished(threadId);
+      if (!isSubagent && wasActive) notifyTurnFinished(threadId, event.status || 'done');
       scheduleUsageRefresh();
       if (empty && threadId) {
         loadThreadDetail(threadId).catch(() => { /* keep streamed view */ });
@@ -708,15 +710,18 @@ export function handleStreamEvent(event) {
     case 'error': {
       if (isStaleTurnEvent(state.currentThreadId, event)) return;
       const message = event.error || event.text || 'The turn failed.';
+      const threadId = state.currentThreadId;
       const turn = state.turn && !state.turn.finished ? state.turn : null;
+      const isSubagent = isSubagentThread(threadId);
+      const wasActive = isThreadRunning(threadId) || Boolean(state.liveTurns.get(threadId)) || Boolean(turn);
       if (turn) {
         turn.flow.appendChild(el('div', 'error-note', message));
         finishTurn(turn);
       }
-      endRunning(state.currentThreadId, 'error');
-      refreshCheckpoint(state.currentThreadId);
+      endRunning(threadId, 'error');
+      refreshCheckpoint(threadId);
       refreshDiffBadge();
-      notifyTurnFinished(state.currentThreadId, 'error', message);
+      if (!isSubagent && wasActive) notifyTurnFinished(threadId, 'error', message);
       toast(message, 'error');
       break;
     }

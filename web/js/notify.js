@@ -75,23 +75,59 @@ export function requestNotificationPermission() {
   } catch { /* ignore */ }
 }
 
-/* A new question is only worth interrupting for when it is not already in
-   front of the user (the modal covers the focused thread). */
+/* True when threadId belongs to a subagent (delegated or mirrored child). */
+export function isSubagentThread(threadId) {
+  const id = String(threadId || '');
+  if (!id) return false;
+  if (state.subagentStreams?.has(id)) return true;
+  if (state.currentThread?.id === id && Boolean(state.currentThread.parentId)) return true;
+  const listed = (state.threads || []).find((item) => item.id === id);
+  if (listed?.parentId) return true;
+  if ((state.currentChildren || []).some((child) => child?.id === id)) return true;
+  if (state.subagentChildren) {
+    for (const children of state.subagentChildren.values()) {
+      for (const childId of children.values()) {
+        if (childId === id) return true;
+      }
+    }
+  }
+  if (state.liveTurns) {
+    for (const live of state.liveTurns.values()) {
+      if ((live?.subs || []).some((sub) => sub?.childThreadId === id)) return true;
+    }
+  }
+  return false;
+}
+
+/* True when a thread has queued follow-up prompts that will auto-dispatch next. */
+export function hasPendingQueuedWork(threadId) {
+  const id = String(threadId || '');
+  if (!id) return false;
+  const queue = state.queues?.get(id);
+  return Boolean(queue && !queue.paused && Array.isArray(queue.items) && queue.items.length > 0);
+}
+
+/* A new question is only worth interrupting for when it belongs to a top-level
+   main chat and is not already in front of the user. */
 export function notifyQuestion(threadId, pending) {
   const id = String(threadId || '');
+  if (!id || !notificationsEnabled() || isSubagentThread(id)) return false;
   const focused = id === state.currentThreadId && !document.hidden;
-  if (focused) return;
+  if (focused) return false;
   playChime('question');
   const thread = state.threads.find((item) => item.id === id);
   const prompt = pending?.questions?.[0]?.question || 'The agent is waiting for your answer.';
   desktopNotification(thread?.title || 'Thread needs your input', prompt);
+  return true;
 }
 
-/* A finished turn is only worth interrupting for when the user is not already
-   looking at that thread: the tab is hidden, or another thread is in front. */
+/* A finished turn is only worth interrupting for when it belongs to a top-level
+   main chat and the user is not already looking at that thread: the tab is
+   hidden, or another thread is in front. */
 export function shouldNotifyTurn(threadId, opts) {
   const id = String(threadId || '');
   if (!id) return false;
+  if (isSubagentThread(id)) return false;
   const hidden = opts && opts.hidden !== undefined ? Boolean(opts.hidden) : Boolean(document.hidden);
   const currentId = opts && opts.currentId !== undefined
     ? String(opts.currentId || '')
@@ -102,6 +138,8 @@ export function shouldNotifyTurn(threadId, opts) {
 export function notifyTurnFinished(threadId, status = 'done', detail = '') {
   try {
     if (!notificationsEnabled()) return false;
+    if (status === 'cancelled') return false;
+    if (status !== 'error' && hasPendingQueuedWork(threadId)) return false;
     if (!shouldNotifyTurn(threadId)) return false;
     const failed = status === 'error';
     try { playChime(failed ? 'question' : 'done'); } catch { /* audio is best effort */ }

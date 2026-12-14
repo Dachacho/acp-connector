@@ -7,7 +7,7 @@ import { handleQuestionEvent } from './questions.js';
 import { renderContextMeter } from './composer.js';
 import { setQueueState } from './queue.js';
 import { scheduleUsageRefresh } from './drawers.js';
-import { notifyTurnFinished } from './notify.js';
+import { isSubagentThread, notifyTurnFinished } from './notify.js';
 import { endRunning, fetchThreadDetail, handleStreamEvent, isThreadRunning, loadThreadDetail, markThreadRunning, renderChildBanner } from './main.js';
 import { api } from './api.js';
 import { normalizeUsage, mergeUsage } from './normalize.js';
@@ -375,11 +375,16 @@ export function handleBackgroundStreamEvent(threadId, event, subagentRunningChan
 
   if (type === 'done' || type === 'error') {
     if (isStaleTurnEvent(threadId, event)) return;
+    /* Capture subagent and active status before endRunning clears them. */
+    const isSubagent = state.subagentStreams.has(threadId) || isSubagentThread(threadId);
+    const wasActive = isThreadRunning(threadId) || Boolean(state.liveTurns.get(threadId));
     lastSubagentRunning.delete(threadId);
     endRunning(threadId, type === 'error' ? 'error' : 'idle');
     finishAgentPane(threadId, type === 'error' ? 'error' : 'done');
-    if (type === 'error') notifyTurnFinished(threadId, 'error', event.error || event.text || '');
-    else notifyTurnFinished(threadId);
+    if (!isSubagent && wasActive) {
+      if (type === 'error') notifyTurnFinished(threadId, 'error', event.error || event.text || '');
+      else notifyTurnFinished(threadId, event.status || 'done');
+    }
     return;
   }
 

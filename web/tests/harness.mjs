@@ -324,7 +324,7 @@ export function loadApp() {
     'notificationsEnabled', 'pendingAttentionCount', 'attentionTitle', 'refreshAttention',
     'renderNotifyButton', 'toggleNotifications', 'toggleSettingsPop', 'closeSettingsPop', 'setConn',
     'normalizeThread', 'normalizeThreads',
-    'handleQuestionEvent', 'playChime', 'notifyQuestion', 'shouldNotifyTurn', 'notifyTurnFinished',
+    'handleQuestionEvent', 'playChime', 'notifyQuestion', 'shouldNotifyTurn', 'notifyTurnFinished', 'isSubagentThread', 'hasPendingQueuedWork',
     'logoMark', 'renderEmptyState', 'sortProjectsByActivity', 'tildePath', 'projectCard', 'changeModel',
   ];
   const trailer = `\n;globalThis.__testApp = { ${exposure.join(', ')} };\n`;
