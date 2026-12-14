@@ -1,5 +1,5 @@
 /* acp-connector web UI — usage module. Native ES module, zero build step. */
-import { PROVIDER_ORDER, bucketTotal, clampPercent, providerLabel } from './state.js';
+import { PROVIDER_ORDER, bucketTotal, clampPercent } from './state.js';
 import { pick, toCount } from './normalize.js';
 
 /* --------------------------------------------------------------- helpers */
@@ -101,63 +101,6 @@ export function quotaMeterState(window) {
   return '';
 }
 
-/* Visible meter text must say the percent is what's left, not what's used:
-   a bare "4%" reads as easily as 4% used. Tier entries have no window
-   percent, so they keep showing the plan name. */
-export function quotaMeterValue(entry) {
-  if (!entry) return '';
-  if (entry.kind === 'tier') return entry.plan || shortQuotaLabel(entry.label);
-  return `${Math.round(clampPercent(entry.remaining))}% left`;
-}
-
-export function quotaMeterEntries(summary) {
-  const out = [];
-  for (const name of PROVIDER_ORDER) {
-    const quota = summary?.providers?.[name]?.quota;
-    if (!quota) continue;
-    if (quota.windows?.length) {
-      for (const window of quota.windows) {
-        out.push({
-          provider: name,
-          plan: quota.plan || '',
-          kind: 'window',
-          label: window.label,
-          remaining: window.remainingPercent,
-          resetsAt: window.resetsAt,
-          state: quotaMeterState(window),
-          valueLabel: `${Math.round(clampPercent(window.remainingPercent))}% left`,
-        });
-      }
-    } else if (quota.plan) {
-      out.push({
-        provider: name,
-        plan: quota.plan,
-        kind: 'tier',
-        label: quota.plan,
-        remaining: 100,
-        resetsAt: 0,
-        state: '',
-        valueLabel: quota.plan,
-      });
-    }
-  }
-  return out;
-}
-
-export function shortQuotaLabel(label) {
-  const key = String(label || '').trim();
-  // Probe labels are "Group · Window"; the window part is what distinguishes
-  // sibling meters, so shorten the tail rather than the shared group prefix.
-  const tail = key.includes('·') ? key.slice(key.lastIndexOf('·') + 1).trim() : key;
-  const lower = tail.toLowerCase();
-  if (lower === 'rolling') return 'R';
-  if (lower === '5-hour' || lower === '5h') return '5H';
-  if (lower === 'weekly') return 'W';
-  if (lower === 'monthly') return 'M';
-  if (lower.startsWith('window ')) return 'Q';
-  return (tail || 'Q').slice(0, 2).toUpperCase();
-}
-
 export function formatResetCountdown(resetsAt, nowMs = Date.now()) {
   const target = Number(resetsAt) || 0;
   if (target <= 0) return '';
@@ -171,21 +114,6 @@ export function formatResetCountdown(resetsAt, nowMs = Date.now()) {
   if (days > 0) return hours > 0 ? `resets in ${days}d ${hours}h` : `resets in ${days}d`;
   if (hours > 0) return mins > 0 ? `resets in ${hours}h ${mins}m` : `resets in ${hours}h`;
   return `resets in ${mins}m`;
-}
-
-export function quotaMeterTitle(entry) {
-  const plan = entry.plan || providerLabel(entry.provider) || 'Subscription';
-  if (entry.kind === 'tier') return `${plan} · click for usage`;
-  const pct = Math.round(clampPercent(entry.remaining));
-  const label = String(entry.label || '').trim().toLowerCase();
-  const windowLabel = label && !label.includes('quota') ? `${label} quota` : 'quota';
-  /* Spell out that the percent is remaining (e.g. "Google AI Pro: 4% of
-     weekly quota remaining, resets in 3d"), never a bare ambiguous "4%". */
-  const parts = [`${plan}: ${pct}% of ${windowLabel} remaining`];
-  const reset = formatResetCountdown(entry.resetsAt);
-  if (reset) parts.push(reset);
-  parts.push('click for usage');
-  return parts.join(' · ');
 }
 
 export function sumUsageBuckets(buckets) {
@@ -211,4 +139,19 @@ export function sumUsageBuckets(buckets) {
     total.costUsd += Number(bucket.costUsd) || 0;
   }
   return total;
+}
+
+// A provider can have separate limits for different model groups and periods.
+export function usageWarning(summary, now = Date.now()) {
+  let lowest = null;
+  for (const name of PROVIDER_ORDER) {
+    for (const window of summary.providers[name]?.quota?.windows || []) {
+      if (window.resetsAt && window.resetsAt <= now) continue;
+      const remaining = window.limited ? 0 : window.remainingPercent;
+      if (remaining < 20 && (!lowest || remaining < lowest.remaining)) {
+        lowest = { name, window, remaining };
+      }
+    }
+  }
+  return lowest;
 }

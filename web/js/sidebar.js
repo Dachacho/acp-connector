@@ -3,7 +3,6 @@ import { NEW_THREAD_HINT, PROVIDER_ORDER, SIDEBAR_KEY, basename, dom, el, provid
 import { api } from './api.js';
 import { closeThreadStream, openThreadStream } from './streams.js';
 import { normalizeProjects, normalizeThread, normalizeThreads, pick, projectsFromThreads } from './normalize.js';
-import { quotaMeterEntries, quotaMeterTitle, quotaMeterValue, shortQuotaLabel } from './usage.js';
 import { runningSubagentsFor } from './subagents.js';
 import { refreshAttention, renderStatusTrigger } from './notify.js';
 import { clearThread, isThreadRunning, loadModels, modelsWantedByHealth, renderEmptyState, renderThreadMeta, resetModelsRetry, setRunningUI } from './main.js';
@@ -653,75 +652,6 @@ export async function pickFolder(input, button) {
     if (label) label.textContent = 'Browse…';
   }
   return '';
-}
-
-/* ------------------------------------------------------------------- diff */
-
-export function quotaProviderLabel(entry) {
-  const provider = String(entry?.provider || '').toLowerCase();
-  if (provider === 'codex') return 'Codex';
-  if (provider === 'acp') return 'ACP';
-  if (provider === 'opencode') return 'OpenCode';
-  return providerLabel(provider) || entry?.plan || 'Quota';
-}
-
-/* Pick at most 1 tightest quota entry per provider for the sidebar footer:
-   prefer live window entries (lowest remaining %) over tier-only entries. */
-export function selectPrimaryQuotaMeters(entries) {
-  const byProvider = new Map();
-  for (const entry of entries) {
-    const key = String(entry.provider || entry.plan || entry.label || '');
-    const prev = byProvider.get(key);
-    if (!prev) {
-      byProvider.set(key, entry);
-      continue;
-    }
-    if (prev.kind !== 'window' && entry.kind === 'window') {
-      byProvider.set(key, entry);
-    } else if (prev.kind === 'window' && entry.kind === 'window' && entry.remaining < prev.remaining) {
-      byProvider.set(key, entry);
-    }
-  }
-  const picked = [...byProvider.values()];
-  if (picked.length <= 2) return picked;
-  picked.sort((a, b) => a.remaining - b.remaining);
-  return picked.slice(0, 2);
-}
-
-/* One quiet line pinned under the resolved toggle: provider name and
-   remaining quota per provider. Hidden unless a provider reported live
-   quota windows or an observed tier. Clicking any item opens the Usage drawer. */
-export function renderQuotaMeters() {
-  const host = dom.sidebarFoot;
-  if (!host) return;
-
-  const entries = quotaMeterEntries(state.usageSummary);
-  if (!entries.length) {
-    host.hidden = true;
-    host.replaceChildren();
-    return;
-  }
-
-  /* OpenCode reads first, Antigravity second: the reference order, and it
-     keeps the line stable when only one provider reports a window. */
-  const footerOrder = { opencode: 0, acp: 1, codex: 2 };
-  const visible = selectPrimaryQuotaMeters(entries)
-    .sort((a, b) => (footerOrder[a.provider] ?? 9) - (footerOrder[b.provider] ?? 9));
-
-  const nodes = [];
-  for (const entry of visible) {
-    const item = el('button', 'usage-item');
-    item.type = 'button';
-    item.title = quotaMeterTitle(entry);
-    item.appendChild(el('span', 'usage-name', quotaProviderLabel(entry)));
-    const value = entry.kind === 'tier' ? (entry.plan || shortQuotaLabel(entry.label)) : quotaMeterValue(entry);
-    item.appendChild(el('span', 'usage-val', value));
-    nodes.push(item);
-  }
-
-  host.replaceChildren(...nodes);
-  host.hidden = false;
-  host.title = entries.map(quotaMeterTitle).join(' · ');
 }
 
 export function openSidebar() {

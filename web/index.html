@@ -50,7 +50,14 @@
         </div>
         <div class="thread-resolved-foot" id="resolvedFoot" hidden></div>
       </div>
-      <div class="sidebar-foot" id="sidebarFoot" hidden></div>
+      <div class="sidebar-foot" id="sidebarFoot">
+        <button class="usage-btn" id="usageBtn" type="button" title="Usage, limits, and tokens" aria-haspopup="dialog" aria-controls="usageDrawer">
+          <svg class="ic usage-btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.2 17a8.5 8.5 0 1 1 15.6 0"/><path d="M12 14l4-4"/></svg>
+          <span class="usage-btn-label">Usage</span>
+          <span class="usage-warning" id="usageWarning" hidden></span>
+          <svg class="ic usage-btn-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
+        </button>
+      </div>
     </aside>
 
     <div class="scrim" id="scrim" hidden></div>
@@ -235,16 +242,11 @@
     <div id="diffBody"></div>
   </dialog>
 
-  <aside class="drawer drawer-usage" id="usageDrawer" aria-label="Usage" aria-hidden="true" hidden>
+  <aside class="drawer drawer-usage" id="usageDrawer" role="dialog" aria-modal="true" aria-label="Usage" aria-hidden="true" hidden>
     <header class="drawer-head">
       <div class="drawer-title">
         <h2>Usage</h2>
-      </div>
-      <div class="usage-head-status">
-        <span class="rss-badge" id="rssBadge" title="Server resident memory">
-          <span class="rss-text" id="rssText">RSS —</span>
-        </span>
-        <span class="chips" id="providerChips"></span>
+        <span class="drawer-sub" id="usageUpdated" role="status"></span>
       </div>
       <div class="drawer-actions">
         <button class="icon-btn" id="refreshUsageBtn" type="button" title="Refresh usage" aria-label="Refresh usage">
@@ -256,6 +258,15 @@
       </div>
     </header>
     <div class="usage-body" id="usageBody"></div>
+    <details class="usage-status">
+      <summary>
+        System status
+        <span class="rss-badge" id="rssBadge" title="Server resident memory">
+          <span class="rss-text" id="rssText">RSS —</span>
+        </span>
+      </summary>
+      <div class="chips" id="providerChips"></div>
+    </details>
   </aside>
 
   <div class="question-overlay" id="questionOverlay" hidden>

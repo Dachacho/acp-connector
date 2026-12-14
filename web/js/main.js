@@ -723,7 +723,7 @@ export function cacheDom() {
     'app', 'sidebar', 'scrim', 'menuBtn', 'newThreadBtn', 'newThreadKbd', 'brandMark', 'brandName',
     'sidebarToggleBtn', 'sidebarCollapseBtn', 'jumpBtn',
     'threadList', 'threadEmpty', 'resolvedFoot', 'resolvedPop', 'resolvedList', 'rssBadge', 'rssText', 'providerChips',
-    'threadSearch', 'threadSearchKbd', 'sidebarFoot',
+    'threadSearch', 'threadSearchKbd', 'usageBtn', 'usageWarning', 'usageUpdated',
     'threadTitle', 'crumbRepo', 'crumbRepoSep', 'crumbBranch', 'crumbBranchName', 'crumbBranchSep',
     'cancelBtn',
     'modelPicker', 'modelPillBtn', 'modelPillLabel', 'modelPillEffort',
@@ -985,7 +985,7 @@ export function wireEvents() {
   });
   dom.diffDrawer.addEventListener('close', () => dom.diffBody.replaceChildren());
   dom.ctxMeter?.addEventListener('click', openUsageDrawer);
-  dom.sidebarFoot?.addEventListener('click', openUsageDrawer);
+  dom.usageBtn?.addEventListener('click', openUsageDrawer);
   dom.refreshUsageBtn?.addEventListener('click', loadUsage);
   dom.closeUsageBtn?.addEventListener('click', () => closeUsageDrawer());
   dom.closeCodeBtn.addEventListener('click', () => closeCodeViewer());
@@ -1037,6 +1037,10 @@ export function wireEvents() {
 
   document.addEventListener('keydown', (event) => {
     if (dom.diffDrawer.open) return;
+    if (dom.usageDrawer?.classList.contains('is-open')) {
+      if (event.key === 'Escape') closeUsageDrawer();
+      return;
+    }
     if (handleQuestionKey(event)) return;
     if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey
       && String(event.key).toLowerCase() === 'n') {
@@ -1102,10 +1106,6 @@ export function wireEvents() {
     }
     if (dom.codeDrawer?.classList.contains('is-open')) {
       closeCodeViewer();
-      return;
-    }
-    if (dom.usageDrawer?.classList.contains('is-open')) {
-      closeUsageDrawer();
       return;
     }
     if (dom.sidebar.classList.contains('is-open')) closeSidebar();

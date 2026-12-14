@@ -1,9 +1,9 @@
 /* acp-connector web UI — drawers module. Native ES module, zero build step. */
 import { PROVIDER_ORDER, basename, bucketTotal, clampPercent, dom, el, formatCompact, formatCost, loadingNote, providerLabel, safeHttpUrl, state, toast, runtime } from './state.js';
 import { api } from './api.js';
-import { formatResetCountdown, normalizeUsageBucket, normalizeUsageSummary, quotaMeterState, sumUsageBuckets } from './usage.js';
+import { formatResetCountdown, normalizeUsageBucket, normalizeUsageSummary, quotaMeterState, sumUsageBuckets, usageWarning } from './usage.js';
 import { highlightCode } from './markdown.js';
-import { closeSidebar, renderQuotaMeters } from './sidebar.js';
+import { closeSidebar } from './sidebar.js';
 import { closeModelPicker } from './model-picker.js';
 import { closeSlashPop } from './commands.js';
 
@@ -342,6 +342,24 @@ function bucketTooltip(bucket) {
   return parts.join(' · ');
 }
 
+const expandedProviders = new Set();
+
+function usageCost(bucket) {
+  return bucket.costUsd > 0 ? formatCost(bucket.costUsd) : '—';
+}
+
+function buildUsageToday(summary) {
+  const total = sumUsageBuckets(PROVIDER_ORDER.map(name => summary.providers[name].today));
+  const strip = el('section', 'usage-today');
+  strip.appendChild(el('h3', '', 'Today'));
+  for (const [label, value] of [['Tokens', formatCompact(total.totalTokens)], ['Turns', formatCompact(total.turns)], ['Cost', usageCost(total)]]) {
+    const metric = el('div');
+    metric.append(el('strong', '', value), el('span', '', label));
+    strip.appendChild(metric);
+  }
+  return strip;
+}
+
 export function buildUsageOverviewSection(summary) {
   const periods = [['today', 'Today'], ['week', '7 days'], ['allTime', 'All time']];
   const table = el('table', 'usage-table');
@@ -355,7 +373,8 @@ export function buildUsageOverviewSection(summary) {
 
   function addRow(parent, label, buckets, format) {
     const row = el('tr');
-    const title = el('th', '', label);
+    const title = el('th');
+    title.append(label);
     title.scope = 'row';
     row.appendChild(title);
     for (const bucket of buckets) {
@@ -364,12 +383,38 @@ export function buildUsageOverviewSection(summary) {
       row.appendChild(cell);
     }
     parent.appendChild(row);
+    return row;
   }
 
   const body = el('tbody');
   const tokens = (bucket) => formatCompact(bucketTotal(bucket));
   for (const name of PROVIDER_ORDER) {
-    addRow(body, providerLabel(name), periods.map(([key]) => summary.providers[name]?.[key]), tokens);
+    const buckets = periods.map(([key]) => summary.providers[name][key]);
+    const toggle = el('button', 'usage-toggle', providerLabel(name));
+    toggle.type = 'button';
+    toggle.dataset.provider = name;
+    addRow(body, toggle, buckets, tokens);
+    const rows = [];
+    for (const [label, key] of [
+      ['Input', 'inputTokens'], ['Output', 'outputTokens'], ['Cache read', 'cachedReadTokens'],
+      ['Cache write', 'cachedWriteTokens'], ['Reasoning', 'thoughtTokens'], ['Turns', 'turns'], ['Cost', 'costUsd'],
+    ]) {
+      if (!buckets.some(bucket => bucket[key]) && !['inputTokens', 'outputTokens', 'turns'].includes(key)) continue;
+      const row = addRow(body, label, buckets, key === 'costUsd' ? usageCost : bucket => formatCompact(bucket[key]));
+      row.className = 'usage-detail';
+      rows.push(row);
+    }
+    function syncExpanded() {
+      const open = expandedProviders.has(name);
+      toggle.setAttribute('aria-expanded', String(open));
+      for (const row of rows) row.hidden = !open;
+    }
+    toggle.addEventListener('click', () => {
+      if (expandedProviders.has(name)) expandedProviders.delete(name);
+      else expandedProviders.add(name);
+      syncExpanded();
+    });
+    syncExpanded();
   }
   const totals = periods.map(([key]) =>
     sumUsageBuckets(PROVIDER_ORDER.map((name) => summary.providers[name]?.[key])));
@@ -377,10 +422,18 @@ export function buildUsageOverviewSection(summary) {
   addRow(foot, 'Total tokens', totals, tokens);
   addRow(foot, 'Turns', totals, (bucket) => formatCompact(bucket.turns));
   if (totals.some((bucket) => bucket.costUsd > 0)) {
-    addRow(foot, 'Cost', totals, (bucket) => bucket.costUsd > 0 ? formatCost(bucket.costUsd) : '—');
+    addRow(foot, 'Cost', totals, usageCost);
   }
   table.append(body, foot);
   return table;
+}
+
+function appendReset(parent, resetsAt) {
+  if (!resetsAt) return;
+  const reset = el('time', 'usage-quota-reset', formatResetCountdown(resetsAt));
+  reset.dataset.reset = String(resetsAt);
+  reset.title = new Date(resetsAt).toLocaleString();
+  parent.appendChild(reset);
 }
 
 export function buildUsageQuotaBlock(quota, name, tier) {
@@ -401,10 +454,9 @@ export function buildUsageQuotaBlock(quota, name, tier) {
       const top = el('div', 'usage-goal-head');
       const label = el('span', 'usage-goal-label');
       label.appendChild(document.createTextNode(window.label));
-      const reset = formatResetCountdown(window.resetsAt);
-      if (reset) label.appendChild(el('span', 'usage-quota-reset', reset));
+      appendReset(label, window.resetsAt);
       top.appendChild(label);
-      const pct = Math.round(clampPercent(window.remainingPercent));
+      const pct = window.limited ? 0 : Math.round(clampPercent(window.remainingPercent));
       const val = el('span', 'usage-goal-value', window.limited ? 'limit reached' : `${pct}% remaining`);
       const meterState = quotaMeterState(window);
       if (meterState) val.classList.add(`is-${meterState}`);
@@ -437,8 +489,7 @@ export function buildUsageQuotaBlock(quota, name, tier) {
         `${formatCost(budget.spentUsd)} / ${formatCost(budget.limitUsd)}`);
       value.title = `$${budget.spentUsd.toFixed(2)} of $${budget.limitUsd.toFixed(2)}`;
       row.appendChild(value);
-      const reset = formatResetCountdown(budget.resetsAt);
-      if (reset) row.appendChild(el('span', 'usage-quota-reset', reset));
+      appendReset(row, budget.resetsAt);
       list.appendChild(row);
     }
     wrap.appendChild(list);
@@ -477,56 +528,113 @@ export function renderUsageDrawer() {
 
   const fragment = document.createDocumentFragment();
   const quotas = buildUsageQuotasSection(summary);
-  if (quotas) fragment.appendChild(quotas);
+  fragment.appendChild(buildUsageToday(summary));
+  if (quotas) fragment.append(el('h2', 'usage-limits-title', 'Limits'), quotas);
   fragment.appendChild(buildUsageOverviewSection(summary));
+  const focused = document.activeElement?.classList.contains('usage-toggle') && document.activeElement.dataset.provider;
   body.replaceChildren(fragment);
+  if (PROVIDER_ORDER.includes(focused)) {
+    body.querySelector(`button[data-provider="${focused}"]`)?.focus({ preventScroll: true });
+  }
 }
 
-export async function loadUsage() {
-  const open = Boolean(dom.usageDrawer && !dom.usageDrawer.hidden);
-  if (open && !state.usageSummary) dom.usageBody.replaceChildren(loadingNote('Loading usage…'));
-  try {
-    const raw = await api('/api/usage');
-    state.usageSummary = normalizeUsageSummary(raw);
-    renderUsageDrawer();
-    renderQuotaMeters();
-  } catch (err) {
-    if (!open) return;
-    const box = el('div', 'diff-empty');
-    box.appendChild(el('span', 'big', '!'));
-    box.appendChild(document.createTextNode(err.message || 'Could not load usage.'));
-    dom.usageBody.replaceChildren(box);
-    toast(err.message || 'Could not load usage.', 'error');
+let usageRequest;
+let lastUpdated = 0;
+let usageClock;
+let warningTimer;
+let returnFocus;
+
+function renderUsageWarning() {
+  const badge = dom.usageWarning;
+  if (!badge) return;
+  clearTimeout(warningTimer);
+  const warning = usageWarning(state.usageSummary);
+  badge.hidden = !warning;
+  if (!warning) return;
+  const { name, window, remaining } = warning;
+  badge.textContent = `${providerLabel(name)} ${Math.round(remaining)}% left`;
+  badge.title = `${providerLabel(name)} · ${window.label}`;
+  if (window.resetsAt) {
+    badge.title += ` · Resets ${new Date(window.resetsAt).toLocaleString()}`;
+    // A monthly reset can exceed the maximum delay supported by setTimeout.
+    warningTimer = setTimeout(renderUsageWarning, Math.min(window.resetsAt - Date.now(), 2147483647));
   }
+  badge.classList.toggle('is-danger', quotaMeterState(window) === 'danger');
+}
+
+function updateUsageClock() {
+  if (lastUpdated && !usageRequest) {
+    const minutes = Math.floor((Date.now() - lastUpdated) / 60000);
+    dom.usageUpdated.textContent = minutes ? `Updated ${minutes}m ago` : 'Updated just now';
+  }
+  for (const reset of dom.usageBody.querySelectorAll('.usage-quota-reset')) {
+    reset.textContent = formatResetCountdown(reset.dataset.reset);
+  }
+}
+
+export function loadUsage() {
+  if (usageRequest) return usageRequest;
+  dom.refreshUsageBtn.disabled = true;
+  dom.usageUpdated.textContent = 'Refreshing…';
+  usageRequest = api('/api/usage').then(raw => {
+    state.usageSummary = normalizeUsageSummary(raw);
+    lastUpdated = Date.now();
+    renderUsageWarning();
+    if (dom.usageDrawer.getAttribute('aria-hidden') === 'false') renderUsageDrawer();
+    dom.usageUpdated.textContent = 'Updated just now';
+  }).catch(err => {
+    lastUpdated = 0;
+    dom.usageUpdated.textContent = state.usageSummary ? 'Refresh failed · Showing saved data' : 'Refresh failed';
+    if (!state.usageSummary && !dom.usageDrawer.hidden) {
+      dom.usageBody.replaceChildren(el('div', 'diff-empty', err.message || 'Could not load usage.'));
+    }
+  }).finally(() => {
+    usageRequest = null;
+    dom.refreshUsageBtn.disabled = false;
+  });
+  return usageRequest;
 }
 
 export function scheduleUsageRefresh() {
   clearTimeout(runtime.usageRefreshTimer);
   runtime.usageRefreshTimer = setTimeout(() => {
     runtime.usageRefreshTimer = 0;
-    loadUsage();
+    // An in-flight snapshot may predate the turn that just finished.
+    if (usageRequest) usageRequest.then(scheduleUsageRefresh);
+    else loadUsage();
   }, 1200);
 }
 
 export function openUsageDrawer() {
   if (!dom.usageDrawer) return;
+  returnFocus = dom.sidebar.classList.contains('is-open') ? dom.menuBtn : document.activeElement;
   closeSidebar();
   closeModelPicker();
   closeSlashPop();
   closeCodeViewer(true);
   clearTimeout(runtime.usageTimer);
+  dom.app.inert = true;
   dom.usageDrawer.hidden = false;
   dom.drawerBackdrop.hidden = false;
   dom.usageDrawer.setAttribute('aria-hidden', 'false');
   requestAnimationFrame(() => {
     dom.drawerBackdrop.classList.add('is-open');
     dom.usageDrawer.classList.add('is-open');
+    dom.closeUsageBtn.focus();
   });
-  loadUsage();
+  renderUsageDrawer();
+  updateUsageClock();
+  clearInterval(usageClock);
+  usageClock = setInterval(updateUsageClock, 30000);
+  if (Date.now() - lastUpdated > 30000) loadUsage();
 }
 
 export function closeUsageDrawer(keepBackdrop = false) {
   if (!dom.usageDrawer || dom.usageDrawer.hidden) return;
+  clearInterval(usageClock);
+  dom.app.inert = false;
+  if (!keepBackdrop) returnFocus?.focus?.({ preventScroll: true });
+  returnFocus = null;
   dom.usageDrawer.classList.remove('is-open');
   if (!keepBackdrop) dom.drawerBackdrop.classList.remove('is-open');
   dom.usageDrawer.setAttribute('aria-hidden', 'true');

@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadApp } from './harness.mjs';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 const NOW = Date.UTC(2026, 11, 12, 10, 0, 0);
 
@@ -92,80 +97,6 @@ test('formatResetCountdown renders relative reset windows', () => {
   assert.equal(app.formatResetCountdown(NOW - 1000, NOW), 'resets now');
 });
 
-test('quotaMeterEntries shows live windows and falls back to a tier pill', () => {
-  const app = loadApp();
-  const summary = app.normalizeUsageSummary({
-    providers: {
-      opencode: {
-        quota: {
-          provider: 'opencode',
-          plan: 'OpenCode Go',
-          source: 'live',
-          windows: [
-            { label: 'Rolling', remainingPercent: 75, resetsAt: Date.now() + 60 * 60 * 1000 },
-            { label: 'Weekly', remainingPercent: 5 },
-          ],
-        },
-      },
-      acp: {
-        quota: { provider: 'acp', plan: 'Google AI Pro', source: 'tier' },
-      },
-    },
-  });
-
-  const entries = app.quotaMeterEntries(summary);
-  assert.equal(entries.length, 3);
-  assert.equal(
-    JSON.stringify(entries.map((entry) => [entry.kind, entry.label, entry.state])),
-    JSON.stringify([
-      ['tier', 'Google AI Pro', ''],
-      ['window', 'Rolling', ''],
-      ['window', 'Weekly', 'danger'],
-    ]),
-  );
-  assert.equal(app.shortQuotaLabel('Rolling'), 'R');
-  assert.equal(app.shortQuotaLabel('Weekly'), 'W');
-  assert.equal(app.shortQuotaLabel('Monthly'), 'M');
-  assert.equal(app.shortQuotaLabel('Antigravity · 5-hour'), '5H');
-  assert.equal(app.shortQuotaLabel('Antigravity · Weekly'), 'W');
-  assert.equal(app.shortQuotaLabel('OpenCode Go'), 'OP');
-  assert.match(app.quotaMeterTitle(entries[1]), /OpenCode Go: 75% of rolling quota remaining/);
-  assert.match(app.quotaMeterTitle(entries[1]), /resets in \d/);
-  assert.equal(entries[1].valueLabel, '75% left');
-  assert.equal(entries[0].valueLabel, 'Google AI Pro');
-});
-
-test('quotaMeterValue says "% left" (remaining), never a bare ambiguous percent', () => {
-  const app = loadApp();
-
-  assert.equal(app.quotaMeterValue({ kind: 'window', remaining: 4 }), '4% left');
-  assert.equal(app.quotaMeterValue({ kind: 'window', remaining: 75 }), '75% left');
-  assert.equal(app.quotaMeterValue({ kind: 'window', remaining: 0 }), '0% left');
-  assert.equal(app.quotaMeterValue({ kind: 'window', remaining: 140 }), '100% left');
-  assert.equal(app.quotaMeterValue({ kind: 'tier', plan: 'Google AI Pro' }), 'Google AI Pro');
-  assert.equal(app.quotaMeterValue(null), '');
-});
-
-test('quotaMeterTitle spells out remaining quota and the reset when known', () => {
-  const app = loadApp();
-  const entry = {
-    provider: 'acp',
-    plan: 'Google AI Pro',
-    kind: 'window',
-    label: 'Weekly',
-    remaining: 4,
-    resetsAt: Date.now() + 3 * 24 * 60 * 60 * 1000,
-  };
-
-  const title = app.quotaMeterTitle(entry);
-  assert.match(title, /Google AI Pro: 4% of weekly quota remaining/);
-  assert.match(title, /resets in 2d|resets in 3d/);
-  /* No reset info: no invented countdown. */
-  assert.doesNotMatch(app.quotaMeterTitle({ ...entry, resetsAt: 0 }), /resets/);
-  /* Without a plan the backend name (not a model vendor) is used. */
-  assert.match(app.quotaMeterTitle({ ...entry, plan: '', resetsAt: 0 }), /^Antigravity: 4% of weekly quota remaining/);
-});
-
 test('buildUsageQuotaBlock renders windows, budgets, and a safe link', () => {
   const app = loadApp();
   const block = app.buildUsageQuotaBlock({
@@ -199,50 +130,6 @@ test('safeHttpUrl only allows http(s) links', () => {
   assert.equal(app.safeHttpUrl(''), '');
 });
 
-test('selectPrimaryQuotaMeters caps topbar meters to 2 distinct lowest-remaining windows', () => {
-  const app = loadApp();
-  const picked = app.selectPrimaryQuotaMeters([
-    { kind: 'window', label: 'Gemini · 5-hour', remaining: 90 },
-    { kind: 'window', label: 'Claude · 5-hour', remaining: 40 },
-    { kind: 'window', label: 'Gemini · Weekly', remaining: 80 },
-    { kind: 'window', label: 'Claude · Weekly', remaining: 15 },
-    { kind: 'window', label: 'OpenCode · Monthly', remaining: 95 },
-  ]);
-  assert.equal(picked.length, 2);
-  assert.equal(picked[0].label, 'Claude · Weekly');
-  assert.equal(picked[1].label, 'Claude · 5-hour');
-});
-
-test('renderQuotaMeters builds one quiet footer line per provider', () => {
-  const app = loadApp();
-  app.dom.sidebarFoot = app.document.createElement('div');
-  app.state.usageSummary = app.normalizeUsageSummary({
-    providers: {
-      opencode: {
-        quota: { provider: 'opencode', source: 'live', windows: [{ label: 'Rolling', remainingPercent: 75 }] },
-      },
-      acp: {
-        quota: { provider: 'acp', plan: 'Google AI Pro', source: 'tier' },
-      },
-    },
-  });
-
-  app.renderQuotaMeters();
-
-  assert.equal(app.dom.sidebarFoot.hidden, false);
-  const items = app.dom.sidebarFoot.querySelectorAll('.usage-item');
-  assert.equal(items.length, 2);
-  assert.equal(items[0].querySelector('.usage-name').textContent, 'OpenCode');
-  assert.equal(items[0].querySelector('.usage-val').textContent, '75% left');
-  assert.equal(items[1].querySelector('.usage-name').textContent, 'ACP');
-  assert.equal(items[1].querySelector('.usage-val').textContent, 'Google AI Pro');
-  /* Crisp muted text only: the old leading status dots are gone. */
-  assert.equal(app.dom.sidebarFoot.querySelector('.usage-dot'), null);
-  assert.equal(app.dom.sidebarFoot.querySelector('.usage-sep'), null);
-  assert.equal(app.dom.sidebarFoot.querySelector('.quota-chip'), null);
-  delete app.dom.sidebarFoot;
-});
-
 test('normalizeProjects deduplicates paths case-insensitively', () => {
   const app = loadApp();
   const projects = app.normalizeProjects([
@@ -263,7 +150,7 @@ test('usage table compares the supplied provider totals across periods', () => {
     opencode: { today: { totalTokens: 8, turns: 2 }, allTime: { totalTokens: 990, costUsd: 2.5 } },
   } });
   const table = app.buildUsageOverviewSection(summary);
-  const values = (part) => Array.from(table.querySelector(part).querySelectorAll('td'), cell => cell.textContent);
+  const values = (part) => Array.from(table.querySelector(part).querySelectorAll('td')).filter(cell => !cell.parentNode.hidden).map(cell => cell.textContent);
   assert.deepEqual(values('tbody'), ['12', '50', '0', '8', '0', '990', '7', '0', '0']);
   assert.deepEqual(values('tfoot'), ['27', '50', '990', '4', '0', '0', '—', '—', '$2.50']);
 });
@@ -278,4 +165,71 @@ test('usage sections name the provider once and preserve tier-only plans', () =>
   assert.equal(quotas.textContent, 'AntigravityGoogle AI ProOpenCodeWeekly4% remaining');
   assert.equal(quotas.querySelector('.usage-fill').style.width, '4%');
   assert.equal(app.buildUsageQuotasSection(app.normalizeUsageSummary({})), null);
+});
+
+test('sidebar shows a plain Usage button that opens the full drawer', () => {
+  const html = readFileSync(path.join(ROOT, 'web/index.html'), 'utf8');
+  assert.match(html, /<div class="sidebar-foot" id="sidebarFoot">/);
+  assert.match(html, /class="usage-btn" id="usageBtn"[^>]*aria-controls="usageDrawer"/);
+  assert.match(html, /<span class="usage-btn-label">Usage<\/span>/);
+  /* No per-provider percent bars or labels in the sidebar markup. */
+  assert.doesNotMatch(html, /sidebar-foot[^]*?usage-track/);
+});
+
+test('sidebar warns only for the tightest active window below 20%', () => {
+  const app = loadApp();
+  const summary = app.normalizeUsageSummary({ providers: {
+    acp: { quota: { windows: [{ remainingPercent: 20 }, { remainingPercent: 2, resetsAt: NOW }] } },
+    codex: { quota: { windows: [{ remainingPercent: 14 }, { remainingPercent: 6 }] } },
+  } });
+  assert.equal(app.usageWarning(summary, NOW).remaining, 6);
+  summary.providers.codex.quota.windows = [];
+  assert.equal(app.usageWarning(summary, NOW), null);
+  summary.providers.codex.quota.windows.push({ limited: true, remainingPercent: 50 });
+  assert.equal(app.usageWarning(summary, NOW).remaining, 0);
+});
+
+test('provider details expand independently and survive a refresh', () => {
+  const app = loadApp();
+  const summary = app.normalizeUsageSummary({ providers: {
+    acp: { today: { inputTokens: 31, cachedReadTokens: 21, thoughtTokens: 5 } },
+  } });
+  const table = app.buildUsageOverviewSection(summary);
+  const toggle = table.querySelector('button');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  toggle.dispatch('click');
+  const visible = node => node.querySelectorAll('.usage-detail').filter(row => !row.hidden);
+  assert.equal(visible(table).length, 5);
+  const refreshed = app.buildUsageOverviewSection(summary);
+  assert.match(visible(refreshed)[2].textContent, /Cache read21/);
+  refreshed.querySelector('button').dispatch('click');
+  assert.equal(visible(refreshed).length, 0);
+});
+
+test('usage requests share work and update only the sidebar while closed', async () => {
+  const app = loadApp();
+  const { dom } = app;
+  for (const id of ['usageDrawer', 'usageBody', 'usageWarning', 'usageUpdated', 'refreshUsageBtn']) dom[id] = app.el('div');
+  dom.usageDrawer.hidden = true;
+  dom.usageDrawer.setAttribute('aria-hidden', 'true');
+  let count = 0;
+  app.setFetch(async () => {
+    count++;
+    return new Response(JSON.stringify({ providers: { codex: {
+      quota: { windows: [{ label: 'Weekly', remainingPercent: 12 }] },
+      today: { totalTokens: 128000, turns: 24, costUsd: 1.82 },
+    } } }));
+  });
+  await Promise.all([app.loadUsage(), app.loadUsage()]);
+  assert.equal(count, 1);
+  assert.equal(dom.usageWarning.textContent, 'Codex 12% left');
+  assert.equal(dom.usageBody.children.length, 0);
+  dom.usageDrawer.hidden = false;
+  dom.usageDrawer.setAttribute('aria-hidden', 'false');
+  await app.loadUsage();
+  assert.equal(dom.usageBody.querySelector('.usage-today').textContent, 'Today128kTokens24Turns$1.82Cost');
+  app.setFetch(async () => { throw new Error('offline'); });
+  await app.loadUsage();
+  assert.match(dom.usageUpdated.textContent, /Refresh failed/);
+  assert.ok(dom.usageBody.querySelector('.usage-today'));
 });
