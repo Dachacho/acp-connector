@@ -21,19 +21,36 @@ import (
 // the model's own first-token latency.
 type Codex struct {
 	binary string
+	// TurnIdleTimeout aborts a turn that receives no app-server events for
+	// this long. Defaults to 4m; tests inject short values.
+	TurnIdleTimeout time.Duration
 
 	// quota caches the rate-limit snapshot reported during a turn, so the
 	// usage drawer does not spawn a process for numbers we already saw.
-	mu      sync.Mutex
-	quota   *QuotaInfo
-	quotaAt time.Time
+	mu            sync.Mutex
+	quota         *QuotaInfo
+	quotaAt       time.Time
+	quotaNegUntil time.Time
+	quotaNegErr   error
+	quotaFetchMu  sync.Mutex
+
+	// modelsMu guards the short-lived model catalog cache and the in-flight
+	// probe shared so /api/models bursts spawn one process.
+	modelsMu       sync.Mutex
+	modelsCache    []ModelInfo
+	modelsCachedAt time.Time
+	modelsFlight   *modelCall
 }
 
 const (
 	// A cancelled turn is asked to stop and given this long to persist its
 	// partial rollout before the process group is killed.
 	codexInterruptGrace = 1200 * time.Millisecond
-	codexQuotaTTL       = 30 * time.Second
+	// Bound how long a cancellation waits to write turn/interrupt before it
+	// kills the process group. A wedged stdin writer must not deadlock Cancel.
+	codexInterruptWriteTimeout = 250 * time.Millisecond
+	codexQuotaTTL              = 30 * time.Second
+	codexModelsTTL             = 60 * time.Second
 	// Bound on how long an idle thread may wait for its terminal frame.
 	codexIdleSettle     = 3 * time.Second
 	codexToolSummaryMax = 500
@@ -45,7 +62,9 @@ const (
 	codexPendingMaxBytes = 8 << 20
 )
 
-func NewCodex(binary string) *Codex { return &Codex{binary: binary} }
+func NewCodex(binary string) *Codex {
+	return &Codex{binary: binary, TurnIdleTimeout: defaultTurnIdleTimeout}
+}
 
 func (*Codex) Name() string { return "codex" }
 
@@ -80,6 +99,9 @@ type codexRPC struct {
 	// matching response.
 	pending      []codexFrame
 	pendingBytes int
+	pumpStop     chan struct{}
+	pumpDone     chan struct{}
+	pumpOnce     sync.Once
 }
 
 type codexFrame struct {
@@ -114,8 +136,18 @@ func (c *Codex) open(ctx context.Context) (*codexRPC, error) {
 	// turn that was actually asked to stop earns the grace period, so cancelling
 	// Models/Quota/pre-turn Send does not sleep for nothing.
 	cmd.Cancel = func() error {
-		if rpc.interrupt() {
-			time.Sleep(codexInterruptGrace)
+		// Writing turn/interrupt takes writeMu and can block forever if the
+		// child's stdin pipe is full. Bound that write so killGroup always runs.
+		delivered := make(chan bool, 1)
+		go func() { delivered <- rpc.interrupt() }()
+		writeTimer := time.NewTimer(codexInterruptWriteTimeout)
+		defer writeTimer.Stop()
+		select {
+		case ok := <-delivered:
+			if ok {
+				time.Sleep(codexInterruptGrace)
+			}
+		case <-writeTimer.C:
 		}
 		return rpc.killGroup()
 	}
@@ -186,14 +218,25 @@ func (r *codexRPC) killGroup() error {
 	return syscall.Kill(-r.cmd.Process.Pid, syscall.SIGKILL)
 }
 
+func (r *codexRPC) stopPump() {
+	if r.pumpStop == nil {
+		return
+	}
+	r.pumpOnce.Do(func() { close(r.pumpStop) })
+}
+
 func (r *codexRPC) close() {
 	// Close stdin first: the server sees EOF and can flush its session. Going
 	// through cmd.Cancel here would write to the just-closed pipe and then sleep
 	// through the interrupt grace period for no reason.
 	r.closeStdin()
+	r.stopPump()
 	// Give the server a chance to flush its session on EOF before the group is
 	// killed; the timer is stopped once Wait returns.
 	timer := time.AfterFunc(2*time.Second, func() { _ = r.killGroup() })
+	if r.pumpDone != nil {
+		<-r.pumpDone
+	}
 	_ = r.cmd.Wait()
 	r.killMu.Lock()
 	r.reaped = true
@@ -449,6 +492,46 @@ func (r *codexRPC) next() (codexFrame, error) {
 }
 
 func (c *Codex) Models(ctx context.Context, _ string) ([]ModelInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.modelsMu.Lock()
+	if c.modelsCache != nil && time.Since(c.modelsCachedAt) < codexModelsTTL {
+		cached := cloneModelInfos(c.modelsCache)
+		c.modelsMu.Unlock()
+		return cached, nil
+	}
+	call := c.modelsFlight
+	if call == nil {
+		call = &modelCall{done: make(chan struct{})}
+		c.modelsFlight = call
+		go func() {
+			fetchCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			models, err := c.fetchModels(fetchCtx)
+			c.modelsMu.Lock()
+			if err == nil {
+				c.modelsCache = cloneModelInfos(models)
+				c.modelsCachedAt = time.Now()
+			}
+			call.models = models
+			call.err = err
+			c.modelsFlight = nil
+			close(call.done)
+			c.modelsMu.Unlock()
+		}()
+	}
+	c.modelsMu.Unlock()
+
+	select {
+	case <-call.done:
+		return cloneModelInfos(call.models), call.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (c *Codex) fetchModels(ctx context.Context) ([]ModelInfo, error) {
 	r, err := c.open(ctx)
 	if err != nil {
 		return nil, err
@@ -614,11 +697,13 @@ type codexUpdate struct {
 	// willRetry goes false.
 	Error      struct{ Message string }
 	WillRetry  bool
-	RateLimits struct {
-		PlanType  string
-		Primary   *codexRateWindow
-		Secondary *codexRateWindow
-	}
+	RateLimits codexRateLimits
+}
+
+type codexRateLimits struct {
+	PlanType  string
+	Primary   *codexRateWindow
+	Secondary *codexRateWindow
 }
 
 type codexRateWindow struct {
@@ -680,6 +765,10 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 	if emit == nil {
 		emit = func(StreamEvent) {}
 	}
+	turnIdle := c.TurnIdleTimeout
+	if turnIdle <= 0 {
+		turnIdle = defaultTurnIdleTimeout
+	}
 	var text strings.Builder
 	var tools []string
 	var lastItem string
@@ -739,9 +828,46 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 		emit(StreamEvent{Type: EventTextDelta, Text: delta})
 	}
 
+	// Read in a dedicated pump so the select loop can enforce a turn idle
+	// timeout even while the scanner blocks waiting for the next record.
+	// Track pumpDone on codexRPC so r.close() always waits for the pipe reader
+	// to exit before calling cmd.Wait() (exec.Cmd.StdoutPipe contract).
+	frames := make(chan codexFrame)
+	readErr := make(chan error, 1)
+	stopPump := make(chan struct{})
+	pumpDone := make(chan struct{})
+	r.pumpStop = stopPump
+	r.pumpDone = pumpDone
+	defer r.stopPump()
+	go func() {
+		defer close(pumpDone)
+		for {
+			f, err := r.next()
+			if err != nil {
+				select {
+				case readErr <- err:
+				case <-stopPump:
+				}
+				return
+			}
+			select {
+			case frames <- f:
+			case <-stopPump:
+				return
+			}
+		}
+	}()
+
+	idle := time.NewTimer(turnIdle)
+	defer idle.Stop()
+
 	for {
-		f, err := r.next()
-		if err != nil {
+		select {
+		case <-idle.C:
+			r.closeStdin()
+			_ = r.killGroup()
+			return "", nil, fmt.Errorf("Codex turn idle for %s with no events", turnIdle)
+		case err := <-readErr:
 			// The watchdog (or the server) closed the stream after idle: the
 			// streamed text is the answer unless a retryable error never cleared.
 			if idleSeen && lastErr == "" {
@@ -751,205 +877,207 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 				return "", nil, errors.New(lastErr)
 			}
 			return "", nil, err
-		}
-		switch f.Method {
-		case "item/agentMessage/delta",
-			"item/reasoning/summaryTextDelta",
-			"item/reasoning/textDelta",
-			"item/started", "item/completed",
-			"thread/tokenUsage/updated",
-			"thread/status/changed",
-			"error",
-			"turn/completed",
-			"account/rateLimits/updated":
-		default:
-			continue
-		}
-		var u codexUpdate
-		if err = json.Unmarshal(f.Params, &u); err != nil {
-			return "", nil, err
-		}
-		if u.ThreadID != "" && u.ThreadID != thread {
-			continue
-		}
-		if u.TurnID != "" && u.TurnID != turn {
-			continue
-		}
+		case f := <-frames:
+			idle.Reset(turnIdle)
+			switch f.Method {
+			case "item/agentMessage/delta",
+				"item/reasoning/summaryTextDelta",
+				"item/reasoning/textDelta",
+				"item/started", "item/completed",
+				"thread/tokenUsage/updated",
+				"thread/status/changed",
+				"error",
+				"turn/completed",
+				"account/rateLimits/updated":
+			default:
+				continue
+			}
+			var u codexUpdate
+			if err := json.Unmarshal(f.Params, &u); err != nil {
+				return "", nil, err
+			}
+			if u.ThreadID != "" && u.ThreadID != thread {
+				continue
+			}
+			if u.TurnID != "" && u.TurnID != turn {
+				continue
+			}
 
-		switch f.Method {
-		case "item/agentMessage/delta":
-			// Content means the retry succeeded; a stale "Reconnecting..." must
-			// not fail the turn when the thread later reports idle.
-			lastErr = ""
-			write(u.ItemID, u.Delta)
-		case "item/reasoning/summaryTextDelta":
-			lastErr = ""
-			if thoughts.delta(u.ItemID, u.Delta, true) {
-				emit(StreamEvent{Type: EventThought, Text: u.Delta})
-			}
-		case "item/reasoning/textDelta":
-			// Raw chain-of-thought is only a fallback: models that expose a
-			// summary also emit it as summaryTextDelta, and showing both would
-			// duplicate the thought.
-			lastErr = ""
-			if thoughts.delta(u.ItemID, u.Delta, false) {
-				emit(StreamEvent{Type: EventThought, Text: u.Delta})
-			}
-		case "item/started", "item/completed":
-			// An item frame is forward progress after a retryable error.
-			lastErr = ""
-			item := u.Item
-			switch item.Type {
-			case "agentMessage":
-				if f.Method == "item/completed" && lastItem != item.ID {
-					write(item.ID, item.Text)
+			switch f.Method {
+			case "item/agentMessage/delta":
+				// Content means the retry succeeded; a stale "Reconnecting..." must
+				// not fail the turn when the thread later reports idle.
+				lastErr = ""
+				write(u.ItemID, u.Delta)
+			case "item/reasoning/summaryTextDelta":
+				lastErr = ""
+				if thoughts.delta(u.ItemID, u.Delta, true) {
+					emit(StreamEvent{Type: EventThought, Text: u.Delta})
 				}
-			case "reasoning":
-				if f.Method == "item/completed" {
-					body := strings.Join(codexStrings(item.Summary), "\n\n")
-					if strings.TrimSpace(body) == "" {
-						body = strings.Join(codexStrings(item.Content), "\n\n")
+			case "item/reasoning/textDelta":
+				// Raw chain-of-thought is only a fallback: models that expose a
+				// summary also emit it as summaryTextDelta, and showing both would
+				// duplicate the thought.
+				lastErr = ""
+				if thoughts.delta(u.ItemID, u.Delta, false) {
+					emit(StreamEvent{Type: EventThought, Text: u.Delta})
+				}
+			case "item/started", "item/completed":
+				// An item frame is forward progress after a retryable error.
+				lastErr = ""
+				item := u.Item
+				switch item.Type {
+				case "agentMessage":
+					if f.Method == "item/completed" && lastItem != item.ID {
+						write(item.ID, item.Text)
 					}
-					// Deltas normally carry the whole body already; emit only
-					// the tail if the completed item turns out longer. The
-					// buffer is released whether or not anything remains.
-					if rest := thoughts.complete(item.ID, body); rest != "" {
-						emit(StreamEvent{Type: EventThought, Text: rest})
-					}
-				}
-			case "collabAgentToolCall":
-				// One call can address several agents; an agent's thread id is
-				// the stable identity across the calls that drive it, so each
-				// agent gets its own card.
-				agentIDs := make([]string, 0, len(item.ReceiverThreadIDs))
-				for _, id := range item.ReceiverThreadIDs {
-					if id != "" {
-						agentIDs = append(agentIDs, id)
-					}
-				}
-				if len(agentIDs) == 0 {
-					agentIDs = []string{item.ID}
-				}
-				for _, agentID := range agentIDs {
-					status := codexCollabStatus(item.Status)
-					summary := item.Prompt
-					if state, ok := item.AgentsStates[agentID]; ok {
-						if state.Status != "" {
-							status = codexCollabStatus(state.Status)
+				case "reasoning":
+					if f.Method == "item/completed" {
+						body := strings.Join(codexStrings(item.Summary), "\n\n")
+						if strings.TrimSpace(body) == "" {
+							body = strings.Join(codexStrings(item.Content), "\n\n")
 						}
-						summary = firstNonEmpty(state.Message, item.Prompt)
+						// Deltas normally carry the whole body already; emit only
+						// the tail if the completed item turns out longer. The
+						// buffer is released whether or not anything remains.
+						if rest := thoughts.complete(item.ID, body); rest != "" {
+							emit(StreamEvent{Type: EventThought, Text: rest})
+						}
 					}
+				case "collabAgentToolCall":
+					// One call can address several agents; an agent's thread id is
+					// the stable identity across the calls that drive it, so each
+					// agent gets its own card.
+					agentIDs := make([]string, 0, len(item.ReceiverThreadIDs))
+					for _, id := range item.ReceiverThreadIDs {
+						if id != "" {
+							agentIDs = append(agentIDs, id)
+						}
+					}
+					if len(agentIDs) == 0 {
+						agentIDs = []string{item.ID}
+					}
+					for _, agentID := range agentIDs {
+						status := codexCollabStatus(item.Status)
+						summary := item.Prompt
+						if state, ok := item.AgentsStates[agentID]; ok {
+							if state.Status != "" {
+								status = codexCollabStatus(state.Status)
+							}
+							summary = firstNonEmpty(state.Message, item.Prompt)
+						}
+						emit(StreamEvent{
+							Type:     EventSubagent,
+							Native:   true,
+							ToolID:   agentID,
+							ToolName: firstNonEmpty(item.AgentPath, "subagent"),
+							Status:   status,
+							Summary:  truncate(oneLine(summary), codexSubagentMax),
+						})
+					}
+				case "subAgentActivity":
+					// Summary ends up as the mirror thread's assistant message, so
+					// it must carry the prompt (if any), never the raw thread UUID.
 					emit(StreamEvent{
 						Type:     EventSubagent,
 						Native:   true,
-						ToolID:   agentID,
+						ToolID:   firstNonEmpty(item.AgentThreadID, item.ID),
 						ToolName: firstNonEmpty(item.AgentPath, "subagent"),
-						Status:   status,
-						Summary:  truncate(oneLine(summary), codexSubagentMax),
+						Status:   codexActivityStatus(item.Kind),
+						Summary:  truncate(oneLine(item.Prompt), codexSubagentMax),
 					})
+				case "commandExecution", "fileChange", "mcpToolCall", "webSearch":
+					var summary string
+					switch item.Type {
+					case "commandExecution":
+						summary = item.Command
+					case "fileChange":
+						summary = "Edit files"
+					case "mcpToolCall":
+						summary = item.Tool
+					case "webSearch":
+						summary = "Web search"
+					}
+					summary = truncate(oneLine(summary), codexToolSummaryMax)
+					e := StreamEvent{Type: EventToolStart, ToolID: item.ID, ToolName: item.Type, Summary: summary, Status: "running"}
+					if f.Method == "item/completed" {
+						e.Type = EventToolEnd
+						e.Status = firstNonEmpty(item.Status, "completed")
+						tools = append(tools, summary)
+					}
+					emit(e)
 				}
-			case "subAgentActivity":
-				// Summary ends up as the mirror thread's assistant message, so
-				// it must carry the prompt (if any), never the raw thread UUID.
-				emit(StreamEvent{
-					Type:     EventSubagent,
-					Native:   true,
-					ToolID:   firstNonEmpty(item.AgentThreadID, item.ID),
-					ToolName: firstNonEmpty(item.AgentPath, "subagent"),
-					Status:   codexActivityStatus(item.Kind),
-					Summary:  truncate(oneLine(item.Prompt), codexSubagentMax),
-				})
-			case "commandExecution", "fileChange", "mcpToolCall", "webSearch":
-				var summary string
-				switch item.Type {
-				case "commandExecution":
-					summary = item.Command
-				case "fileChange":
-					summary = "Edit files"
-				case "mcpToolCall":
-					summary = item.Tool
-				case "webSearch":
-					summary = "Web search"
+			case "thread/tokenUsage/updated":
+				usage := u.TokenUsage
+				if !haveUsage {
+					t, l := usage.Total, usage.Last
+					first = codexTokens{
+						InputTokens:           t.InputTokens - l.InputTokens,
+						OutputTokens:          t.OutputTokens - l.OutputTokens,
+						CachedInputTokens:     t.CachedInputTokens - l.CachedInputTokens,
+						CacheWriteInputTokens: t.CacheWriteInputTokens - l.CacheWriteInputTokens,
+						ReasoningOutputTokens: t.ReasoningOutputTokens - l.ReasoningOutputTokens,
+						TotalTokens:           t.TotalTokens - l.TotalTokens,
+					}
+					haveUsage = true
 				}
-				summary = truncate(oneLine(summary), codexToolSummaryMax)
-				e := StreamEvent{Type: EventToolStart, ToolID: item.ID, ToolName: item.Type, Summary: summary, Status: "running"}
-				if f.Method == "item/completed" {
-					e.Type = EventToolEnd
-					e.Status = firstNonEmpty(item.Status, "completed")
-					tools = append(tools, summary)
+				total = usage.Total
+				window = usage.ModelContextWindow
+				used = usage.Last.TotalTokens
+			case "account/rateLimits/updated":
+				c.cacheQuota(codexQuotaFromSnapshot(u.RateLimits.PlanType, u.RateLimits.Primary, u.RateLimits.Secondary))
+			case "error":
+				if msg := strings.TrimSpace(u.Error.Message); msg != "" {
+					lastErr = msg
 				}
-				emit(e)
-			}
-		case "thread/tokenUsage/updated":
-			usage := u.TokenUsage
-			if !haveUsage {
-				t, l := usage.Total, usage.Last
-				first = codexTokens{
-					InputTokens:           t.InputTokens - l.InputTokens,
-					OutputTokens:          t.OutputTokens - l.OutputTokens,
-					CachedInputTokens:     t.CachedInputTokens - l.CachedInputTokens,
-					CacheWriteInputTokens: t.CacheWriteInputTokens - l.CacheWriteInputTokens,
-					ReasoningOutputTokens: t.ReasoningOutputTokens - l.ReasoningOutputTokens,
-					TotalTokens:           t.TotalTokens - l.TotalTokens,
+				if !u.WillRetry {
+					if lastErr == "" {
+						lastErr = "Codex reported an unrecoverable error"
+					}
+					return "", nil, errors.New(lastErr)
 				}
-				haveUsage = true
-			}
-			total = usage.Total
-			window = usage.ModelContextWindow
-			used = usage.Last.TotalTokens
-		case "account/rateLimits/updated":
-			c.cacheQuota(codexQuotaFromSnapshot(u.RateLimits.PlanType, u.RateLimits.Primary, u.RateLimits.Secondary))
-		case "error":
-			if msg := strings.TrimSpace(u.Error.Message); msg != "" {
-				lastErr = msg
-			}
-			if !u.WillRetry {
-				if lastErr == "" {
-					lastErr = "Codex reported an unrecoverable error"
-				}
-				return "", nil, errors.New(lastErr)
-			}
-		case "thread/status/changed":
-			switch u.Status.Type {
-			case "systemError":
-				// The process stays alive after a fatal turn: waiting for a
-				// turn/completed that will never arrive would hang the turn.
-				return "", nil, fmt.Errorf("Codex turn failed: %s", firstNonEmpty(lastErr, "system error"))
-			case "idle":
-				if !idleSeen {
-					idleSeen = true
-					// turn/completed follows within milliseconds; this only fires
-					// for a turn that will never send one, closing stdin so the
-					// read loop cannot block forever.
-					idleTimer = time.AfterFunc(codexIdleSettle, r.closeStdin)
-				}
-			}
-		case "turn/completed":
-			if u.Turn.ID != turn {
-				continue
-			}
-			if u.Turn.Status == "interrupted" {
-				return "", nil, context.Canceled
-			}
-			if u.Turn.Status != "completed" {
-				return "", nil, fmt.Errorf("Codex turn %s: %s", u.Turn.Status, firstNonEmpty(u.Turn.Error.Message, lastErr))
-			}
-			if text.Len() == 0 {
-				// No deltas (a resumed or replayed turn): the completed items are
-				// authoritative.
-				var parts []string
-				for _, item := range u.Turn.Items {
-					if item.Type == "agentMessage" && strings.TrimSpace(item.Text) != "" {
-						parts = append(parts, item.Text)
+			case "thread/status/changed":
+				switch u.Status.Type {
+				case "systemError":
+					// The process stays alive after a fatal turn: waiting for a
+					// turn/completed that will never arrive would hang the turn.
+					return "", nil, fmt.Errorf("Codex turn failed: %s", firstNonEmpty(lastErr, "system error"))
+				case "idle":
+					if !idleSeen {
+						idleSeen = true
+						// turn/completed follows within milliseconds; this only fires
+						// for a turn that will never send one, closing stdin so the
+						// read loop cannot block forever.
+						idleTimer = time.AfterFunc(codexIdleSettle, r.closeStdin)
 					}
 				}
-				joined := strings.Join(parts, "\n\n")
-				text.WriteString(joined)
-				if joined != "" {
-					emit(StreamEvent{Type: EventTextDelta, Text: joined})
+			case "turn/completed":
+				if u.Turn.ID != turn {
+					continue
 				}
+				if u.Turn.Status == "interrupted" {
+					return "", nil, context.Canceled
+				}
+				if u.Turn.Status != "completed" {
+					return "", nil, fmt.Errorf("Codex turn %s: %s", u.Turn.Status, firstNonEmpty(u.Turn.Error.Message, lastErr))
+				}
+				if text.Len() == 0 {
+					// No deltas (a resumed or replayed turn): the completed items are
+					// authoritative.
+					var parts []string
+					for _, item := range u.Turn.Items {
+						if item.Type == "agentMessage" && strings.TrimSpace(item.Text) != "" {
+							parts = append(parts, item.Text)
+						}
+					}
+					joined := strings.Join(parts, "\n\n")
+					text.WriteString(joined)
+					if joined != "" {
+						emit(StreamEvent{Type: EventTextDelta, Text: joined})
+					}
+				}
+				return finish()
 			}
-			return finish()
 		}
 	}
 }
@@ -1001,39 +1129,69 @@ func codexActivityStatus(kind string) string {
 	return "running"
 }
 
+// cachedQuota returns a fresh successful snapshot or a negative-cache result
+// without spawning a process.
+func (c *Codex) cachedQuota(now time.Time) (*QuotaInfo, error, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.quota != nil && now.Sub(c.quotaAt) < codexQuotaTTL {
+		return cloneQuotaInfo(c.quota), nil, true
+	}
+	if !c.quotaNegUntil.IsZero() && now.Before(c.quotaNegUntil) {
+		if c.quota != nil {
+			// During an outage keep serving the last good snapshot.
+			return cloneQuotaInfo(c.quota), nil, true
+		}
+		return nil, c.quotaNegErr, true
+	}
+	return nil, nil, false
+}
+
+func (c *Codex) markQuotaNegative(err error) {
+	c.mu.Lock()
+	c.quotaNegUntil = time.Now().Add(codexQuotaTTL)
+	c.quotaNegErr = err
+	c.mu.Unlock()
+}
+
 // Quota reports the ChatGPT rate-limit windows. A turn already streams this
 // snapshot, so the drawer usually answers from cache instead of spawning a
-// process.
+// process. Concurrent callers share one probe, and failures are negative-cached
+// for codexQuotaTTL so a broken CLI is not respawned on every poll.
 func (c *Codex) Quota(ctx context.Context) (*QuotaInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	c.mu.Lock()
-	cached, at := c.quota, c.quotaAt
-	c.mu.Unlock()
-	if cached != nil && time.Since(at) < codexQuotaTTL {
-		cp := cloneQuotaInfo(cached)
-		return cp, nil
+	if quota, err, ok := c.cachedQuota(time.Now()); ok {
+		return quota, err
+	}
+	c.quotaFetchMu.Lock()
+	defer c.quotaFetchMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if quota, err, ok := c.cachedQuota(time.Now()); ok {
+		return quota, err
 	}
 
 	r, err := c.open(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		c.markQuotaNegative(err)
 		return nil, err
 	}
 	defer r.close()
 	var out struct {
-		RateLimits struct {
-			PlanType  string
-			Primary   *codexRateWindow
-			Secondary *codexRateWindow
-		}
-		RateLimitsByLimitID map[string]struct {
-			PlanType  string
-			Primary   *codexRateWindow
-			Secondary *codexRateWindow
-		} `json:"rateLimitsByLimitId"`
+		RateLimits          codexRateLimits            `json:"rateLimits"`
+		RateLimitsByLimitID map[string]codexRateLimits `json:"rateLimitsByLimitId"`
 	}
 	if err := r.call("account/rateLimits/read", codexParams{}, &out); err != nil {
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		c.markQuotaNegative(err)
 		return nil, err
 	}
 	plan, primary, secondary := out.RateLimits.PlanType, out.RateLimits.Primary, out.RateLimits.Secondary
@@ -1059,7 +1217,10 @@ func (c *Codex) Quota(ctx context.Context) (*QuotaInfo, error) {
 	}
 	quota := codexQuotaFromSnapshot(plan, primary, secondary)
 	if quota == nil {
-		return nil, ErrNoModels
+		// Signed out or no rate-limit windows is not a missing model catalog;
+		// cache the negative result so polls stay cheap and degrade cleanly.
+		c.markQuotaNegative(nil)
+		return nil, nil
 	}
 	c.cacheQuota(quota)
 	return cloneQuotaInfo(quota), nil
@@ -1107,5 +1268,7 @@ func (c *Codex) cacheQuota(quota *QuotaInfo) {
 	c.mu.Lock()
 	c.quota = quota
 	c.quotaAt = time.Now()
+	c.quotaNegUntil = time.Time{}
+	c.quotaNegErr = nil
 	c.mu.Unlock()
 }

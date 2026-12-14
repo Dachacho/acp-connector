@@ -51,7 +51,6 @@ type openCodePendingField struct {
 	Key       string
 	Type      string
 	Prompt    string
-	Options   []string
 	ByDisplay map[string]string
 }
 
@@ -241,7 +240,6 @@ func newOpenCodePendingForm(form *openCodeForm) openCodePendingForm {
 			Key:       field.Key,
 			Type:      field.Type,
 			Prompt:    openCodeFieldPrompt(form.Title, field),
-			Options:   openCodeFieldOptions(field),
 			ByDisplay: make(map[string]string, len(field.Options)*3+2),
 		}
 		for _, opt := range field.Options {

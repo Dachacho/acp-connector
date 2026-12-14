@@ -1,5 +1,5 @@
 /* acp-connector web UI — main module. Native ES module, zero build step. */
-import { FALLBACK_MODELS, HEALTH_MS, LAST_MODEL_KEY, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, basename, dom, el, firstSelection, getDraft, loadingNote, modelLabel, modelPick, persistedSubCards, providerLabel, providerOk, scrollToBottom, setDraft, slashPick, state, threadIdFromHash, toast, writeStored, runtime, svgIcon } from './state.js';
+import { FALLBACK_MODELS, HEALTH_MS, LAST_MODEL_KEY, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, basename, dom, el, firstSelection, flushDrafts, getDraft, loadingNote, modelLabel, modelPick, persistedSubCards, providerLabel, providerOk, scrollToBottom, setDraft, slashPick, state, threadIdFromHash, toast, writeStored, runtime, svgIcon } from './state.js';
 import { api } from './api.js';
 import { closeAllStreams, closeEvents, closeThreadStream, connectEvents } from './streams.js';
 import { isStaleTurnEvent, liveTurnFromSnapshot, mergeLiveTurn } from './live.js';
@@ -76,6 +76,10 @@ export function modelsWantedByHealth(health) {
 }
 
 /* --------------------------------------------------------------- threads */
+
+const VISIBILITY_REFRESH_MIN_MS = 3000;
+
+let lastVisibilityRefreshAt = 0;
 
 export function renderThreadMeta() {
   const thread = state.currentThread;
@@ -353,12 +357,14 @@ export function clearThread() {
     }
     clearPendingUserEchoes(state.currentThreadId);
   }
+  flushDrafts();
   state.currentThreadId = null;
   state.currentThread = null;
   state.currentChildren = [];
   state.loadingId = null;
   state.detailLoaded = false;
   state.turn = null;
+  state.lastAssistantText = '';
   state.messages = [];
   state.selection = { provider: '', model: '' };
   clearPendingAttachments();
@@ -412,8 +418,13 @@ export async function selectThread(id) {
   /* Leaving this thread drops its expanded subagent cards; tear down idle ones. */
   closeSubagentStreams();
   /* Drafts are per thread so switching never carries text across conversations. */
-  if (state.currentThreadId) setDraft(state.currentThreadId, dom.prompt.value);
-  if (id !== state.currentThreadId) clearPendingAttachments();
+  const previousThreadId = state.currentThreadId;
+  if (previousThreadId) {
+    setDraft(previousThreadId, dom.prompt.value);
+    if (previousThreadId !== id) clearPendingUserEchoes(previousThreadId);
+  }
+  flushDrafts();
+  if (id !== previousThreadId) clearPendingAttachments();
   state.currentThreadId = id;
   refreshDiffBadge(true);
   state.loadingId = id;
@@ -421,6 +432,7 @@ export async function selectThread(id) {
   state.currentChildren = [];
   state.detailLoaded = false;
   state.turn = null;
+  state.lastAssistantText = '';
   state.messages = [];
   state.selection = { provider: listThread?.provider || '', model: listThread?.model || '' };
   /* Only the selected thread's prompt is ever on screen. */
@@ -708,7 +720,7 @@ export function handleStreamEvent(event) {
 
 export function cacheDom() {
   const ids = [
-    'app', 'sidebar', 'scrim', 'menuBtn', 'newThreadBtn', 'brandMark', 'brandName',
+    'app', 'sidebar', 'scrim', 'menuBtn', 'newThreadBtn', 'newThreadKbd', 'brandMark', 'brandName',
     'sidebarToggleBtn', 'sidebarCollapseBtn', 'jumpBtn',
     'threadList', 'threadEmpty', 'resolvedFoot', 'resolvedPop', 'resolvedList', 'rssBadge', 'rssText', 'providerChips',
     'threadSearch', 'threadSearchKbd', 'sidebarFoot',
@@ -724,7 +736,7 @@ export function cacheDom() {
     'draftFolderPop', 'draftProjects', 'draftCwdInput', 'draftBrowseBtn',
     'draftWorktree', 'draftBranchField', 'draftBranch',
     'codeDrawer', 'codeTabs', 'codeFileName', 'codeFilePath', 'codeBody',
-    'copyCodeBtn', 'openExternalBtn', 'closeCodeBtn', 'toasts',
+    'wrapCodeBtn', 'copyCodeBtn', 'openExternalBtn', 'closeCodeBtn', 'toasts',
     'questionOverlay', 'questionModal', 'questionTitle',
     'questionBody', 'submitQuestionBtn', 'cancelQuestionBtn', 'closeQuestionBtn',
     'slashPop', 'ctxMeter', 'ctxFill', 'ctxText',
@@ -746,6 +758,13 @@ export function isEditableTarget(target) {
   const tag = String(target.tagName || '').toLowerCase();
   if (tag === 'input' || tag === 'textarea' || tag === 'select') return true;
   return Boolean(target.isContentEditable);
+}
+
+function scheduleMainFrame(fn) {
+  if (typeof requestAnimationFrame === 'function') return requestAnimationFrame(fn);
+  if (typeof setTimeout === 'function') return setTimeout(fn, 16);
+  fn();
+  return 0;
 }
 
 export function wireEvents() {
@@ -855,19 +874,6 @@ export function wireEvents() {
     renderModelList();
   });
   dom.modelSearch.addEventListener('keydown', handleModelSearchKey);
-  document.addEventListener('click', (event) => {
-    if (!modelPick.open) return;
-    const target = event.target instanceof Node ? event.target : null;
-    if (target && dom.modelPicker?.contains(target)) return;
-    closeModelPicker();
-  });
-
-  document.addEventListener('click', (event) => {
-    if (!slashPick.open) return;
-    const target = event.target instanceof Node ? event.target : null;
-    if (target && (dom.slashPop?.contains(target) || dom.prompt?.contains(target))) return;
-    closeSlashPop();
-  });
 
   dom.messages.addEventListener('click', (event) => {
     const target = event.target instanceof Element ? event.target : null;
@@ -930,7 +936,7 @@ export function wireEvents() {
 
   dom.prompt.addEventListener('input', () => {
     autosize();
-    if (state.currentThreadId) setDraft(state.currentThreadId, dom.prompt.value);
+    if (state.currentThreadId) setDraft(state.currentThreadId, dom.prompt.value, true);
     setRunningUI();
     updateSlashPop();
   });
@@ -957,10 +963,15 @@ export function wireEvents() {
     scrollToBottom();
     updateJumpButton();
   });
+  let messagesScrollFrame = 0;
   dom.messages?.addEventListener('scroll', () => {
-    updateJumpButton();
-    const first = dom.messagesInner.firstElementChild;
-    if (dom.messages.scrollTop <= 60 && first?.classList.contains('history-more')) first.click();
+    if (messagesScrollFrame) return;
+    messagesScrollFrame = scheduleMainFrame(() => {
+      messagesScrollFrame = 0;
+      updateJumpButton();
+      const first = dom.messagesInner?.firstElementChild;
+      if (dom.messages.scrollTop <= 60 && first?.classList.contains('history-more')) first.click();
+    });
   }, { passive: true });
 
   dom.diffBtn.addEventListener('click', () => {
@@ -978,7 +989,7 @@ export function wireEvents() {
   dom.refreshUsageBtn?.addEventListener('click', loadUsage);
   dom.closeUsageBtn?.addEventListener('click', () => closeUsageDrawer());
   dom.closeCodeBtn.addEventListener('click', () => closeCodeViewer());
-  document.getElementById('wrapCodeBtn')?.addEventListener('click', () => toggleCodeWrap());
+  dom.wrapCodeBtn?.addEventListener('click', () => toggleCodeWrap());
   dom.copyCodeBtn.addEventListener('click', () => {
     const tab = activeCodeTab();
     if (tab?.content) copyText(tab.content, dom.copyCodeBtn);
@@ -1015,17 +1026,13 @@ export function wireEvents() {
       dom.prompt?.focus();
     }
   });
+  /* One outside-click dispatcher for every dismissible popover. */
   document.addEventListener('click', (event) => {
-    if (!draftFolderOpen()) return;
     const target = event.target instanceof Node ? event.target : null;
-    if (target && dom.draftBar?.contains(target)) return;
-    closeDraftFolderPop();
-  });
-  document.addEventListener('click', (event) => {
-    if (!dom.settingsPop || dom.settingsPop.hidden) return;
-    const target = event.target instanceof Node ? event.target : null;
-    if (target && dom.settingsPop.contains(target)) return;
-    closeSettingsPop();
+    if (modelPick.open && !(target && dom.modelPicker?.contains(target))) closeModelPicker();
+    if (slashPick.open && !(target && (dom.slashPop?.contains(target) || dom.prompt?.contains(target)))) closeSlashPop();
+    if (draftFolderOpen() && !(target && dom.draftBar?.contains(target))) closeDraftFolderPop();
+    if (dom.settingsPop && !dom.settingsPop.hidden && !(target && dom.settingsPop.contains(target))) closeSettingsPop();
   });
 
   document.addEventListener('keydown', (event) => {
@@ -1111,15 +1118,26 @@ export function wireEvents() {
   window.addEventListener('offline', () => {
     if (!state.esOpen) setConn('offline', 'offline');
   });
-  window.addEventListener('beforeunload', closeAllStreams);
+  window.addEventListener('beforeunload', () => {
+    flushDrafts();
+    closeAllStreams();
+  });
+  let windowResizeFrame = 0;
   window.addEventListener('resize', () => {
-    if (window.innerWidth > 768) closeSidebar();
+    if (windowResizeFrame) return;
+    windowResizeFrame = scheduleMainFrame(() => {
+      windowResizeFrame = 0;
+      if (window.innerWidth > 768) closeSidebar();
+    });
   });
 
   /* Coming back to the tab (or the network) can leave stale running state:
      pull the thread list so the sidebar matches the daemon again. */
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) return;
+    const now = Date.now();
+    if (now - lastVisibilityRefreshAt < VISIBILITY_REFRESH_MIN_MS) return;
+    lastVisibilityRefreshAt = now;
     refreshDiffBadge();
     loadHealth();
     loadThreads();
@@ -1150,20 +1168,8 @@ export async function changeModel(selection) {
   }
 }
 
-/* SPEC uses snake_case for PATCH fields; tolerate a camelCase-only handler. */
 export async function patchThread(threadId, body) {
-  const path = `/api/threads/${encodeURIComponent(threadId)}`;
-  try {
-    return await api(path, { method: 'PATCH', body });
-  } catch (err) {
-    if (err.status !== 400 && err.status !== 422) throw err;
-    const alternate = {};
-    if (body.active_provider !== undefined) alternate.activeProvider = body.active_provider;
-    if (body.active_model !== undefined) alternate.activeModel = body.active_model;
-    if (body.title !== undefined) alternate.title = body.title;
-    if (!Object.keys(alternate).length) throw err;
-    return api(path, { method: 'PATCH', body: alternate });
-  }
+  return api(`/api/threads/${encodeURIComponent(threadId)}`, { method: 'PATCH', body });
 }
 
 export function startHealthTimer() {
@@ -1183,13 +1189,12 @@ export async function boot() {
   renderNotifyButton();
   autosize();
   setRunningUI();
-  renderEmptyState();
 
   await Promise.allSettled([loadHealth(), loadModels()]);
   loadUsage();
 
   await loadThreads();
-  await loadProjects();
+  await loadProjects({ render: false });
   loadCommands(currentCommandCwd());
   startHealthTimer();
 

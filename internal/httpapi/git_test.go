@@ -140,61 +140,6 @@ func TestWorktreeSourceRepo(t *testing.T) {
 	}
 }
 
-func TestGitChangesCleanRepo(t *testing.T) {
-	repo := newTestGitRepo(t)
-	status, diff, truncated, err := gitChanges(context.Background(), repo)
-	if err != nil {
-		t.Fatalf("gitChanges: %v", err)
-	}
-	if status != "" || diff != "" {
-		t.Errorf("clean repo status=%q diff=%q, want both empty", status, diff)
-	}
-	if truncated {
-		t.Errorf("truncated = true for clean repo, want false")
-	}
-}
-
-func TestGitChangesTruncatesLargeDiff(t *testing.T) {
-	repo := newTestGitRepo(t)
-	path := filepath.Join(repo, "big.txt")
-
-	// Two versions of the same multi-megabyte file guarantee a diff well over
-	// the 1 MiB budget.
-	content := func(ch byte) string {
-		line := strings.Repeat(string(ch), 512)
-		var builder strings.Builder
-		for i := 0; i < 4000; i++ {
-			builder.WriteString(line)
-			builder.WriteByte('\n')
-		}
-		return builder.String()
-	}
-	if err := os.WriteFile(path, []byte(content('a')), 0o644); err != nil {
-		t.Fatalf("write big.txt: %v", err)
-	}
-	gitInDir(t, repo, "add", "big.txt")
-	if err := os.WriteFile(path, []byte(content('b')), 0o644); err != nil {
-		t.Fatalf("rewrite big.txt: %v", err)
-	}
-
-	status, diff, truncated, err := gitChanges(context.Background(), repo)
-	if err != nil {
-		t.Fatalf("gitChanges: %v", err)
-	}
-	if !truncated {
-		t.Fatalf("truncated = false, want true for oversized diff")
-	}
-	if len(diff) > maxGitDiffBytes+len(gitTruncationMarker) {
-		t.Errorf("diff length = %d, want <= %d", len(diff), maxGitDiffBytes+len(gitTruncationMarker))
-	}
-	if !strings.HasSuffix(diff, gitTruncationMarker) {
-		t.Errorf("diff is missing truncation marker")
-	}
-	if !strings.Contains(status, "big.txt") {
-		t.Errorf("status %q does not mention big.txt", status)
-	}
-}
-
 func TestBoundedBufferTruncatesAndDrains(t *testing.T) {
 	buffer := &boundedBuffer{max: 4}
 	written, err := buffer.Write([]byte("abcdef"))

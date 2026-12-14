@@ -18,10 +18,26 @@ import (
 )
 
 const (
-	maxFile  = 16 << 20
-	maxTotal = 250 << 20
-	maxPaths = 20000
+	maxFile        = 16 << 20
+	maxTotal       = 250 << 20
+	maxPaths       = 20000
+	copyBufferSize = 32 << 10
 )
+
+// sumString hashes a string through a bounded scratch buffer so large Git
+// listings are never copied wholesale into a temporary []byte.
+func sumString(s string) [sha256.Size]byte {
+	h := sha256.New()
+	var buf [4096]byte
+	for len(s) > 0 {
+		n := copy(buf[:], s)
+		_, _ = h.Write(buf[:n])
+		s = s[n:]
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return sum
+}
 
 type File struct {
 	Hash string
@@ -83,10 +99,22 @@ func Open(ctx context.Context, cwd, db string) (Workspace, error) {
 	if info, err := os.Lstat(base); err == nil && !info.IsDir() {
 		return Workspace{}, errors.New("invalid checkpoint directory")
 	}
-	return Workspace{root, filepath.Join(base, fmt.Sprintf("%x", sha256.Sum256([]byte(root))))}, nil
+	return Workspace{root, filepath.Join(base, fmt.Sprintf("%x", sumString(root)))}, nil
 }
 
 func (w Workspace) state(ctx context.Context) (string, []string, error) {
+	state, paths, err := w.readState(ctx, true)
+	return state, paths, err
+}
+
+// stateHash computes the same state identifier as state without collecting
+// the tracked path list. Restore only needs the hash for its guard checks.
+func (w Workspace) stateHash(ctx context.Context) (string, error) {
+	state, _, err := w.readState(ctx, false)
+	return state, err
+}
+
+func (w Workspace) readState(ctx context.Context, collectPaths bool) (string, []string, error) {
 	head, err := git(ctx, w.Root, "rev-parse", "HEAD", "--abbrev-ref", "HEAD")
 	if err != nil {
 		return "", nil, errors.New("checkpoint requires an existing commit")
@@ -96,6 +124,7 @@ func (w Workspace) state(ctx context.Context) (string, []string, error) {
 		return "", nil, err
 	}
 	var paths []string
+	count := 0
 	for entry := range strings.SplitSeq(index, "\x00") {
 		if entry == "" {
 			continue
@@ -104,12 +133,15 @@ func (w Workspace) state(ctx context.Context) (string, []string, error) {
 		if !ok || !strings.HasSuffix(meta, " 0") || strings.HasPrefix(meta, "160000") {
 			return "", nil, errors.New("unmerged index or submodule")
 		}
-		if len(paths) >= maxPaths {
+		if count >= maxPaths {
 			return "", nil, errors.New("too many tracked files")
 		}
-		paths = append(paths, path)
+		count++
+		if collectPaths {
+			paths = append(paths, path)
+		}
 	}
-	return fmt.Sprintf("%s:%x", head, sha256.Sum256([]byte(index))), paths, nil
+	return fmt.Sprintf("%s:%x", head, sumString(index)), paths, nil
 }
 
 func sensitive(path string) bool {
@@ -119,16 +151,19 @@ func sensitive(path string) bool {
 		strings.HasSuffix(name, ".pem") || strings.HasSuffix(name, ".key") || strings.Contains(name, ".db") || strings.Contains(name, ".sqlite")
 }
 
-func safePath(root *os.Root, path string) error {
+func safePath(root *os.Root, path string, checked map[string]struct{}) error {
 	if !utf8.ValidString(path) || !filepath.IsLocal(path) || filepath.Clean(path) != path || path == "." {
 		return errors.New("invalid checkpoint path")
 	}
-	for _, part := range strings.Split(path, "/") {
+	for part := range strings.SplitSeq(path, "/") {
 		if strings.EqualFold(part, ".git") {
 			return errors.New("Git metadata path")
 		}
 	}
 	for dir := filepath.Dir(path); dir != "."; dir = filepath.Dir(dir) {
+		if _, ok := checked[dir]; ok {
+			continue
+		}
 		info, err := root.Lstat(dir)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -136,19 +171,20 @@ func safePath(root *os.Root, path string) error {
 		if err != nil || !info.IsDir() {
 			return fmt.Errorf("unsafe directory: %s", dir)
 		}
+		checked[dir] = struct{}{}
 	}
 	return nil
 }
 
 // Hash and copy through a bounded buffer even for large binary files.
-func fingerprint(src io.Reader, dst io.Writer) (string, int64, error) {
+func fingerprint(buf []byte, src io.Reader, dst io.Writer) (string, int64, error) {
 	h := sha256.New()
 	if dst != nil {
 		dst = io.MultiWriter(h, dst)
 	} else {
 		dst = h
 	}
-	n, err := io.Copy(dst, io.LimitReader(src, maxFile+1))
+	n, err := io.CopyBuffer(dst, io.LimitReader(src, maxFile+1), buf)
 	if err != nil {
 		return "", 0, err
 	}
@@ -158,8 +194,8 @@ func fingerprint(src io.Reader, dst io.Writer) (string, int64, error) {
 	return fmt.Sprintf("%x", h.Sum(nil)), n, nil
 }
 
-func inspect(root *os.Root, path string, save *Snapshot, dir string) (File, error) {
-	if err := safePath(root, path); err != nil {
+func inspect(root *os.Root, path string, save *Snapshot, dir string, buf []byte, checked map[string]struct{}) (File, error) {
+	if err := safePath(root, path, checked); err != nil {
 		return File{}, err
 	}
 	info, err := root.Lstat(path)
@@ -177,7 +213,10 @@ func inspect(root *os.Root, path string, save *Snapshot, dir string) (File, erro
 		return File{}, err
 	}
 	defer f.Close()
-	hash, n, err := fingerprint(f, nil)
+
+	// Hash first using the pooled buffer so already-cached / unchanged files
+	// incur zero disk writes. Only copy to a temp file + atomic rename on miss.
+	hash, n, err := fingerprint(buf, f, nil)
 	if err != nil {
 		return File{}, err
 	}
@@ -189,8 +228,8 @@ func inspect(root *os.Root, path string, save *Snapshot, dir string) (File, erro
 	if save == nil {
 		return file, nil
 	}
-	dst := filepath.Join(dir, hash)
-	if _, err = os.Stat(dst); err == nil {
+	dstPath := filepath.Join(dir, hash)
+	if _, err = os.Lstat(dstPath); err == nil {
 		return file, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return File{}, err
@@ -201,21 +240,35 @@ func inspect(root *os.Root, path string, save *Snapshot, dir string) (File, erro
 	if _, err = f.Seek(0, io.SeekStart); err != nil {
 		return File{}, err
 	}
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	tmp, err := os.CreateTemp(dir, ".checkpoint-*")
 	if err != nil {
 		return File{}, err
 	}
-	copied, _, err := fingerprint(f, out)
-	closeErr := out.Close()
+	tmpName := tmp.Name()
+	defer func() {
+		if tmp != nil {
+			_ = tmp.Close()
+		}
+		if tmpName != "" {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	copied, _, err := fingerprint(buf, f, tmp)
 	if err != nil {
 		return File{}, err
 	}
+	closeErr := tmp.Close()
+	tmp = nil
 	if closeErr != nil {
 		return File{}, closeErr
 	}
 	if copied != hash {
-		return File{}, fmt.Errorf("%s changed during backup", path)
+		return File{}, fmt.Errorf("%s changed during capture", path)
 	}
+	if err = os.Rename(tmpName, dstPath); err != nil {
+		return File{}, err
+	}
+	tmpName = ""
 	save.Bytes += n
 	return file, nil
 }
@@ -239,7 +292,7 @@ func (w Workspace) Capture(ctx context.Context, used int64) (Snapshot, error) {
 	if err != nil {
 		return s, err
 	}
-	s = Snapshot{state, map[string]File{}, map[string]bool{}, used}
+	s = Snapshot{State: state, Skipped: make(map[string]bool), Bytes: used}
 	for path := range strings.SplitSeq(ignored, "\x00") {
 		if path != "" {
 			s.Skipped[strings.TrimSuffix(path, "/")] = true
@@ -257,6 +310,8 @@ func (w Workspace) Capture(ctx context.Context, used int64) (Snapshot, error) {
 		}
 		paths = append(paths, path)
 	}
+	files := make(map[string]File, len(paths))
+	s.Files = files
 	root, err := os.OpenRoot(w.Root)
 	if err != nil {
 		return s, err
@@ -265,10 +320,9 @@ func (w Workspace) Capture(ctx context.Context, used int64) (Snapshot, error) {
 	if err = os.MkdirAll(w.Dir, 0700); err != nil {
 		return s, err
 	}
+	buf := make([]byte, copyBufferSize)
+	checked := make(map[string]struct{}, 64)
 	for _, path := range paths {
-		if path == "" {
-			continue
-		}
 		if err := ctx.Err(); err != nil {
 			return s, err
 		}
@@ -279,7 +333,7 @@ func (w Workspace) Capture(ctx context.Context, used int64) (Snapshot, error) {
 			s.Skipped[strings.TrimSuffix(path, "/")] = true
 			continue
 		}
-		file, err := inspect(root, path, &s, w.Dir)
+		file, err := inspect(root, path, &s, w.Dir, buf, checked)
 		if errors.Is(err, errExcluded) {
 			s.Skipped[path] = true
 			continue
@@ -290,7 +344,7 @@ func (w Workspace) Capture(ctx context.Context, used int64) (Snapshot, error) {
 		if file.Hash == "" {
 			continue
 		}
-		s.Files[path] = file
+		files[path] = file
 	}
 	return s, nil
 }

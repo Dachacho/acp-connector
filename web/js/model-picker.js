@@ -1,7 +1,6 @@
 /* acp-connector web UI — model-picker module. Native ES module, zero build step. */
 import { EFFORT_LABELS, PINNED_KEY, PROVIDER_SECTIONS, RECENT_KEY, RECENT_LIMIT, dom, el, modelLabel, modelPick, providerLabel, state, toast, writeList, svgIcon } from './state.js';
 import { groupDefaultModel, groupForSelection, modelEffortBadge, modelGroups } from './models.js';
-import { pick } from './normalize.js';
 import { changeModel } from './main.js';
 
 export function renderModelPill() {
@@ -66,7 +65,6 @@ export function modelRow(group, index) {
   const main = el('span', 'model-row-main');
   main.appendChild(el('span', 'model-row-name', group.name));
   main.title = group.baseId;
-  main.appendChild(el('span', 'model-row-meta', `${providerLabel(group.provider)} · ${group.baseId}`));
   row.appendChild(main);
   if (selectedGroup) row.appendChild(svgIcon('check', 'ic model-check'));
 

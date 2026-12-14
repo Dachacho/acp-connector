@@ -100,7 +100,7 @@ type ACPProvider struct {
 	writeMu      sync.Mutex
 	nextID       int64
 	pending      map[string]chan acpResponse
-	sessions     map[string]*acpSession
+	sessions     map[string]string
 	modelCache   []ModelInfo
 	tier         *TierInfo
 	quotaWindows []QuotaWindow
@@ -110,8 +110,7 @@ type ACPProvider struct {
 	usageCheckedAt time.Time
 	usageProbed    bool
 	commands       []CommandInfo
-	subs           map[string]map[uint64]chan acpEnvelope
-	nextSubID      uint64
+	broker         *sessionBroker[acpEnvelope]
 	activeTurns    int
 	idleTimer      *time.Timer
 	initialized    bool
@@ -128,29 +127,21 @@ type ACPProvider struct {
 	closeOne sync.Once
 }
 
-type acpSession struct {
-	id    string
-	cwd   string
-	model string
-}
-
 type acpResponse struct {
 	Result json.RawMessage
 	Err    *ACPError
 }
 
 type acpEnvelope struct {
-	sessionID string
-	update    json.RawMessage
+	update json.RawMessage
 }
 
 type rpcMessage struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params"`
-	Result  json.RawMessage `json:"result"`
-	Error   *ACPError       `json:"error"`
+	ID     json.RawMessage `json:"id"`
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params"`
+	Result json.RawMessage `json:"result"`
+	Error  *ACPError       `json:"error"`
 }
 
 // NewACP returns an ACP adapter. Call Send or Models to lazy-spawn the child.
@@ -179,8 +170,8 @@ func NewACP(cfg ACPConfig) *ACPProvider {
 	return &ACPProvider{
 		cfg:      cfg,
 		pending:  make(map[string]chan acpResponse),
-		sessions: make(map[string]*acpSession),
-		subs:     make(map[string]map[uint64]chan acpEnvelope),
+		sessions: make(map[string]string),
+		broker:   newSessionBroker[acpEnvelope](),
 		closedCh: make(chan struct{}),
 	}
 }
@@ -242,7 +233,7 @@ func (o *ACPProvider) Models(ctx context.Context, cwd string) ([]ModelInfo, erro
 	if err := o.ensureStarted(ctx); err != nil {
 		return nil, err
 	}
-	sid, current, available, err := o.createSession(ctx, cwd, "")
+	_, _, available, err := o.createSession(ctx, cwd, "")
 	if err != nil {
 		return nil, err
 	}
@@ -261,9 +252,6 @@ func (o *ACPProvider) Models(ctx context.Context, cwd string) ([]ModelInfo, erro
 	}
 
 	o.mu.Lock()
-	// Keep the probe session: it is a live session the agent knows about, and
-	// reusing it costs nothing. It is dropped with the process.
-	o.sessions[sid] = &acpSession{id: sid, cwd: cwd, model: current}
 	if len(models) > 0 {
 		o.modelCache = models
 	}
@@ -295,24 +283,21 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 
 	sessionID = p.SessionID
 	o.mu.Lock()
-	sess := o.sessions[sessionID]
+	currentModel, known := o.sessions[sessionID]
 	o.mu.Unlock()
 
-	if sessionID == "" || sess == nil {
-		sid, currentModel, _, err := o.createSession(ctx, p.CWD, p.MCPURL)
+	if sessionID == "" || !known {
+		sid, createdModel, _, err := o.createSession(ctx, p.CWD, p.MCPURL)
 		if err != nil {
 			return sessionID, "", nil, err
 		}
 		sessionID = sid
-		sess = &acpSession{id: sid, cwd: p.CWD, model: currentModel}
+		currentModel = createdModel
 		o.mu.Lock()
-		o.sessions[sid] = sess
+		o.sessions[sid] = createdModel
 		o.mu.Unlock()
 	}
 
-	o.mu.Lock()
-	currentModel := sess.model
-	o.mu.Unlock()
 	if p.Model != "" && p.Model != currentModel {
 		var out json.RawMessage
 		params := map[string]any{"sessionId": sessionID, "modelId": p.Model}
@@ -320,7 +305,7 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 			return sessionID, "", nil, fmt.Errorf("acp: set model: %w", err)
 		}
 		o.mu.Lock()
-		sess.model = p.Model
+		o.sessions[sessionID] = p.Model
 		o.mu.Unlock()
 	}
 
@@ -383,7 +368,7 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 	}()
 
 	applyPromptResponse := func(resp acpResponse) error {
-		resetTimer(idle, o.cfg.TurnIdleTimeout)
+		idle.Reset(o.cfg.TurnIdleTimeout)
 		// The reader writes updates before the prompt response. If both
 		// are already buffered, drain the updates so the final chunks
 		// are not lost to select ordering.
@@ -392,8 +377,7 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 			return resp.Err
 		}
 		var result struct {
-			StopReason string `json:"stopReason"`
-			Usage      *struct {
+			Usage *struct {
 				InputTokens       int64 `json:"inputTokens"`
 				OutputTokens      int64 `json:"outputTokens"`
 				CachedReadTokens  int64 `json:"cachedReadTokens"`
@@ -451,7 +435,7 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 			return sessionID, turn.text(), turn.summaries,
 				fmt.Errorf("acp: turn idle for %s with no updates", o.cfg.TurnIdleTimeout)
 		case env := <-updates:
-			resetTimer(idle, o.cfg.TurnIdleTimeout)
+			idle.Reset(o.cfg.TurnIdleTimeout)
 			turn.apply(env.update)
 		case resp := <-responses:
 			err := applyPromptResponse(resp)

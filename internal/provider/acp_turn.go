@@ -147,15 +147,19 @@ func (t *acpTurn) handleToolUpdate(u acpUpdatePayload, initial bool) {
 }
 
 func (t *acpTurn) startTool(u acpUpdatePayload) {
+	id := strings.TrimSpace(u.ToolCallID)
 	name := strings.TrimSpace(u.Name)
+	if name == "" {
+		name = t.toolNames[id]
+	}
 	if name == "" {
 		name = "tool"
 	}
-	summary := acpArgsSummary(u.Args)
+	summary := summarizeToolArgs(u.Args, acpToolArgKeys...)
 	if summary == "" {
 		summary = truncate(oneLine(u.Title), 160)
 	}
-	if id := strings.TrimSpace(u.ToolCallID); id != "" {
+	if id != "" {
 		t.toolNames[id] = name
 		t.toolSummary[id] = summary
 		t.toolStarted[id] = true
@@ -192,13 +196,7 @@ func (t *acpTurn) finishTool(u acpUpdatePayload) {
 		Summary:  emitSummary,
 	})
 
-	line := t.toolSummary[id]
-	if line == "" {
-		line = oneLine(output)
-	}
-	if line == "" {
-		line = "no output"
-	}
+	line := toolCompletionLine(t.toolSummary[id], output)
 	t.summaries = append(t.summaries, truncate(name+": "+line, 200))
 }
 
@@ -254,18 +252,11 @@ func acpToolOutput(u acpUpdatePayload) string {
 	return string(u.RawOutput)
 }
 
-func acpArgsSummary(args map[string]any) string {
-	for _, key := range []string{
-		"toolSummary", "CommandLine", "command", "cmd",
-		"Path", "path", "filePath", "file_path",
-		"Target", "target", "pattern", "Pattern",
-		"query", "Query", "url", "Url", "URL",
-		"Directory", "directory", "Prompt", "prompt",
-		"Description", "description",
-	} {
-		if value, ok := args[key].(string); ok && strings.TrimSpace(value) != "" {
-			return truncate(oneLine(value), 160)
-		}
-	}
-	return ""
+var acpToolArgKeys = []string{
+	"toolSummary", "CommandLine", "command", "cmd",
+	"Path", "path", "filePath", "file_path",
+	"Target", "target", "pattern", "Pattern",
+	"query", "Query", "url", "Url", "URL",
+	"Directory", "directory", "Prompt", "prompt",
+	"Description", "description",
 }

@@ -167,7 +167,7 @@ func (s *Server) handleOpen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	path, line, err := resolveOpenTarget(req.Target, req.CWD)
+	path, line, _, err := resolveOpenTargetRange(req.Target, req.CWD)
 	if err != nil {
 		writeOpenTargetError(w, err)
 		return
@@ -191,13 +191,9 @@ func (s *Server) handleOpen(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// resolveOpenTarget turns a file:// URL, absolute path, ~/ path, or cwd-relative
-// path (with optional #L123 or :123 suffix) into a clean existing filesystem path.
-func resolveOpenTarget(rawTarget, cwd string) (string, int, error) {
-	path, start, _, err := resolveOpenTargetRange(rawTarget, cwd)
-	return path, start, err
-}
-
+// resolveOpenTargetRange turns a file:// URL, absolute path, ~/ path, or
+// cwd-relative path (with optional #L123 or :123 suffix) into a clean existing
+// filesystem path and line range.
 func resolveOpenTargetRange(rawTarget, cwd string) (string, int, int, error) {
 	target := strings.TrimSpace(rawTarget)
 	if target == "" {
@@ -431,14 +427,9 @@ func canonicalizeExistingPath(raw string) (string, bool) {
 // pathWithinRoots reports whether target is a root or a descendant of one.
 func pathWithinRoots(target string, roots []string) bool {
 	for _, root := range roots {
-		rel, err := filepath.Rel(root, target)
-		if err != nil {
-			continue
+		if pathWithin(root, target) {
+			return true
 		}
-		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			continue
-		}
-		return true
 	}
 	return false
 }

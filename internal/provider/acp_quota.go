@@ -158,7 +158,6 @@ func acpUsageEnvironment(environ []string) []string {
 type acpUsageOutput struct {
 	Status  string `json:"status"`
 	Command struct {
-		Name string `json:"name"`
 		Data struct {
 			Groups []acpUsageGroup `json:"groups"`
 		} `json:"data"`

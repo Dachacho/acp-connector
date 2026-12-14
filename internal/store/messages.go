@@ -109,7 +109,7 @@ func (s *Store) MessagePage(id string, before int) ([]Message, bool, error) {
 		query += " AND m.seq < ?"
 		args = append(args, before)
 	}
-	rows, err := s.listMessages(query+" ORDER BY m.seq DESC LIMIT ?", append(args, MessagePageSize+1)...)
+	rows, err := s.queryMessages(query+" ORDER BY m.seq DESC LIMIT ?", append(args, MessagePageSize+1)...)
 	if err != nil {
 		return nil, false, err
 	}
@@ -117,6 +117,9 @@ func (s *Store) MessagePage(id string, before int) ([]Message, bool, error) {
 	if more {
 		rows[MessagePageSize] = Message{}
 		rows = rows[:MessagePageSize]
+	}
+	if err := s.hydrateAttachments(rows); err != nil {
+		return nil, false, err
 	}
 	slices.Reverse(rows)
 	return rows, more, nil
@@ -140,6 +143,17 @@ func (s *Store) UpdateMessageContent(id, content string) error {
 }
 
 func (s *Store) listMessages(query string, args ...any) ([]Message, error) {
+	messages, err := s.queryMessages(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.hydrateAttachments(messages); err != nil {
+		return nil, err
+	}
+	return messages, nil
+}
+
+func (s *Store) queryMessages(query string, args ...any) ([]Message, error) {
 	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: list messages: %w", err)
@@ -162,9 +176,6 @@ func (s *Store) listMessages(query string, args ...any) ([]Message, error) {
 	// never sit on the same connection pool at once.
 	if err := rows.Close(); err != nil {
 		return nil, fmt.Errorf("store: close messages: %w", err)
-	}
-	if err := s.hydrateAttachments(messages); err != nil {
-		return nil, err
 	}
 	return messages, nil
 }

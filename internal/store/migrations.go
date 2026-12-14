@@ -120,6 +120,14 @@ var migrations = []migration{
 			`CREATE INDEX IF NOT EXISTS checkpoints_thread ON checkpoints(thread_id)`,
 		},
 	},
+	{
+		version: 8,
+		statements: []string{
+			`CREATE INDEX IF NOT EXISTS idx_threads_opencode_session ON threads(opencode_session_id) WHERE opencode_session_id IS NOT NULL`,
+			`CREATE INDEX IF NOT EXISTS idx_threads_list ON threads(parent_thread_id, updated_at DESC, created_at DESC, id ASC)`,
+			`CREATE INDEX IF NOT EXISTS idx_threads_cwd ON threads(cwd) WHERE cwd <> ''`,
+		},
+	},
 }
 
 func migrate(db *sql.DB) error {

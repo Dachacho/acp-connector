@@ -67,8 +67,7 @@ type OpenCodeProvider struct {
 	turnIdle time.Duration
 
 	mu        sync.Mutex
-	subs      map[string]map[uint64]chan openCodeEvent
-	nextSubID uint64
+	broker    *sessionBroker[openCodeEvent]
 	runCancel context.CancelFunc
 	closed    bool
 	closedCh  chan struct{}
@@ -100,6 +99,13 @@ type OpenCodeProvider struct {
 	quotaCache    *QuotaInfo
 	quotaCachedAt time.Time
 	quotaNegUntil time.Time
+
+	// modelsMu guards the short-lived model catalog cache and the in-flight
+	// probe shared so /api/models bursts hit the server once.
+	modelsMu       sync.Mutex
+	modelsCache    []ModelInfo
+	modelsCachedAt time.Time
+	modelsFlight   *modelCall
 }
 
 // NewOpenCode returns an adapter for the OpenCode server at cfg.BaseURL.
@@ -134,7 +140,7 @@ func NewOpenCode(cfg OpenCodeConfig) *OpenCodeProvider {
 		password:      cfg.Password,
 		client:        client,
 		turnIdle:      turnIdle,
-		subs:          make(map[string]map[uint64]chan openCodeEvent),
+		broker:        newSessionBroker[openCodeEvent](),
 		closedCh:      make(chan struct{}),
 		connectWait:   make(chan struct{}),
 		pendingForms:  make(map[string]openCodePendingForm),
@@ -148,9 +154,9 @@ func NewOpenCode(cfg OpenCodeConfig) *OpenCodeProvider {
 // Name implements Provider.
 func (o *OpenCodeProvider) Name() string { return "opencode" }
 
-// Start launches the shared SSE subscriber. It is idempotent and is also
+// start launches the shared SSE subscriber. It is idempotent and is also
 // called lazily by Send.
-func (o *OpenCodeProvider) Start(ctx context.Context) error {
+func (o *OpenCodeProvider) start(ctx context.Context) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -253,28 +259,37 @@ func unwrapData(raw json.RawMessage) json.RawMessage {
 	return raw
 }
 
+var openCodeToolArgKeys = []string{"description", "command", "cmd", "path", "filePath", "pattern", "query"}
+
 func summarizeToolInput(raw json.RawMessage) string {
-	summary := summarizeToolArgs(raw)
+	var args map[string]any
+	summary := ""
+	if len(raw) > 0 && json.Unmarshal(raw, &args) == nil {
+		summary = summarizeToolArgs(args, openCodeToolArgKeys...)
+	}
 	if summary == "" {
 		summary = truncate(oneLine(string(raw)), 160)
 	}
 	return summary
 }
 
-func summarizeToolArgs(raw json.RawMessage) string {
-	if len(raw) == 0 {
-		return ""
-	}
-	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return ""
-	}
-	for _, key := range []string{"description", "command", "cmd", "path", "filePath", "pattern", "query"} {
-		if s, ok := m[key].(string); ok && strings.TrimSpace(s) != "" {
-			return truncate(oneLine(s), 160)
-		}
+// summarizeToolArgs picks the first non-empty string value among keys.
+func summarizeToolArgs(args map[string]any, keys ...string) string {
+	if value := argString(args, keys...); value != "" {
+		return truncate(oneLine(value), 160)
 	}
 	return ""
+}
+
+// toolCompletionLine picks the first non-empty one-line summary for a tool
+// completion, falling back to a stable placeholder.
+func toolCompletionLine(values ...string) string {
+	for _, value := range values {
+		if line := oneLine(value); line != "" {
+			return line
+		}
+	}
+	return "no output"
 }
 
 // firstContentText returns the first text part from a tool result payload.
@@ -335,28 +350,19 @@ func openCodeToolName(name string, input json.RawMessage) string {
 		return "tool"
 	}
 	switch {
-	case hasStringKey(args, "command", "cmd"):
+	case argString(args, "command", "cmd") != "":
 		return "bash"
-	case hasStringKey(args, "filePath", "file_path", "path"):
+	case argString(args, "filePath", "file_path", "path") != "":
 		return "file"
-	case hasStringKey(args, "pattern"):
+	case argString(args, "pattern") != "":
 		return "grep"
-	case hasStringKey(args, "query"):
+	case argString(args, "query") != "":
 		return "search"
-	case hasStringKey(args, "url", "URL"):
+	case argString(args, "url", "URL") != "":
 		return "fetch"
 	default:
 		return "tool"
 	}
-}
-
-func hasStringKey(args map[string]any, keys ...string) bool {
-	for _, key := range keys {
-		if value, ok := args[key].(string); ok && strings.TrimSpace(value) != "" {
-			return true
-		}
-	}
-	return false
 }
 
 func firstNonEmpty(values ...string) string {
@@ -369,7 +375,6 @@ func firstNonEmpty(values ...string) string {
 }
 
 func oneLine(s string) string {
-	s = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ", "\t", " ").Replace(s)
 	return strings.Join(strings.Fields(s), " ")
 }
 
@@ -385,16 +390,4 @@ func truncate(s string, n int) string {
 		return string(runes[:n])
 	}
 	return string(runes[:n-3]) + "..."
-}
-
-// resetTimer restarts d, draining a pending fire so the next tick is measured
-// from now rather than from the previous event.
-func resetTimer(t *time.Timer, d time.Duration) {
-	if !t.Stop() {
-		select {
-		case <-t.C:
-		default:
-		}
-	}
-	t.Reset(d)
 }

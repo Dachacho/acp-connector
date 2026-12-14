@@ -102,7 +102,7 @@ func (t *acpTurn) handleNativeSubagentTool(u acpUpdatePayload, subID, callID, na
 	fullID := strings.TrimSpace(u.ToolCallID)
 	terminal := u.Status == "completed" || u.Status == "failed"
 
-	summary := acpArgsSummary(u.Args)
+	summary := summarizeToolArgs(u.Args, acpToolArgKeys...)
 	if summary == "" {
 		summary = truncate(oneLine(u.Title), 160)
 	}
@@ -147,16 +147,7 @@ func (t *acpTurn) handleNativeSubagentTool(u acpUpdatePayload, subID, callID, na
 	})
 
 	if terminal {
-		line := oneLine(output)
-		if line == "" {
-			line = t.toolSummary[fullID]
-		}
-		if line == "" {
-			line = summary
-		}
-		if line == "" {
-			line = "no output"
-		}
+		line := toolCompletionLine(output, t.toolSummary[fullID], summary)
 		t.summaries = append(t.summaries, truncate(sub.title+" · "+name+": "+line, 200))
 	}
 }

@@ -11,7 +11,6 @@ import (
 // while building the outbound request, so base64 never sits in process memory
 // between the HTTP handler and the provider call.
 type ImageAttachment struct {
-	ID       string
 	Name     string
 	MimeType string
 	Path     string
@@ -31,11 +30,11 @@ type AttachmentMeta struct {
 
 // attachmentDataURL encodes one on-disk image as an OpenCode data URI.
 func attachmentDataURL(att ImageAttachment) (string, error) {
-	data, err := os.ReadFile(att.Path)
+	data, err := attachmentBase64(att)
 	if err != nil {
-		return "", fmt.Errorf("attachment %q: %w", att.Name, err)
+		return "", err
 	}
-	return "data:" + att.MimeType + ";base64," + base64.StdEncoding.EncodeToString(data), nil
+	return "data:" + att.MimeType + ";base64," + data, nil
 }
 
 // attachmentBase64 encodes one on-disk image as raw base64 (ACP's wire shape).
@@ -304,6 +303,29 @@ type ModelInfo struct {
 	Provider         string   `json:"provider"` // "opencode" | "acp" | "codex"
 	ID               string   `json:"id"`
 	Label            string   `json:"label"`
+}
+
+// modelCall is one in-flight model catalog probe shared by concurrent callers.
+type modelCall struct {
+	done   chan struct{}
+	models []ModelInfo
+	err    error
+}
+
+// cloneModelInfos returns a copy whose nested slices a caller may mutate
+// without corrupting a provider's model cache.
+func cloneModelInfos(models []ModelInfo) []ModelInfo {
+	if models == nil {
+		return nil
+	}
+	out := make([]ModelInfo, len(models))
+	copy(out, models)
+	for i := range out {
+		if len(out[i].ReasoningEfforts) > 0 {
+			out[i].ReasoningEfforts = append([]string(nil), out[i].ReasoningEfforts...)
+		}
+	}
+	return out
 }
 
 type SendParams struct {

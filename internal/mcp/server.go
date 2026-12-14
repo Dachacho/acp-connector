@@ -17,9 +17,9 @@ import (
 
 // Protocol constants advertised to MCP clients.
 const (
-	ProtocolVersion = "2025-03-26"
-	ServerName      = "acp-connector"
-	ServerVersion   = "0.1.0"
+	protocolVersion = "2025-03-26"
+	serverName      = "acp-connector"
+	serverVersion   = "0.1.0"
 )
 
 // JSON-RPC 2.0 error codes.
@@ -200,19 +200,19 @@ func (s *Server) handle(ctx context.Context, req rpcRequest, parentThreadID stri
 	switch req.Method {
 	case "initialize":
 		return map[string]any{
-			"protocolVersion": ProtocolVersion,
+			"protocolVersion": protocolVersion,
 			"capabilities": map[string]any{
 				"tools": map[string]any{},
 			},
 			"serverInfo": map[string]any{
-				"name":    ServerName,
-				"version": ServerVersion,
+				"name":    serverName,
+				"version": serverVersion,
 			},
 		}, nil
 	case "ping":
 		return map[string]any{}, nil
 	case "tools/list":
-		return map[string]any{"tools": toolDefinitions()}, nil
+		return map[string]any{"tools": toolDefs}, nil
 	case "tools/call":
 		return s.handleToolCall(ctx, req.Params, parentThreadID)
 	default:
@@ -403,7 +403,10 @@ func errorToolResult(err error) any {
 
 // --- tools --------------------------------------------------------------
 
-func toolDefinitions() []map[string]any {
+// toolDefs is built once at package init; tools/list only reads it.
+var toolDefs = buildToolDefinitions()
+
+func buildToolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "delegate_task",

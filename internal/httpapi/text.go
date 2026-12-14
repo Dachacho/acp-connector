@@ -13,8 +13,7 @@ func truncateText(text string, limit int) string {
 	if limit <= 0 {
 		return ""
 	}
-	if len(text) <= limit {
-		// A string can never hold fewer bytes than runes.
+	if utf8.RuneCountInString(text) <= limit {
 		return text
 	}
 	if limit <= 3 {

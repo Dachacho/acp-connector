@@ -41,10 +41,26 @@ export function effortRank(key) {
   return idx < 0 ? 99 : idx;
 }
 
+const MODEL_GROUPS_CACHE = { models: null, signature: '', groups: [] };
+
+function modelGroupsSignature(models) {
+  let signature = String(models.length);
+  for (const model of models) {
+    signature += `\n${model?.provider ?? ''}\u0000${model?.id ?? ''}\u0000${model?.label ?? ''}`
+      + `\u0000${model?.effort ?? ''}\u0000${model?.baseId ?? ''}\u0000${model?.defaultEffort ?? ''}`;
+  }
+  return signature;
+}
+
 /* Collapse `-low|-medium|-high|-xhigh` / `(Low)|(High)` variants into one row. */
 export function modelGroups() {
+  const models = Array.isArray(state.models) ? state.models : [];
+  const signature = modelGroupsSignature(models);
+  if (MODEL_GROUPS_CACHE.models === models && MODEL_GROUPS_CACHE.signature === signature) {
+    return MODEL_GROUPS_CACHE.groups;
+  }
   const groups = new Map();
-  for (const model of state.models) {
+  for (const model of models) {
     const idEffort = effortFor(model.id);
     const labelEffort = effortFor(model.label);
     const effort = model.effort || (idEffort !== 'default' ? idEffort : labelEffort);
@@ -91,6 +107,9 @@ export function modelGroups() {
     return idx < 0 ? 99 : idx;
   };
   out.sort((a, b) => providerRank(a.provider) - providerRank(b.provider) || a.name.localeCompare(b.name));
+  MODEL_GROUPS_CACHE.models = models;
+  MODEL_GROUPS_CACHE.signature = signature;
+  MODEL_GROUPS_CACHE.groups = out;
   return out;
 }
 

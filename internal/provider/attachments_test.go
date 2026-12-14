@@ -77,7 +77,6 @@ func TestOpenCodeSendForwardsImageFiles(t *testing.T) {
 		CWD:      t.TempDir(),
 		Prompt:   "what is this?",
 		Attachments: []ImageAttachment{{
-			ID:       "att_1",
 			Name:     "screenshot.png",
 			MimeType: "image/png",
 			Path:     path,
@@ -195,7 +194,6 @@ func TestACPSendForwardsImageBlocks(t *testing.T) {
 		CWD:      "/tmp/work",
 		Prompt:   "look at this",
 		Attachments: []ImageAttachment{{
-			ID:       "att_1",
 			Name:     "screenshot.png",
 			MimeType: "image/png",
 			Path:     path,

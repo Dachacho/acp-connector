@@ -397,8 +397,8 @@ func TestACPSendStreamsUpdatesAndAutoAllowsPermission(t *testing.T) {
 	if permReply.Method != "" {
 		t.Fatalf("permission reply has method %q, want a response", permReply.Method)
 	}
-	if got := rawIDKey(permReply.ID); got != "perm-1" {
-		t.Fatalf("permission reply id = %q, want perm-1", got)
+	if got := pendingKey(permReply.ID); got != "s:perm-1" {
+		t.Fatalf("permission reply id = %q, want s:perm-1", got)
 	}
 	var permResult struct {
 		Outcome struct {
@@ -836,7 +836,7 @@ func TestACPModelsAndCancel(t *testing.T) {
 	if cancelMsg.Method != "session/cancel" {
 		t.Fatalf("request method = %q, want session/cancel", cancelMsg.Method)
 	}
-	if rawIDKey(cancelMsg.ID) != "" {
+	if len(cancelMsg.ID) != 0 {
 		t.Errorf("session/cancel must be a notification, got id %s", cancelMsg.ID)
 	}
 	var cancelParams struct {
@@ -914,9 +914,8 @@ func TestACPPermissionChoosesAgentAllowOption(t *testing.T) {
 	prov.mu.Unlock()
 
 	prov.handleServerRequest(rpcMessage{
-		JSONRPC: "2.0",
-		ID:      json.RawMessage(`"perm-9"`),
-		Method:  "session/request_permission",
+		ID:     json.RawMessage(`"perm-9"`),
+		Method: "session/request_permission",
 		Params: json.RawMessage(`{
 			"sessionId":"sess-1",
 			"options":[
@@ -1012,9 +1011,7 @@ func TestACPExitWaitsForFinalResponse(t *testing.T) {
 	prov := NewACP(ACPConfig{CommandFactory: func() (*ACPTransport, error) { return transport, nil }})
 	defer prov.Close()
 
-	prov.mu.Lock()
 	err = prov.spawnLocked()
-	prov.mu.Unlock()
 	if err != nil {
 		t.Fatalf("spawnLocked: %v", err)
 	}

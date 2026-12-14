@@ -12,7 +12,6 @@ import (
 )
 
 type openCodeEvent struct {
-	ID   string          `json:"id"`
 	Type string          `json:"type"`
 	Data json.RawMessage `json:"data"`
 }
@@ -219,33 +218,9 @@ func (o *OpenCodeProvider) waitForConnect(ctx context.Context, timeout time.Dura
 }
 
 func (o *OpenCodeProvider) broadcastReconnect() {
-	o.mu.Lock()
-	targets := make([]chan openCodeEvent, 0, len(o.subs))
-	for _, subs := range o.subs {
-		for _, ch := range subs {
-			targets = append(targets, ch)
-		}
-	}
-	o.mu.Unlock()
-
-	ev := openCodeEvent{Type: eventReconnected}
-	for _, ch := range targets {
-		select {
-		case ch <- ev:
-		default:
-			// Control signal: never lose it to a full queue. Drop the oldest
-			// frame so the turn reconciles promptly instead of waiting for the
-			// idle timeout.
-			select {
-			case <-ch:
-			default:
-			}
-			select {
-			case ch <- ev:
-			default:
-			}
-		}
-	}
+	// Control signal: never lose it to a full queue. Drop the oldest frame so
+	// the turn reconciles promptly instead of waiting for the idle timeout.
+	o.broker.broadcast(openCodeEvent{Type: eventReconnected}, true)
 }
 
 func (o *OpenCodeProvider) dispatch(ev openCodeEvent) {
@@ -268,71 +243,20 @@ func (o *OpenCodeProvider) dispatch(ev openCodeEvent) {
 		return // server.connected / usage events without a session
 	}
 
-	// Snapshot the subscribers under the lock and deliver outside it. Turns for
-	// different sessions therefore never wait on the provider mutex.
-	o.mu.Lock()
-	targets := make([]chan openCodeEvent, 0, 2)
-	seen := make(map[chan openCodeEvent]struct{}, 2)
-	addSubs := func(id string) {
-		for _, ch := range o.subs[id] {
-			if _, ok := seen[ch]; ok {
-				continue
-			}
-			seen[ch] = struct{}{}
-			targets = append(targets, ch)
-		}
-	}
-	addSubs(sessionID)
+	// Child session.created events are announced to both the child's and the
+	// parent's subscribers so the parent turn can mirror it as a delegated
+	// thread (docs/PROTOCOL.md, SSE stream section).
+	sessionIDs := []string{sessionID}
 	if ev.Type == "session.created" && data.ParentID != "" {
-		// A subagent runs as its own child session. Its creation is announced
-		// to the parent's subscribers so the parent turn can mirror it as a
-		// delegated thread (docs/PROTOCOL.md, SSE stream section).
-		addSubs(data.ParentID)
+		sessionIDs = append(sessionIDs, data.ParentID)
 	}
-	o.mu.Unlock()
 
 	// Terminal and form events decide whether a turn can finish: losing one
 	// would hang the turn or leave the UI without its question popup.
 	critical := isOpenCodeTerminal(ev.Type) || strings.HasPrefix(ev.Type, "form.")
-	for _, ch := range targets {
-		select {
-		case ch <- ev:
-		default:
-			if critical {
-				// Evict the oldest queued frame so the critical one always fits.
-				select {
-				case <-ch:
-				default:
-				}
-				select {
-				case ch <- ev:
-				default:
-				}
-			}
-		}
-	}
+	o.broker.publish(sessionIDs, ev, critical)
 }
 
 func (o *OpenCodeProvider) subscribe(sessionID string) (<-chan openCodeEvent, func()) {
-	o.mu.Lock()
-	o.nextSubID++
-	id := o.nextSubID
-	ch := make(chan openCodeEvent, 256)
-	if o.subs[sessionID] == nil {
-		o.subs[sessionID] = make(map[uint64]chan openCodeEvent)
-	}
-	o.subs[sessionID][id] = ch
-	o.mu.Unlock()
-
-	unsubscribe := func() {
-		o.mu.Lock()
-		if m := o.subs[sessionID]; m != nil {
-			delete(m, id)
-			if len(m) == 0 {
-				delete(o.subs, sessionID)
-			}
-		}
-		o.mu.Unlock()
-	}
-	return ch, unsubscribe
+	return o.broker.subscribe(sessionID)
 }

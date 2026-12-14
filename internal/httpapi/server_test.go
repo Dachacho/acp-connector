@@ -1600,17 +1600,18 @@ func TestCreateThreadWorktree(t *testing.T) {
 		t.Fatalf("worktree cwd missing: %v", err)
 	}
 
-	resp := env.do(t, http.MethodGet, "/api/threads/"+thread.ID+"/diff", nil, "")
+	resp := env.do(t, http.MethodGet, "/api/threads/"+thread.ID+"/diff?view=summary", nil, "")
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		payload, _ := io.ReadAll(resp.Body)
 		t.Fatalf("diff status = %d: %s", resp.StatusCode, payload)
 	}
 	diff := decodeResponse[struct {
-		Status string `json:"status"`
-		Diff   string `json:"diff"`
+		Added   int  `json:"added"`
+		Deleted int  `json:"deleted"`
+		Cut     bool `json:"truncated"`
 	}](t, resp)
-	if diff.Status != "" || diff.Diff != "" {
+	if diff.Added != 0 || diff.Deleted != 0 || diff.Cut {
 		t.Errorf("fresh worktree diff = %+v, want clean", diff)
 	}
 
@@ -1856,7 +1857,7 @@ func TestPickFolder(t *testing.T) {
 	})
 }
 
-func TestCleanPickedPath(t *testing.T) {
+func TestCleanProjectPath(t *testing.T) {
 	tests := []struct {
 		in   string
 		want string
@@ -1865,10 +1866,11 @@ func TestCleanPickedPath(t *testing.T) {
 		{in: "  /Users/me/Project// ", want: "/Users/me/Project"},
 		{in: "/", want: "/"},
 		{in: "", want: ""},
+		{in: "relative/path", want: ""},
 	}
 	for _, tc := range tests {
-		if got := cleanPickedPath(tc.in); got != tc.want {
-			t.Errorf("cleanPickedPath(%q) = %q, want %q", tc.in, got, tc.want)
+		if got := cleanProjectPath(tc.in); got != tc.want {
+			t.Errorf("cleanProjectPath(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }
@@ -2461,7 +2463,7 @@ func TestHubClosesSlowSubscriber(t *testing.T) {
 		// The live queue keeps the frames that fit and ends without the dropped
 		// terminal event; the reconnect gets it from the ring instead.
 		received := 0
-		var last provider.StreamEvent
+		var last hubEvent
 		for event := range sub.events {
 			received++
 			last = event

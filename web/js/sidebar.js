@@ -1,25 +1,25 @@
 /* acp-connector web UI — sidebar module. Native ES module, zero build step. */
-import { NEW_THREAD_HINT, PROVIDER_ORDER, SIDEBAR_KEY, basename, dom, el, providerLabel, pruneThreadState, readStored, relativeTime, state, svgIcon, toast, truthyStatus, writeStored } from './state.js';
+import { NEW_THREAD_HINT, PROVIDER_ORDER, SIDEBAR_KEY, basename, dom, el, providerLabel, pruneThreadState, relativeTime, state, svgIcon, toast, truthyStatus, writeStored } from './state.js';
 import { api } from './api.js';
 import { closeThreadStream, openThreadStream } from './streams.js';
-import { normalizeProjects, normalizeThread, normalizeThreads, pick, preferCasedPath, projectsFromThreads } from './normalize.js';
+import { normalizeProjects, normalizeThread, normalizeThreads, pick, projectsFromThreads } from './normalize.js';
 import { quotaMeterEntries, quotaMeterTitle, quotaMeterValue, shortQuotaLabel } from './usage.js';
 import { runningSubagentsFor } from './subagents.js';
 import { refreshAttention, renderStatusTrigger } from './notify.js';
 import { clearThread, isThreadRunning, loadModels, modelsWantedByHealth, renderEmptyState, renderThreadMeta, resetModelsRetry, setRunningUI } from './main.js';
 
 /* The shortcut hint lives next to the New button; fill it from the shared
-   hint constant so Mac and other platforms never drift apart. Cached by
-   cacheDom when available, otherwise looked up directly. */
+   hint constant so Mac and other platforms never drift apart. */
 export function syncNewThreadHint() {
-  const kbd = dom.newThreadKbd || document.getElementById?.('newThreadKbd') || null;
+  const kbd = dom.newThreadKbd;
   if (!kbd) return null;
   kbd.textContent = NEW_THREAD_HINT;
-  dom.newThreadKbd = kbd;
   return kbd;
 }
 
 let threadQuery = '';
+
+let sidebarHintsInitialized = false;
 
 export function syncSearchHint() {
   const kbd = dom.threadSearchKbd || document.getElementById?.('threadSearchKbd') || null;
@@ -27,6 +27,14 @@ export function syncSearchHint() {
   kbd.textContent = NEW_THREAD_HINT.startsWith('⌘') ? '⌘K' : 'Ctrl+K';
   dom.threadSearchKbd = kbd;
   return kbd;
+}
+
+/* Shortcuts are static, so resolve the hint elements once at init instead of
+   touching the DOM on every sidebar render. */
+export function initSidebarHints() {
+  const newHint = syncNewThreadHint();
+  const searchHint = syncSearchHint();
+  if (newHint || searchHint) sidebarHintsInitialized = true;
 }
 
 export function filterThreads(list, query) {
@@ -159,29 +167,6 @@ export async function loadHealth() {
 
 /* ---------------------------------------------------------------- models */
 
-export function threadGroups(list = state.threads) {
-  const groups = new Map();
-  for (const thread of list) {
-    /* Worktree threads belong to the repo they branched from, not to the
-       throwaway worktree directory, so group by the recorded source repo. */
-    const path = String(thread.worktreeRepo || thread.cwd || '').replace(/\/+$/, '');
-    const key = path.toLowerCase();
-    let group = groups.get(key);
-    if (!group) {
-      group = { path, threads: [] };
-      groups.set(key, group);
-    } else if (path) {
-      group.path = preferCasedPath(group.path, path);
-    }
-    group.threads.push(thread);
-  }
-  return [...groups.values()].map(({ path, threads }) => {
-    const key = path.toLowerCase();
-    const known = state.projects.find((project) => project.path.toLowerCase() === key);
-    return [path ? (known?.name || basename(path) || path) : 'No project', threads];
-  });
-}
-
 export function threadRow(thread) {
   /* A blocked question is part of the turn's status, not a separate flag:
      showing "running" while the agent waits on the user hides the one state
@@ -222,9 +207,6 @@ export function threadRow(thread) {
         state.setAttribute('role', 'img');
       }
       top.appendChild(state);
-    } else {
-      const icon = thread.worktreeBranch ? 'branch' : 'thread';
-      top.appendChild(svgIcon(icon, 'thread-state-spacer'));
     }
   }
   const titleLabel = el('span', 'thread-title', thread.title);
@@ -333,9 +315,10 @@ export function openThreadMenu(id, anchor) {
   }, 0);
 }
 
+let lastScrolledActiveId = null;
+
 export function renderThreads() {
-  syncNewThreadHint();
-  syncSearchHint();
+  if (!sidebarHintsInitialized && (dom.newThreadKbd || dom.threadSearchKbd)) initSidebarHints();
   /* A background refresh (SSE, poll) must not clobber an in-progress inline
      rename; the rename's own finish path removes the input and re-renders. */
   closeThreadMenu();
@@ -402,7 +385,12 @@ export function renderThreads() {
     }
   }
   if (activeRow) {
-    try { activeRow.scrollIntoView({ block: 'nearest' }); } catch { /* ignore */ }
+    if (state.currentThreadId !== lastScrolledActiveId) {
+      lastScrolledActiveId = state.currentThreadId;
+      try { activeRow.scrollIntoView({ block: 'nearest' }); } catch { /* ignore */ }
+    }
+  } else if (!state.currentThreadId) {
+    lastScrolledActiveId = null;
   }
 }
 
@@ -463,7 +451,7 @@ export async function loadThreads() {
   }
 }
 
-export async function loadProjects() {
+export async function loadProjects({ render = true } = {}) {
   let projects = [];
   try {
     projects = normalizeProjects(await api('/api/projects'));
@@ -474,7 +462,7 @@ export async function loadProjects() {
   if (!projects.length) projects = projectsFromThreads();
   projects.sort((a, b) => Number(b.recent) - Number(a.recent));
   state.projects = projects;
-  renderProjectSurfaces();
+  if (render) renderProjectSurfaces();
 }
 
 export function renderProjectSurfaces() {
@@ -758,7 +746,7 @@ export function closeSidebar() {
 /* Desktop collapse: the sidebar leaves the grid and the reading column keeps
    its measure. Persisted so a reload lands in the same working shape. */
 export function applySidebarState() {
-  syncNewThreadHint();
+  if (!sidebarHintsInitialized) initSidebarHints();
   const collapsed = Boolean(state.sidebarCollapsed);
   dom.app?.classList.toggle('is-sidebar-collapsed', collapsed);
   if (dom.sidebar) {

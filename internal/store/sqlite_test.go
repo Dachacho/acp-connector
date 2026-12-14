@@ -514,8 +514,8 @@ func TestDeleteThreadCascadesMessages(t *testing.T) {
 	mustAppendMessage(t, s, AppendMessageParams{ThreadID: th.ID, Role: RoleUser, Content: "parent msg"})
 	mustAppendMessage(t, s, AppendMessageParams{ThreadID: child.ID, Role: RoleUser, Content: "child msg"})
 
-	if err := s.DeleteThread(th.ID); err != nil {
-		t.Fatalf("DeleteThread() error = %v", err)
+	if _, err := s.DeleteThreadTree(th.ID); err != nil {
+		t.Fatalf("DeleteThreadTree() error = %v", err)
 	}
 	if _, err := s.GetThread(th.ID); !errors.Is(err, sql.ErrNoRows) {
 		t.Errorf("GetThread(deleted) error = %v, want sql.ErrNoRows", err)
@@ -528,16 +528,16 @@ func TestDeleteThreadCascadesMessages(t *testing.T) {
 		t.Errorf("messages after delete = %d, want 0", len(msgs))
 	}
 
-	// Child threads are not linked by a foreign key; only their messages cascade.
-	if _, err := s.GetThread(child.ID); err != nil {
-		t.Errorf("child thread after parent delete error = %v", err)
+	// The descendant child and its messages are removed with the tree.
+	if _, err := s.GetThread(child.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("GetThread(child) error = %v, want sql.ErrNoRows", err)
 	}
 	childMsgs, err := s.ListMessages(child.ID)
 	if err != nil {
 		t.Fatalf("ListMessages(child) error = %v", err)
 	}
-	if len(childMsgs) != 1 {
-		t.Errorf("child messages = %d, want 1", len(childMsgs))
+	if len(childMsgs) != 0 {
+		t.Errorf("child messages = %d, want 0", len(childMsgs))
 	}
 }
 

@@ -45,32 +45,33 @@ func (o *ACPProvider) endTurn() {
 }
 
 func (o *ACPProvider) reap() {
-	// Serialize with ensureStarted/spawnLocked: the killed child's
-	// --app-data-dir must be fully released before a new process may reuse it.
+	// Serialize with ensureStarted: the killed child's --app-data-dir must be
+	// fully released before a new process may reuse it.
 	o.startMu.Lock()
-	defer o.startMu.Unlock()
-
 	o.mu.Lock()
 	if o.closed || o.activeTurns > 0 || o.transport == nil {
 		o.idleTimer = nil
 		o.mu.Unlock()
+		o.startMu.Unlock()
 		return
 	}
 	transport := o.transport
 	o.transport = nil
 	o.initialized = false
-	o.sessions = make(map[string]*acpSession)
+	o.sessions = make(map[string]string)
 	o.modelCache = nil
 	// Forget the current process handle so its readLoop's exit is not treated
 	// as an unexpected death (OnReap already fired below).
 	o.procDone = nil
 	o.transportGen++
 	o.idleTimer = nil
+	onReap := o.cfg.OnReap
 	o.mu.Unlock()
 
 	killTransport(transport)
-	if o.cfg.OnReap != nil {
-		o.cfg.OnReap()
+	o.startMu.Unlock()
+	if onReap != nil {
+		onReap()
 	}
 }
 
@@ -87,13 +88,16 @@ func (o *ACPProvider) ensureStarted(ctx context.Context) error {
 		o.mu.Unlock()
 		return nil
 	}
-	if o.transport == nil {
+	needSpawn := o.transport == nil
+	o.mu.Unlock()
+
+	if needSpawn {
+		// spawnLocked releases o.mu around CommandFactory so a slow
+		// subprocess launch never blocks other provider operations.
 		if err := o.spawnLocked(); err != nil {
-			o.mu.Unlock()
 			return err
 		}
 	}
-	o.mu.Unlock()
 
 	var result json.RawMessage
 	if err := o.call(ctx, "initialize", initializeParams(), &result); err != nil {
@@ -113,11 +117,17 @@ func (o *ACPProvider) ensureStarted(ctx context.Context) error {
 }
 
 // spawnLocked starts the child process, a dedicated process watcher, and the
-// reader goroutine. The caller must hold o.mu.
+// reader goroutine. The caller must hold o.startMu (which serializes startup
+// with reap); o.mu is acquired internally and released across CommandFactory
+// so a slow subprocess spawn cannot stall unrelated provider operations.
 func (o *ACPProvider) spawnLocked() error {
+	o.mu.Lock()
 	if o.closed {
+		o.mu.Unlock()
 		return errProviderClosed
 	}
+	o.mu.Unlock()
+
 	transport, err := o.cfg.CommandFactory()
 	if err != nil {
 		return fmt.Errorf("acp: start process: %w", err)
@@ -128,7 +138,14 @@ func (o *ACPProvider) spawnLocked() error {
 		}
 		return errors.New("acp: command factory returned an invalid transport")
 	}
+
 	done := make(chan struct{})
+	o.mu.Lock()
+	if o.closed {
+		o.mu.Unlock()
+		killTransport(transport)
+		return errProviderClosed
+	}
 	o.transport = transport
 	o.initialized = false
 	o.procDone = done
@@ -158,15 +175,18 @@ func (o *ACPProvider) spawnLocked() error {
 		go func() {
 			defer o.wg.Done()
 			_ = transport.Wait()
+			drainTimer := time.NewTimer(acpReadDrainWait)
+			defer drainTimer.Stop()
 			select {
 			case <-readDone:
-			case <-time.After(acpReadDrainWait):
+			case <-drainTimer.C:
 				// A descendant that inherited stdout can keep the pipe open.
 				// Do not let that hang shutdown forever.
 			}
 			exited()
 		}()
 	}
+	o.mu.Unlock()
 	return nil
 }
 
@@ -203,10 +223,22 @@ func defaultACPWorkDir() string {
 }
 
 func defaultACPCommandFactory(cfg ACPConfig) func() (*ACPTransport, error) {
+	var binaryMu sync.Mutex
+	var cachedBinary string
 	return func() (*ACPTransport, error) {
 		binary := cfg.Binary
 		if binary == "" {
-			binary = DetectACPBinary()
+			// Cache only a non-empty resolved path so installing the binary
+			// later does not require restarting the daemon.
+			binaryMu.Lock()
+			binary = cachedBinary
+			if binary == "" {
+				if found := DetectACPBinary(); found != "" {
+					cachedBinary = found
+					binary = found
+				}
+			}
+			binaryMu.Unlock()
 		}
 		if binary == "" {
 			return nil, errors.New("acp: no antigravity binary found (set ACPConfig.Binary)")
@@ -294,10 +326,12 @@ func defaultACPCommandFactory(cfg ACPConfig) func() (*ACPTransport, error) {
 				}
 				pid := cmd.Process.Pid
 				_ = syscall.Kill(-pid, syscall.SIGTERM)
+				termTimer := time.NewTimer(2 * time.Second)
+				defer termTimer.Stop()
 				select {
 				case <-waitDone:
 					killErr = waitErr
-				case <-time.After(2 * time.Second):
+				case <-termTimer.C:
 					_ = syscall.Kill(-pid, syscall.SIGKILL)
 					<-waitDone
 					killErr = waitErr

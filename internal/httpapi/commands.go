@@ -68,21 +68,6 @@ func (s *Server) discoverCommands(cwd string) []provider.CommandInfo {
 	return mergeCommands(groups...)
 }
 
-// expandableCommands mirrors discoverCommands without the provider-advertised
-// ACP commands (which never expand). It keeps native and fallback ACP entries
-// so they shadow same-named local files, exactly as the merged command list
-// does: `/new` stays a UI action even if a project command shares the name.
-func expandableCommands(cwd string) []provider.CommandInfo {
-	return mergeCommands(
-		nativeUICommands(),
-		fallbackACPCommands(),
-		projectCommands(cwd),
-		userCommands(),
-		projectSkills(cwd),
-		userSkills(),
-	)
-}
-
 func normalizeACPCommands(commands []provider.CommandInfo) []provider.CommandInfo {
 	out := make([]provider.CommandInfo, 0, len(commands))
 	for _, command := range commands {
@@ -364,16 +349,11 @@ func expandSlashPrompt(cwd, content string) string {
 		return content
 	}
 
-	command, ok := matchSlashCommand(expandableCommands(cwd), name)
-	if !ok || (command.Kind != "command" && command.Kind != "skill") || command.Path == "" {
-		// Native and ACP commands are interpreted by the UI or the provider.
+	command, rawBody, ok := findExpandableSlashFile(cwd, name)
+	if !ok {
 		return content
 	}
-	data, err := readRegularFileLimited(command.Path, slashInstructionsMaxBytes)
-	if err != nil {
-		return content
-	}
-	body := strings.TrimSpace(parseSlashDoc(string(data)).body)
+	body := strings.TrimSpace(rawBody)
 	if body == "" {
 		return content
 	}
@@ -394,6 +374,126 @@ func expandSlashPrompt(cwd, content string) string {
 	builder.WriteString("\n</skill_instructions>\n\n")
 	builder.WriteString(userText)
 	return builder.String()
+}
+
+// findExpandableSlashFile resolves the winning local command or skill for name
+// and returns its parsed body from the same read used to identify it, so the
+// matched markdown file is never opened twice. Native and fallback ACP commands
+// shadow local files just like expandableCommands does; callers leave those
+// unexpanded.
+func findExpandableSlashFile(cwd, name string) (provider.CommandInfo, string, bool) {
+	if _, ok := matchSlashCommand(nativeUICommands(), name); ok {
+		return provider.CommandInfo{}, "", false
+	}
+	if _, ok := matchSlashCommand(fallbackACPCommands(), name); ok {
+		return provider.CommandInfo{}, "", false
+	}
+	if strings.TrimSpace(cwd) != "" {
+		if command, body, ok := findSlashCommandInDir(filepath.Join(cwd, ".opencode", "commands"), "project", name); ok {
+			return command, body, true
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if command, body, ok := findSlashCommandInDir(filepath.Join(home, ".opencode", "commands"), "user", name); ok {
+			return command, body, true
+		}
+	}
+	if strings.TrimSpace(cwd) != "" {
+		for _, root := range []string{
+			filepath.Join(cwd, ".opencode", "skills"),
+			filepath.Join(cwd, ".agents", "skills"),
+		} {
+			if command, body, ok := findSlashSkillInRoot(root, "project", name); ok {
+				return command, body, true
+			}
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		for _, root := range []string{
+			filepath.Join(home, ".opencode", "skills"),
+			filepath.Join(home, ".gemini", ".acp-appdata", "builtin", "skills"),
+		} {
+			if command, body, ok := findSlashSkillInRoot(root, "user", name); ok {
+				return command, body, true
+			}
+		}
+	}
+	return provider.CommandInfo{}, "", false
+}
+
+func findSlashCommandInDir(dir, source, name string) (provider.CommandInfo, string, bool) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return provider.CommandInfo{}, "", false
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		filename := entry.Name()
+		if !strings.EqualFold(filepath.Ext(filename), ".md") {
+			continue
+		}
+		commandName := strings.TrimSuffix(filename, filepath.Ext(filename))
+		if commandName == "" || !strings.EqualFold(commandName, name) {
+			continue
+		}
+		path := filepath.Join(dir, filename)
+		data, err := readRegularFileLimited(path, commandReadMaxBytes)
+		if err != nil {
+			continue
+		}
+		doc := parseSlashDoc(string(data))
+		return provider.CommandInfo{
+			Name:   commandName,
+			Kind:   "command",
+			Source: source,
+			Path:   path,
+		}, slashExpansionBody(data, doc), true
+	}
+	return provider.CommandInfo{}, "", false
+}
+
+// slashExpansionBody preserves the historical expansion budget: only the
+// first slashInstructionsMaxBytes of the file contribute to the expanded body.
+func slashExpansionBody(data []byte, doc slashDoc) string {
+	if len(data) <= slashInstructionsMaxBytes {
+		return doc.body
+	}
+	return parseSlashDoc(capBytes(string(data), slashInstructionsMaxBytes)).body
+}
+
+func findSlashSkillInRoot(root, source, name string) (provider.CommandInfo, string, bool) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return provider.CommandInfo{}, "", false
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		dirName := entry.Name()
+		path := filepath.Join(root, dirName, "SKILL.md")
+		data, err := readRegularFileLimited(path, commandReadMaxBytes)
+		if err != nil {
+			continue
+		}
+		doc := parseSlashDoc(string(data))
+		skillName := strings.TrimSpace(doc.fields["name"])
+		if skillName == "" {
+			skillName = dirName
+		}
+		if skillName == "" || !strings.EqualFold(skillName, name) {
+			continue
+		}
+		return provider.CommandInfo{
+			Name:   skillName,
+			Kind:   "skill",
+			Source: source,
+			Path:   path,
+		}, slashExpansionBody(data, doc), true
+	}
+	return provider.CommandInfo{}, "", false
 }
 
 // matchSlashCommand returns the winning command for name, keeping discovery

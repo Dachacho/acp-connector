@@ -68,54 +68,30 @@ func sanitizeCost(value float64) float64 {
 }
 
 // UsageSummary aggregates usage events per provider for today (since local
-// midnight), the last seven days, and all time.
+// midnight), the last seven days, and all time in one grouped query.
 func (s *Store) UsageSummary() (map[string]ProviderUsageSummary, error) {
 	now := nowMillis()
+	todayStart := startOfLocalDayMillis(now)
+	weekStart := now - weekMillis
 
-	today, err := s.usageBucketsSince(startOfLocalDayMillis(now))
-	if err != nil {
-		return nil, err
-	}
-	week, err := s.usageBucketsSince(now - weekMillis)
-	if err != nil {
-		return nil, err
-	}
-	allTime, err := s.usageBucketsSince(0)
-	if err != nil {
-		return nil, err
-	}
-
-	summary := make(map[string]ProviderUsageSummary, len(allTime))
-	for _, buckets := range []map[string]UsageBucket{today, week, allTime} {
-		for provider := range buckets {
-			if _, ok := summary[provider]; !ok {
-				summary[provider] = ProviderUsageSummary{}
-			}
-		}
-	}
-	for provider, bucket := range today {
-		entry := summary[provider]
-		entry.Today = bucket
-		summary[provider] = entry
-	}
-	for provider, bucket := range week {
-		entry := summary[provider]
-		entry.Week = bucket
-		summary[provider] = entry
-	}
-	for provider, bucket := range allTime {
-		entry := summary[provider]
-		entry.AllTime = bucket
-		summary[provider] = entry
-	}
-	return summary, nil
-}
-
-// usageBucketsSince groups usage events at or after since (epoch millis) by
-// provider. A since of 0 means all rows.
-func (s *Store) usageBucketsSince(since int64) (map[string]UsageBucket, error) {
 	query := `SELECT provider,
 		COUNT(*),
+		COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN created_at >= ? THEN input_tokens ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN created_at >= ? THEN output_tokens ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN created_at >= ? THEN cached_read_tokens ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN created_at >= ? THEN cached_write_tokens ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN created_at >= ? THEN thought_tokens ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN created_at >= ? THEN total_tokens ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN created_at >= ? THEN cost_usd ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN created_at >= ? THEN input_tokens ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN created_at >= ? THEN output_tokens ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN created_at >= ? THEN cached_read_tokens ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN created_at >= ? THEN cached_write_tokens ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN created_at >= ? THEN thought_tokens ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN created_at >= ? THEN total_tokens ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN created_at >= ? THEN cost_usd ELSE 0 END), 0),
 		COALESCE(SUM(input_tokens), 0),
 		COALESCE(SUM(output_tokens), 0),
 		COALESCE(SUM(cached_read_tokens), 0),
@@ -123,13 +99,18 @@ func (s *Store) usageBucketsSince(since int64) (map[string]UsageBucket, error) {
 		COALESCE(SUM(thought_tokens), 0),
 		COALESCE(SUM(total_tokens), 0),
 		COALESCE(SUM(cost_usd), 0)
-		FROM usage_events`
-	args := make([]any, 0, 1)
-	if since > 0 {
-		query += ` WHERE created_at >= ?`
-		args = append(args, since)
+		FROM usage_events
+		GROUP BY provider`
+	args := make([]any, 0, 16)
+	for i := 0; i < 2; i++ {
+		since := weekStart
+		if i == 0 {
+			since = todayStart
+		}
+		for j := 0; j < 8; j++ {
+			args = append(args, since)
+		}
 	}
-	query += ` GROUP BY provider`
 
 	rows, err := s.db.Query(query, args...)
 	if err != nil {
@@ -137,23 +118,32 @@ func (s *Store) usageBucketsSince(since int64) (map[string]UsageBucket, error) {
 	}
 	defer rows.Close()
 
-	buckets := make(map[string]UsageBucket)
+	summary := make(map[string]ProviderUsageSummary)
 	for rows.Next() {
 		var (
 			provider string
-			bucket   UsageBucket
+			entry    ProviderUsageSummary
 		)
-		if err := rows.Scan(&provider, &bucket.Turns, &bucket.InputTokens, &bucket.OutputTokens,
-			&bucket.CachedReadTokens, &bucket.CachedWriteTokens, &bucket.ThoughtTokens,
-			&bucket.TotalTokens, &bucket.CostUSD); err != nil {
+		if err := rows.Scan(
+			&provider, &entry.AllTime.Turns,
+			&entry.Today.Turns, &entry.Today.InputTokens, &entry.Today.OutputTokens,
+			&entry.Today.CachedReadTokens, &entry.Today.CachedWriteTokens, &entry.Today.ThoughtTokens,
+			&entry.Today.TotalTokens, &entry.Today.CostUSD,
+			&entry.Week.Turns, &entry.Week.InputTokens, &entry.Week.OutputTokens,
+			&entry.Week.CachedReadTokens, &entry.Week.CachedWriteTokens, &entry.Week.ThoughtTokens,
+			&entry.Week.TotalTokens, &entry.Week.CostUSD,
+			&entry.AllTime.InputTokens, &entry.AllTime.OutputTokens,
+			&entry.AllTime.CachedReadTokens, &entry.AllTime.CachedWriteTokens, &entry.AllTime.ThoughtTokens,
+			&entry.AllTime.TotalTokens, &entry.AllTime.CostUSD,
+		); err != nil {
 			return nil, fmt.Errorf("store: scan usage summary: %w", err)
 		}
-		buckets[provider] = bucket
+		summary[provider] = entry
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: iterate usage summary: %w", err)
 	}
-	return buckets, nil
+	return summary, nil
 }
 
 func startOfLocalDayMillis(now int64) int64 {

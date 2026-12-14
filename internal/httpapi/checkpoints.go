@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -134,13 +133,6 @@ func (s *Server) sendWithCheckpoint(ctx context.Context, p provider.Provider, pa
 	var before checkpoint.Snapshot
 	if err = os.RemoveAll(w.Dir); err == nil {
 		before, err = capture(0)
-	}
-	if err == nil {
-		var data []byte
-		data, err = json.Marshal(before)
-		if err == nil {
-			err = os.WriteFile(filepath.Join(w.Dir, "before.json"), data, 0600)
-		}
 	}
 	if err != nil {
 		record.Notice = "Revert unavailable: " + err.Error()

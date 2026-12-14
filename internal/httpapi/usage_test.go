@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"errors"
-	"io"
 	"net/http"
 	"testing"
 
@@ -18,7 +17,6 @@ type usagePayload struct {
 		Week    store.UsageBucket   `json:"week"`
 		AllTime store.UsageBucket   `json:"allTime"`
 	} `json:"providers"`
-	Limits usageLimits `json:"limits"`
 }
 
 func TestTrackUsagePersistsAndMerges(t *testing.T) {
@@ -95,7 +93,7 @@ func TestTrackUsagePersistsAndMerges(t *testing.T) {
 	}
 }
 
-func TestUsageAggregatesProvidersAndLimits(t *testing.T) {
+func TestUsageAggregatesProviders(t *testing.T) {
 	env := newTestEnv(t, "")
 	env.acp.setTier(&provider.TierInfo{
 		Name:       "Google AI Pro",
@@ -125,13 +123,6 @@ func TestUsageAggregatesProvidersAndLimits(t *testing.T) {
 			t.Fatalf("record usage: %v", err)
 		}
 	}
-	if err := env.store.SetSetting(settingDailyTokens, "500000"); err != nil {
-		t.Fatalf("set token limit: %v", err)
-	}
-	if err := env.store.SetSetting(settingDailyCostUSD, "5"); err != nil {
-		t.Fatalf("set cost limit: %v", err)
-	}
-
 	usage := decodeResponse[usagePayload](t, env.do(t, http.MethodGet, "/api/usage", nil, ""))
 
 	acp, ok := usage.Providers[store.ProviderACP]
@@ -157,10 +148,6 @@ func TestUsageAggregatesProvidersAndLimits(t *testing.T) {
 	}
 	if opencode.Tier != nil {
 		t.Errorf("opencode tier = %+v, want nil", opencode.Tier)
-	}
-
-	if usage.Limits.DailyTokens != 500000 || usage.Limits.DailyCostUSD != 5 {
-		t.Errorf("limits = %+v, want 500000 tokens / $5", usage.Limits)
 	}
 }
 
@@ -264,78 +251,5 @@ func TestUsageQuotaErrorsDegradeCleanly(t *testing.T) {
 	}
 	if opencode := usage.Providers[store.ProviderOpenCode]; opencode.Today.Turns != 0 {
 		t.Errorf("opencode local stats = %+v, want the zero-value bucket", opencode.Today)
-	}
-}
-
-func TestUsageLimitsValidationAndPersistence(t *testing.T) {
-	env := newTestEnv(t, "")
-
-	// An empty object names no limit and must be rejected.
-	resp := env.do(t, http.MethodPut, "/api/usage/limits", map[string]any{}, "")
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Errorf("empty limits status = %d, want 400", resp.StatusCode)
-	}
-	resp.Body.Close()
-
-	for _, body := range []map[string]any{
-		{"dailyTokens": -1},
-		{"dailyCostUsd": -0.5},
-	} {
-		resp := env.do(t, http.MethodPut, "/api/usage/limits", body, "")
-		if resp.StatusCode != http.StatusBadRequest {
-			t.Errorf("negative limits %+v status = %d, want 400", body, resp.StatusCode)
-		}
-		resp.Body.Close()
-	}
-
-	// Rejected updates must not be persisted.
-	for _, key := range []string{settingDailyTokens, settingDailyCostUSD} {
-		value, err := env.store.GetSetting(key)
-		if err != nil {
-			t.Fatalf("get setting %q: %v", key, err)
-		}
-		if value != "" {
-			t.Errorf("setting %q = %q after rejected update, want empty", key, value)
-		}
-	}
-
-	// Negative zero is zero: persist "0", never "-0".
-	resp = env.doRaw(t, http.MethodPut, "/api/usage/limits", "application/json", `{"dailyCostUsd":-0.0}`)
-	if resp.StatusCode != http.StatusOK {
-		payload, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		t.Fatalf("negative zero status = %d, want 200: %s", resp.StatusCode, payload)
-	}
-	zero := decodeResponse[struct {
-		Limits usageLimits `json:"limits"`
-	}](t, resp)
-	if zero.Limits.DailyCostUSD != 0 || zero.Limits.DailyTokens != 0 {
-		t.Errorf("negative-zero limits = %+v, want 0/0", zero.Limits)
-	}
-	storedCost, err := env.store.GetSetting(settingDailyCostUSD)
-	if err != nil {
-		t.Fatalf("get cost setting: %v", err)
-	}
-	if storedCost != "0" {
-		t.Errorf("persisted dailyCostUsd = %q, want %q", storedCost, "0")
-	}
-
-	resp = env.do(t, http.MethodPut, "/api/usage/limits", map[string]any{
-		"dailyTokens":  500000,
-		"dailyCostUsd": 5.0,
-	}, "")
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("put limits status = %d, want 200", resp.StatusCode)
-	}
-	updated := decodeResponse[struct {
-		Limits usageLimits `json:"limits"`
-	}](t, resp)
-	if updated.Limits.DailyTokens != 500000 || updated.Limits.DailyCostUSD != 5.0 {
-		t.Errorf("updated limits = %+v", updated.Limits)
-	}
-
-	usage := decodeResponse[usagePayload](t, env.do(t, http.MethodGet, "/api/usage", nil, ""))
-	if usage.Limits.DailyTokens != 500000 || usage.Limits.DailyCostUSD != 5.0 {
-		t.Errorf("usage limits = %+v after PUT", usage.Limits)
 	}
 }

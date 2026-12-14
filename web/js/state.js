@@ -129,6 +129,7 @@ export const state = {
   /* Images staged in the composer for the current thread. */
   pendingAttachments: [], // { id, name, mimeType, size, file, url }
   turn: null,
+  lastAssistantText: '',
   drafts: new Map(),
   esOpen: false,
   health: null,
@@ -158,7 +159,6 @@ export const dom = {};
    instead of being reassigned from several files. */
 export const runtime = {
   composing: false,
-  drawerTimer: 0,
   usageTimer: 0,
   usageRefreshTimer: 0,
   threadsRefreshTimer: 0,
@@ -254,12 +254,55 @@ export function draftKey(threadId) {
   return `${DRAFT_PREFIX}${threadId || ''}`;
 }
 
-export function setDraft(threadId, text) {
+export const DRAFT_DEBOUNCE_MS = 250;
+
+const pendingDraftWrites = new Map(); /* threadId -> { value, timer } */
+
+function cancelPendingDraftWrite(threadId) {
+  const pending = pendingDraftWrites.get(threadId);
+  if (!pending) return;
+  if (pending.timer) {
+    try { clearTimeout(pending.timer); } catch { /* ignore */ }
+  }
+  pendingDraftWrites.delete(threadId);
+}
+
+/* In-memory drafts update synchronously; localStorage writes can be deferred
+   for typing bursts and flushed by the caller on send/switch/unload. */
+export function setDraft(threadId, text, defer = false) {
   if (!threadId) return;
   const value = String(text || '').slice(0, MAX_DRAFT_CHARS);
   if (value) state.drafts.set(threadId, value);
   else state.drafts.delete(threadId);
-  writeStored(draftKey(threadId), value);
+  if (!defer) {
+    cancelPendingDraftWrite(threadId);
+    writeStored(draftKey(threadId), value);
+    return;
+  }
+  let pending = pendingDraftWrites.get(threadId);
+  if (!pending) {
+    pending = { value, timer: 0 };
+    pendingDraftWrites.set(threadId, pending);
+    pending.timer = setTimeout(() => {
+      const current = pendingDraftWrites.get(threadId);
+      if (!current || current !== pending) return;
+      pendingDraftWrites.delete(threadId);
+      writeStored(draftKey(threadId), current.value);
+    }, DRAFT_DEBOUNCE_MS);
+  }
+  pending.value = value;
+}
+
+export function flushDraft(threadId) {
+  if (!threadId) return;
+  const pending = pendingDraftWrites.get(threadId);
+  if (!pending) return;
+  cancelPendingDraftWrite(threadId);
+  writeStored(draftKey(threadId), pending.value);
+}
+
+export function flushDrafts() {
+  for (const threadId of [...pendingDraftWrites.keys()]) flushDraft(threadId);
 }
 
 export function getDraft(threadId) {
@@ -270,6 +313,7 @@ export function getDraft(threadId) {
 
 export function discardDraft(threadId) {
   if (!threadId) return;
+  cancelPendingDraftWrite(threadId);
   state.drafts.delete(threadId);
   writeStored(draftKey(threadId), '');
 }

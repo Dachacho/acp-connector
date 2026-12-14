@@ -115,18 +115,6 @@ test('child threads hide the resolve action but keep the row menu', () => {
   assert.ok(row.querySelector('.thread-menu-btn'));
 });
 
-test('worktree threads group under their source repo', () => {
-  reset();
-  app.state.projects = [{ path: '/work/repo', name: 'repo', recent: true, isGit: true }];
-  const groups = app.threadGroups([
-    thread({ id: 'main', cwd: '/work/repo' }),
-    thread({ id: 'wt', cwd: '/cache/worktrees/repo-feature-ab12', worktreeRepo: '/work/repo', worktreeBranch: 'feature/x' }),
-  ]);
-  assert.equal(groups.length, 1);
-  assert.equal(groups[0][0], 'repo');
-  assert.equal(groups[0][1].map((item) => item.id).join(','), 'main,wt');
-});
-
 test('worktree rows show their branch', () => {
   reset();
   const row = app.threadRow(thread({ worktreeBranch: 'feature/x', worktreeRepo: '/work/repo' }));
@@ -196,11 +184,8 @@ test('idle thread rows carry no status dot at all', () => {
   reset();
   const row = app.threadRow(thread({ status: 'idle' }));
   assert.equal(row.querySelector('.thread-state'), null);
-  /* The dot's slot is still reserved so idle titles align with live rows. */
-  const spacer = row.querySelector('.thread-state-spacer');
-  assert.ok(spacer);
-  assert.equal(row.querySelector('.thread-top').children[0], spacer);
-  assert.equal(row.querySelector('.thread-top').children[1], row.querySelector('.thread-title'));
+  assert.equal(row.querySelector('.thread-state-spacer'), null);
+  assert.equal(row.querySelector('.thread-top').children[0], row.querySelector('.thread-title'));
 });
 
 test('.thread-list stretches with flex: 1 so the Resolved toggle stays pinned', () => {

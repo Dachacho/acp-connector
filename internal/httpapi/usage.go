@@ -1,26 +1,14 @@
 package httpapi
 
 import (
-	"math"
+	"context"
 	"net/http"
-	"strconv"
-	"strings"
+	"sync"
 	"time"
 
 	"github.com/Dachacho/acp-connector/internal/provider"
 	"github.com/Dachacho/acp-connector/internal/store"
 )
-
-const (
-	settingDailyTokens  = "limit_daily_tokens"
-	settingDailyCostUSD = "limit_daily_cost_usd"
-)
-
-// usageLimits is the user-configured daily budget. Zero means "no limit".
-type usageLimits struct {
-	DailyTokens  int64   `json:"dailyTokens"`
-	DailyCostUSD float64 `json:"dailyCostUsd"`
-}
 
 // usageProviderSummary is one provider's window aggregates plus optional tier
 // and subscription quota snapshot.
@@ -127,15 +115,10 @@ func (s *Server) trackUsage(threadID, providerName, model string, u *provider.Us
 	}
 }
 
-// handleUsage serves GET /api/usage: per-provider window aggregates plus the
-// configured daily budget and any subscription quota snapshot.
+// handleUsage serves GET /api/usage: per-provider window aggregates plus any
+// subscription quota snapshot.
 func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	summary, err := s.store.UsageSummary()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	limits, err := s.readUsageLimits()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -164,108 +147,51 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 
 	// Quota is a best-effort enrichment: a provider that cannot answer (signed
 	// out, upstream down, or no session observed yet) must not fail the whole
-	// usage response.
+	// usage response. Each provider is probed independently with its own
+	// timeout, matching handleModels, so one slow provider cannot delay another.
+	type quotaTarget struct {
+		name string
+		p    provider.QuotaProvider
+	}
+	targets := make([]quotaTarget, 0, len(providers))
 	for name := range providers {
-		p := s.providers[name]
-		quotaProvider, ok := p.(provider.QuotaProvider)
+		quotaProvider, ok := s.providers[name].(provider.QuotaProvider)
 		if !ok || quotaProvider == nil {
 			continue
 		}
-		quota, err := quotaProvider.Quota(r.Context())
-		if err != nil || quota == nil {
+		targets = append(targets, quotaTarget{name: name, p: quotaProvider})
+	}
+	quotas := make([]*provider.QuotaInfo, len(targets))
+	var wg sync.WaitGroup
+	for i, target := range targets {
+		wg.Add(1)
+		go func(i int, name string, quotaProvider provider.QuotaProvider) {
+			defer wg.Done()
+			defer func() {
+				if rec := recover(); rec != nil {
+					s.logger.Printf("usage: quota %s: panic: %v", name, rec)
+				}
+			}()
+			ctx, cancel := context.WithTimeout(r.Context(), defaultModelsTimeout)
+			defer cancel()
+			quota, err := quotaProvider.Quota(ctx)
+			if err != nil || quota == nil {
+				return
+			}
+			quotas[i] = quota
+		}(i, target.name, target.p)
+	}
+	wg.Wait()
+	for i, target := range targets {
+		if quotas[i] == nil {
 			continue
 		}
-		entry := providers[name]
-		entry.Quota = quota
-		providers[name] = entry
+		entry := providers[target.name]
+		entry.Quota = quotas[i]
+		providers[target.name] = entry
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"providers": providers,
-		"limits":    limits,
 	})
-}
-
-// usageLimitsRequest distinguishes an omitted limit from an explicit null or
-// zero. null is already rejected by decodeJSON.
-type usageLimitsRequest struct {
-	DailyTokens  *int64   `json:"dailyTokens"`
-	DailyCostUSD *float64 `json:"dailyCostUsd"`
-}
-
-// handleUsageLimits serves PUT /api/usage/limits. Omitted limits keep their
-// stored value; at least one must be present.
-func (s *Server) handleUsageLimits(w http.ResponseWriter, r *http.Request) {
-	var req usageLimitsRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if req.DailyTokens == nil && req.DailyCostUSD == nil {
-		writeError(w, http.StatusBadRequest, "dailyTokens or dailyCostUsd is required")
-		return
-	}
-
-	limits, err := s.readUsageLimits()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	if req.DailyTokens != nil {
-		if *req.DailyTokens < 0 {
-			writeError(w, http.StatusBadRequest, "dailyTokens must not be negative")
-			return
-		}
-		limits.DailyTokens = *req.DailyTokens
-	}
-	if req.DailyCostUSD != nil {
-		cost := *req.DailyCostUSD
-		if math.IsNaN(cost) || math.IsInf(cost, 0) {
-			writeError(w, http.StatusBadRequest, "dailyCostUsd must be a finite number")
-			return
-		}
-		if cost < 0 {
-			writeError(w, http.StatusBadRequest, "dailyCostUsd must not be negative")
-			return
-		}
-		// JSON can encode -0.0; normalize it so the persisted string is "0".
-		if cost == 0 {
-			cost = 0
-		}
-		limits.DailyCostUSD = cost
-	}
-
-	if err := s.store.SetSetting(settingDailyTokens, strconv.FormatInt(limits.DailyTokens, 10)); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if err := s.store.SetSetting(settingDailyCostUSD, strconv.FormatFloat(limits.DailyCostUSD, 'f', -1, 64)); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	writeJSON(w, http.StatusOK, map[string]any{"limits": limits})
-}
-
-// readUsageLimits reads the persisted budget. Missing or malformed values fall
-// back to zero, meaning no limit.
-func (s *Server) readUsageLimits() (usageLimits, error) {
-	var limits usageLimits
-	rawTokens, err := s.store.GetSetting(settingDailyTokens)
-	if err != nil {
-		return limits, err
-	}
-	if value, parseErr := strconv.ParseInt(strings.TrimSpace(rawTokens), 10, 64); parseErr == nil && value >= 0 {
-		limits.DailyTokens = value
-	}
-
-	rawCost, err := s.store.GetSetting(settingDailyCostUSD)
-	if err != nil {
-		return limits, err
-	}
-	if value, parseErr := strconv.ParseFloat(strings.TrimSpace(rawCost), 64); parseErr == nil && value >= 0 {
-		limits.DailyCostUSD = value
-	}
-	return limits, nil
 }

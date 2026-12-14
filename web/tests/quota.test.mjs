@@ -243,7 +243,7 @@ test('renderQuotaMeters builds one quiet footer line per provider', () => {
   delete app.dom.sidebarFoot;
 });
 
-test('normalizeProjects and threadGroups deduplicate paths case-insensitively', () => {
+test('normalizeProjects deduplicates paths case-insensitively', () => {
   const app = loadApp();
   const projects = app.normalizeProjects([
     { path: '/users/mr.mgeli/desktop/acp-connector', name: 'acp-connector', recent: true },
@@ -253,15 +253,6 @@ test('normalizeProjects and threadGroups deduplicate paths case-insensitively', 
   assert.equal(projects[0].path, '/Users/mr.mgeli/Desktop/acp-connector');
   assert.equal(projects[0].recent, true);
   assert.equal(projects[0].isGit, true);
-
-  app.state.projects = projects;
-  const groups = app.threadGroups([
-    { id: 't1', cwd: '/users/mr.mgeli/desktop/acp-connector', title: 'A' },
-    { id: 't2', cwd: '/Users/mr.mgeli/Desktop/acp-connector', title: 'B' },
-  ]);
-  assert.equal(groups.length, 1);
-  assert.equal(groups[0][0], 'acp-connector');
-  assert.equal(groups[0][1].length, 2);
 });
 
 test('usage table compares the supplied provider totals across periods', () => {

@@ -1,16 +1,17 @@
 package httpapi
 
 import (
-	"context"
-	"fmt"
 	"strings"
 
-	"github.com/Dachacho/acp-connector/internal/mcp"
 	"github.com/Dachacho/acp-connector/internal/provider"
 	"github.com/Dachacho/acp-connector/internal/store"
 )
 
 // --- mirrored ACP-native subagents ---------------------------------------
+
+// maxNativeMirrorTools bounds the seen-tool tombstones kept for one native
+// subagent so a long-running child cannot grow the map without limit.
+const maxNativeMirrorTools = 200
 
 // nativeMirror is the synthetic read-only thread recording one ACP-native
 // subagent. ACP exposes no separate conversation for invoke_subagent children
@@ -23,9 +24,10 @@ type nativeMirror struct {
 	title    string
 	// provider is the parent's provider (acp or codex): the mirror belongs to
 	// whichever agent declared the subagent, not to ACP by default.
-	provider string
-	turn     *turnState
-	tools    map[string]struct{}
+	provider  string
+	turn      *turnState
+	tools     map[string]struct{}
+	toolOrder []string
 	// done marks a terminal mirror that stays registered until its parent turn
 	// ends. Codex can repeat the terminal signal (collab call and subagent
 	// activity); recreating the mirror would duplicate the child thread.
@@ -121,7 +123,14 @@ func (s *Server) mirrorNativeSubagent(parent *store.Thread, providerName string,
 		}, m.threadID)
 		if tool.Status == "completed" || tool.Status == "failed" {
 			if _, seen := m.tools[tool.ID]; !seen {
+				if len(m.tools) >= maxNativeMirrorTools && len(m.toolOrder) > 0 {
+					oldest := m.toolOrder[0]
+					m.toolOrder[0] = ""
+					m.toolOrder = m.toolOrder[1:]
+					delete(m.tools, oldest)
+				}
 				m.tools[tool.ID] = struct{}{}
+				m.toolOrder = append(m.toolOrder, tool.ID)
 				line := strings.TrimSpace(tool.Name + ": " + tool.Summary)
 				if line == "" {
 					line = tool.Name
@@ -227,81 +236,4 @@ func (s *Server) releaseNativeMirror(subID string, m *nativeMirror) {
 		delete(s.nativeMirrors, subID)
 	}
 	s.mu.Unlock()
-}
-
-func (s *Server) publishSubagent(task *delegateTask, status, text string) {
-	if task.parentID == "" {
-		return
-	}
-	if status == "running" && !task.active() {
-		// The task already reached a terminal state (for example a cancellation
-		// won) and must not flip back to running in the UI.
-		return
-	}
-	summary := truncateTail(strings.TrimSpace(text), subagentLimit)
-	event := provider.StreamEvent{
-		Type:          provider.EventSubagent,
-		ThreadID:      task.parentID,
-		ToolID:        task.id,
-		ToolName:      task.title,
-		Status:        status,
-		Summary:       summary,
-		ChildThreadID: task.childID(),
-	}
-	// Keep the parent's in-flight snapshot current so switching back to the
-	// parent mid-turn still shows the delegated card.
-	s.mu.Lock()
-	parentTurn := s.turns[task.parentID]
-	s.mu.Unlock()
-	if parentTurn != nil {
-		s.publishTurnEvent(s.hubFor(task.parentID), parentTurn, event, task.parentID)
-		return
-	}
-	s.hubFor(task.parentID).publish(event)
-}
-
-// CancelTask implements mcp.Delegator. The first terminal transition wins: a
-// cancellation that loses the race returns the status that already won.
-func (s *Server) CancelTask(_ context.Context, taskID string) (mcp.DelegateStatus, error) {
-	s.mu.Lock()
-	task := s.tasks[strings.TrimSpace(taskID)]
-	s.mu.Unlock()
-	if task == nil {
-		return mcp.DelegateStatus{}, fmt.Errorf("unknown task: %s", taskID)
-	}
-	if !task.finish("cancelled", "", "") {
-		return task.snapshot(), nil
-	}
-
-	// cancelTurn records a pending cancellation when the turn is not armed yet,
-	// so a cancellation during the reservation window is never dropped.
-	task.cancel()
-	s.updateSubagentCard(task, "cancelled", "cancelled")
-	s.publishSubagent(task, "cancelled", "cancelled")
-
-	childID := task.childID()
-	if childID == "" {
-		// Still reserving the child thread: runDelegated reports the terminal
-		// status as soon as the turn starts.
-		return task.snapshot(), nil
-	}
-	if p := s.providers[store.ProviderOpenCode]; p != nil {
-		if child, err := s.store.GetThread(childID); err == nil {
-			ctx, cancel := context.WithTimeout(context.Background(), cancelProviderWait)
-			_ = p.Cancel(ctx, sessionIDFor(child, store.ProviderOpenCode))
-			cancel()
-		}
-	}
-	return task.snapshot(), nil
-}
-
-// TaskResult implements mcp.Delegator.
-func (s *Server) TaskResult(_ context.Context, taskID string) (mcp.DelegateStatus, error) {
-	s.mu.Lock()
-	task := s.tasks[strings.TrimSpace(taskID)]
-	s.mu.Unlock()
-	if task == nil {
-		return mcp.DelegateStatus{}, fmt.Errorf("unknown task: %s", taskID)
-	}
-	return task.snapshot(), nil
 }

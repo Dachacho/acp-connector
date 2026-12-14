@@ -60,7 +60,7 @@ func (s *Server) startMirroredChild(parent *store.Thread, event provider.StreamE
 
 	releaseWorkspace := s.watchWorkspace(child.CWD)
 	cardID := s.persistChildCard(parent.ID, sessionID, child.ID, title)
-	s.publishChildCard(parent.ID, sessionID, child.ID, title, "running", "")
+	s.publishSubagentCard(parent.ID, sessionID, child.ID, title, "running", "")
 	if !s.spawn(func() {
 		defer releaseWorkspace()
 		s.watchChildSession(ctx, turn, child, sessionID, cardID, parent.ID, title)
@@ -98,37 +98,7 @@ func (s *Server) watchChildSession(ctx context.Context, turn *turnState, child *
 		err = errors.New("opencode provider cannot watch sessions")
 	}
 
-	lastSeq := 0
-	if strings.TrimSpace(finalText) != "" {
-		if row, appendErr := s.store.AppendMessage(store.AppendMessageParams{
-			ThreadID: child.ID,
-			Role:     store.RoleAssistant,
-			Provider: store.ProviderOpenCode,
-			Model:    child.ActiveModel,
-			Content:  finalText,
-		}); appendErr == nil {
-			lastSeq = row.Seq
-		} else {
-			s.logger.Printf("persist mirrored child message: %v", appendErr)
-		}
-	}
-	for _, summary := range summaries {
-		if strings.TrimSpace(summary) == "" {
-			continue
-		}
-		if row, appendErr := s.store.AppendMessage(store.AppendMessageParams{
-			ThreadID: child.ID,
-			Role:     store.RoleToolSummary,
-			Provider: store.ProviderOpenCode,
-			Model:    child.ActiveModel,
-			Content:  summary,
-		}); appendErr == nil {
-			lastSeq = row.Seq
-		}
-	}
-	if lastSeq > 0 {
-		_ = s.store.SetSyncedSeq(child.ID, store.ProviderOpenCode, lastSeq)
-	}
+	s.persistTurnOutput(child.ID, store.ProviderOpenCode, child.ActiveModel, 0, finalText, summaries)
 
 	status := "done"
 	threadStatus := store.StatusIdle
@@ -152,18 +122,32 @@ func (s *Server) watchChildSession(ctx context.Context, turn *turnState, child *
 	s.finishTurn(h, turn, child.ID, terminal)
 }
 
-// persistChildCard appends the parent-thread card for a mirrored child and
-// returns its message id so the terminal status can rewrite it.
-func (s *Server) persistChildCard(parentID, sessionID, childThreadID, title string) string {
-	data, err := json.Marshal(subagentCard{
+// newSubagentCard builds the persisted JSON card content for a child.
+func newSubagentCard(taskID, childThreadID, title, status, summary string) subagentCard {
+	return subagentCard{
 		Kind:          "subagent",
-		TaskID:        sessionID,
+		TaskID:        taskID,
 		ChildThreadID: childThreadID,
 		Title:         title,
-		Status:        "running",
-	})
+		Status:        status,
+		Summary:       truncateTail(strings.TrimSpace(summary), subagentLimit),
+	}
+}
+
+// storeSubagentCard appends the parent-thread card message when cardID is
+// empty, or rewrites that message otherwise, returning its message id.
+func (s *Server) storeSubagentCard(cardID, parentID string, card subagentCard) string {
+	data, err := json.Marshal(card)
 	if err != nil {
-		return ""
+		return cardID
+	}
+	if cardID != "" {
+		if err := s.store.UpdateMessageContent(cardID, string(data)); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			// ErrNoRows is expected when the parent thread was deleted while the
+			// child was finishing; the cascade removed its card message.
+			s.logger.Printf("update subagent card: %v", err)
+		}
+		return cardID
 	}
 	msg, err := s.store.AppendMessage(store.AppendMessageParams{
 		ThreadID: parentID,
@@ -171,41 +155,23 @@ func (s *Server) persistChildCard(parentID, sessionID, childThreadID, title stri
 		Content:  string(data),
 	})
 	if err != nil {
-		s.logger.Printf("persist child card: %v", err)
+		s.logger.Printf("persist subagent card: %v", err)
 		return ""
 	}
 	return msg.ID
 }
 
-// updateChildCard rewrites the persisted card and publishes the terminal
-// subagent_update so the live card flips too.
-func (s *Server) updateChildCard(cardID, parentID, sessionID, childThreadID, title, status, summary string) {
-	if cardID != "" {
-		data, err := json.Marshal(subagentCard{
-			Kind:          "subagent",
-			TaskID:        sessionID,
-			ChildThreadID: childThreadID,
-			Title:         title,
-			Status:        status,
-			Summary:       truncateTail(strings.TrimSpace(summary), subagentLimit),
-		})
-		if err == nil {
-			if err := s.store.UpdateMessageContent(cardID, string(data)); err != nil && !errors.Is(err, sql.ErrNoRows) {
-				s.logger.Printf("update child card: %v", err)
-			}
-		}
-	}
-	s.publishChildCard(parentID, sessionID, childThreadID, title, status, summary)
-}
-
-// publishChildCard emits a subagent_update for a mirrored child. When the
+// publishSubagentCard emits a subagent_update for a child card. When the
 // parent turn is active the event also updates its snapshot; after the turn
 // ends it goes straight to the hub so the card still flips.
-func (s *Server) publishChildCard(parentID, sessionID, childThreadID, title, status, summary string) {
+func (s *Server) publishSubagentCard(parentID, toolID, childThreadID, title, status, summary string) {
+	if parentID == "" {
+		return
+	}
 	event := provider.StreamEvent{
 		Type:          provider.EventSubagent,
 		ThreadID:      parentID,
-		ToolID:        sessionID,
+		ToolID:        toolID,
 		ToolName:      title,
 		Status:        status,
 		Summary:       truncateTail(strings.TrimSpace(summary), subagentLimit),
@@ -219,4 +185,19 @@ func (s *Server) publishChildCard(parentID, sessionID, childThreadID, title, sta
 		return
 	}
 	s.hubFor(parentID).publish(event)
+}
+
+// persistChildCard appends the parent-thread card for a mirrored child and
+// returns its message id so the terminal status can rewrite it.
+func (s *Server) persistChildCard(parentID, sessionID, childThreadID, title string) string {
+	return s.storeSubagentCard("", parentID, newSubagentCard(sessionID, childThreadID, title, "running", ""))
+}
+
+// updateChildCard rewrites the persisted card and publishes the terminal
+// subagent_update so the live card flips too.
+func (s *Server) updateChildCard(cardID, parentID, sessionID, childThreadID, title, status, summary string) {
+	if cardID != "" {
+		s.storeSubagentCard(cardID, parentID, newSubagentCard(sessionID, childThreadID, title, status, summary))
+	}
+	s.publishSubagentCard(parentID, sessionID, childThreadID, title, status, summary)
 }

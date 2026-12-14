@@ -189,18 +189,13 @@ func (s *Server) dispatchQueued(threadID string, item provider.QueuedPrompt) {
 		s.removeAttachmentFiles(queueAttachments(item))
 		return
 	}
-	providerName := item.Provider
-	if !knownProvider(providerName) {
-		providerName = thread.ActiveProvider
-	}
-	model := item.Model
-	if model == "" {
-		if providerName == thread.ActiveProvider {
-			model = thread.ActiveModel
-		}
-		if model == "" {
-			model = defaultModel(providerName)
-		}
+	providerName, model := resolveThreadProviderModel(thread, item.Provider, item.Model)
+	if s.providers[providerName] == nil {
+		// The provider disappeared while the prompt sat in the queue. Restore
+		// the item instead of starting a turn that would panic in runTurn.
+		s.requeueFront(threadID, item, false)
+		s.publishQueue(threadID)
+		return
 	}
 	if _, _, err := s.launchTurn(context.Background(), thread, providerName, model, item.Content, queueAttachments(item)); err != nil {
 		s.requeueFront(threadID, item, errors.Is(err, errTurnRunning))

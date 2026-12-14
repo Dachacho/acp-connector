@@ -22,10 +22,9 @@ export const codeViewer = {
 export function applyCodeWrap() {
   const wrapped = Boolean(codeViewer.wrapped);
   dom.codeBody?.classList.toggle('is-wrapped', wrapped);
-  const wrapBtn = document.getElementById('wrapCodeBtn');
-  if (wrapBtn) {
-    wrapBtn.classList.toggle('is-active', wrapped);
-    wrapBtn.setAttribute('aria-pressed', String(wrapped));
+  if (dom.wrapCodeBtn) {
+    dom.wrapCodeBtn.classList.toggle('is-active', wrapped);
+    dom.wrapCodeBtn.setAttribute('aria-pressed', String(wrapped));
   }
 }
 
@@ -48,10 +47,18 @@ export function showCodeDrawer() {
 
 export function closeCodeViewer(keepBackdrop = false) {
   if (!dom.codeDrawer || dom.codeDrawer.hidden) return;
+  codeViewer.loadSeq += 1; /* invalidate any in-flight openCodeTarget */
   dom.codeDrawer.classList.remove('is-open');
   if (!keepBackdrop) dom.drawerBackdrop.classList.remove('is-open');
   dom.codeDrawer.setAttribute('aria-hidden', 'true');
   clearTimeout(codeViewer.timer);
+  /* Release the large source strings as soon as the drawer closes; tab
+     metadata/paths stay so reopening can refetch in place. */
+  for (const tab of codeViewer.tabs) {
+    tab.content = '';
+    tab.entries = [];
+    tab.unloaded = true;
+  }
   codeViewer.timer = setTimeout(() => {
     dom.codeDrawer.hidden = true;
     dom.codeBody.replaceChildren(); /* release large highlighted DOM once hidden */
@@ -70,6 +77,18 @@ export function resetCodeViewer() {
 
 export function activeCodeTab() {
   return codeViewer.tabs.find((t) => t.path === codeViewer.activePath) || null;
+}
+
+function activateCodeTab(tab) {
+  if (tab.unloaded) {
+    const target = tab.line > 0
+      ? (tab.endLine > tab.line ? `${tab.path}:${tab.line}-${tab.endLine}` : `${tab.path}:${tab.line}`)
+      : tab.path;
+    openCodeTarget(target);
+    return;
+  }
+  codeViewer.activePath = tab.path;
+  renderCodeViewer();
 }
 
 export function renderCodeTabs() {
@@ -98,15 +117,11 @@ export function renderCodeTabs() {
     });
     btn.appendChild(closeBtn);
 
-    btn.addEventListener('click', () => {
-      codeViewer.activePath = tab.path;
-      renderCodeViewer();
-    });
+    btn.addEventListener('click', () => activateCodeTab(tab));
     btn.addEventListener('keydown', (event) => {
       if (event.key === 'Enter' || event.key === ' ') {
         event.preventDefault();
-        codeViewer.activePath = tab.path;
-        renderCodeViewer();
+        activateCodeTab(tab);
       }
     });
     frag.appendChild(btn);
@@ -124,8 +139,10 @@ export function closeCodeTab(path) {
     return;
   }
   if (codeViewer.activePath === path) {
+    codeViewer.activePath = '';
     const next = codeViewer.tabs[Math.min(idx, codeViewer.tabs.length - 1)];
-    codeViewer.activePath = next.path;
+    activateCodeTab(next);
+    return;
   }
   renderCodeViewer();
 }
@@ -134,6 +151,28 @@ export function closeCodeTab(path) {
    inputs render as plain text to keep the tab responsive and under budget. */
 export function shouldHighlightLine(contentLength, lineLength) {
   return contentLength <= 50000 && lineLength <= 2000;
+}
+
+/* Token spans may contain newlines (block comments, template literals). Split
+   the single highlight pass into per-line fragments while keeping each token's
+   class continuous across the line break. */
+function splitHighlightedCodeLines(fragment, lineCount) {
+  const lines = Array.from({ length: Math.max(1, lineCount) }, () => document.createDocumentFragment());
+  let lineIndex = 0;
+  for (const node of [...(fragment.childNodes || [])]) {
+    const isElement = Boolean(node.tagName && node.className);
+    const parts = String(node.textContent || '').split('\n');
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (part) {
+        const target = lines[Math.min(lineIndex, lines.length - 1)];
+        if (isElement) target.appendChild(el(node.tagName.toLowerCase(), node.className, part));
+        else target.appendChild(document.createTextNode(part));
+      }
+      if (i < parts.length - 1) lineIndex++;
+    }
+  }
+  return lines;
 }
 
 export function renderCodeViewer() {
@@ -148,8 +187,7 @@ export function renderCodeViewer() {
   dom.codeFilePath.title = tab.path;
   const hideTextActions = Boolean(tab.isDir || tab.binary || !tab.content);
   dom.copyCodeBtn.hidden = hideTextActions;
-  const wrapBtn = document.getElementById('wrapCodeBtn');
-  if (wrapBtn) wrapBtn.hidden = hideTextActions;
+  if (dom.wrapCodeBtn) dom.wrapCodeBtn.hidden = hideTextActions;
   applyCodeWrap();
 
   const frag = document.createDocumentFragment();
@@ -196,6 +234,13 @@ export function renderCodeViewer() {
   const content = String(tab.content || '');
   const contentLength = content.length;
   const lines = content.split('\n');
+  let maxLineLength = 0;
+  for (const line of lines) {
+    if (line.length > maxLineLength) maxLineLength = line.length;
+  }
+  const highlightedLines = contentLength > 0 && shouldHighlightLine(contentLength, maxLineLength)
+    ? splitHighlightedCodeLines(highlightCode(content, tab.lang || ''), lines.length)
+    : null;
   const startLine = tab.line > 0 ? tab.line : 0;
   const endLine = tab.endLine >= startLine && startLine > 0 ? tab.endLine : startLine;
 
@@ -211,10 +256,12 @@ export function renderCodeViewer() {
     }
     const tdLn = el('td', 'code-ln', String(ln));
     const tdSrc = el('td', 'code-src');
-    if (lines[i].length && shouldHighlightLine(contentLength, lines[i].length)) {
-      tdSrc.appendChild(highlightCode(lines[i], tab.lang || ''));
+    if (lines[i].length) {
+      const lineFragment = highlightedLines ? highlightedLines[i] : null;
+      if (lineFragment && lineFragment.childNodes.length) tdSrc.appendChild(lineFragment);
+      else tdSrc.textContent = lines[i];
     } else {
-      tdSrc.textContent = lines[i] || ' ';
+      tdSrc.textContent = ' ';
     }
     tr.append(tdLn, tdSrc);
     tbody.appendChild(tr);
@@ -266,8 +313,9 @@ export async function openCodeTarget(target) {
     renderCodeViewer();
   } catch (err) {
     if (seq !== codeViewer.loadSeq) return; /* stale error: never clobber a newer open */
-    if (codeViewer.tabs.length) {
-      /* Restore the active tab so a failure never leaves "Loading…" behind. */
+    const current = activeCodeTab();
+    if (current && !current.unloaded) {
+      /* Restore the active loaded tab so a failure never leaves "Loading…" behind. */
       renderCodeViewer();
     } else {
       dom.codeFileName.textContent = basename(target);

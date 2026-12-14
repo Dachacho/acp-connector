@@ -26,14 +26,24 @@ type ringEntry struct {
 	data []byte
 }
 
+// hubEvent is one pre-marshaled frame delivered to live subscribers. The
+// embedded event keeps the typed fields available to callers that inspect it.
+type hubEvent struct {
+	provider.StreamEvent
+	data []byte
+}
+
 // hub fans normalized StreamEvents out to SSE subscribers of one thread. It
 // also keeps a bounded replay ring so a reconnecting client can resume from its
 // Last-Event-ID instead of losing the events sent while it was away.
 type hub struct {
-	mu           sync.Mutex
+	mu sync.Mutex
+	// publishMu serializes publish calls end-to-end so sequence assignment,
+	// out-of-lock JSON marshaling, ring append, and live fan-out stay ordered.
+	publishMu    sync.Mutex
 	next         uint64
 	seq          int64
-	subs         map[uint64]chan provider.StreamEvent
+	subs         map[uint64]chan hubEvent
 	ring         []ringEntry
 	ringBytes    int
 	lastActivity time.Time
@@ -41,7 +51,7 @@ type hub struct {
 }
 
 func newHub() *hub {
-	return &hub{subs: make(map[uint64]chan provider.StreamEvent), lastActivity: time.Now()}
+	return &hub{subs: make(map[uint64]chan hubEvent), lastActivity: time.Now()}
 }
 
 // evictIdle atomically marks the hub closed when it has no subscribers and has
@@ -59,7 +69,7 @@ func (h *hub) evictIdle(now time.Time, ttl time.Duration) bool {
 
 // sseSubscription is one SSE client's channel plus the replay it missed.
 type sseSubscription struct {
-	events  <-chan provider.StreamEvent
+	events  <-chan hubEvent
 	replay  []ringEntry
 	evicted bool
 	seq     int64
@@ -69,6 +79,8 @@ type sseSubscription struct {
 // subscribeFrom registers a subscriber and atomically captures the replay
 // entries it needs, so no event can slip between replay and live streaming.
 func (h *hub) subscribeFrom(after int64) *sseSubscription {
+	h.publishMu.Lock()
+	defer h.publishMu.Unlock()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -98,7 +110,7 @@ func (h *hub) subscribeFrom(after int64) *sseSubscription {
 
 	h.next++
 	id := h.next
-	ch := make(chan provider.StreamEvent, sseSubscriberQueue)
+	ch := make(chan hubEvent, sseSubscriberQueue)
 	if h.closed {
 		close(ch)
 		sub.events = ch
@@ -123,25 +135,41 @@ func (h *hub) subscribeFrom(after int64) *sseSubscription {
 // with Last-Event-ID and replays the gap from the ring, including terminal
 // events.
 func (h *hub) publish(event provider.StreamEvent) provider.StreamEvent {
+	h.publishMu.Lock()
+	defer h.publishMu.Unlock()
+
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.closed {
+		h.mu.Unlock()
 		return event
 	}
 	h.lastActivity = time.Now()
 	h.seq++
 	event.Seq = h.seq
-	if data, err := json.Marshal(event); err == nil {
+	h.mu.Unlock()
+
+	// Marshal once per event, outside the hub lock, and share the payload with
+	// the replay ring and every live subscriber.
+	data, err := json.Marshal(event)
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return event
+	}
+	if err == nil {
 		h.ring = append(h.ring, ringEntry{seq: event.Seq, data: data})
 		h.ringBytes += len(data)
 		for h.ringBytes > sseReplayBytes && len(h.ring) > 1 {
 			h.ringBytes -= len(h.ring[0].data)
+			h.ring[0] = ringEntry{}
 			h.ring = h.ring[1:]
 		}
 	}
+	frame := hubEvent{StreamEvent: event, data: data}
 	for id, ch := range h.subs {
 		select {
-		case ch <- event:
+		case ch <- frame:
 			continue
 		default:
 		}
@@ -232,18 +260,23 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case event, open := <-sub.events:
+		case frame, open := <-sub.events:
 			if !open {
 				return
 			}
-			if event.ThreadID == "" {
-				event.ThreadID = id
+			data := frame.data
+			if len(data) == 0 {
+				event := frame.StreamEvent
+				if event.ThreadID == "" {
+					event.ThreadID = id
+				}
+				var err error
+				data, err = json.Marshal(event)
+				if err != nil {
+					continue
+				}
 			}
-			data, err := json.Marshal(event)
-			if err != nil {
-				continue
-			}
-			if _, err := fmt.Fprintf(w, "id: %d\ndata: %s\n\n", event.Seq, data); err != nil {
+			if _, err := fmt.Fprintf(w, "id: %d\ndata: %s\n\n", frame.Seq, data); err != nil {
 				return
 			}
 			flusher.Flush()

@@ -27,12 +27,13 @@ func scanThread(sc rowScanner) (Thread, error) {
 		parent       sql.NullString
 		ocSess       sql.NullString
 		acpSess      sql.NullString
+		codexSess    sql.NullString
 		resolvedAt   sql.NullInt64
 	)
 	if err := sc.Scan(
 		&th.ID, &th.Title, &th.CWD, &branch, &worktreeRepo, &parent,
 		&th.ActiveProvider, &th.ActiveModel, &ocSess, &acpSess,
-		&th.OpenCodeSyncedSeq, &th.ACPSyncedSeq, &th.CodexSessionID, &th.CodexSyncedSeq, &th.Status, &resolvedAt,
+		&th.OpenCodeSyncedSeq, &th.ACPSyncedSeq, &codexSess, &th.CodexSyncedSeq, &th.Status, &resolvedAt,
 		&th.CreatedAt, &th.UpdatedAt, &th.ChildCount,
 	); err != nil {
 		return Thread{}, err
@@ -42,6 +43,7 @@ func scanThread(sc rowScanner) (Thread, error) {
 	th.ParentThreadID = stringPtr(parent)
 	th.OpenCodeSessionID = stringPtr(ocSess)
 	th.ACPSessionID = stringPtr(acpSess)
+	th.CodexSessionID = stringPtr(codexSess)
 	if resolvedAt.Valid {
 		v := resolvedAt.Int64
 		th.Resolved = true
@@ -247,14 +249,6 @@ func (s *Store) SetThreadWorktreeRepo(id, repo string) error {
 	}
 	if affected == 0 {
 		return sql.ErrNoRows
-	}
-	return nil
-}
-
-// DeleteThread deletes a thread; its messages cascade.
-func (s *Store) DeleteThread(id string) error {
-	if _, err := s.db.Exec(`DELETE FROM threads WHERE id = ?`, id); err != nil {
-		return fmt.Errorf("store: delete thread %q: %w", id, err)
 	}
 	return nil
 }

@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -33,10 +32,6 @@ var defaultProjectRootNames = []string{
 // FolderPicker opens a native folder chooser. cancelled is true when the user
 // dismissed the dialog without picking anything.
 type FolderPicker func(ctx context.Context) (path string, cancelled bool, err error)
-
-// errFolderPickerUnsupported is reported when no native picker exists for the
-// current platform.
-var errFolderPickerUnsupported = errors.New("folder picker is not supported on this platform")
 
 // projectEntry is one selectable project directory.
 type projectEntry struct {
@@ -93,10 +88,23 @@ func (s *Server) handleListProjects(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 	sort.Strings(discovered)
+	// discoverRepos already confirmed each path is an existing directory with
+	// a .git entry, so append directly without repeating os.Stat/isGitRepo.
 	for _, path := range discovered {
-		if !add(path, false) {
+		clean := cleanProjectPath(path)
+		if clean == "" || seen[clean] {
+			continue
+		}
+		if len(projects) >= maxProjectEntries {
 			break
 		}
+		seen[clean] = true
+		projects = append(projects, projectEntry{
+			Path:   clean,
+			Name:   filepath.Base(clean),
+			Recent: false,
+			IsGit:  true,
+		})
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"projects": projects})
@@ -179,10 +187,6 @@ func (s *Server) handlePickFolder(w http.ResponseWriter, r *http.Request) {
 
 	path, cancelled, err := picker(ctx)
 	if err != nil {
-		if errors.Is(err, errFolderPickerUnsupported) {
-			writeError(w, http.StatusNotImplemented, err.Error())
-			return
-		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -190,16 +194,7 @@ func (s *Server) handlePickFolder(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"cancelled": true})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"path": cleanPickedPath(path)})
-}
-
-// cleanPickedPath drops the trailing slash osascript appends, except for "/".
-func cleanPickedPath(path string) string {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return ""
-	}
-	return filepath.Clean(path)
+	writeJSON(w, http.StatusOK, map[string]any{"path": cleanProjectPath(path)})
 }
 
 // darwinFolderPicker shows the native macOS "Select project folder" dialog.

@@ -243,7 +243,6 @@ export function createSubagentCard(seed = {}) {
   const head = el('summary', 'subagent-head');
   head.appendChild(svgIcon('branch', 'ic agent-icon'));
   head.appendChild(el('span', 'subagent-name', seed.title || 'subagent'));
-  if (taskId) head.appendChild(el('span', 'subagent-id', taskId.length > 22 ? `${taskId.slice(0, 22)}…` : taskId));
   const inlineOpen = el('span', 'subagent-open-inline', 'Open →');
   inlineOpen.setAttribute('role', 'button');
   inlineOpen.tabIndex = 0;
@@ -543,8 +542,11 @@ export function refreshSubagentLive(card) {
   renderLiveInline(card.liveWrap, live);
 }
 
-/* Re-render open subagent cards when their child thread streams. */
-export function refreshOpenSubagentLive(threadId) {
+const PENDING_SUBAGENT_REFRESH = new Set();
+
+let subagentRefreshFrame = 0;
+
+function flushOpenSubagentLive(threadId) {
   const seen = new Set();
   const turn = state.turn;
   if (turn?.subs?.size) {
@@ -561,14 +563,37 @@ export function refreshOpenSubagentLive(threadId) {
   }
 }
 
+function runSubagentRefreshFrame() {
+  subagentRefreshFrame = 0;
+  const pending = [...PENDING_SUBAGENT_REFRESH];
+  PENDING_SUBAGENT_REFRESH.clear();
+  for (const threadId of pending) flushOpenSubagentLive(threadId);
+}
+
+/* Coalesce token-rate child updates into one DOM pass per animation frame. */
+export function refreshOpenSubagentLive(threadId) {
+  if (!threadId) return;
+  PENDING_SUBAGENT_REFRESH.add(threadId);
+  if (subagentRefreshFrame) return;
+  if (typeof requestAnimationFrame === 'function') {
+    subagentRefreshFrame = requestAnimationFrame(runSubagentRefreshFrame);
+  } else if (typeof setTimeout === 'function') {
+    subagentRefreshFrame = setTimeout(runSubagentRefreshFrame, 16);
+  } else {
+    runSubagentRefreshFrame();
+  }
+}
+
 export function renderLiveInline(container, live) {
+  const previousThought = container.querySelector?.('.thought');
+  const thoughtWasOpen = Boolean(previousThought?.open);
   container.replaceChildren();
   if (!live || !liveHasContent(live)) return;
   const wrap = el('div', 'subagent-live-body');
 
   if (live.thought) {
     const thought = el('details', 'thought');
-    thought.open = false;
+    thought.open = thoughtWasOpen;
     const summary = el('summary');
     summary.append(el('span', 'chev'), el('span', 'thought-label', 'Live thought'));
     const body = el('div', 'thought-body', live.thought);

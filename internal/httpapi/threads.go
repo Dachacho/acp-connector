@@ -55,8 +55,20 @@ func (s *Server) backfillWorktreeRepo(thread *store.Thread) {
 	if thread.WorktreeBranch == nil || thread.WorktreeRepo != nil {
 		return
 	}
+	s.mu.Lock()
+	_, missed := s.worktreeRepoMisses[thread.CWD]
+	s.mu.Unlock()
+	if missed {
+		return
+	}
 	repo, err := worktreeSourceRepo(thread.CWD)
 	if err != nil || repo == "" {
+		s.mu.Lock()
+		if s.worktreeRepoMisses == nil {
+			s.worktreeRepoMisses = make(map[string]struct{})
+		}
+		s.worktreeRepoMisses[thread.CWD] = struct{}{}
+		s.mu.Unlock()
 		return
 	}
 	if err := s.store.SetThreadWorktreeRepo(thread.ID, repo); err != nil {
@@ -333,7 +345,12 @@ func (s *Server) handleDeleteThread(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 
 	s.checkpoints.gate.RLock()
-	defer s.checkpoints.gate.RUnlock()
+	gateLocked := true
+	defer func() {
+		if gateLocked {
+			s.checkpoints.gate.RUnlock()
+		}
+	}()
 	// One transaction removes the thread and every delegated descendant.
 	threads, err := s.store.DeleteThreadTree(id)
 	if err != nil {
@@ -386,6 +403,13 @@ func (s *Server) handleDeleteThread(w http.ResponseWriter, r *http.Request) {
 		}
 		delete(s.tasks, taskID)
 	}
+	for subID, mirror := range s.nativeMirrors {
+		_, threadGone := deleted[mirror.threadID]
+		_, parentGone := deleted[mirror.parentID]
+		if threadGone || parentGone {
+			delete(s.nativeMirrors, subID)
+		}
+	}
 	s.mu.Unlock()
 
 	for threadID, turn := range turns {
@@ -405,6 +429,11 @@ func (s *Server) handleDeleteThread(w http.ResponseWriter, r *http.Request) {
 	for _, h := range hubs {
 		h.close()
 	}
+	// The database rows are gone and runtime state is torn down; release the
+	// checkpoint gate before any git subprocess I/O (workspace/worktree removal)
+	// so a long git call cannot block concurrent restores or admissions.
+	gateLocked = false
+	s.checkpoints.gate.RUnlock()
 	var kept []string
 	for _, thread := range threads {
 		s.removeThreadAttachments(thread.ID)
@@ -434,7 +463,7 @@ func (s *Server) removeThreadWorktree(thread store.Thread) error {
 	}
 	cwd := filepath.Clean(thread.CWD)
 	root := filepath.Clean(s.worktrees)
-	if cwd == root || !strings.HasPrefix(cwd, root+string(os.PathSeparator)) {
+	if cwd == root || !pathWithin(root, cwd) {
 		return nil
 	}
 	return removeWorktree(cwd)

@@ -294,6 +294,9 @@ export function routeStreamEvent(streamId, event) {
 /* Rebuild the on-screen streaming turn from the authoritative REST snapshot.
    Called after an EventSource reconnect, where deltas may have been lost. */
 export function reconcileLiveTurn(threadId) {
+  /* Thread hydration already fetches the authoritative snapshot and merges it;
+     don't duplicate that request while the initial GET is in flight. */
+  if (state.loadingId === threadId) return;
   fetchThreadDetail(threadId).then(({ thread, activeTurn }) => {
     if (state.currentThreadId !== threadId) return;
     if (state.loadingId === threadId) return; // hydration merges the snapshot itself

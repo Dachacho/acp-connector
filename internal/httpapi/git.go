@@ -23,31 +23,7 @@ const (
 	maxGitDiffBytes = 1 << 20
 	// maxGitAuxBytes bounds stderr and the small control outputs runGit needs.
 	maxGitAuxBytes = 64 << 10
-	// gitTruncationMarker tells the UI that output was clipped.
-	gitTruncationMarker = "\n[...output truncated]"
 )
-
-// gitChanges returns `git status --short` and `git diff` for cwd. truncated is
-// true when either command exceeded its byte budget; a marker line is then
-// appended to the affected output.
-func gitChanges(ctx context.Context, cwd string) (status, diff string, truncated bool, err error) {
-	status, statusTruncated, err := runGitBounded(ctx, cwd, maxGitStatusBytes, "status", "--short", "--untracked-files=all")
-	if err != nil {
-		return "", "", false, err
-	}
-	diff, diffTruncated, err := runGitBounded(ctx, cwd, maxGitDiffBytes, "diff", "--no-color", "--no-ext-diff")
-	if err != nil {
-		return "", "", false, err
-	}
-	truncated = statusTruncated || diffTruncated
-	if statusTruncated {
-		status += gitTruncationMarker
-	}
-	if diffTruncated {
-		diff += gitTruncationMarker
-	}
-	return status, diff, truncated, nil
-}
 
 // gitWorktreeAdd creates a worktree for branch at dest inside repo. When the
 // branch already exists it is checked out instead of re-created.

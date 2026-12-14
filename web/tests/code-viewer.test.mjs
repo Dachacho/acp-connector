@@ -76,3 +76,97 @@ test('diff/patch lines use tok-hunk/tok-add/tok-del', () => {
   assert.ok(classes.has('tok-del'), 'has tok-del');
   assert.equal(textOf(frag), code, 'text preserved');
 });
+
+function setupCodeViewer() {
+  const instance = loadApp();
+  const mk = (tag) => instance.document.createElement(tag);
+  const dom = instance.dom;
+  dom.codeDrawer = mk('section');
+  dom.codeDrawer.hidden = false;
+  dom.drawerBackdrop = mk('div');
+  dom.drawerBackdrop.hidden = true;
+  dom.codeBody = mk('div');
+  dom.codeTabs = mk('div');
+  dom.codeFileName = mk('span');
+  dom.codeFilePath = mk('div');
+  dom.copyCodeBtn = mk('button');
+  dom.wrapCodeBtn = mk('button');
+  dom.usageDrawer = mk('section');
+  dom.usageDrawer.hidden = true;
+  dom.toasts = mk('div');
+  instance.codeViewer.tabs = [];
+  instance.codeViewer.activePath = '';
+  instance.codeViewer.loadSeq = 0;
+  return instance;
+}
+
+function makeTab(path, overrides = {}) {
+  const name = path.split('/').pop();
+  return {
+    path, name, lang: 'txt', line: 0, endLine: 0, content: '', truncated: false,
+    binary: false, isDir: false, entries: [], size: 0, ...overrides,
+  };
+}
+
+function jsonResponse(payload, status = 200, statusText = 'OK') {
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    statusText,
+    headers: { get: (name) => (name.toLowerCase() === 'content-type' ? 'application/json' : '') },
+    text: async () => JSON.stringify(payload),
+  };
+}
+
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+test('failed refetch of unloaded tab restores previous loaded tab', async () => {
+  const instance = setupCodeViewer();
+  const good = makeTab('/good.txt', { content: 'good content', unloaded: false });
+  const gone = makeTab('/gone.txt', { unloaded: true });
+  instance.codeViewer.tabs = [good, gone];
+  instance.codeViewer.activePath = '/good.txt';
+  instance.setFetch(async () => jsonResponse({ error: 'file deleted' }, 404, 'Not Found'));
+
+  instance.activateCodeTab(gone);
+  await settle();
+
+  assert.equal(instance.codeViewer.activePath, '/good.txt');
+  assert.equal(instance.activeCodeTab().path, '/good.txt');
+  assert.equal(instance.activeCodeTab().unloaded, false);
+  assert.ok(instance.dom.codeBody.textContent.includes('good content'));
+});
+
+test('closing active tab to a failing unloaded tab shows error instead of blank', async () => {
+  const instance = setupCodeViewer();
+  const good = makeTab('/good.txt', { content: 'good content', unloaded: false });
+  const gone = makeTab('/gone.txt', { unloaded: true });
+  instance.codeViewer.tabs = [good, gone];
+  instance.codeViewer.activePath = '/good.txt';
+  instance.setFetch(async () => jsonResponse({ error: 'file deleted' }, 404, 'Not Found'));
+
+  instance.closeCodeTab('/good.txt');
+  await settle();
+
+  assert.equal(instance.codeViewer.activePath, '');
+  assert.equal(instance.codeViewer.tabs.length, 1);
+  assert.ok(instance.dom.codeBody.textContent.includes('file deleted'));
+});
+
+test('closing code viewer while a file load is in flight ignores stale response', async () => {
+  const instance = setupCodeViewer();
+  let resolveFetch;
+  const responsePromise = new Promise((resolve) => { resolveFetch = resolve; });
+  instance.setFetch(() => responsePromise);
+
+  const pending = instance.openCodeTarget('/slow.txt');
+  instance.closeCodeViewer();
+  const seqAfterClose = instance.codeViewer.loadSeq;
+  resolveFetch(jsonResponse({ path: '/slow.txt', name: 'slow.txt', lang: 'txt', content: 'stale content' }));
+  await pending;
+
+  assert.equal(instance.codeViewer.loadSeq, seqAfterClose);
+  assert.equal(instance.codeViewer.tabs.length, 0);
+  assert.equal(instance.codeViewer.activePath, '');
+  assert.ok(!instance.dom.codeBody.textContent.includes('stale content'));
+});

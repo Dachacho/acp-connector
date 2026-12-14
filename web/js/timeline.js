@@ -1,7 +1,7 @@
 /* acp-connector web UI — timeline module. Native ES module, zero build step. */
 import { dom, el, formatClock, isNearBottom, modelLabel, persistedSubCards, providerLabel, scrollToBottom, state, toast, runtime, svgIcon } from './state.js';
 import { isFinalToolStatus } from './live.js';
-import { copyText, renderMarkdownInto } from './markdown.js';
+import { copyText, markdownBlockEnd, renderMarkdown, renderMarkdownInto, splitMarkdownText } from './markdown.js';
 import { renderQuickReplies } from './questions.js';
 import { fetchThreadDetail } from './main.js';
 import { shortenToolDetail, formatToolLabel, describeTool, toolBucketForName, isFailedTool, summarizeTools, createToolIcon, syncToolRun, appendToolToGroup, renderPersistedToolGroup } from './tools.js';
@@ -49,18 +49,6 @@ export function renderUserAttachments(container, attachments) {
   return wrap;
 }
 
-/* Quiet speaker header shared by persisted and optimistic user messages. */
-export function createUserMeta(createdAt) {
-  const meta = el('div', 'msg-meta msg-user-meta');
-  meta.appendChild(el('span', 'who', 'You'));
-  const clock = formatClock(createdAt);
-  if (clock) {
-    meta.appendChild(el('span', 'sep', '·'));
-    meta.appendChild(el('span', 'time', clock));
-  }
-  return meta;
-}
-
 export function renderMessage(message, fallbackProvider = '') {
   if (message.role === 'system') {
     const sub = parseSubagentPayload(message.content);
@@ -78,7 +66,6 @@ export function renderMessage(message, fallbackProvider = '') {
   if (message.role === 'user') {
     const article = el('article', 'msg msg-user');
     if (message.id) article.dataset.messageId = message.id;
-    article.appendChild(createUserMeta(message.createdAt));
     if (message.content) {
       const body = el('div', 'md user-body');
       renderMarkdownInto(body, message.content);
@@ -177,6 +164,7 @@ export function renderMessages(messages, hasMore = false) {
   dom.messagesInner.replaceChildren(historyFragment(messages, hasMore));
   /* Any in-flight streamed turn was just replaced; start fresh on the next delta. */
   state.turn = null;
+  state.lastAssistantText = '';
   renderQuickReplies();
   scrollToBottom();
   updateJumpButton();
@@ -251,10 +239,15 @@ export function createAssistantTurn(selection) {
   thought.append(summary, thoughtBody);
   root.appendChild(thought);
 
+  let createdTurn = null;
+  thought.addEventListener('toggle', () => {
+    if (createdTurn && thought.open) flushTurnThought(createdTurn);
+  });
+
   const flow = el('div', 'flow');
   root.appendChild(flow);
 
-  return {
+  createdTurn = {
     root,
     meta,
     waitBanner,
@@ -272,13 +265,18 @@ export function createAssistantTurn(selection) {
     toolGroups: [],
     subs: new Map(),
     renderTimer: 0,
+    mdCache: null,
+    thoughtBuffer: '',
+    thoughtFrame: 0,
     finished: false,
   };
+  return createdTurn;
 }
 
 export function beginTurn(selection) {
   const turn = createAssistantTurn(selection);
   removeEmptyNote();
+  state.lastAssistantText = '';
   state.turn = turn;
   dom.messagesInner.appendChild(turn.root);
   scrollToBottom();
@@ -301,13 +299,72 @@ export function ensureTurn() {
 
 export const RENDER_THROTTLE_MS = 75;
 
+export function createStreamMarkdownCache() {
+  return { completeText: '', tailText: '', tailNodes: [] };
+}
+
+/* Render only the trailing active markdown block; completed top-level blocks
+   keep their DOM nodes (and highlighted code) across streaming ticks. */
+export function renderMarkdownIncremental(container, text, cache) {
+  const memo = cache || createStreamMarkdownCache();
+  const { complete, tail } = splitMarkdownText(text);
+
+  if (!complete.startsWith(memo.completeText)) {
+    for (const node of memo.tailNodes || []) node.remove();
+    container.replaceChildren();
+    memo.completeText = '';
+    memo.tailText = '';
+    memo.tailNodes = [];
+  }
+
+  let deltaComplete = complete.slice(memo.completeText.length);
+  let promotedTail = false;
+  const oldCore = memo.tailText ? memo.tailText.replace(/(?:\n[ \t]*)+$/, '') : '';
+  const tailOffset = memo.completeText.length + (memo.completeText ? 1 : 0);
+  const oldTailNodes = memo.tailNodes || [];
+  if (oldCore && oldTailNodes.length
+    && oldTailNodes.every((node) => node.parentNode === container)
+    && complete.length >= tailOffset + oldCore.length
+    && complete.slice(tailOffset, tailOffset + oldCore.length) === oldCore) {
+    const suffix = complete.slice(tailOffset);
+    const suffixLines = suffix.split('\n');
+    const firstEnd = markdownBlockEnd(suffixLines, 0);
+    const firstBlock = suffixLines.slice(0, firstEnd).join('\n').replace(/(?:\n[ \t]*)+$/, '');
+    if (firstBlock === oldCore) {
+      promotedTail = true;
+      deltaComplete = complete.slice(tailOffset + oldCore.length);
+      memo.tailNodes = [];
+    }
+  }
+  if (!promotedTail) {
+    for (const node of oldTailNodes) node.remove();
+    memo.tailNodes = [];
+  }
+
+  if (deltaComplete.trim()) {
+    container.appendChild(renderMarkdown(deltaComplete));
+  }
+
+  let tailNodes = [];
+  if (tail.trim()) {
+    const tailFrag = renderMarkdown(tail);
+    tailNodes = [...tailFrag.childNodes];
+    container.appendChild(tailFrag);
+  }
+  memo.completeText = complete;
+  memo.tailText = tail;
+  memo.tailNodes = tailNodes;
+  return memo;
+}
+
 export function scheduleTurnRender(turn) {
   if (turn.renderTimer) return;
   turn.renderTimer = setTimeout(() => {
     turn.renderTimer = 0;
     if (!turn.textEl) return;
     const stick = isNearBottom();
-    renderMarkdownInto(turn.textEl, turn.textRaw);
+    if (!turn.mdCache) turn.mdCache = createStreamMarkdownCache();
+    renderMarkdownIncremental(turn.textEl, turn.textRaw, turn.mdCache);
     if (stick) scrollToBottom();
     updateJumpButton();
   }, RENDER_THROTTLE_MS);
@@ -319,6 +376,7 @@ export function appendTurnText(turn, text) {
     turn.textEl = el('div', 'md');
     turn.flow.appendChild(turn.textEl);
     turn.textRaw = '';
+    turn.mdCache = createStreamMarkdownCache();
     turn.toolsWrap = null;
   }
   turn.textRaw += text;
@@ -334,17 +392,40 @@ export function flushTextBoundary(turn) {
     turn.renderTimer = 0;
   }
   renderMarkdownInto(turn.textEl, turn.textRaw);
+  turn.mdCache = null;
   if (!turn.textRaw.trim()) turn.textEl.remove();
   turn.textEl = null;
   turn.textRaw = '';
 }
 
-export function appendTurnThought(turn, text) {
-  if (!text) return;
+function scheduleTurnThoughtFrame(turn) {
+  if (turn.thoughtFrame) return;
+  const run = () => {
+    turn.thoughtFrame = 0;
+    flushTurnThought(turn);
+  };
+  if (typeof requestAnimationFrame === 'function') turn.thoughtFrame = requestAnimationFrame(run);
+  else if (typeof setTimeout === 'function') turn.thoughtFrame = setTimeout(run, 16);
+  else run();
+}
+
+export function flushTurnThought(turn, force = false) {
+  if (!turn || !turn.thoughtBuffer) return;
+  if (!force && !turn.thought?.open) return;
+  const chunk = turn.thoughtBuffer;
+  turn.thoughtBuffer = '';
+  if (!turn.thoughtBody) return;
   const stick = isNearBottom();
+  turn.thoughtBody.textContent += chunk;
+  if (turn.thought?.open && stick) scrollToBottom();
+}
+
+export function appendTurnThought(turn, text) {
+  if (!text || !turn) return;
   turn.thought.hidden = false;
-  turn.thoughtBody.textContent += text;
-  if (stick) scrollToBottom();
+  turn.thoughtBuffer += text;
+  if (!turn.thought.open) return;
+  scheduleTurnThoughtFrame(turn);
 }
 
 export function toolsContainer(turn) {
@@ -525,11 +606,18 @@ export function finishTurn(turn) {
   }
   if (turn.textEl) {
     renderMarkdownInto(turn.textEl, turn.textRaw);
+    turn.mdCache = null;
     if (!turn.textRaw.trim()) {
       turn.textEl.remove();
       turn.textEl = null;
     }
   }
+  if (turn.thoughtFrame) {
+    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(turn.thoughtFrame);
+    else clearTimeout(turn.thoughtFrame);
+    turn.thoughtFrame = 0;
+  }
+  flushTurnThought(turn, true);
 
   let thoughtEl = null;
   if (turn.thought) {
@@ -569,12 +657,13 @@ export function finishTurn(turn) {
   if (!hasContent) {
     turn.flow.appendChild(el('div', 'muted-note', '(no output)'));
   }
+  state.lastAssistantText = turn.fullText || '';
+  if (state.turn === turn) state.turn = null;
   if (isNearBottom()) scrollToBottom();
 }
 
 export function appendUserMessage(content, optimistic = false, attachments = []) {
   const article = el('article', 'msg msg-user');
-  article.appendChild(createUserMeta(Date.now()));
   if (content) {
     const body = el('div', 'md user-body');
     renderMarkdownInto(body, content);

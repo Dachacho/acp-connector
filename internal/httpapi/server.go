@@ -3,7 +3,7 @@
 package httpapi
 
 import (
-	"bytes"
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -101,6 +101,9 @@ type Server struct {
 	questions     map[string]*pendingQuestionState
 	threadUsage   map[string]*usageRecord
 	nativeMirrors map[string]*nativeMirror
+	// worktreeRepoMisses caches worktree cwds whose source-repo backfill
+	// failed, so a deleted worktree does not spawn git on every list request.
+	worktreeRepoMisses map[string]struct{}
 	// deleted remembers thread ids whose rows are gone, so a late ask_question
 	// defer (or a finishing turn) cannot resurrect a zombie hub.
 	deleted map[string]struct{}
@@ -142,25 +145,26 @@ func New(cfg Config) *Server {
 	}
 
 	s := &Server{
-		store:          cfg.Store,
-		providers:      cfg.Providers,
-		token:          strings.TrimSpace(cfg.Token),
-		mcpBase:        strings.TrimRight(strings.TrimSpace(cfg.MCPBaseURL), "/"),
-		mcpKey:         newMCPKey(),
-		worktrees:      worktreeRoot,
-		attachmentsDir: attachmentsDir,
-		logger:         logger,
-		mux:            http.NewServeMux(),
-		hubs:           make(map[string]*hub),
-		turns:          make(map[string]*turnState),
-		queues:         make(map[string]*promptQueue),
-		tasks:          make(map[string]*delegateTask),
-		questions:      make(map[string]*pendingQuestionState),
-		threadUsage:    make(map[string]*usageRecord),
-		nativeMirrors:  make(map[string]*nativeMirror),
-		deleted:        make(map[string]struct{}),
-		stop:           make(chan struct{}),
-		closeDone:      make(chan struct{}),
+		store:              cfg.Store,
+		providers:          cfg.Providers,
+		token:              strings.TrimSpace(cfg.Token),
+		mcpBase:            strings.TrimRight(strings.TrimSpace(cfg.MCPBaseURL), "/"),
+		mcpKey:             newMCPKey(),
+		worktrees:          worktreeRoot,
+		attachmentsDir:     attachmentsDir,
+		logger:             logger,
+		mux:                http.NewServeMux(),
+		hubs:               make(map[string]*hub),
+		turns:              make(map[string]*turnState),
+		queues:             make(map[string]*promptQueue),
+		tasks:              make(map[string]*delegateTask),
+		questions:          make(map[string]*pendingQuestionState),
+		threadUsage:        make(map[string]*usageRecord),
+		nativeMirrors:      make(map[string]*nativeMirror),
+		worktreeRepoMisses: make(map[string]struct{}),
+		deleted:            make(map[string]struct{}),
+		stop:               make(chan struct{}),
+		closeDone:          make(chan struct{}),
 	}
 	s.projectRoots = projectRoots(cfg.ProjectRoots)
 	switch {
@@ -239,7 +243,6 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/threads/{id}/questions/{qid}", s.handleAnswerQuestion)
 	s.mux.HandleFunc("GET /api/commands", s.handleCommands)
 	s.mux.HandleFunc("GET /api/usage", s.handleUsage)
-	s.mux.HandleFunc("PUT /api/usage/limits", s.handleUsageLimits)
 	s.mux.Handle("POST /mcp", mcp.NewServer(s))
 }
 
@@ -342,6 +345,7 @@ func (s *Server) Close() {
 		queued = append(queued, q.items...)
 	}
 	s.queues = make(map[string]*promptQueue)
+	s.nativeMirrors = make(map[string]*nativeMirror)
 	s.mu.Unlock()
 
 	close(s.stop)
@@ -656,7 +660,8 @@ func fallbackModels(providerName string) []provider.ModelInfo {
 }
 
 func sortedProviders(providers map[string]provider.Provider) []string {
-	// The UI orders ACP (Gemini) before OpenCode (DeepSeek).
+	// The UI orders ACP (Gemini) before OpenCode (DeepSeek); any other
+	// providers follow in deterministic alphabetical order.
 	order := []string{store.ProviderACP, store.ProviderOpenCode}
 	names := make([]string, 0, len(providers))
 	for _, name := range order {
@@ -664,12 +669,14 @@ func sortedProviders(providers map[string]provider.Provider) []string {
 			names = append(names, name)
 		}
 	}
+	var rest []string
 	for name := range providers {
 		if name != store.ProviderACP && name != store.ProviderOpenCode {
-			names = append(names, name)
+			rest = append(rest, name)
 		}
 	}
-	return names
+	sort.Strings(rest)
+	return append(names, rest...)
 }
 
 // --- shared helpers -----------------------------------------------------
@@ -815,17 +822,30 @@ func decodeJSONLimit(w http.ResponseWriter, r *http.Request, out any, limit int6
 	body := http.MaxBytesReader(w, r.Body, limit)
 	defer body.Close()
 
-	decoder := json.NewDecoder(body)
-	var raw json.RawMessage
-	if err := decoder.Decode(&raw); err != nil {
+	reader := bufio.NewReader(body)
+	var first byte
+	for {
+		peeked, err := reader.Peek(1)
+		if err != nil {
+			break
+		}
+		switch peeked[0] {
+		case ' ', '\t', '\r', '\n':
+			_, _ = reader.Discard(1)
+			continue
+		}
+		first = peeked[0]
+		break
+	}
+
+	decoder := json.NewDecoder(reader)
+	if err := decoder.Decode(out); err != nil {
 		return fmt.Errorf("invalid JSON body: %w", err)
 	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+	if first == 'n' {
+		// The only JSON value starting with 'n' is the null literal, which
+		// silently leaves struct targets untouched if we let Decode accept it.
 		return errors.New("invalid JSON body: null is not allowed")
-	}
-	if err := json.Unmarshal(raw, out); err != nil {
-		return fmt.Errorf("invalid JSON body: %w", err)
 	}
 	var trailing json.RawMessage
 	if err := decoder.Decode(&trailing); err != io.EOF {

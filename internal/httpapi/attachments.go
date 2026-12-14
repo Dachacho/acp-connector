@@ -263,7 +263,6 @@ func (s *Server) imageAttachments(atts []store.Attachment) []provider.ImageAttac
 			continue
 		}
 		images = append(images, provider.ImageAttachment{
-			ID:       att.ID,
 			Name:     att.Name,
 			MimeType: att.MimeType,
 			Path:     fullPath,

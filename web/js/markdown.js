@@ -18,6 +18,11 @@ export const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$
 
 export const BARE_URL_RE = /^https?:\/\/[^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*/i;
 
+/* Sticky variants used by renderInline so scanning never allocates a tail
+   slice of the whole string at each candidate position. */
+const AUTOLINK_STICKY_RE = /<((?:https?:\/\/|mailto:|file:\/\/)[^\s>]+)>/iy;
+const BARE_URL_STICKY_RE = /https?:\/\/[^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*/iy;
+
 export const ESCAPABLE = new Set(['\\', '`', '*', '_', '~', '[', ']', '(', ')', '#', '>', '-', '+', '.', '!', '|', '{', '}']);
 
 export const MAX_MD_DEPTH = 24;
@@ -144,6 +149,8 @@ export const CODE_KEYWORDS = new Set([
   'True', 'False', 'try', 'type', 'typeof', 'undefined', 'var', 'void', 'while', 'with', 'yield',
 ]);
 
+const HASH_COMMENT_LANGS = new Set(['py', 'python', 'sh', 'bash', 'zsh', 'shell', 'yaml', 'yml', 'toml', 'rb', 'ruby', 'r']);
+
 /* Zero-dependency syntax highlighter emitting plain text & span nodes only.
    A hand-written scanner keeps it linear on pathological input: an unclosed
    block comment or string no longer makes the engine rescan the rest of the
@@ -165,8 +172,7 @@ export function highlightCode(code, lang) {
     return frag;
   }
 
-  const hashComments = new Set(['py', 'python', 'sh', 'bash', 'zsh', 'shell', 'yaml', 'yml', 'toml', 'rb', 'ruby', 'r']);
-  const hashLang = hashComments.has(lang);
+  const hashLang = HASH_COMMENT_LANGS.has(lang);
   const n = text.length;
   const isWord = (c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c === '_';
   const isDigit = (c) => c >= '0' && c <= '9';
@@ -536,7 +542,8 @@ export function renderInline(parent, text) {
     }
 
     if (ch === '<') {
-      const match = /^<((?:https?:\/\/|mailto:|file:\/\/)[^\s>]+)>/i.exec(text.slice(index));
+      AUTOLINK_STICKY_RE.lastIndex = index;
+      const match = AUTOLINK_STICKY_RE.exec(text);
       if (match) {
         const link = anchorFor(match[1], match[1].replace(/^mailto:/i, ''));
         if (link) {
@@ -549,7 +556,8 @@ export function renderInline(parent, text) {
     }
 
     if ((ch === 'h' || ch === 'H') && (index === 0 || !/[A-Za-z0-9_]/.test(text[index - 1]))) {
-      const match = BARE_URL_RE.exec(text.slice(index));
+      BARE_URL_STICKY_RE.lastIndex = index;
+      const match = BARE_URL_STICKY_RE.exec(text);
       if (match) {
         let url = match[0];
         while (/[.,;:!?]$/.test(url)) url = url.slice(0, -1);
@@ -667,6 +675,91 @@ export function fenceLang(info) {
   const cls = /^\{\.([\w+#._-]+)/.exec(lang);
   if (cls) lang = cls[1];
   return lang;
+}
+
+/* Walk top-level markdown blocks exactly like renderMarkdown so streaming
+   renders can keep completed blocks in the DOM and only re-render the trailing
+   active block. Returns the text before the last block and the last block. */
+function markdownListBlockEnd(lines, startIndex, depth = 0) {
+  const first = LIST_ITEM_RE.exec(lines[startIndex]);
+  if (!first) return startIndex + 1;
+  const baseIndent = first[1].replace(/\t/g, '  ').length;
+  const ordered = Boolean(first[3]);
+  let index = startIndex;
+  while (index < lines.length) {
+    const match = LIST_ITEM_RE.exec(lines[index]);
+    if (!match) break;
+    const indent = match[1].replace(/\t/g, '  ').length;
+    const itemOrdered = Boolean(match[3]);
+    if (indent < baseIndent) break;
+    if (indent > baseIndent) {
+      if (depth >= MAX_MD_DEPTH) {
+        index++;
+        continue;
+      }
+      index = markdownListBlockEnd(lines, index, depth + 1);
+      continue;
+    }
+    if (itemOrdered !== ordered) break;
+    index++;
+  }
+  return index;
+}
+
+export function markdownBlockEnd(lines, startIndex) {
+  const line = lines[startIndex];
+  const fence = FENCE_RE.exec(line);
+  if (fence) {
+    const marker = fence[1][0];
+    const minLength = fence[1].length;
+    let index = startIndex + 1;
+    while (index < lines.length) {
+      const close = /^\s{0,3}(```+|~~~+)\s*$/.exec(lines[index]);
+      if (close && close[1][0] === marker && close[1].length >= minLength) return index + 1;
+      index++;
+    }
+    return index;
+  }
+  if (HEADING_RE.test(line) || HR_RE.test(line)) return startIndex + 1;
+  if (isTableStart(lines, startIndex)) {
+    let index = startIndex + 2;
+    while (index < lines.length && lines[index].trim() && lines[index].includes('|')) {
+      if (FENCE_RE.test(lines[index])) break;
+      index++;
+    }
+    return index;
+  }
+  if (LIST_ITEM_RE.test(line)) return markdownListBlockEnd(lines, startIndex, 0);
+  if (QUOTE_RE.test(line)) {
+    let index = startIndex;
+    while (index < lines.length && QUOTE_RE.test(lines[index])) index++;
+    return index;
+  }
+  let index = startIndex;
+  while (index < lines.length && lines[index].trim() && !isBlockStart(lines, index)) index++;
+  return index > startIndex ? index : startIndex + 1;
+}
+
+export function splitMarkdownText(text) {
+  const source = String(text ?? '').replace(/\r\n?/g, '\n');
+  const lines = source.split('\n');
+  let index = 0;
+  let lastStart = -1;
+
+  while (index < lines.length) {
+    if (!lines[index].trim()) {
+      index++;
+      continue;
+    }
+    lastStart = index;
+    index = markdownBlockEnd(lines, index);
+  }
+
+  if (lastStart < 0) return { complete: '', tail: source };
+  return {
+    complete: lines.slice(0, lastStart).join('\n'),
+    tail: lines.slice(lastStart).join('\n'),
+  };
 }
 
 export function renderMarkdown(text, depth = 0) {

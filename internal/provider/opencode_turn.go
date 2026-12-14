@@ -23,7 +23,7 @@ type partKey struct {
 // stream. Send (a driven turn) and WatchSession (a mirrored child session) both
 // use it, so the wire is translated identically in both paths.
 type openCodeStreamState struct {
-	parts          map[partKey]string
+	parts          map[partKey]*strings.Builder
 	order          []partKey
 	summaries      []string
 	startSummaries map[string]string
@@ -32,23 +32,47 @@ type openCodeStreamState struct {
 
 func newOpenCodeStreamState() *openCodeStreamState {
 	return &openCodeStreamState{
-		parts:          make(map[partKey]string),
+		parts:          make(map[partKey]*strings.Builder),
 		startSummaries: make(map[string]string),
 		toolNames:      make(map[string]string),
 	}
 }
 
-func (st *openCodeStreamState) setPart(key partKey, text string) {
-	if _, ok := st.parts[key]; !ok {
-		st.order = append(st.order, key)
+func (st *openCodeStreamState) builder(key partKey) *strings.Builder {
+	if st.parts == nil {
+		st.parts = make(map[partKey]*strings.Builder)
 	}
-	st.parts[key] = text
+	if b, ok := st.parts[key]; ok {
+		return b
+	}
+	st.order = append(st.order, key)
+	b := &strings.Builder{}
+	st.parts[key] = b
+	return b
+}
+
+func (st *openCodeStreamState) appendPart(key partKey, delta string) {
+	st.builder(key).WriteString(delta)
+}
+
+func (st *openCodeStreamState) setPart(key partKey, text string) {
+	b := st.builder(key)
+	b.Reset()
+	b.WriteString(text)
+}
+
+func (st *openCodeStreamState) part(key partKey) (string, bool) {
+	b, ok := st.parts[key]
+	if !ok {
+		return "", false
+	}
+	return b.String(), true
 }
 
 func (st *openCodeStreamState) joinParts() string {
 	var b strings.Builder
 	for _, key := range st.order {
-		b.WriteString(st.parts[key])
+		b.WriteString(st.parts[key].String())
 	}
 	return b.String()
 }
@@ -62,12 +86,13 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 	if closed {
 		return p.SessionID, "", nil, errProviderClosed
 	}
-	if err := o.Start(ctx); err != nil {
+	if err := o.start(ctx); err != nil {
 		return "", "", nil, err
 	}
 
 	sessionID := p.SessionID
-	if sessionID == "" {
+	createdNew := sessionID == ""
+	if createdNew {
 		var created struct {
 			Data struct {
 				ID string `json:"id"`
@@ -102,7 +127,11 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 	// Remember the newest idle record before prompting. If the stream drops and
 	// a terminal event is lost, a *different* idle record proves this turn
 	// finished, while the previous turn's idle record would be a false positive.
-	baselineIdle := o.latestIdleMessageID(ctx, sessionID)
+	// A brand-new session has no previous turn, so skip the extra HTTP request.
+	baselineIdle := ""
+	if !createdNew {
+		baselineIdle = o.latestIdleMessageID(ctx, sessionID)
+	}
 
 	// Subscribe before prompting so no delta can be missed, and wait (bounded)
 	// for the shared SSE stream to be live so early events are not lost to a
@@ -176,13 +205,13 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 			if len(activeForms) > 0 {
 				// The turn is legitimately waiting on the user. Keep waiting
 				// instead of falsely aborting it and dismissing the prompt.
-				resetTimer(idle, o.turnIdle)
+				idle.Reset(o.turnIdle)
 				continue
 			}
 			if (toolActive || o.sessionRunning(ctx, sessionID)) && time.Since(turnStarted) < openCodeTurnSilentCap {
 				// Silent but demonstrably alive: a long tool or a model still
 				// reasoning. Keep waiting; only a turn past the cap is a wedge.
-				resetTimer(idle, o.turnIdle)
+				idle.Reset(o.turnIdle)
 				continue
 			}
 			o.cancelBounded(sessionID)
@@ -202,11 +231,11 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 				o.announceChildren(ctx, sessionID, p.ThreadID, emit)
 				if toolActive {
 					// Do not charge the disconnected window to the idle timer.
-					resetTimer(idle, o.turnIdle)
+					idle.Reset(o.turnIdle)
 				}
 				continue
 			}
-			resetTimer(idle, o.turnIdle)
+			idle.Reset(o.turnIdle)
 			done, err := o.translate(ev, st, sessionID, p.ThreadID, p.Model, activeForms, emit)
 			if done {
 				return sessionID, st.joinParts(), st.summaries, err
@@ -259,11 +288,11 @@ func (o *OpenCodeProvider) translate(ev openCodeEvent, st *openCodeStreamState, 
 		emit(StreamEvent{Type: EventQuestionResolved, ThreadID: threadID, ToolID: id})
 	case "session.text.delta":
 		key := partKey{data.AssistantMessageID, data.Ordinal}
-		st.setPart(key, st.parts[key]+data.Delta)
+		st.appendPart(key, data.Delta)
 		emit(StreamEvent{Type: EventTextDelta, ThreadID: threadID, Text: data.Delta})
 	case "session.text.ended":
 		key := partKey{data.AssistantMessageID, data.Ordinal}
-		prev, ok := st.parts[key]
+		prev, ok := st.part(key)
 		if !ok {
 			st.setPart(key, data.Text)
 			if data.Text != "" {
@@ -309,13 +338,7 @@ func (o *OpenCodeProvider) translate(ev openCodeEvent, st *openCodeStreamState, 
 			Status:   status,
 			Summary:  truncate(oneLine(output), 200),
 		})
-		line := st.startSummaries[data.ID]
-		if line == "" {
-			line = oneLine(output)
-		}
-		if line == "" {
-			line = "no output"
-		}
+		line := toolCompletionLine(st.startSummaries[data.ID], output)
 		st.summaries = append(st.summaries, truncate(toolName+": "+line, 200))
 	case "session.step.ended":
 		if data.Tokens != nil || data.Cost > 0 {
@@ -397,10 +420,16 @@ func (o *OpenCodeProvider) announceChildren(ctx context.Context, sessionID, thre
 // parent turn keeps running. It returns when the session reaches a terminal
 // execution event.
 func (o *OpenCodeProvider) WatchSession(ctx context.Context, sessionID, threadID, model string, emit func(StreamEvent)) (string, []string, error) {
+	o.mu.Lock()
+	closed := o.closed
+	o.mu.Unlock()
+	if closed {
+		return "", nil, errProviderClosed
+	}
 	if strings.TrimSpace(sessionID) == "" {
 		return "", nil, errors.New("opencode: watch requires a session id")
 	}
-	if err := o.Start(ctx); err != nil {
+	if err := o.start(ctx); err != nil {
 		return "", nil, err
 	}
 	events, unsubscribe := o.subscribe(sessionID)
@@ -420,7 +449,8 @@ func (o *OpenCodeProvider) WatchSession(ctx context.Context, sessionID, threadID
 
 	idle := time.NewTimer(o.turnIdle)
 	defer idle.Stop()
-	startedAt := time.Now().UnixMilli()
+	watchStarted := time.Now()
+	startedAt := watchStarted.UnixMilli()
 	for {
 		select {
 		case <-ctx.Done():
@@ -434,7 +464,12 @@ func (o *OpenCodeProvider) WatchSession(ctx context.Context, sessionID, threadID
 			if ok {
 				return st.joinParts(), st.summaries, openCodeOutcomeError(outcome)
 			}
-			if len(activeForms) > 0 || toolActive || o.sessionRunning(ctx, sessionID) {
+			if len(activeForms) > 0 {
+				// Waiting on the user is legitimate; never time it out.
+				idle.Reset(o.turnIdle)
+				continue
+			}
+			if (toolActive || o.sessionRunning(ctx, sessionID)) && time.Since(watchStarted) < openCodeTurnSilentCap {
 				idle.Reset(o.turnIdle)
 				continue
 			}
@@ -442,7 +477,15 @@ func (o *OpenCodeProvider) WatchSession(ctx context.Context, sessionID, threadID
 				fmt.Errorf("opencode: child session idle for %s with no events", o.turnIdle)
 		case ev := <-events:
 			if ev.Type == eventReconnected {
+				outcome, toolActive, ok := o.reconcileOutcome(ctx, sessionID, baselineIdle, startedAt)
+				if ok {
+					return st.joinParts(), st.summaries, openCodeOutcomeError(outcome)
+				}
+				o.recoverPendingForms(ctx, sessionID, threadID, activeForms, emit)
 				o.announceChildren(ctx, sessionID, threadID, emit)
+				if toolActive {
+					idle.Reset(o.turnIdle)
+				}
 				continue
 			}
 			idle.Reset(o.turnIdle)

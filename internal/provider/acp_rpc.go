@@ -2,6 +2,7 @@ package provider
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,9 +21,9 @@ func (o *ACPProvider) readLoop(transport *ACPTransport, exited func()) {
 	for {
 		line, err := readACPLine(reader, acpMaxLineBytes)
 		if len(line) > 0 {
-			if trimmed := strings.TrimSpace(string(line)); trimmed != "" {
+			if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
 				var msg rpcMessage
-				if jsonErr := json.Unmarshal([]byte(trimmed), &msg); jsonErr != nil {
+				if jsonErr := json.Unmarshal(trimmed, &msg); jsonErr != nil {
 					log.Printf("acp: drop invalid stdout line: %v", jsonErr)
 				} else {
 					o.handleMessage(msg)
@@ -75,7 +76,7 @@ func (o *ACPProvider) transportExited(done chan struct{}, gen uint64) {
 		// The child process died: every session id handed out by it is dead too.
 		// Dropping them makes the next turn cleanly call session/new, and the
 		// model cache is invalidated with the process that produced it.
-		o.sessions = make(map[string]*acpSession)
+		o.sessions = make(map[string]string)
 		o.modelCache = nil
 		pending = o.pending
 		o.pending = make(map[string]chan acpResponse)
@@ -103,7 +104,11 @@ func (o *ACPProvider) handleMessage(msg rpcMessage) {
 			// Never wait for a server request inside readLoop: writing the
 			// reply takes writeMu (and may block on a busy child stdin), which
 			// would deadlock the only goroutine reading the child's stdout.
-			go o.handleServerRequest(msg)
+			o.wg.Add(1)
+			go func() {
+				defer o.wg.Done()
+				o.handleServerRequest(msg)
+			}()
 			return
 		}
 		if msg.Method == "session/update" {
@@ -213,37 +218,11 @@ func (o *ACPProvider) handleSessionUpdate(raw json.RawMessage) {
 		o.mu.Unlock()
 	}
 
-	// Snapshot under the lock, deliver outside it so the reader goroutine never
-	// couples one session's turn to another's subscriber bookkeeping.
-	o.mu.Lock()
-	subs := o.subs[params.SessionID]
-	targets := make([]chan acpEnvelope, 0, len(subs))
-	for _, ch := range subs {
-		targets = append(targets, ch)
-	}
-	o.mu.Unlock()
-
 	// Tool state updates are small and loss-prone: if a subscriber is full,
 	// evict its oldest frame and retry so the latest status is never silently
 	// dropped. Text deltas fall back to best-effort (the snapshot reconciles).
 	keepLatest := meta.SessionUpdate == "tool_call" || meta.SessionUpdate == "tool_call_update"
-	for _, ch := range targets {
-		envelope := acpEnvelope{sessionID: params.SessionID, update: params.Update}
-		select {
-		case ch <- envelope:
-		default:
-			if keepLatest {
-				select {
-				case <-ch:
-				default:
-				}
-				select {
-				case ch <- envelope:
-				default:
-				}
-			}
-		}
-	}
+	o.broker.publish([]string{params.SessionID}, acpEnvelope{update: params.Update}, keepLatest)
 }
 
 func drainUpdates(updates <-chan acpEnvelope, turn *acpTurn) {
@@ -258,27 +237,7 @@ func drainUpdates(updates <-chan acpEnvelope, turn *acpTurn) {
 }
 
 func (o *ACPProvider) subscribe(sessionID string) (<-chan acpEnvelope, func()) {
-	o.mu.Lock()
-	o.nextSubID++
-	id := o.nextSubID
-	ch := make(chan acpEnvelope, 256)
-	if o.subs[sessionID] == nil {
-		o.subs[sessionID] = make(map[uint64]chan acpEnvelope)
-	}
-	o.subs[sessionID][id] = ch
-	o.mu.Unlock()
-
-	unsubscribe := func() {
-		o.mu.Lock()
-		if m := o.subs[sessionID]; m != nil {
-			delete(m, id)
-			if len(m) == 0 {
-				delete(o.subs, sessionID)
-			}
-		}
-		o.mu.Unlock()
-	}
-	return ch, unsubscribe
+	return o.broker.subscribe(sessionID)
 }
 
 func (o *ACPProvider) sendRequest(method string, params any) (string, chan acpResponse, error) {
@@ -379,19 +338,8 @@ func (o *ACPProvider) writeMessage(value any) error {
 	return err
 }
 
-func rawIDKey(id json.RawMessage) string {
-	raw := strings.TrimSpace(string(id))
-	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
-		var s string
-		if err := json.Unmarshal(id, &s); err == nil {
-			return s
-		}
-	}
-	return raw
-}
-
 // pendingKey distinguishes a string id ("1") from a numeric id (1). JSON-RPC
-// lets both exist in the same space, and rawIDKey alone would conflate them.
+// lets both exist in the same space.
 func pendingKey(id json.RawMessage) string {
 	raw := strings.TrimSpace(string(id))
 	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {

@@ -232,8 +232,9 @@ export function extractChoiceOptions(text) {
 }
 
 export function lastAssistantText() {
-  /* A just-finished live turn is fresher than the persisted snapshot. */
-  if (state.turn && state.turn.finished && state.turn.fullText.trim()) return state.turn.fullText;
+  /* A just-finished live turn is fresher than the persisted snapshot; only its
+     final text is retained after finishTurn() releases the turn DOM graph. */
+  if (state.lastAssistantText && state.lastAssistantText.trim()) return state.lastAssistantText;
   const last = state.messages[state.messages.length - 1];
   if (!last || last.role !== 'assistant') return '';
   return last.content || '';

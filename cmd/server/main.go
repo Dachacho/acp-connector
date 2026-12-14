@@ -73,9 +73,8 @@ func run() error {
 
 	// Install the signal handler before the (possibly 12s) OpenCode boot wait
 	// so SIGINT still reaches cleanup and stops a child `opencode serve`.
-	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(signals)
+	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
 
 	if err := os.MkdirAll(filepath.Dir(cfg.DB), 0o755); err != nil {
 		return fmt.Errorf("create database directory: %w", err)
@@ -101,7 +100,7 @@ func run() error {
 		logger.Printf("reset %d thread(s) left running by a previous session", reset)
 	}
 
-	password, stopOpenCode := ensureOpenCode(cfg.OpenCodeURL, cfg.OpenCodePassword, cfg.AutoOpenCode, logger)
+	password, stopOpenCode := ensureOpenCode(ctx, cfg.OpenCodeURL, cfg.OpenCodePassword, cfg.AutoOpenCode, logger)
 	defer stopOpenCode()
 
 	opencode := provider.NewOpenCode(provider.OpenCodeConfig{
@@ -153,6 +152,8 @@ func run() error {
 		Addr:              cfg.Addr,
 		Handler:           api,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		WriteTimeout:      0, // SSE streams stay open indefinitely
 	}
 
 	serveErr := make(chan error, 1)
@@ -162,8 +163,8 @@ func run() error {
 	}()
 
 	select {
-	case sig := <-signals:
-		logger.Printf("received %s, shutting down", sig)
+	case <-ctx.Done():
+		logger.Printf("received shutdown signal, shutting down")
 	case err := <-serveErr:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			return err
@@ -220,13 +221,16 @@ func parseConfig() config {
 // ensureOpenCode returns the password the OpenCode provider must use and a
 // stop function for a child it launched. When OpenCode already answers, nothing
 // is spawned.
-func ensureOpenCode(baseURL, password string, auto bool, logger *log.Logger) (string, func()) {
+func ensureOpenCode(ctx context.Context, baseURL, password string, auto bool, logger *log.Logger) (string, func()) {
 	noop := func() {}
-	if openCodeReachable(baseURL, password, logger) {
+	if openCodeReachable(ctx, baseURL, password, logger) {
 		return password, noop
 	}
 	if !auto {
 		logger.Printf("opencode unreachable at %s (auto-opencode disabled)", baseURL)
+		return password, noop
+	}
+	if err := ctx.Err(); err != nil {
 		return password, noop
 	}
 
@@ -248,24 +252,30 @@ func ensureOpenCode(baseURL, password string, auto bool, logger *log.Logger) (st
 	}
 	logger.Printf("auto-opencode: started pid %d on port %d", cmd.Process.Pid, port)
 
+	waitDone := make(chan struct{})
+	go func() {
+		defer close(waitDone)
+		_ = cmd.Wait()
+	}()
+
 	var once sync.Once
 	stop := func() {
 		once.Do(func() {
+			select {
+			case <-waitDone:
+				return
+			default:
+			}
 			if cmd.Process != nil {
 				_ = cmd.Process.Signal(syscall.SIGTERM)
 			}
-			done := make(chan struct{})
-			go func() {
-				_ = cmd.Wait()
-				close(done)
-			}()
 			select {
-			case <-done:
+			case <-waitDone:
 			case <-time.After(3 * time.Second):
 				if cmd.Process != nil {
 					_ = cmd.Process.Kill()
 				}
-				<-done
+				<-waitDone
 			}
 		})
 	}
@@ -274,7 +284,7 @@ func ensureOpenCode(baseURL, password string, auto bool, logger *log.Logger) (st
 	ticker := time.NewTicker(150 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if openCodeReachable(baseURL, generated, logger) {
+		if openCodeReachable(ctx, baseURL, generated, logger) {
 			return generated, stop
 		}
 		if time.Now().After(deadline) {
@@ -282,15 +292,21 @@ func ensureOpenCode(baseURL, password string, auto bool, logger *log.Logger) (st
 			stop()
 			return password, noop
 		}
-		<-ticker.C
+		select {
+		case <-ctx.Done():
+			logger.Printf("auto-opencode: startup canceled")
+			stop()
+			return password, noop
+		case <-ticker.C:
+		}
 	}
 }
 
-func openCodeReachable(baseURL, password string, logger *log.Logger) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+func openCodeReachable(ctx context.Context, baseURL, password string, logger *log.Logger) bool {
+	reqCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/info", nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, baseURL+"/api/info", nil)
 	if err != nil {
 		return false
 	}

@@ -8,7 +8,11 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"time"
 )
+
+// openCodeModelsTTL bounds how long a discovered model catalog is reused.
+const openCodeModelsTTL = 30 * time.Second
 
 // Models returns every chat model the running OpenCode server offers.
 //
@@ -21,6 +25,54 @@ import (
 // or exposes nothing, it returns ErrNoModels so the caller can fall back and
 // flag the list as provisional.
 func (o *OpenCodeProvider) Models(ctx context.Context, cwd string) ([]ModelInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	if o.now != nil {
+		now = o.now()
+	}
+	o.modelsMu.Lock()
+	if o.modelsCache != nil && now.Sub(o.modelsCachedAt) < openCodeModelsTTL {
+		cached := cloneModelInfos(o.modelsCache)
+		o.modelsMu.Unlock()
+		return cached, nil
+	}
+	call := o.modelsFlight
+	if call == nil {
+		call = &modelCall{done: make(chan struct{})}
+		o.modelsFlight = call
+		go func() {
+			fetchCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			models, err := o.fetchModels(fetchCtx, cwd)
+			o.modelsMu.Lock()
+			if err == nil {
+				o.modelsCache = cloneModelInfos(models)
+				if o.now != nil {
+					o.modelsCachedAt = o.now()
+				} else {
+					o.modelsCachedAt = time.Now()
+				}
+			}
+			call.models = models
+			call.err = err
+			o.modelsFlight = nil
+			close(call.done)
+			o.modelsMu.Unlock()
+		}()
+	}
+	o.modelsMu.Unlock()
+
+	select {
+	case <-call.done:
+		return cloneModelInfos(call.models), call.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (o *OpenCodeProvider) fetchModels(ctx context.Context, cwd string) ([]ModelInfo, error) {
 	type candidate struct {
 		providerID    string // upstream provider, e.g. opencode-go
 		providerLabel string // friendly provider name, e.g. OpenCode Go

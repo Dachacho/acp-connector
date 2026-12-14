@@ -88,6 +88,7 @@ export function openDraftThread(prefill) {
   state.loadingId = null;
   state.detailLoaded = false;
   state.turn = null;
+  state.lastAssistantText = '';
   state.messages = [];
   state.selection = draftSelection();
   clearPendingAttachments();

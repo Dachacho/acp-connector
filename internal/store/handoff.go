@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -15,6 +16,13 @@ const (
 	handoffOpen      = "<context_handoff>\n"
 	handoffClose     = "</context_handoff>\n"
 	handoffTruncated = "[...earlier context truncated]\n"
+)
+
+var (
+	// handoffOverhead accounts for the wrapper plus the newline that always
+	// separates the body from the closing tag.
+	handoffOverhead  = utf8.RuneCountInString(handoffOpen) + utf8.RuneCountInString(handoffClose) + 1
+	handoffMarkerLen = utf8.RuneCountInString(handoffTruncated)
 )
 
 // BuildDeltaHandoff renders the messages targetProvider has not seen yet.
@@ -98,19 +106,18 @@ func (s *Store) BuildHistoryHandoff(threadID string, upToSeq, maxChars int) (str
 // as soon as the rune budget is exhausted, so a long transcript is never fully
 // loaded just to be truncated.
 func buildHandoffTx(tx *sql.Tx, threadID string, afterSeq, upToSeq, maxChars int) (string, error) {
-	overhead := utf8.RuneCountInString(handoffOpen) + utf8.RuneCountInString(handoffClose)
-	budget := maxChars - overhead
+	budget := maxChars - handoffOverhead
 	if budget <= 0 {
 		return "", nil
 	}
 
-	query := messageSelect + ` WHERE m.thread_id = ? AND m.seq > ?`
+	query := `SELECT role, content FROM messages WHERE thread_id = ? AND seq > ?`
 	args := []any{threadID, afterSeq}
 	if upToSeq > 0 {
-		query += ` AND m.seq <= ?`
+		query += ` AND seq <= ?`
 		args = append(args, upToSeq)
 	}
-	query += ` ORDER BY m.seq DESC`
+	query += ` ORDER BY seq DESC`
 
 	rows, err := tx.Query(query, args...)
 	if err != nil {
@@ -126,11 +133,11 @@ func buildHandoffTx(tx *sql.Tx, threadID string, afterSeq, upToSeq, maxChars int
 	haveNewest := false
 
 	for rows.Next() {
-		msg, err := scanMessage(rows)
-		if err != nil {
+		var role, content string
+		if err := rows.Scan(&role, &content); err != nil {
 			return "", fmt.Errorf("store: scan handoff message: %w", err)
 		}
-		entry := renderHandoffEntry(msg)
+		entry := renderHandoffEntry(role, content)
 		if !haveNewest {
 			newest = entry
 			haveNewest = true
@@ -157,7 +164,7 @@ func buildHandoffTx(tx *sql.Tx, threadID string, afterSeq, upToSeq, maxChars int
 		entries = append(entries, newest)
 	}
 
-	reverseStrings(entries)
+	slices.Reverse(entries)
 	return renderHandoffEntries(entries, maxChars, truncated), nil
 }
 
@@ -165,22 +172,23 @@ func buildHandoffTx(tx *sql.Tx, threadID string, afterSeq, upToSeq, maxChars int
 // never exceeds the budget: the newest entry is clipped on a rune boundary when
 // the truncation marker and earlier entries do not fit.
 func renderHandoffEntries(entries []string, maxChars int, truncated bool) string {
-	overhead := utf8.RuneCountInString(handoffOpen) + utf8.RuneCountInString(handoffClose)
-	if len(entries) == 0 || maxChars <= overhead {
+	if len(entries) == 0 || maxChars <= handoffOverhead {
 		return ""
 	}
 
-	budget := maxChars - overhead
+	budget := maxChars - handoffOverhead
 	marker := ""
+	markerLen := 0
 	if truncated {
 		// At very small budgets the marker itself does not fit; drop it rather
 		// than exceed the caller's cap or split a rune.
-		if markerLen := utf8.RuneCountInString(handoffTruncated); budget > markerLen {
+		if budget > handoffMarkerLen {
 			marker = handoffTruncated
+			markerLen = handoffMarkerLen
 		}
 	}
 
-	bodyBudget := budget - utf8.RuneCountInString(marker)
+	bodyBudget := budget - markerLen
 	if bodyBudget <= 0 {
 		return handoffOpen + marker + handoffClose
 	}
@@ -192,15 +200,17 @@ func renderHandoffEntries(entries []string, maxChars int, truncated bool) string
 	}
 
 	body = strings.TrimRight(body, "\n")
-	return handoffOpen + marker + body + handoffClose
+	if body == "" {
+		return handoffOpen + marker + handoffClose
+	}
+	return handoffOpen + marker + body + "\n" + handoffClose
 }
 
-func renderHandoffEntry(msg Message) string {
-	role := msg.Role
+func renderHandoffEntry(role, content string) string {
 	if role == "" {
 		role = "message"
 	}
-	return fmt.Sprintf("[%s] %s\n", role, msg.Content)
+	return "[" + role + "] " + content
 }
 
 // fitNewestEntries keeps as many of the newest entries as fit in budget.
@@ -218,30 +228,27 @@ func fitNewestEntries(entries []string, budget int) (string, bool) {
 			cost++ // newline separator
 		}
 		if used+cost > budget {
-			reverseStrings(kept)
+			slices.Reverse(kept)
 			return strings.Join(kept, "\n"), false
 		}
 		kept = append(kept, entries[i])
 		used += cost
 	}
 
-	reverseStrings(kept)
+	slices.Reverse(kept)
 	return strings.Join(kept, "\n"), true
-}
-
-func reverseStrings(values []string) {
-	for i, j := 0, len(values)-1; i < j; i, j = i+1, j-1 {
-		values[i], values[j] = values[j], values[i]
-	}
 }
 
 func takeRunes(s string, n int) string {
 	if n <= 0 {
 		return ""
 	}
-	if utf8.RuneCountInString(s) <= n {
-		return s
+	count := 0
+	for i := range s {
+		if count == n {
+			return s[:i]
+		}
+		count++
 	}
-	runes := []rune(s)
-	return string(runes[:n])
+	return s
 }

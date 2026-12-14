@@ -2,12 +2,17 @@ package httpapi
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf16"
 
 	"github.com/Dachacho/acp-connector/internal/provider"
 )
+
+// maxActiveTools bounds the in-flight snapshot's tool list so a long turn
+// cannot grow it without limit.
+const maxActiveTools = 200
 
 // --- message turns ------------------------------------------------------
 
@@ -61,8 +66,13 @@ type turnState struct {
 
 	mu   sync.Mutex
 	snap ActiveTurnSnapshot
-	// textUnits is the UTF-16 length of snap.Text, maintained incrementally so
-	// a long turn does not rescan the whole transcript for every delta.
+	// text and thought accumulate deltas with strings.Builder so long turns
+	// stay linear instead of copying the whole transcript on every event.
+	text    strings.Builder
+	thought strings.Builder
+	// textUnits is the UTF-16 length of the accumulated text, maintained
+	// incrementally so a long turn does not rescan the whole transcript for
+	// every delta.
 	textUnits int
 }
 
@@ -77,6 +87,8 @@ func (t *turnState) snapshot() *ActiveTurnSnapshot {
 		return nil
 	}
 	out := t.snap
+	out.Text = t.text.String()
+	out.Thought = t.thought.String()
 	out.Tools = append([]ActiveTool(nil), t.snap.Tools...)
 	out.Subagents = make([]ActiveSubagent, len(t.snap.Subagents))
 	for i, sub := range t.snap.Subagents {
@@ -147,9 +159,9 @@ func (t *turnState) observe(event *provider.StreamEvent) {
 	case provider.EventTextDelta:
 		event.Offset = t.textUnits
 		t.textUnits += utf16Length(event.Text)
-		t.snap.Text += event.Text
+		t.text.WriteString(event.Text)
 	case provider.EventThought:
-		t.snap.Thought += event.Text
+		t.thought.WriteString(event.Text)
 	case provider.EventToolStart, provider.EventToolEnd:
 		status := event.Status
 		if status == "" {
@@ -165,6 +177,9 @@ func (t *turnState) observe(event *provider.StreamEvent) {
 			Status:  status,
 			Summary: firstNonEmpty(event.Summary, event.Error, event.Text),
 		})
+		if len(t.snap.Tools) > maxActiveTools {
+			t.snap.Tools = append([]ActiveTool(nil), t.snap.Tools[len(t.snap.Tools)-maxActiveTools:]...)
+		}
 	case provider.EventSubagent:
 		next := ActiveSubagent{
 			TaskID:        firstNonEmpty(event.ToolID, event.ChildThreadID),

@@ -45,6 +45,23 @@ type sendMessageRequest struct {
 	Attachments         []attachmentInput `json:"attachments"`
 }
 
+// resolveThreadProviderModel falls back to the thread's active provider and
+// model when a request or queued item leaves them unset.
+func resolveThreadProviderModel(thread *store.Thread, providerName, model string) (string, string) {
+	if !knownProvider(providerName) {
+		providerName = thread.ActiveProvider
+	}
+	if model == "" {
+		if providerName == thread.ActiveProvider {
+			model = thread.ActiveModel
+		}
+		if model == "" {
+			model = defaultModel(providerName)
+		}
+	}
+	return providerName, model
+}
+
 func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 
@@ -71,14 +88,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	model := firstNonEmpty(req.Model, req.ActiveModel, req.ActiveModelCamel)
-	if model == "" {
-		if providerName == thread.ActiveProvider {
-			model = thread.ActiveModel
-		}
-		if model == "" {
-			model = defaultModel(providerName)
-		}
-	}
+	providerName, model = resolveThreadProviderModel(thread, providerName, model)
 	if s.providers[providerName] == nil {
 		writeError(w, http.StatusServiceUnavailable, "provider unavailable: "+providerName)
 		return
@@ -202,52 +212,61 @@ func (s *Server) launchTurn(reqCtx context.Context, thread *store.Thread, provid
 		}
 	}
 
+	// Coalesce the placeholder-title, reopen, and provider/model writes into a
+	// single UpdateThread so the hot path pays one SQLite write, not three.
+	var (
+		updates         store.UpdateThreadParams
+		newTitle        string
+		providerChanged bool
+	)
 	// The first user message names a placeholder thread (and the sidebar hears
 	// about it over SSE). Later messages never overwrite a real title. An
 	// image-only message still needs a useful label.
-	newTitle := ""
 	if isPlaceholderTitle(thread.Title) {
 		derived := deriveTitle(content)
 		if derived == "" && len(attachments) > 0 {
 			derived = attachmentTitleFallback
 		}
 		if derived != "" {
-			updated, updateErr := s.store.UpdateThread(threadID, store.UpdateThreadParams{Title: &derived})
-			if updateErr != nil {
-				s.logger.Printf("auto title: %v", updateErr)
-			} else {
-				thread = updated
-				newTitle = derived
-				s.hubFor(threadID).publish(provider.StreamEvent{
-					Type:     provider.EventThreadUpdated,
-					ThreadID: threadID,
-					Summary:  derived,
-				})
-			}
+			newTitle = derived
+			updates.Title = &newTitle
 		}
 	}
-
 	// Sending a message to a resolved thread automatically reopens it.
 	if thread.Resolved {
 		reopen := false
-		if updated, updateErr := s.store.UpdateThread(threadID, store.UpdateThreadParams{Resolved: &reopen}); updateErr != nil {
-			s.logger.Printf("reopen thread: %v", updateErr)
-		} else {
-			thread = updated
-		}
+		updates.Resolved = &reopen
 	}
-
 	// Mid-thread provider/model switches persist before the handoff is built.
 	if providerName != thread.ActiveProvider || model != thread.ActiveModel {
-		updated, updateErr := s.store.UpdateThread(threadID, store.UpdateThreadParams{
-			ActiveProvider: &providerName,
-			ActiveModel:    &model,
-		})
+		providerChanged = true
+		updates.ActiveProvider = &providerName
+		updates.ActiveModel = &model
+	}
+	if updates.Title != nil || updates.Resolved != nil || updates.ActiveProvider != nil {
+		updated, updateErr := s.store.UpdateThread(threadID, updates)
 		if updateErr != nil {
-			s.endTurn(threadID, turn)
-			return store.Message{}, "", updateErr
+			if providerChanged {
+				s.endTurn(threadID, turn)
+				return store.Message{}, "", updateErr
+			}
+			if updates.Title != nil {
+				s.logger.Printf("auto title: %v", updateErr)
+			}
+			if updates.Resolved != nil {
+				s.logger.Printf("reopen thread: %v", updateErr)
+			}
+			newTitle = ""
+		} else {
+			thread = updated
+			if updates.Title != nil {
+				s.hubFor(threadID).publish(provider.StreamEvent{
+					Type:     provider.EventThreadUpdated,
+					ThreadID: threadID,
+					Summary:  newTitle,
+				})
+			}
 		}
-		thread = updated
 	}
 
 	// The handoff must be built before appending the new prompt so the prompt
@@ -505,17 +524,25 @@ func (s *Server) runTurn(
 		return
 	}
 
-	lastSeq := userSeq
+	s.persistTurnOutput(thread.ID, providerName, model, userSeq, finalText, summaries)
+	_ = s.store.SetThreadStatus(thread.ID, store.StatusIdle)
+	clean = true
+	s.finishTurn(h, turn, thread.ID, provider.StreamEvent{Type: provider.EventDone, ThreadID: thread.ID, Status: "done"})
+}
+
+// persistTurnOutput appends the assistant answer and tool summaries, then
+// advances providerName's synced cursor through the last persisted row.
+func (s *Server) persistTurnOutput(threadID, providerName, model string, lastSeq int, finalText string, summaries []string) {
 	if strings.TrimSpace(finalText) != "" {
-		assistant, appendErr := s.store.AppendMessage(store.AppendMessageParams{
-			ThreadID: thread.ID,
+		assistant, err := s.store.AppendMessage(store.AppendMessageParams{
+			ThreadID: threadID,
 			Role:     store.RoleAssistant,
 			Provider: providerName,
 			Model:    model,
 			Content:  finalText,
 		})
-		if appendErr != nil {
-			s.logger.Printf("persist assistant message: %v", appendErr)
+		if err != nil {
+			s.logger.Printf("persist assistant message: %v", err)
 		} else {
 			lastSeq = assistant.Seq
 		}
@@ -524,26 +551,22 @@ func (s *Server) runTurn(
 		if strings.TrimSpace(summary) == "" {
 			continue
 		}
-		row, appendErr := s.store.AppendMessage(store.AppendMessageParams{
-			ThreadID: thread.ID,
+		row, err := s.store.AppendMessage(store.AppendMessageParams{
+			ThreadID: threadID,
 			Role:     store.RoleToolSummary,
 			Provider: providerName,
 			Model:    model,
 			Content:  summary,
 		})
-		if appendErr != nil {
-			s.logger.Printf("persist tool summary: %v", appendErr)
+		if err != nil {
+			s.logger.Printf("persist tool summary: %v", err)
 			continue
 		}
 		lastSeq = row.Seq
 	}
-
 	if lastSeq > 0 {
-		_ = s.store.SetSyncedSeq(thread.ID, providerName, lastSeq)
+		_ = s.store.SetSyncedSeq(threadID, providerName, lastSeq)
 	}
-	_ = s.store.SetThreadStatus(thread.ID, store.StatusIdle)
-	clean = true
-	s.finishTurn(h, turn, thread.ID, provider.StreamEvent{Type: provider.EventDone, ThreadID: thread.ID, Status: "done"})
 }
 
 func (s *Server) handleCancelTurn(w http.ResponseWriter, r *http.Request) {
@@ -611,7 +634,6 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 			deleted += file.Deleted
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"added": added, "deleted": deleted, "truncated": truncated})
-		return
 	case "files":
 		files, truncated, err := gitDiffFiles(ctx, thread.CWD, true)
 		if err != nil {
@@ -619,17 +641,7 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"files": files, "truncated": truncated})
-		return
+	default:
+		writeError(w, http.StatusBadRequest, "view must be summary or files")
 	}
-	status, diff, truncated, err := gitChanges(ctx, thread.CWD)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"cwd":       thread.CWD,
-		"status":    status,
-		"diff":      diff,
-		"truncated": truncated,
-	})
 }
