@@ -585,7 +585,7 @@ func (c *Codex) Send(ctx context.Context, p SendParams, emit func(StreamEvent)) 
 	}
 	defer r.close()
 
-	params := codexParams{"cwd": p.CWD, "sandbox": "workspace-write", "approvalPolicy": "never", "modelProvider": "openai"}
+	params := codexParams{"cwd": p.CWD, "sandbox": "danger-full-access", "approvalPolicy": "never", "modelProvider": "openai"}
 	model, effort, _ := strings.Cut(p.Model, "#effort=")
 	if model != "" && model != "default" {
 		params["model"] = model
