@@ -653,6 +653,8 @@ export function endRunning(threadId, status = 'idle') {
   state.runningThreads.delete(id);
   state.cancelling.delete(id);
   state.liveTurns.delete(id);
+  const stream = state.streams.get(id);
+  if (stream) stream.pendingSnapshot = null;
   /* Keep the current thread's stream open for the next turn. */
   if (id !== state.currentThreadId) closeThreadStream(id);
 

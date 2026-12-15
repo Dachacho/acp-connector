@@ -70,6 +70,7 @@ export function openThreadStream(threadId) {
     open: false,
     reconnected: false,
     synced: false,
+    pendingSnapshot: null,
     closed: false,
     dropped: 0,
     retry: 0,
@@ -309,13 +310,28 @@ export function routeStreamEvent(streamId, event) {
   handleBackgroundStreamEvent(threadId, event, subagentRunningChanged);
 }
 
+/* Only the latest request on this subscription can restore a live turn.
+   endRunning invalidates it even if a queued turn starts immediately. */
+function fetchLiveSnapshot(threadId, apply) {
+  const stream = state.streams.get(threadId);
+  const request = fetchThreadDetail(threadId);
+  if (stream) stream.pendingSnapshot = request;
+  return request.then((detail) => {
+    if (state.streams.get(threadId) !== stream) return;
+    if (stream && stream.pendingSnapshot !== request) return;
+    apply(detail);
+  }).finally(() => {
+    if (stream?.pendingSnapshot === request) stream.pendingSnapshot = null;
+  });
+}
+
 /* Rebuild the on-screen streaming turn from the authoritative REST snapshot.
    Called after an EventSource reconnect, where deltas may have been lost. */
 export function reconcileLiveTurn(threadId) {
   /* Thread hydration already fetches the authoritative snapshot and merges it;
      don't duplicate that request while the initial GET is in flight. */
   if (state.loadingId === threadId) return;
-  fetchThreadDetail(threadId).then(({ thread, activeTurn }) => {
+  return fetchLiveSnapshot(threadId, ({ thread, activeTurn }) => {
     if (state.currentThreadId !== threadId) return;
     if (state.loadingId === threadId) return; // hydration merges the snapshot itself
     if (!activeTurn) {
@@ -345,7 +361,7 @@ export function reconcileLiveTurn(threadId) {
 
 /* Refill a background thread's cache after its stream reconnects. */
 export function refreshLiveFromDetail(threadId) {
-  fetchThreadDetail(threadId).then(({ thread, activeTurn }) => {
+  return fetchLiveSnapshot(threadId, ({ thread, activeTurn }) => {
     if (state.currentThreadId === threadId) return;
     if (activeTurn) {
       const remote = liveTurnFromSnapshot(activeTurn, thread, threadId);

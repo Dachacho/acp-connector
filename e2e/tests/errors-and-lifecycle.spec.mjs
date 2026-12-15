@@ -73,3 +73,40 @@ test('switching to a new thread and deleting a busy background thread leaves the
   await app.expectSettled();
   errors.expectNone();
 });
+
+for (const [mode, outcome] of [['HOLD', 'released'], ['HOLD_ERROR', 'simulated boom']]) {
+  test(`a delayed snapshot cannot restart a turn after ${mode === 'HOLD' ? 'success' : 'failure'}`, async ({ page, app, daemon, errors }) => {
+    await app.open();
+    await app.newThread(`${mode}:snapshot`);
+    const replies = page.locator('.msg-assistant');
+    await expect(replies).toContainText('Holding snapshot');
+
+    // Capture a real live snapshot, but deliver it only after the terminal SSE.
+    const id = app.currentThreadId();
+    const captured = Promise.withResolvers();
+    const deliver = Promise.withResolvers();
+    await page.route(`**/api/threads/${id}`, async (route) => {
+      const response = await route.fetch();
+      captured.resolve(await response.json());
+      await deliver.promise;
+      await route.fulfill({ response });
+    }, { times: 1 });
+    const reconciled = page.evaluate(async (threadId) => {
+      const { reconcileLiveTurn } = await import('/js/streams.js');
+      await reconcileLiveTurn(threadId);
+    }, id);
+    try {
+      expect((await captured.promise).activeTurn.text).toContain('Holding snapshot');
+      await daemon.api('/e2e/release?key=snapshot', { method: 'POST' });
+      await expect(replies).toContainText(outcome);
+      await app.expectSettled();
+    } finally {
+      deliver.resolve();
+      await reconciled;
+    }
+    expect(await replies.count()).toBe(1);
+    await expect(replies).toContainText(outcome);
+    await app.expectSettled();
+    errors.expectNone();
+  });
+}

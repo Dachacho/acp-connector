@@ -6,6 +6,7 @@
 // Prompt triggers understood by the scripted provider:
 //
 //	SLOW:<text>      streams a few tokens, then blocks until the turn is cancelled.
+//	HOLD_ERROR:<key> fails when released instead of completing normally.
 //	HOLD:<key>       streams a few tokens, then blocks until POST /e2e/release?key=<key>
 //	                 (or cancel), then finishes cleanly.
 //	ASK:<question>   calls Server.AskQuestion with two options ("Alpha", "Beta"),
@@ -137,8 +138,9 @@ func (p *scriptedProvider) Send(ctx context.Context, sp provider.SendParams, emi
 		<-ctx.Done()
 		return sessionID, out.String(), nil, ctx.Err()
 
-	case strings.HasPrefix(prompt, "HOLD:"):
-		key := strings.TrimSpace(strings.TrimPrefix(prompt, "HOLD:"))
+	case strings.HasPrefix(prompt, "HOLD:"), strings.HasPrefix(prompt, "HOLD_ERROR:"):
+		mode, key, _ := strings.Cut(prompt, ":")
+		key = strings.TrimSpace(key)
 		if err := stream("Holding ", key); err != nil {
 			return sessionID, out.String(), nil, err
 		}
@@ -146,6 +148,9 @@ func (p *scriptedProvider) Send(ctx context.Context, sp provider.SendParams, emi
 		case <-p.holdChan(key):
 		case <-ctx.Done():
 			return sessionID, out.String(), nil, ctx.Err()
+		}
+		if mode == "HOLD_ERROR" {
+			return sessionID, out.String(), nil, errors.New("simulated boom")
 		}
 		if err := stream(" released"); err != nil {
 			return sessionID, out.String(), nil, err
