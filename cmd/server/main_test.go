@@ -1,6 +1,11 @@
 package main
 
-import "testing"
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
 
 func TestMCPBaseURL(t *testing.T) {
 	tests := []struct {
@@ -41,4 +46,34 @@ func TestDatabaseLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	next.Close()
+}
+
+func TestProbeOpenCode(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, pass, _ := r.BasicAuth(); pass != "right" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	down := httptest.NewServer(http.NotFoundHandler())
+	downURL := down.URL
+	down.Close()
+
+	cases := []struct {
+		name, url, password string
+		want                openCodeProbe
+	}{
+		{"accepted", srv.URL, "right", openCodeUp},
+		{"rejected", srv.URL, "wrong", openCodeUnauthorized},
+		{"down", downURL, "right", openCodeDown},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := probeOpenCode(context.Background(), tc.url, tc.password); got != tc.want {
+				t.Fatalf("probeOpenCode = %v, want %v", got, tc.want)
+			}
+		})
+	}
 }
