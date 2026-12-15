@@ -28,6 +28,13 @@ test('switching provider previews the handoff and clears after sending', async (
   await expect(page.locator('#handoffText')).toContainText('[user] ORIGINAL TASK: fix the login bug');
   await expect(page.locator('#handoffText')).toContainText('<context_handoff>');
 
+  // Opening a new draft thread must hide the previous thread's handoff preview;
+  // returning to the thread brings the preview back cleanly.
+  await page.locator('#newThreadBtn').click();
+  await expect(bar).toBeHidden();
+  await page.locator('#sidebar .thread-row').first().click();
+  await expect(bar).toBeVisible();
+
   // Sending consumes the handoff; the new provider is in sync afterwards.
   await app.send('now write tests');
   await expect(bar).toBeHidden();

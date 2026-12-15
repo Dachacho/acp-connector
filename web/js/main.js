@@ -479,6 +479,7 @@ export async function selectThread(id) {
   removeQuickReplies();
   closeModelPicker();
   closeSlashPop();
+  hideHandoffPreview();
   syncCommandsForThread(listThread);
   dom.prompt.value = getDraft(id);
   autosize();

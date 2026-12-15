@@ -210,3 +210,31 @@ test('a draft of one thread never leaks into another', () => {
   assert.equal(app.getDraft('beta'), 'for beta');
   assert.equal(app.getDraft('persisted'), '');
 });
+
+test('openDraftThread hides any visible handoff preview from the previous thread', () => {
+  reset();
+  app.dom.handoffBar = node('div');
+  app.dom.handoffPill = node('button');
+  app.dom.handoffText = node('pre');
+  app.dom.handoffBar.hidden = true;
+  app.dom.handoffText.hidden = true;
+  app.state.currentThreadId = 'thr_1';
+  app.state.handoffPreview = {
+    threadId: 'thr_1',
+    provider: 'codex',
+    text: '<context_handoff>\n[user] hi\n</context_handoff>\n',
+    total: 1,
+    included: 1,
+    dropped: 0,
+    approxTokens: 10,
+  };
+  app.renderHandoffPreview();
+  app.toggleHandoffText();
+  assert.equal(app.dom.handoffBar.hidden, false);
+  assert.equal(app.dom.handoffText.hidden, false);
+
+  app.openDraftThread('/tmp/p');
+  assert.equal(app.state.handoffPreview, null);
+  assert.equal(app.dom.handoffBar.hidden, true);
+  assert.equal(app.dom.handoffText.hidden, true);
+});
