@@ -294,6 +294,34 @@ func TestMobileTailscaleSameSiteOrigin(t *testing.T) {
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("non-loopback tailscale-origin POST = %d, want 403", rec.Code)
 	}
+
+	// Authenticated Tailnet user headers injected by local `tailscale serve`
+	// authorize API requests without a manual bearer token (e.g. iOS PWA).
+	rec = mobileDirectRequest(env.server, http.MethodGet, "/api/health",
+		"127.0.0.1:7337", "127.0.0.1:5555",
+		map[string]string{
+			"X-Forwarded-For":      "100.64.0.10",
+			"Tailscale-User-Login": "user@example.com",
+		}, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("tailscale-user loopback health = %d, want 200", rec.Code)
+	}
+
+	// Non-loopback requests cannot spoof Tailscale-User-Login.
+	rec = mobileDirectRequest(env.server, http.MethodGet, "/api/health",
+		"127.0.0.1:7337", "100.64.0.10:5555",
+		map[string]string{"Tailscale-User-Login": "user@example.com"}, "")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("non-loopback tailscale-user health = %d, want 401", rec.Code)
+	}
+
+	// Forwarded requests without Tailscale-User-Login still require a token.
+	rec = mobileDirectRequest(env.server, http.MethodGet, "/api/health",
+		"127.0.0.1:7337", "127.0.0.1:5555",
+		map[string]string{"X-Forwarded-For": "100.64.0.10"}, "")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("forwarded without tailscale-user health = %d, want 401", rec.Code)
+	}
 }
 
 func TestMobileEnableDisableLifecycle(t *testing.T) {

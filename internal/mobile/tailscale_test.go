@@ -350,3 +350,84 @@ func TestCappedBuffer(t *testing.T) {
 		t.Fatalf("String() after cap = %q, want hello", got)
 	}
 }
+
+func TestTailscaleDisableStopsShellWrapperGrandchild(t *testing.T) {
+	// Mirrors macOS /usr/local/bin/tailscale, which is a /bin/sh wrapper without
+	// `exec`: the shell forks the real binary as a grandchild inheriting stdout
+	// and stderr. Signaling only the wrapper PID leaves the grandchild running
+	// and blocks cmd.Wait() forever on the open pipe.
+	readyR, readyW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readyR.Close()
+
+	marker := filepath.Join(t.TempDir(), "grandchild-interrupt")
+	wrapper := filepath.Join(t.TempDir(), "tailscale-wrapper.sh")
+	script := fmt.Sprintf("#!/bin/sh\n%q -test.run=^TestMobileHelperProcess$ -- serve-long\n", os.Args[0])
+	if err := os.WriteFile(wrapper, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	m := NewManager(Config{
+		ListenAddr:  "127.0.0.1:7337",
+		DetectLANIP: func() string { return "" },
+		LookPath:    func(string) (string, error) { return wrapper, nil },
+		CommandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+			if len(args) > 0 && args[0] == "status" {
+				return mobileHelperCommand(ctx, "status-ok")
+			}
+			cmd := exec.CommandContext(ctx, "/bin/sh", wrapper)
+			cmd.Env = append(os.Environ(),
+				"GO_WANT_MOBILE_HELPER=1",
+				"MOBILE_HELPER_READY=1",
+				"MOBILE_HELPER_MARKER="+marker,
+			)
+			cmd.ExtraFiles = []*os.File{readyW}
+			return cmd
+		},
+	})
+
+	st, err := m.Enable(context.Background(), ModeTailscale)
+	if err != nil {
+		t.Fatalf("Enable(tailscale) error: %v", err)
+	}
+	_ = readyW.Close()
+	if !st.Enabled || st.Mode != ModeTailscale {
+		t.Fatalf("unexpected enabled status: %+v", st)
+	}
+
+	// Wait deterministically until the grandchild has installed its SIGINT handler.
+	readyDone := make(chan error, 1)
+	go func() {
+		var b [1]byte
+		_, rerr := readyR.Read(b[:])
+		readyDone <- rerr
+	}()
+	select {
+	case rerr := <-readyDone:
+		if rerr != nil {
+			t.Fatalf("ready pipe read: %v", rerr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for wrapper grandchild readiness")
+	}
+
+	// Disable must deliver SIGINT to the process group and return promptly.
+	disabledDone := make(chan Status, 1)
+	go func() {
+		disabledDone <- m.Disable()
+	}()
+	select {
+	case st = <-disabledDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Disable() hung waiting on wrapper grandchild")
+	}
+	if st.Enabled || st.Mode != ModeOff {
+		t.Fatalf("after Disable: %+v", st)
+	}
+	data, err := os.ReadFile(marker)
+	if err != nil || string(data) != "interrupt" {
+		t.Fatalf("grandchild did not receive SIGINT: data=%q err=%v", string(data), err)
+	}
+}

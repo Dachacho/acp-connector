@@ -19,6 +19,37 @@ import { dom, toast } from './state.js';
  */
 
 let lastMobileStatus = /** @type {MobileStatus | null} */ (null);
+let mobileBusy = false;
+
+function setMobileBusy(busy) {
+  mobileBusy = Boolean(busy);
+  const sw = mobileById('mobileEnableSwitch');
+  if (sw) {
+    sw.disabled = mobileBusy;
+    sw.setAttribute?.('aria-busy', String(mobileBusy));
+  }
+  const tsNode = mobileById('mobileModeTailscale');
+  const lanNode = mobileById('mobileModeLan');
+  if (mobileBusy) {
+    if (tsNode) tsNode.disabled = true;
+    if (lanNode) lanNode.disabled = true;
+  } else if (lastMobileStatus) {
+    const tsInfo = lastMobileStatus.tailscale || {};
+    const lanInfo = lastMobileStatus.lan || {};
+    const tsAvailable = tsInfo.installed === undefined && tsInfo.running === undefined
+      ? true
+      : Boolean(tsInfo.installed && tsInfo.running);
+    const lanAvailable = lanInfo.available === undefined ? true : Boolean(lanInfo.available);
+    if (tsNode) tsNode.disabled = !tsAvailable;
+    if (lanNode) lanNode.disabled = !lanAvailable;
+  }
+}
+
+export function getMobileCopyUrl() {
+  const pairUrl = String(lastMobileStatus?.pairing?.pairUrl || '').trim();
+  if (pairUrl) return pairUrl;
+  return String(lastMobileStatus?.url || '').trim();
+}
 
 /**
  * @param {string} id
@@ -323,7 +354,8 @@ export function closeMobileModal() {
 
 export async function enableMobileMode(mode) {
   const selected = mode === 'lan' ? 'lan' : (mode === 'tailscale' ? 'tailscale' : '');
-  if (!selected) return null;
+  if (!selected || mobileBusy) return null;
+  setMobileBusy(true);
   try {
     const status = await api('/api/mobile/enable', {
       method: 'POST',
@@ -334,10 +366,14 @@ export async function enableMobileMode(mode) {
   } catch (error) {
     mobileShowError(error);
     return null;
+  } finally {
+    setMobileBusy(false);
   }
 }
 
 export async function disableMobileMode() {
+  if (mobileBusy) return null;
+  setMobileBusy(true);
   try {
     const status = await api('/api/mobile/disable', {
       method: 'POST',
@@ -348,6 +384,8 @@ export async function disableMobileMode() {
   } catch (error) {
     mobileShowError(error);
     return null;
+  } finally {
+    setMobileBusy(false);
   }
 }
 

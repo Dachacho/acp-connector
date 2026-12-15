@@ -311,6 +311,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			authorized = s.authorizedWithToken(r, s.token)
 		case s.mobile != nil && s.mobile.Enabled():
 			authorized = s.directLoopbackRequest(r) ||
+				s.tailscaleUserRequest(r) ||
 				s.authorizedWithToken(r, s.effectiveMobileToken())
 		}
 		if !authorized {
@@ -582,6 +583,23 @@ func (s *Server) directLoopbackRequest(r *http.Request) bool {
 		}
 	}
 	return true
+}
+
+// tailscaleUserRequest reports whether r arrived via the local `tailscale serve`
+// proxy from an authenticated Tailnet user while Tailscale mode is active.
+// Tailscale strips client-supplied Tailscale-User-Login headers before proxying,
+// so any non-empty value from loopback while Tailscale mode is active is
+// authenticated by the local Tailscale daemon. This lets Tailnet devices and
+// iOS standalone PWAs (which isolate localStorage from Safari) connect without
+// a manual token prompt.
+func (s *Server) tailscaleUserRequest(r *http.Request) bool {
+	if s.mobile == nil || s.mobile.ActiveTailscaleHost() == "" {
+		return false
+	}
+	if !isLoopbackRemote(r.RemoteAddr) {
+		return false
+	}
+	return strings.TrimSpace(r.Header.Get("Tailscale-User-Login")) != ""
 }
 
 // mcpAuthorized constant-time matches the per-process MCP secret. ACP sessions

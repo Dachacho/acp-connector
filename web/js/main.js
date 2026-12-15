@@ -19,7 +19,7 @@ import { loadDiff, refreshDiffBadge, activeCodeTab, closeCodeViewer, closeUsageD
 import { closeSettingsPop, installAudioUnlock, isSubagentThread, notifyTurnFinished, refreshAttention, renderNotifyButton, toggleNotifications, toggleSettingsPop } from './notify.js';
 import { closeGitMenu, handleSettingsGitModelChange, syncGitMenu, syncSettingsGitModel, toggleGitMenu } from './git-menu.js';
 import { logoMark } from './logo.js';
-import { bindMobileModal, closeMobileModal, handleInitialPairing, initMobileViewport, openMobileModal, refreshMobileStatus, registerServiceWorker } from './mobile.js';
+import { bindMobileModal, closeMobileModal, getMobileCopyUrl, handleInitialPairing, initMobileViewport, openMobileModal, refreshMobileStatus, registerServiceWorker } from './mobile.js';
 
 export async function loadModels() {
   let fallback = false;
@@ -868,7 +868,7 @@ export function wireEvents() {
     openMobileModal();
   });
   dom.mobileCopyBtn?.addEventListener('click', () => {
-    const url = dom.mobileUrlText?.textContent?.trim() || '';
+    const url = getMobileCopyUrl() || dom.mobileUrlText?.textContent?.trim() || '';
     if (url) copyText(url, dom.mobileCopyBtn);
   });
 
@@ -1257,11 +1257,12 @@ export function wireEvents() {
     const now = Date.now();
     if (!force && now - lastVisibilityRefreshAt < VISIBILITY_REFRESH_MIN_MS) return;
     lastVisibilityRefreshAt = now;
+    const hasCurrentStream = Boolean(state.currentThreadId && state.streams.has(state.currentThreadId));
     reconnectActiveStreams();
     refreshDiffBadge();
     loadHealth();
     loadThreads();
-    if (state.currentThreadId) {
+    if (state.currentThreadId && !hasCurrentStream) {
       loadThreadDetail(state.currentThreadId).catch(() => { /* keep streamed view */ });
     }
   }

@@ -209,3 +209,22 @@ test('renderMobileModal surfaces status and Tailscale errors in the hint', () =>
   assert.match(nodes.get('mobileHint').textContent, /not connected/i);
   assert.equal(nodes.get('mobileModeTailscale').disabled, true);
 });
+
+test('getMobileCopyUrl prefers active pairing link and falls back to base url', () => {
+  installMobileDom();
+  app.renderMobileModal({
+    enabled: true,
+    mode: 'tailscale',
+    url: 'https://box.tailnet.ts.net',
+    pairing: { code: 'XYZ', pairUrl: 'https://box.tailnet.ts.net/#pair=XYZ', qrSvg: '<svg/>' },
+  });
+  assert.equal(app.getMobileCopyUrl(), 'https://box.tailnet.ts.net/#pair=XYZ');
+
+  app.renderMobileModal({
+    enabled: true,
+    mode: 'lan',
+    url: 'http://192.168.1.20:7337',
+    pairing: null,
+  });
+  assert.equal(app.getMobileCopyUrl(), 'http://192.168.1.20:7337');
+});

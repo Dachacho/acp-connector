@@ -141,6 +141,7 @@ func (m *Manager) probeTailscale(ctx context.Context) TailscaleInfo {
 
 func (m *Manager) startTailscaleServe(bin, port string) (*serveProcess, error) {
 	cmd := m.commandContext(context.Background(), bin, tailscaleServeArgs(port)...)
+	setProcessGroup(cmd)
 	out := newCappedBuffer(maxServeOutputBytes)
 	cmd.Stdout = out
 	cmd.Stderr = out
@@ -164,9 +165,7 @@ func (s *serveProcess) watch(m *Manager) {
 
 func (s *serveProcess) stop() {
 	s.stopping.Store(true)
-	if s.cmd.Process != nil {
-		_ = s.cmd.Process.Signal(os.Interrupt)
-	}
+	_ = signalProcessGroup(s.cmd, os.Interrupt)
 	timer := time.NewTimer(tailscaleStopTimeout)
 	defer timer.Stop()
 	select {
@@ -174,9 +173,7 @@ func (s *serveProcess) stop() {
 		return
 	case <-timer.C:
 	}
-	if s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
-	}
+	_ = signalProcessGroup(s.cmd, os.Kill)
 	<-s.done
 }
 
