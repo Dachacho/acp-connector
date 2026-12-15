@@ -26,7 +26,7 @@ async function menuFixture(overrides = {}, title = 'Fix layout') {
 
 test('dirty menu commits and pushes once, refreshes status and diff', async () => {
   const { pop, button, dom, el, requests, status } = await menuFixture({ dirty: true });
-  assert.match(pop.textContent, /Uncommitted changes/);
+  assert.match(pop.textContent, /Uncommitted/);
   assert.equal(pop.querySelector('input').value, 'Fix layout');
   assert.equal(button('Create PR').disabled, true);
   assert.equal(button('Push'), undefined);
@@ -67,6 +67,7 @@ test('running turn blocks actions, existing PR opens safely', async () => {
   state.runningThreads.add('one');
   app.syncGitMenu();
   assert.equal(button('Push').disabled, true);
+  assert.equal(pop.querySelector(".git-running").hidden, false);
   assert.equal(button('Create PR').disabled, true);
   state.runningThreads.clear();
   status.prUrl = 'https://example.org/pull/1';

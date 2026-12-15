@@ -67,3 +67,9 @@ test('no thread hides the trail', () => {
   assert.equal(app.dom.crumbRepoSep.hidden, true);
   assert.equal(app.dom.crumbBranch.hidden, true);
 });
+
+test('Git controls share a group without the notification trigger', async () => {
+  const { readFileSync } = await import('node:fs');
+  const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  assert.match(html, /class="git-wrap">\s*<button [^>]*id="diffBtn"[\s\S]*?<button class="icon-btn" id="gitMenuBtn"[^>]*aria-expanded="false"/);
+});
