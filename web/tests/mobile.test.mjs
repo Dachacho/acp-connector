@@ -11,8 +11,10 @@ const MOBILE_IDS = [
   'mobileModeTailscale',
   'mobileModeLan',
   'mobileHint',
+  'mobileInstallTip',
   'mobileQrCard',
   'mobileQrBox',
+  'mobilePairCode',
   'mobileUrlText',
   'mobileExpiry',
 ];
@@ -137,8 +139,10 @@ test('renderMobileModal renders enabled status, mode controls, QR fallback, url,
   assert.equal(nodes.get('mobileModeLan').checked, false);
   assert.equal(nodes.get('mobileModeLan').disabled, false);
   assert.match(nodes.get('mobileHint').textContent, /box\.tailnet\.ts\.net/);
+  assert.match(nodes.get('mobileInstallTip').textContent, /Add to Home Screen/);
   assert.equal(nodes.get('mobileQrCard').hidden, false);
   assert.equal(nodes.get('mobileQrBox').textContent, svg);
+  assert.equal(nodes.get('mobilePairCode').textContent, 'ABC123');
   assert.equal(nodes.get('mobileUrlText').textContent, 'https://box.tailnet.ts.net');
   assert.match(nodes.get('mobileExpiry').textContent, /^Expires /);
 });
@@ -161,8 +165,10 @@ test('renderMobileModal shows LAN/off state and clears pairing card when absent'
   assert.equal(nodes.get('mobileModeTailscale').disabled, true);
   assert.equal(nodes.get('mobileModeLan').disabled, true);
   assert.equal(nodes.get('mobileHint').textContent, 'Mobile access is off.');
+  assert.equal(nodes.get('mobileInstallTip').textContent, 'Enable mobile access to pair your phone.');
   assert.equal(nodes.get('mobileQrCard').hidden, true);
   assert.equal(nodes.get('mobileQrBox').textContent, '');
+  assert.equal(nodes.get('mobilePairCode').textContent, '');
   assert.equal(nodes.get('mobileExpiry').textContent, '');
 
   app.renderMobileModal({
@@ -179,6 +185,107 @@ test('renderMobileModal shows LAN/off state and clears pairing card when absent'
   assert.equal(nodes.get('mobileModeLan').checked, true);
   assert.equal(nodes.get('mobileUrlText').textContent, 'http://192.168.1.20:8080');
   assert.match(nodes.get('mobileHint').textContent, /192\.168\.1\.20/);
+  assert.match(nodes.get('mobileInstallTip').textContent, /open in the browser/);
+  assert.match(nodes.get('mobileInstallTip').textContent, /For an installable app, use Tailscale mode\./);
+  assert.doesNotMatch(nodes.get('mobileInstallTip').textContent, /Add to Home Screen/);
+});
+
+test('renderMobileModal renders the pairing code for the current pairing', () => {
+  const nodes = installMobileDom();
+  app.renderMobileModal({
+    enabled: true,
+    mode: 'lan',
+    url: 'http://192.168.1.20:7337',
+    pairing: {
+      code: 'AbCdEfGhIjKlMnOpQrStUv',
+      pairUrl: 'http://192.168.1.20:7337/#pair=AbCdEfGhIjKlMnOpQrStUv',
+      qrSvg: '<svg/>',
+    },
+  });
+  assert.equal(nodes.get('mobilePairCode').textContent, 'AbCdEfGhIjKlMnOpQrStUv');
+
+  app.renderMobileModal({
+    enabled: true,
+    mode: 'lan',
+    url: 'http://192.168.1.20:7337',
+    pairing: null,
+  });
+  assert.equal(nodes.get('mobilePairCode').textContent, '');
+});
+
+test('refreshMobileStatus exchanges a pairing code entered in the 401 prompt', async () => {
+  resetLocation();
+  app.window.prompt = () => 'pair-code-xyz';
+  const calls = [];
+  const status = { enabled: true, mode: 'lan', url: 'http://192.168.1.20:7337', pairing: null };
+  app.setFetch(async (path, init = {}) => {
+    calls.push({ path, init });
+    if (path === '/api/mobile/pair/exchange') {
+      return new Response(JSON.stringify({ token: 'tok-paired' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (init.headers?.Authorization === 'Bearer tok-paired') {
+      return new Response(JSON.stringify(status), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ error: 'unauthorized' }), {
+      status: 401,
+      headers: { 'content-type': 'application/json' },
+    });
+  });
+
+  const result = await app.refreshMobileStatus();
+
+  assert.equal(result.mode, 'lan');
+  assert.equal(app.state.token, 'tok-paired');
+  assert.equal(app.localStorage.getItem('acp-connector.token'), 'tok-paired');
+  const exchange = calls.find((call) => call.path === '/api/mobile/pair/exchange');
+  assert.ok(exchange);
+  assert.equal(exchange.init.method, 'POST');
+  assert.equal(exchange.init.body, JSON.stringify({ code: 'pair-code-xyz' }));
+  const last = calls[calls.length - 1];
+  assert.equal(last.path, '/api/mobile/status');
+  assert.equal(last.init.headers.Authorization, 'Bearer tok-paired');
+});
+
+test('refreshMobileStatus falls back to treating prompt input as a raw token', async () => {
+  resetLocation();
+  app.window.prompt = () => 'raw-api-token';
+  const calls = [];
+  const status = { enabled: false, mode: 'off', url: '', pairing: null };
+  app.setFetch(async (path, init = {}) => {
+    calls.push({ path, init });
+    if (path === '/api/mobile/pair/exchange') {
+      return new Response(JSON.stringify({ error: 'invalid or expired pairing code' }), {
+        status: 401,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (init.headers?.Authorization === 'Bearer raw-api-token') {
+      return new Response(JSON.stringify(status), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ error: 'unauthorized' }), {
+      status: 401,
+      headers: { 'content-type': 'application/json' },
+    });
+  });
+
+  const result = await app.refreshMobileStatus();
+
+  assert.equal(result.mode, 'off');
+  assert.equal(app.state.token, 'raw-api-token');
+  assert.equal(app.localStorage.getItem('acp-connector.token'), 'raw-api-token');
+  assert.equal(calls.filter((call) => call.path === '/api/mobile/pair/exchange').length, 1);
+  const last = calls[calls.length - 1];
+  assert.equal(last.path, '/api/mobile/status');
+  assert.equal(last.init.headers.Authorization, 'Bearer raw-api-token');
 });
 
 test('renderMobileModal surfaces status and Tailscale errors in the hint', () => {
