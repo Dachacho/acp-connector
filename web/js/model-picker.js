@@ -85,7 +85,7 @@ export function togglePin(group) {
   toast(pinned ? `Unpinned ${group.name}` : `Pinned ${group.name}`, 'info', 1600);
 }
 
-export function modelRow(group, index, onMention = null) {
+export function modelRow(group, index, onMention = null, mentionEffort = null) {
   const select = onMention || chooseModel;
   const selectedGroup = !onMention && Boolean(groupForSelection(state.selection, [group]));
   const currentEffort = selectedGroup ? activeGroupEffort(group) : '';
@@ -163,7 +163,7 @@ export function modelRow(group, index, onMention = null) {
 
   }
   row.addEventListener('click', () => {
-    const active = groupDefaultModel(group, currentEffort);
+    const active = groupDefaultModel(group, mentionEffort?.() ?? currentEffort);
     if (active) select(active, group);
   });
   if (!onMention) row.addEventListener('mouseenter', () => setModelPickActive(index, false));

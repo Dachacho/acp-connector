@@ -43,3 +43,33 @@ test('model shortcuts, worker preferences and exact composer mentions', async ({
   await expect(page.locator('.msg-user').last()).not.toContainText('Model references');
   errors.expectNone();
 });
+
+test('mention selection follows hover, survives filtering and cycles effort', async ({ page, app }) => {
+  await page.route('**/api/models', route => route.fulfill({ json: { models: ['alpha', 'alpine'].map(id => ({
+    provider: 'opencode', id, label: id, defaultEffort: 'low', reasoningEfforts: ['low', 'medium', 'high'],
+  })) } }));
+  await app.open();
+  await page.locator('#newThreadBtn').click();
+  const prompt = page.locator('#promptInput');
+  const pop = page.locator('#mentionPop');
+  await prompt.fill('@a');
+  await pop.locator('.model-row').nth(1).hover();
+  await expect(pop.locator('.is-active')).toHaveAttribute('data-index', '1');
+  await prompt.press('l');
+  await expect(pop.locator('.is-active')).toHaveAttribute('data-index', '1');
+  await prompt.press('ArrowRight');
+  await prompt.press('Enter');
+  await expect(prompt).toHaveValue('@alpine-medium ');
+  await prompt.fill('@alpha');
+  await prompt.press('ArrowRight');
+  await pop.locator('.model-row-name').click();
+  await expect(prompt).toHaveValue('@alpha-medium ');
+  await prompt.fill('@zzzzz');
+  await prompt.press('ArrowLeft');
+  await expect(pop).toBeHidden();
+  await prompt.fill('@zzzz');
+
+  await expect(pop).toHaveText('No matching models');
+  await prompt.press('Escape');
+  await expect(pop).toBeHidden();
+});

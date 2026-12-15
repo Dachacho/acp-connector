@@ -46,3 +46,10 @@ test('Shift+Tab cycles the effective default effort and wraps', () => {
   app.cycleEffort();
   assert.equal(app.state.selection.model, 'astra#effort=low');
 });
+
+test('exact mention outranks pinned prefix and fuzzy matches', () => {
+  const app = loadApp();
+  app.state.models = ['alphabet', 'alpha', 'alxxpha'].map(id => ({ provider: 'acp', id, label: id }));
+  app.state.pinnedModels = ['acp::alxxpha', 'acp::alphabet'];
+  assert.deepEqual(Array.from(app.mentionGroups('alpha'), group => group.baseId), ['alpha', 'alphabet', 'alxxpha']);
+});

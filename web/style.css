@@ -3542,3 +3542,8 @@ summary.diff-row:hover, .diff-file[open] summary { background: var(--hover); }
 }
 .mention-provider { color: var(--muted); font-size: var(--fs-xs); }
 #mentionPop .model-row { flex-shrink: 0; }
+#mentionPop { padding: 6px; gap: 2px; overflow-anchor: none; }
+#mentionPop .model-row { padding: 5px 9px; }
+#mentionPop .model-row-main { gap: 1px; }
+#mentionPop .is-active { background: var(--raise-2); border-color: var(--line); }
+#mentionPop .is-active .model-row-name { color: var(--accent-strong); }
