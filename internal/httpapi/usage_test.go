@@ -250,6 +250,42 @@ func TestUsageSurfacesProviderQuota(t *testing.T) {
 	}
 }
 
+func TestUsageShowsClaudePlanAndLimitsBeforeAnyTurn(t *testing.T) {
+	claude := newFakeProvider(store.ProviderClaude, nil)
+	env := newTestEnvWith(t, "", func(cfg *Config) {
+		cfg.Providers[store.ProviderClaude] = claude
+	})
+	claude.setTier(&provider.TierInfo{Name: "Claude Pro"})
+	claude.setQuota(&provider.QuotaInfo{
+		Provider: store.ProviderClaude,
+		Plan:     "Claude Pro",
+		Source:   "live",
+		Windows: []provider.QuotaWindow{
+			{Label: "5-hour limit", UsedPercent: 18.9, RemainingPercent: 81.1, ResetsAt: 1797343800000},
+			{Label: "Weekly limit", UsedPercent: 2.5, RemainingPercent: 97.5, ResetsAt: 1797627600000},
+		},
+	}, nil)
+
+	usage := decodeResponse[usagePayload](t, env.do(t, http.MethodGet, "/api/usage", nil, ""))
+	claudeEntry, ok := usage.Providers[store.ProviderClaude]
+	if !ok {
+		t.Fatalf("usage providers = %+v, missing claude", usage.Providers)
+	}
+	if claudeEntry.Tier == nil || claudeEntry.Tier.Name != "Claude Pro" {
+		t.Errorf("claude tier = %+v, want Claude Pro", claudeEntry.Tier)
+	}
+	if claudeEntry.Quota == nil || claudeEntry.Quota.Plan != "Claude Pro" || claudeEntry.Quota.Source != "live" {
+		t.Fatalf("claude quota = %+v", claudeEntry.Quota)
+	}
+	if len(claudeEntry.Quota.Windows) != 2 || claudeEntry.Quota.Windows[0].Label != "5-hour limit" ||
+		claudeEntry.Quota.Windows[1].Label != "Weekly limit" {
+		t.Errorf("claude windows = %+v", claudeEntry.Quota.Windows)
+	}
+	if claudeEntry.Today.Turns != 0 || claudeEntry.AllTime.TotalTokens != 0 {
+		t.Errorf("claude local stats = %+v/%+v, want zero", claudeEntry.Today, claudeEntry.AllTime)
+	}
+}
+
 func TestUsageQuotaErrorsDegradeCleanly(t *testing.T) {
 	env := newTestEnv(t, "")
 	env.acp.setTier(&provider.TierInfo{Name: "Google AI Pro", ID: "pro"})

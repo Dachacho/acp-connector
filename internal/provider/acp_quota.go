@@ -15,7 +15,8 @@ import (
 	"time"
 )
 
-// Tier returns the subscription tier reported by Antigravity ACP, if observed.
+// Tier returns the subscription tier reported by the agent, if observed or
+// learned from an out-of-band quota probe.
 func (o *ACPProvider) Tier() *TierInfo {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -26,22 +27,59 @@ func (o *ACPProvider) Tier() *TierInfo {
 	return &cp
 }
 
+// rememberTier fills the tier snapshot from a live probe when the wire has not
+// reported one, so Tier() and Quota() agree on the plan.
+func (o *ACPProvider) rememberTier(tier *TierInfo) {
+	if tier == nil || strings.TrimSpace(tier.Name) == "" {
+		return
+	}
+	o.mu.Lock()
+	if o.tier == nil || strings.TrimSpace(o.tier.Name) == "" {
+		cp := *tier
+		o.tier = &cp
+	}
+	o.mu.Unlock()
+}
+
 // Quota implements QuotaProvider without spawning an ACP child. Antigravity
-// reports the subscription tier on session/new; live percentages come from
-// `agy usage --json`, which reads the same signed-in account out of band.
-// When the CLI cannot answer (signed out, too old, or no binary) the tier
-// snapshot is still returned.
+// reports the subscription tier on session/new and live percentages come from
+// `agy usage --json`; Claude reports plan/meters from notifications and falls
+// back to its OAuth usage endpoint. Both read the same signed-in account out of
+// band. When the probe cannot answer (signed out, too old, offline) whatever
+// the wire already reported is still returned.
 func (o *ACPProvider) Quota(ctx context.Context) (*QuotaInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	o.mu.Lock()
-	tier := o.tier
+	var tier *TierInfo
+	if o.tier != nil {
+		cp := *o.tier
+		tier = &cp
+	}
 	windows := append([]QuotaWindow(nil), o.quotaWindows...)
+	quotaWindowsAt := o.quotaWindowsAt
 	o.mu.Unlock()
 
-	if len(windows) == 0 {
-		windows = o.liveUsageWindows(ctx)
+	freshWire := len(windows) > 0 && !quotaWindowsAt.IsZero() && time.Since(quotaWindowsAt) < acpUsageCacheTTL
+	var live *QuotaInfo
+	if !freshWire {
+		live = o.liveQuota(ctx)
+		if live != nil {
+			if len(live.Windows) > 0 {
+				windows = append([]QuotaWindow(nil), live.Windows...)
+			}
+			if strings.TrimSpace(live.Plan) != "" {
+				if tier == nil {
+					tier = &TierInfo{Name: live.Plan, UpgradeURI: live.UsageURL}
+					o.rememberTier(tier)
+				} else if tier.UpgradeURI == "" && live.UsageURL != "" {
+					cp := *tier
+					cp.UpgradeURI = live.UsageURL
+					tier = &cp
+				}
+			}
+		}
 	}
 
 	if tier == nil && len(windows) == 0 {
@@ -56,6 +94,17 @@ func (o *ACPProvider) Quota(ctx context.Context) (*QuotaInfo, error) {
 		info.Plan = tier.Name
 		info.UsageURL = tier.UpgradeURI
 	}
+	if live != nil {
+		if live.UsageURL != "" {
+			info.UsageURL = live.UsageURL
+		}
+		if live.FetchedAt > 0 {
+			info.FetchedAt = live.FetchedAt
+		}
+		if len(live.Budgets) > 0 {
+			info.Budgets = append([]QuotaBudget(nil), live.Budgets...)
+		}
+	}
 	if len(windows) > 0 {
 		info.Source = "live"
 		info.Windows = windows
@@ -63,10 +112,10 @@ func (o *ACPProvider) Quota(ctx context.Context) (*QuotaInfo, error) {
 	return info, nil
 }
 
-// liveUsageWindows returns the CLI-reported quota, cached for acpUsageCacheTTL.
-// Failures are cached too: a signed-out account must not spawn a probe on
-// every /api/usage poll.
-func (o *ACPProvider) liveUsageWindows(ctx context.Context) []QuotaWindow {
+// liveQuota returns the out-of-band quota snapshot, cached for
+// acpUsageCacheTTL. Failures are cached too: a signed-out account must not
+// spawn a probe on every /api/usage poll.
+func (o *ACPProvider) liveQuota(ctx context.Context) *QuotaInfo {
 	if err := ctx.Err(); err != nil {
 		return nil
 	}
@@ -75,18 +124,27 @@ func (o *ACPProvider) liveUsageWindows(ctx context.Context) []QuotaWindow {
 	defer o.usageMu.Unlock()
 
 	if o.usageProbed && time.Since(o.usageCheckedAt) < acpUsageCacheTTL {
-		return append([]QuotaWindow(nil), o.usageWindows...)
+		return cloneQuotaInfo(o.usageQuota)
 	}
 
-	windows, _ := o.cfg.UsageProbe(ctx)
+	var probed *QuotaInfo
+	if o.cfg.QuotaProbe != nil {
+		info, _ := o.cfg.QuotaProbe(ctx)
+		probed = cloneQuotaInfo(info)
+	} else {
+		windows, _ := o.cfg.UsageProbe(ctx)
+		if len(windows) > 0 {
+			probed = &QuotaInfo{Windows: windows}
+		}
+	}
 	// A caller-cancelled request says nothing about the account; retry later.
 	if err := ctx.Err(); err != nil {
 		return nil
 	}
-	o.usageWindows = append([]QuotaWindow(nil), windows...)
+	o.usageQuota = cloneQuotaInfo(probed)
 	o.usageCheckedAt = time.Now()
 	o.usageProbed = true
-	return windows
+	return cloneQuotaInfo(probed)
 }
 
 // defaultACPUsageProbe shells out to the vendor CLI instead of guessing a
@@ -363,6 +421,7 @@ func (o *ACPProvider) handleQuotaStatus(raw json.RawMessage) {
 	}
 	o.mu.Lock()
 	o.quotaWindows = windows
+	o.quotaWindowsAt = time.Now()
 	o.mu.Unlock()
 }
 

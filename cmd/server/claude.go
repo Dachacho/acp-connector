@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"time"
 
 	"github.com/Dachacho/acp-connector/internal/provider"
@@ -10,8 +9,9 @@ import (
 
 // newClaudeProvider runs Claude Code through its ACP adapter
 // (claude-agent-acp, docs/PROTOCOL.md §4). It reuses the generic ACP client:
-// the adapter takes no subcommand and no --app-data-dir, and has no
-// out-of-band `usage --json` probe.
+// the adapter takes no subcommand and no --app-data-dir. Its out-of-band quota
+// probe reads Claude Code's stored OAuth login and Anthropic's usage endpoint,
+// so limits and plan show up before the first turn and after a restart.
 func newClaudeProvider(bin string, idle time.Duration) *provider.ACPProvider {
 	return provider.NewACP(provider.ACPConfig{
 		Name:         store.ProviderClaude,
@@ -26,7 +26,7 @@ func newClaudeProvider(bin string, idle time.Duration) *provider.ACPProvider {
 		// Each open Claude session is its own ~150 MB Claude Code process:
 		// close idle ones and reload them (session/load) on the next turn.
 		SessionIdleTimeout: 3 * time.Minute,
-		UsageProbe:         func(context.Context) ([]provider.QuotaWindow, error) { return nil, nil },
+		QuotaProbe:         provider.ClaudeQuotaProbe(),
 		// Claude keeps sessions on disk: saved ids stay valid across the
 		// adapter's idle reap and daemon restarts and resume with
 		// session/load; a failed load falls back to the history handoff.

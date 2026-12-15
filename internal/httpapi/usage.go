@@ -141,16 +141,6 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if acp := s.providers[store.ProviderACP]; acp != nil {
-		if tiered, ok := acp.(interface{ Tier() *provider.TierInfo }); ok {
-			if tier := tiered.Tier(); tier != nil {
-				entry := providers[store.ProviderACP]
-				entry.Tier = tier
-				providers[store.ProviderACP] = entry
-			}
-		}
-	}
-
 	// Quota is a best-effort enrichment: a provider that cannot answer (signed
 	// out, upstream down, or no session observed yet) must not fail the whole
 	// usage response. Each provider is probed independently with its own
@@ -195,6 +185,20 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		entry := providers[target.name]
 		entry.Quota = quotas[i]
 		providers[target.name] = entry
+	}
+
+	// Apply tiers after quotas so an out-of-band probe that learns the plan
+	// (Claude's stored login) is reflected on the first request too.
+	for name := range providers {
+		tiered, ok := s.providers[name].(interface{ Tier() *provider.TierInfo })
+		if !ok || tiered == nil {
+			continue
+		}
+		if tier := tiered.Tier(); tier != nil {
+			entry := providers[name]
+			entry.Tier = tier
+			providers[name] = entry
+		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{

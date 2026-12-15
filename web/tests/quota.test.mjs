@@ -155,6 +155,32 @@ test('usage table compares the supplied provider totals across periods', () => {
   assert.deepEqual(values('tfoot'), ['27', '50', '990', '4', '0', '0', '—', '—', '$2.50']);
 });
 
+test('claude plan and limits render once in the Limits section', () => {
+  const app = loadApp();
+  const summary = app.normalizeUsageSummary({ providers: {
+    claude: {
+      tier: { name: 'Claude Pro' },
+      quota: {
+        provider: 'claude',
+        plan: 'Claude Pro',
+        source: 'live',
+        usageUrl: 'https://claude.ai/settings/usage',
+        windows: [
+          { label: '5-hour limit', usedPercent: 18.9, remainingPercent: 81.1 },
+          { label: 'Weekly limit', usedPercent: 2.5, remainingPercent: 97.5 },
+        ],
+      },
+    },
+  } });
+  const quotas = app.buildUsageQuotasSection(summary);
+  assert.ok(quotas);
+  assert.match(quotas.textContent, /5-hour limit/);
+  assert.match(quotas.textContent, /Weekly limit/);
+  assert.match(quotas.textContent, /81% remaining/);
+  assert.equal((quotas.textContent.match(/Claude Pro/g) || []).length, 1);
+  assert.equal(quotas.querySelectorAll('.usage-quota-window').length, 2);
+});
+
 test('usage sections name the provider once and preserve tier-only plans', () => {
   const app = loadApp();
   const summary = app.normalizeUsageSummary({ providers: {

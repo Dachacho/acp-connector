@@ -292,7 +292,7 @@ Vanilla HTML + CSS + native ES modules (`web/index.html`, `web/style.css`, `web/
   - Stop/Cancel button + quick Git Diff drawer + live server RSS badge in the sidebar footer!
   - Prompt queue while a turn streams: compact queue bar with pause badge, resume/clear, per-item send-now/edit/remove, and live hydration across tabs.
   - Image paste/drop attachments: up to 4 images per message, persisted on disk and rendered as thumbnails with a lightbox.
-  - Live subscription quota meters (Antigravity tier, OpenCode Go windows/budgets) in the sidebar footer and usage drawer.
+  - Live subscription quota meters (Antigravity tier, Claude plan + 5-hour/weekly windows, OpenCode Go windows/budgets, Codex rate limits) in the sidebar footer and usage drawer.
 
 
 

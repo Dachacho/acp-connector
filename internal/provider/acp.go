@@ -89,6 +89,9 @@ type ACPConfig struct {
 	// UsageProbe overrides the out-of-band `agy usage --json` quota probe,
 	// primarily for tests. It must not spawn an ACP session.
 	UsageProbe func(context.Context) ([]QuotaWindow, error)
+	// QuotaProbe, when set, overrides UsageProbe with a full out-of-band quota
+	// snapshot (plan plus windows), e.g. Claude's OAuth usage endpoint.
+	QuotaProbe func(context.Context) (*QuotaInfo, error)
 }
 
 // ACPTransport abstracts the child process pipes so tests can use io.Pipe.
@@ -137,13 +140,14 @@ type ACPProvider struct {
 	sessionTimers map[string]*time.Timer
 	// closeMu serializes an idle session/close with the next turn's lookup,
 	// so a close can never land after that turn reloaded the session.
-	closeMu      sync.Mutex
-	modelCache   []ModelInfo
-	tier         *TierInfo
-	quotaWindows []QuotaWindow
+	closeMu        sync.Mutex
+	modelCache     []ModelInfo
+	tier           *TierInfo
+	quotaWindows   []QuotaWindow
+	quotaWindowsAt time.Time
 	// usageMu serializes the out-of-band quota probe and guards its cache.
 	usageMu        sync.Mutex
-	usageWindows   []QuotaWindow
+	usageQuota     *QuotaInfo
 	usageCheckedAt time.Time
 	usageProbed    bool
 	commands       []CommandInfo
@@ -231,7 +235,7 @@ func NewACP(cfg ACPConfig) *ACPProvider {
 	if cfg.CommandFactory == nil {
 		cfg.CommandFactory = defaultACPCommandFactory(cfg)
 	}
-	if cfg.UsageProbe == nil {
+	if cfg.UsageProbe == nil && cfg.QuotaProbe == nil {
 		cfg.UsageProbe = defaultACPUsageProbe(cfg)
 	}
 	return &ACPProvider{
@@ -738,6 +742,7 @@ func (o *ACPProvider) applySessionResult(result acpSessionResult) (string, []acp
 		}
 		if windows := parseACPQuotaWindows(anti.Quota); len(windows) > 0 {
 			o.quotaWindows = windows
+			o.quotaWindowsAt = time.Now()
 		}
 		o.mu.Unlock()
 	}
