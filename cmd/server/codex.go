@@ -42,8 +42,12 @@ func selectCodex(override, name, bundle string) string {
 	return path
 }
 
+// codexVersionTimeout bounds `codex --version`. A cold Node start on a busy
+// machine can take seconds; timing out silently picks the older binary.
+const codexVersionTimeout = 5 * time.Second
+
 func codexVersion(binary string) []int {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), codexVersionTimeout)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, binary, "--version").Output()
 	if err != nil {
