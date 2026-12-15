@@ -680,7 +680,9 @@ func TestQueueReorderRestartAndResume(t *testing.T) {
 	}
 	send(map[string]any{"content": "running"})
 	waitStarted(t, started, "running")
-	a := send(map[string]any{"content": "first"}).Item
+	a := send(map[string]any{"content": "first @opus", "modelMentions": []provider.ModelMention{
+		{Token: "@opus", Provider: "claude", Model: "opus#effort=medium"},
+	}}).Item
 	b := send(map[string]any{"content": "second", "attachments": []map[string]any{attachmentBody("queued.png", "image/png", pngData(16))}}).Item
 	if len(b.Attachments) != 1 {
 		t.Fatal("missing attachment")
@@ -741,8 +743,11 @@ func TestQueueReorderRestartAndResume(t *testing.T) {
 			users = append(users, msg)
 		}
 	}
-	if len(users) != 3 || users[1].Content != "edited" || len(users[1].Attachments) != 1 || users[2].Content != "first" {
+	if len(users) != 3 || users[1].Content != "edited" || len(users[1].Attachments) != 1 || users[2].Content != "first @opus" {
 		t.Fatalf("messages: %+v", users)
+	}
+	if prompt := restarted.opencode.lastCall(t).Prompt; !strings.HasSuffix(prompt, `[Model references: @opus -> provider="claude", model="opus#effort=medium"]`) {
+		t.Fatalf("restored prompt: %q", prompt)
 	}
 }
 

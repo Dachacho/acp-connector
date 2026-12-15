@@ -11,16 +11,17 @@ import (
 )
 
 type editMessageRequest struct {
-	Revert              bool              `json:"revert"`
-	CheckpointID        string            `json:"checkpoint_id"`
-	Content             string            `json:"content"`
-	Provider            string            `json:"provider"`
-	ActiveProvider      string            `json:"active_provider"`
-	ActiveProviderCamel string            `json:"activeProvider"`
-	Model               string            `json:"model"`
-	ActiveModel         string            `json:"active_model"`
-	ActiveModelCamel    string            `json:"activeModel"`
-	Attachments         []attachmentInput `json:"attachments"`
+	ModelMentions       []provider.ModelMention `json:"modelMentions"`
+	Revert              bool                    `json:"revert"`
+	CheckpointID        string                  `json:"checkpoint_id"`
+	Content             string                  `json:"content"`
+	Provider            string                  `json:"provider"`
+	ActiveProvider      string                  `json:"active_provider"`
+	ActiveProviderCamel string                  `json:"activeProvider"`
+	Model               string                  `json:"model"`
+	ActiveModel         string                  `json:"active_model"`
+	ActiveModelCamel    string                  `json:"activeModel"`
+	Attachments         []attachmentInput       `json:"attachments"`
 }
 
 // handleEditMessage implements POST /api/threads/{id}/messages/{mid}/edit.
@@ -180,7 +181,7 @@ func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	userMsg, newTitle, launchErr := s.launchReservedPrompt(ctx, turn, thread, providerName, model, content, reattach, "", beforeRun)
+	userMsg, newTitle, launchErr := s.launchReservedPrompt(ctx, turn, thread, providerName, model, content, reattach, "", beforeRun, req.ModelMentions)
 	persisted := launchErr == nil || userMsg.ID != ""
 	if persisted {
 		if len(newAttachments) > 0 {

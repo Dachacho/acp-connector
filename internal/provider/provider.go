@@ -92,12 +92,13 @@ type SubagentToolUpdate struct {
 
 // QueuedPrompt is one follow-up prompt waiting behind an active turn.
 type QueuedPrompt struct {
-	ID          string           `json:"id"`
-	Content     string           `json:"content"`
-	Provider    string           `json:"provider,omitempty"`
-	Model       string           `json:"model,omitempty"`
-	CreatedAt   int64            `json:"createdAt"`
-	Attachments []AttachmentMeta `json:"attachments,omitempty"`
+	ModelMentions []ModelMention   `json:"modelMentions,omitempty"`
+	ID            string           `json:"id"`
+	Content       string           `json:"content"`
+	Provider      string           `json:"provider,omitempty"`
+	Model         string           `json:"model,omitempty"`
+	CreatedAt     int64            `json:"createdAt"`
+	Attachments   []AttachmentMeta `json:"attachments,omitempty"`
 }
 
 // QueueState is the full queue snapshot published on queue_updated. The
@@ -384,4 +385,12 @@ type Provider interface {
 	Send(ctx context.Context, p SendParams, emit func(StreamEvent)) (sessionID string, finalText string, toolSummaries []string, err error)
 	Cancel(ctx context.Context, sessionID string) error
 	Close() error
+}
+
+// ModelMention binds a composer token to an exact delegation target.
+type ModelMention struct {
+	Token    string `json:"token"`
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+	Label    string `json:"label"`
 }

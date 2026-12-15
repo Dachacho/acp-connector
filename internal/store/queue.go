@@ -11,10 +11,13 @@ type QueuedPrompt struct {
 	ID, Content, Provider, Model string
 	CreatedAt                    int64
 	Attachments                  []QueueAttachment
+	// ModelMentions is the opaque JSON of the prompt's @model mappings; the
+	// HTTP layer owns its shape. Empty means none.
+	ModelMentions string
 }
 
 func (s *Store) ListQueue(threadID string) ([]QueuedPrompt, error) {
-	rows, err := s.db.Query(`SELECT id, content, provider, model, created_at, attachments
+	rows, err := s.db.Query(`SELECT id, content, provider, model, created_at, attachments, model_mentions
 		FROM queued_prompts WHERE thread_id=? ORDER BY position`, threadID)
 	if err != nil {
 		return nil, err
@@ -24,7 +27,7 @@ func (s *Store) ListQueue(threadID string) ([]QueuedPrompt, error) {
 	for rows.Next() {
 		var item QueuedPrompt
 		var data []byte
-		if err := rows.Scan(&item.ID, &item.Content, &item.Provider, &item.Model, &item.CreatedAt, &data); err != nil {
+		if err := rows.Scan(&item.ID, &item.Content, &item.Provider, &item.Model, &item.CreatedAt, &data, &item.ModelMentions); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(data, &item.Attachments); err != nil {
@@ -40,9 +43,9 @@ func (s *Store) Enqueue(threadID string, item QueuedPrompt) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(`INSERT INTO queued_prompts(thread_id,id,position,content,provider,model,created_at,attachments)
-		VALUES(?,?,(SELECT COALESCE(MAX(position),0)+1 FROM queued_prompts WHERE thread_id=?),?,?,?,?,?)`,
-		threadID, item.ID, threadID, item.Content, item.Provider, item.Model, item.CreatedAt, data)
+	_, err = s.db.Exec(`INSERT INTO queued_prompts(thread_id,id,position,content,provider,model,created_at,attachments,model_mentions)
+		VALUES(?,?,(SELECT COALESCE(MAX(position),0)+1 FROM queued_prompts WHERE thread_id=?),?,?,?,?,?,?)`,
+		threadID, item.ID, threadID, item.Content, item.Provider, item.Model, item.CreatedAt, data, item.ModelMentions)
 	return err
 }
 

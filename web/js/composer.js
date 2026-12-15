@@ -1,3 +1,4 @@
+import { submittedMentions, storeMentions } from './mentions.js';
 /* acp-connector web UI — composer module. Native ES module, zero build step. */
 import { ATTACHMENT_TYPES, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, discardDraft, dom, el, firstSelection, formatCompact, formatCost, providerLabel, setDraft, state, toast, runtime } from './state.js';
 import { api } from './api.js';
@@ -202,6 +203,7 @@ export async function sendMessage({ redirect = false } = {}) {
   }
 
   const content = dom.prompt.value.trim();
+  const modelMentions = submittedMentions(content);
   const pendingAttachments = state.pendingAttachments.slice();
   if (!content && !pendingAttachments.length) return;
 
@@ -273,6 +275,7 @@ export async function sendMessage({ redirect = false } = {}) {
 
   try {
     const body = { content, provider: selection.provider, model: selection.model };
+    if (modelMentions.length) body.modelMentions = modelMentions;
     if (redirect) body.redirectTurnId = redirectTurnId;
     if (uploads.length) body.attachments = uploads;
     const raw = await api(`/api/threads/${encodeURIComponent(threadId)}/messages`, {
@@ -326,6 +329,7 @@ export async function sendMessage({ redirect = false } = {}) {
       endRunning(threadId, 'error');
     }
     if (stillHere && !dom.prompt.value) {
+      storeMentions(modelMentions);
       dom.prompt.value = content;
       setDraft(threadId, content);
       autosize();

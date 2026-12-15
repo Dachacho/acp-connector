@@ -1,6 +1,7 @@
 /* acp-connector web UI — model-picker module. Native ES module, zero build step. */
 import { EFFORT_LABELS, PINNED_KEY, PROVIDER_SECTIONS, RECENT_KEY, RECENT_LIMIT, dom, el, modelLabel, modelPick, providerLabel, state, toast, writeList, svgIcon } from './state.js';
 import { groupDefaultModel, groupForSelection, modelEffortBadge, modelGroups } from './models.js';
+import { api } from './api.js';
 import { changeModel } from './main.js';
 
 export function renderModelPill() {
@@ -25,7 +26,8 @@ export function renderModelPill() {
   }
   const group = groupForSelection({ provider, model }, modelGroups());
   dom.modelPillLabel.textContent = group ? group.name : modelLabel(provider, model);
-  const badge = modelEffortBadge(provider, model);
+  const badge = modelEffortBadge(provider, model)
+    || (group?.efforts.filter(key => key !== 'default').length > 1 ? 'Default' : '');
   dom.modelPillEffort.textContent = badge;
   dom.modelPillEffort.hidden = !badge;
   dom.modelPillBtn.title = `${providerLabel(provider)} · ${model}`;
@@ -38,6 +40,36 @@ export function rememberRecent(group) {
   writeList(RECENT_KEY, state.recentModels);
 }
 
+let prefWrites = Promise.resolve();
+
+function savePrefs(body) {
+  prefWrites = prefWrites.then(() => api('/api/prefs', { method: 'PATCH', body }))
+    .catch(() => toast('Could not save model preferences.', 'error'));
+}
+
+export async function loadPrefs() {
+  const prefs = await api('/api/prefs');
+  if (!Array.isArray(prefs?.pinnedModels)) return;
+  if (!prefs.pinnedModels.length && state.pinnedModels.length) {
+    await api('/api/prefs', { method: 'PATCH', body: { pinnedModels: state.pinnedModels } });
+  } else {
+    state.pinnedModels = prefs.pinnedModels;
+  }
+  writeList(PINNED_KEY, []);
+  state.defaultDelegateProvider = prefs.defaultDelegateProvider;
+  state.defaultDelegateModel = prefs.defaultDelegateModel;
+  if (modelPick.open) renderModelList();
+}
+
+export function cycleEffort() {
+  const group = groupForSelection(state.selection, modelGroups());
+  const keys = group?.efforts.filter(key => key !== 'default') || [];
+  if (keys.length < 2) return false;
+  const next = (keys.indexOf(activeGroupEffort(group)) + 1) % keys.length;
+  chooseModel(group.variants.get(keys[next]), group, false);
+  return true;
+}
+
 export function togglePin(group) {
   if (!group) return;
   const key = group.key;
@@ -45,13 +77,14 @@ export function togglePin(group) {
   state.pinnedModels = pinned
     ? state.pinnedModels.filter((item) => item !== key)
     : [key, ...state.pinnedModels].slice(0, 12);
-  writeList(PINNED_KEY, state.pinnedModels);
+  savePrefs({ pinnedModels: state.pinnedModels });
   renderModelList();
   toast(pinned ? `Unpinned ${group.name}` : `Pinned ${group.name}`, 'info', 1600);
 }
 
-export function modelRow(group, index) {
-  const selectedGroup = Boolean(groupForSelection(state.selection, [group]));
+export function modelRow(group, index, onMention = null) {
+  const select = onMention || chooseModel;
+  const selectedGroup = !onMention && Boolean(groupForSelection(state.selection, [group]));
   const currentEffort = selectedGroup ? activeGroupEffort(group) : '';
   const row = el('div', `model-row${selectedGroup ? ' is-selected' : ''}`);
   if (group.efforts.length > 4) row.classList.add('many-efforts');
@@ -83,7 +116,7 @@ export function modelRow(group, index) {
       pill.title = `${group.name} · ${EFFORT_LABELS[key] || key}`;
       pill.addEventListener('click', (event) => {
         event.stopPropagation();
-        chooseModel(model, group);
+        select(model, group);
       });
       strip.appendChild(pill);
     }
@@ -93,23 +126,44 @@ export function modelRow(group, index) {
     row.appendChild(el('span', 'model-effort-static', only ? EFFORT_LABELS[only] : ''));
   }
 
-  const pin = el('button', `model-pin${state.pinnedModels.includes(group.key) ? ' is-on' : ''}`);
-  pin.type = 'button';
-  pin.title = state.pinnedModels.includes(group.key) ? 'Unpin model' : 'Pin to top';
-  pin.setAttribute('aria-label', pin.title);
-  pin.appendChild(svgIcon('star'));
-  pin.setAttribute('aria-pressed', String(state.pinnedModels.includes(group.key)));
-  pin.addEventListener('click', (event) => {
-    event.stopPropagation();
-    togglePin(group);
-  });
-  row.appendChild(pin);
+  if (onMention) {
+    main.appendChild(el('small', 'mention-provider', providerLabel(group.provider)));
+  } else {
+    const saved = [...group.variants.values()].find(model =>
+      model.provider === state.defaultDelegateProvider && model.id === state.defaultDelegateModel);
+    const worker = (!selectedGroup && saved) || groupDefaultModel(group, currentEffort);
+    const isWorker = worker.provider === state.defaultDelegateProvider && worker.id === state.defaultDelegateModel;
+    if (saved && !isWorker) main.appendChild(el('small', 'mention-provider', 'Worker · ' + (modelEffortBadge(saved.provider, saved.id) || 'Default')));
+    const button = el('button', 'worker-btn', isWorker ? 'Worker' : 'Set worker');
+    button.type = 'button';
+    button.title = 'Default delegation worker · ' + worker.id;
+    button.setAttribute('aria-pressed', String(isWorker));
+    button.addEventListener('click', event => {
+      event.stopPropagation();
+      state.defaultDelegateProvider = worker.provider;
+      state.defaultDelegateModel = worker.id;
+      savePrefs({ defaultDelegateProvider: worker.provider, defaultDelegateModel: worker.id });
+      renderModelList();
+    });
+    row.appendChild(button);
+    const pin = el('button', `model-pin${state.pinnedModels.includes(group.key) ? ' is-on' : ''}`);
+    pin.type = 'button';
+    pin.title = state.pinnedModels.includes(group.key) ? 'Unpin model' : 'Pin to top';
+    pin.setAttribute('aria-label', pin.title);
+    pin.appendChild(svgIcon('star'));
+    pin.setAttribute('aria-pressed', String(state.pinnedModels.includes(group.key)));
+    pin.addEventListener('click', (event) => {
+      event.stopPropagation();
+      togglePin(group);
+    });
+    row.appendChild(pin);
 
+  }
   row.addEventListener('click', () => {
     const active = groupDefaultModel(group, currentEffort);
-    if (active) chooseModel(active, group);
+    if (active) select(active, group);
   });
-  row.addEventListener('mouseenter', () => setModelPickActive(index, false));
+  if (!onMention) row.addEventListener('mouseenter', () => setModelPickActive(index, false));
   return row;
 }
 

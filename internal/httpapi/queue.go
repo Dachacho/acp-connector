@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -35,6 +36,11 @@ func (s *Server) loadQueueLocked(id string) (*promptQueue, error) {
 	q := &promptQueue{paused: len(rows) > 0}
 	for _, r := range rows {
 		item := provider.QueuedPrompt{ID: r.ID, Content: r.Content, Provider: r.Provider, Model: r.Model, CreatedAt: r.CreatedAt}
+		if r.ModelMentions != "" {
+			if err := json.Unmarshal([]byte(r.ModelMentions), &item.ModelMentions); err != nil {
+				return nil, err
+			}
+		}
 		for _, a := range r.Attachments {
 			item.Attachments = append(item.Attachments, provider.AttachmentMeta{
 				ID: a.ID, Name: a.Name, MimeType: a.MimeType, RelPath: a.RelPath, URL: attachmentURL(id, a.ID),
@@ -110,6 +116,13 @@ func (s *Server) enqueueIfBusy(threadID string, item provider.QueuedPrompt, redi
 		return nil, errQueueFull
 	}
 	row := store.QueuedPrompt{ID: item.ID, Content: item.Content, Provider: item.Provider, Model: item.Model, CreatedAt: item.CreatedAt}
+	if len(item.ModelMentions) > 0 {
+		data, err := json.Marshal(item.ModelMentions)
+		if err != nil {
+			return nil, err
+		}
+		row.ModelMentions = string(data)
+	}
 	for _, a := range item.Attachments {
 		row.Attachments = append(row.Attachments, store.QueueAttachment{ID: a.ID, Name: a.Name, MimeType: a.MimeType, RelPath: a.RelPath})
 	}
@@ -148,7 +161,7 @@ func (s *Server) dispatchLocked(id string, q *promptQueue, index int) {
 		if s.providers[name] == nil {
 			err = fmt.Errorf("provider %q unavailable", name)
 		} else if err = s.prepareThreadWorktree(context.Background(), thread); err == nil {
-			msg, _, err = s.launchPrompt(context.Background(), thread, name, model, item.Content, queueAttachments(item), item.ID)
+			msg, _, err = s.launchPrompt(context.Background(), thread, name, model, item.Content, queueAttachments(item), item.ID, item.ModelMentions)
 		}
 	}
 	if msg.ID != "" {

@@ -73,6 +73,8 @@ CREATE TABLE IF NOT EXISTS messages (
 
 Migration 9 adds `queued_prompts` keyed by `(thread_id, id)` with a cascading thread foreign key, position, content, provider, model, creation time and JSON attachment metadata. Image bytes stay on disk. Dispatch deletes the pending row in the same transaction that inserts its user message. Only pending prompts are restored, always paused. Steer requests do not replay after restart.
 
+Migration 13 adds JSON model mappings to queued prompts and an `app_prefs` table keyed by preference name with a text value and millisecond update timestamp.
+
 ### Checkpoints
 
 Migration 7 adds `checkpoints(root TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE, record BLOB NOT NULL)` with an index on `thread_id`. Each canonical Git worktree has one current checkpoint, shared across its threads. The JSON record holds a version ID, prompt sequence, Git state fingerprint, changed paths, content hashes, file permissions, restore direction and an in-progress flag.
@@ -216,9 +218,9 @@ the turn starts a new session with the normal bounded history handoff. Wire deta
 
 Served directly at `POST /mcp` (Streamable HTTP JSON-RPC 2.0) inside the same Go binary.
 Every request must carry the per-process secret in `?key=...` (the URL placed in `session/new` `mcpServers`) or an `X-MCP-Key` header; otherwise the endpoint returns `401`. Browser cross-site writes are rejected before dispatch.
-Exposes 5 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1 Flash workers):
-1. `delegate_task({ title, task, model?, cwd?, wait? })`:
-   - Creates a child thread (`parent_thread_id` set), defaults to `opencode` + `opencode-go/deepseek-v4.1-flash`.
+Exposes 6 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1 Flash workers):
+1. `delegate_task({ title, task, provider?, model?, cwd?, wait? })`:
+   - Creates a child thread (`parent_thread_id` set), uses the configured worker when both provider and model are omitted, falling back to `opencode` + `opencode-go/deepseek-v4.1-flash`. Explicit model queries resolve against the live catalog. Unknown and ambiguous choices return suggestions.
    - Runs the child turn asynchronously in a goroutine, emits `subagent_update` events to the parent thread's SSE stream, and returns `{ taskId, childThreadId, status: "running" }` immediately (or supports `wait: true` to block and return the child's final summary directly!).
    - For parallel work, dispatch multiple tasks without `wait` and collect them with `wait_tasks`.
    - At most 4 active tasks per parent thread and 8 globally; extra calls return a tool error instead of forking more provider turns.
@@ -234,6 +236,8 @@ Exposes 5 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1
    - Bounded to 8 questions, 12 options each, 2000-byte question text, and 500-byte options.
    - JSON-RPC envelopes, ids, and tool arguments are validated strictly (`additionalProperties: false`).
 
+6. `list_models({ provider?, query? })` lists matching live model IDs and labels. The delegation tool descriptions include the default worker and pinned IDs.
+
 ---
 
 ## 5. HTTP & SSE API (`internal/httpapi/`)
@@ -242,6 +246,7 @@ Exposes 5 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1
 
 - `GET /` — serves embedded `web/index.html` (+ `js/*.js` ES modules, `style.css`).
 - `GET /api/health` — `{ ok, rssMB, providers }`. `rssMB` is the peak resident set size since start (`getrusage` max RSS).
+- `GET /api/prefs` and `PATCH /api/prefs` read and partially update `pinnedModels` (up to 12 `provider::baseId` strings), `defaultDelegateProvider` and `defaultDelegateModel`.
 - `GET /api/models` — unified model list across `opencode`, `acp`, `claude` and `codex`; `fallback` plus `fallbackProviders` name any provider serving a placeholder list.
 - `GET /api/threads` — list top-level threads (with child task counts and any live `pendingQuestion` blocking a thread).
 - `POST /api/threads` — `{ title?, cwd, provider, model, createWorktree?, branch? }` → creates thread (and optional `git worktree add`; a worktree thread records the source repo in `worktreeRepo`).
@@ -249,7 +254,7 @@ Exposes 5 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1
 - `GET /api/threads/{id}?before=<seq>` — returns only `messages` and `hasMore` for the preceding 75 messages, excluding the cursor.
 - `PATCH /api/threads/{id}` — update `title`, `active_provider`, `active_model`, `resolved`; rejects blank/invalid values, client-forced `status: "running"`, and provider switches while a turn runs (`409`).
 - `DELETE /api/threads/{id}` — deletes the thread tree recursively, cancels its turns, pending questions, delegated tasks, and queued prompts. Removes clean managed worktrees only. Returns 204 when cleanup succeeds or 200 with `keptWorktrees` paths when local changes, untracked or ignored files, or Git errors prevent removal.
-- `POST /api/threads/{id}/messages` — `{ content, provider?, model? }` (camelCase `activeProvider`/`activeModel` accepted) → starts turn (triggers delta handoff if provider changed). While a turn is running it enqueues instead, returning `202 { queued: true, item, queue, queuePaused }`; a full queue (20 items) returns `400`.
+- `POST /api/threads/{id}/messages` — `{ content, provider?, model?, modelMentions? }` (camelCase `activeProvider`/`activeModel` accepted) → starts turn (triggers delta handoff if provider changed). Selected `@model` references carry `{token, provider, model, label}` mappings. Only the provider prompt receives the routing note. While a turn is running it enqueues instead, returning `202 { queued: true, item, queue, queuePaused }`; a full queue (20 items) returns `400`.
 - `POST /api/threads/{id}/messages/{mid}/edit` — `{ content, provider?, model?, attachments?, revert?, checkpoint_id? }` (camelCase `activeProvider`/`activeModel` accepted) → edits only the latest persisted user message. Earlier user messages return 409, checked again inside the truncation transaction. The editor defaults to `revert: true` for a matching revertible checkpoint and sends its version as `checkpoint_id`. Restore runs before truncation without adding a system note. A stale version, mismatched turn or restore conflict returns 409 and preserves the transcript. Omitting or disabling `revert` keeps workspace changes. Truncates the target message and every later message in one transaction, clears all cached provider sessions and `synced_seq` cursors for the thread, preserves the target message's attachments unless replacements are uploaded, cleans up removed attachment files, broadcasts `snapshot_required` (`summary: "edit"`) on the thread SSE stream, and launches the edited prompt through the normal turn pipeline (fresh provider session seeded by `BuildDeltaHandoff` with only messages before the target). Returns `202 { message, status: "running", title? }`, `404` for a missing thread/message, `400` for a non-user message or empty content without attachments, `409` while a turn is running or the thread is a passive mirror, and `503` while shutting down.
 - Include `redirectTurnId` on a message to stop the specified turn and run this prompt next, preserving the rest of the FIFO. Use the `turnId` from `user_message` or `activeTurn`. Returns `202 { redirected: true, item }` or `409` if the target changed, ended, is mirrored, already has a priority prompt, or the queue is full. Each redirect starts a separate turn with its own checkpoint. A delegated task reports its original outcome to the parent and follow-ups run in the child thread. Passive mirrors (`activeTurn.mirrored`) reject queued messages and redirects.
 - `POST /api/threads/{id}/cancel` — cancels active turn.

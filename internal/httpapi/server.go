@@ -75,6 +75,7 @@ type Config struct {
 
 // Server implements http.Handler and mcp.Delegator.
 type Server struct {
+	catalog     modelCatalog
 	checkpoints checkpointManager
 	store       *store.Store
 	providers   map[string]provider.Provider
@@ -221,6 +222,8 @@ func projectRoots(configured []string) []string {
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /", s.handleStatic)
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/prefs", s.handlePrefs)
+	s.mux.HandleFunc("PATCH /api/prefs", s.handlePrefs)
 	s.mux.HandleFunc("GET /api/models", s.handleModels)
 	s.mux.HandleFunc("GET /api/projects", s.handleListProjects)
 	s.mux.HandleFunc("POST /api/pick-folder", s.handlePickFolder)
@@ -676,6 +679,15 @@ func peakRSSMB() float64 {
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	cwd, _ := os.Getwd()
+	models, fallbackProviders := s.fetchModels(r.Context(), cwd)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"models":            models,
+		"fallback":          len(fallbackProviders) > 0,
+		"fallbackProviders": fallbackProviders,
+	})
+}
+
+func (s *Server) fetchModels(parent context.Context, cwd string) ([]provider.ModelInfo, []string) {
 	names := sortedProviders(s.providers)
 
 	// Each provider probes independently with its own timeout, in parallel, so
@@ -701,7 +713,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 					results[i] = providerModels{name: name, models: fallbackModels(name), fellBack: true}
 				}
 			}()
-			ctx, cancel := context.WithTimeout(r.Context(), defaultModelsTimeout)
+			ctx, cancel := context.WithTimeout(parent, defaultModelsTimeout)
 			defer cancel()
 
 			found, err := p.Models(ctx, cwd)
@@ -724,6 +736,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	seen := make(map[string]bool)
 	for _, result := range results {
 		for _, model := range result.models {
+			model.Provider = result.name
 			key := model.Provider + "\x00" + model.ID
 			if model.ID == "" || seen[key] {
 				continue
@@ -742,11 +755,10 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 			fallbackProviders = append(fallbackProviders, result.name)
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"models":            models,
-		"fallback":          len(fallbackProviders) > 0,
-		"fallbackProviders": fallbackProviders,
-	})
+	if parent.Err() == nil || errors.Is(parent.Err(), context.DeadlineExceeded) {
+		s.catalog.update(models, fallbackProviders)
+	}
+	return models, fallbackProviders
 }
 
 func fallbackModels(providerName string) []provider.ModelInfo {
