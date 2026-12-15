@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -741,5 +743,79 @@ func TestQueueReorderRestartAndResume(t *testing.T) {
 	}
 	if len(users) != 3 || users[1].Content != "edited" || len(users[1].Attachments) != 1 || users[2].Content != "first" {
 		t.Fatalf("messages: %+v", users)
+	}
+}
+
+// A queued prompt must not launch into a worktree directory that vanished
+// while the previous turn ran; the queue pauses instead, like a direct send
+// that is rejected.
+func TestQueuePausesWhenWorktreeMissing(t *testing.T) {
+	env := newTestEnv(t, "")
+
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseFirst := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseFirst)
+
+	var mu sync.Mutex
+	calls := 0
+	env.opencode.setSend(func(ctx context.Context, p provider.SendParams, emit func(provider.StreamEvent)) (string, string, []string, error) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		started <- struct{}{}
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return p.ThreadID, "", nil, ctx.Err()
+		}
+		return p.ThreadID, "reply", nil, nil
+	})
+
+	cwd := filepath.Join(t.TempDir(), "wt")
+	if err := os.Mkdir(cwd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	thread := env.createThread(t, map[string]any{
+		"cwd": cwd, "provider": store.ProviderOpenCode, "model": store.DefaultOpenCodeModel,
+	})
+	branch := "feature/gone"
+	if _, err := env.store.UpdateThread(thread.ID, store.UpdateThreadParams{WorktreeBranch: &branch}); err != nil {
+		t.Fatalf("mark worktree thread: %v", err)
+	}
+	scanner, closeSSE := env.openSSE(t, thread.ID)
+	defer closeSSE()
+
+	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{"content": "first"}, "")
+	resp.Body.Close()
+	waitStarted(t, started, "first turn")
+
+	resp = env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{"content": "second"}, "")
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("queued send = %d, want 202", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	if err := os.RemoveAll(cwd); err != nil {
+		t.Fatal(err)
+	}
+	releaseFirst()
+	readUntilStopping(t, scanner, func(events []provider.StreamEvent) bool {
+		for _, event := range events {
+			if event.Type == provider.EventQueueUpdated && event.Queue != nil && event.Queue.Paused {
+				return true
+			}
+		}
+		return false
+	})
+
+	if q := env.getQueue(t, thread.ID); len(q.Items) != 1 || !q.Paused {
+		t.Fatalf("queue = %+v, want the prompt kept and the queue paused", q)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("provider calls = %d, want 1 (no launch into a missing worktree)", calls)
 	}
 }

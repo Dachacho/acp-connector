@@ -147,7 +147,7 @@ func (s *Server) dispatchLocked(id string, q *promptQueue, index int) {
 		name, model := s.resolveThreadProviderModel(thread, item.Provider, item.Model)
 		if s.providers[name] == nil {
 			err = fmt.Errorf("provider %q unavailable", name)
-		} else {
+		} else if err = s.prepareThreadWorktree(context.Background(), thread); err == nil {
 			msg, _, err = s.launchPrompt(context.Background(), thread, name, model, item.Content, queueAttachments(item), item.ID)
 		}
 	}
