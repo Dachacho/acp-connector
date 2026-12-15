@@ -2196,3 +2196,42 @@ func TestACPSendRecoversUnknownSessionIntoFreshSession(t *testing.T) {
 		})
 	}
 }
+
+func TestACPAgentCapabilitiesSpelling(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		json string
+		want Capabilities
+	}{
+		{
+			name: "camelCase",
+			json: `{"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"mcpCapabilities":{"http":true},"sessionCapabilities":{"close":{}}}}`,
+			want: Capabilities{SupportsMCP: true, SupportsImages: true, SupportsSessionLoad: true, SupportsSessionClose: true},
+		},
+		{
+			name: "snake_case",
+			json: `{"agent_capabilities":{"load_session":true,"prompt_capabilities":{"image":true},"mcp_capabilities":{"http":true},"session_capabilities":{"close":{}}}}`,
+			want: Capabilities{SupportsMCP: true, SupportsImages: true, SupportsSessionLoad: true, SupportsSessionClose: true},
+		},
+		{
+			name: "camelCase wins when both present",
+			json: `{"agentCapabilities":{"loadSession":false,"sessionCapabilities":{"close":false}},"agent_capabilities":{"load_session":true,"session_capabilities":{"close":{}}}}`,
+			want: Capabilities{},
+		},
+		{
+			name: "snake_case close false",
+			json: `{"agent_capabilities":{"session_capabilities":{"close":false}}}`,
+			want: Capabilities{},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var parsed acpInitializeResult
+			if err := json.Unmarshal([]byte(tc.json), &parsed); err != nil {
+				t.Fatalf("unmarshal initialize result: %v", err)
+			}
+			if got := parsed.applyCapabilities(Capabilities{}); got != tc.want {
+				t.Errorf("capabilities = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}

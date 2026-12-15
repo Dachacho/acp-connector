@@ -26,15 +26,18 @@ type acpInitializeResult struct {
 }
 
 type acpAgentCapabilities struct {
-	LoadSession             *bool                 `json:"loadSession"`
-	LoadSessionSnake        *bool                 `json:"load_session"`
-	PromptCapabilities      acpPromptCapabilities `json:"promptCapabilities"`
-	PromptCapabilitiesSnake acpPromptCapabilities `json:"prompt_capabilities"`
-	MCPCapabilities         acpMCPCapabilities    `json:"mcpCapabilities"`
-	MCPCapabilitiesSnake    acpMCPCapabilities    `json:"mcp_capabilities"`
-	SessionCapabilities     struct {
-		Close json.RawMessage `json:"close"`
-	} `json:"sessionCapabilities"`
+	LoadSession              *bool                  `json:"loadSession"`
+	LoadSessionSnake         *bool                  `json:"load_session"`
+	PromptCapabilities       acpPromptCapabilities  `json:"promptCapabilities"`
+	PromptCapabilitiesSnake  acpPromptCapabilities  `json:"prompt_capabilities"`
+	MCPCapabilities          acpMCPCapabilities     `json:"mcpCapabilities"`
+	MCPCapabilitiesSnake     acpMCPCapabilities     `json:"mcp_capabilities"`
+	SessionCapabilities      acpSessionCapabilities `json:"sessionCapabilities"`
+	SessionCapabilitiesSnake acpSessionCapabilities `json:"session_capabilities"`
+}
+
+type acpSessionCapabilities struct {
+	Close json.RawMessage `json:"close"`
 }
 
 type acpPromptCapabilities struct {
@@ -64,9 +67,6 @@ func (a acpAgentCapabilities) applyTo(caps *Capabilities) {
 	if v := firstBool(a.LoadSession, a.LoadSessionSnake); v != nil {
 		caps.SupportsSessionLoad = *v
 	}
-	if c := a.SessionCapabilities.Close; len(c) > 0 && string(c) != "null" && string(c) != "false" {
-		caps.SupportsSessionClose = true
-	}
 }
 
 func (r acpInitializeResult) applyCapabilities(base Capabilities) Capabilities {
@@ -74,6 +74,18 @@ func (r acpInitializeResult) applyCapabilities(base Capabilities) Capabilities {
 	// Snake_case fills any omitted fields; camelCase wins when both exist.
 	r.AgentCapabilitiesSnake.applyTo(&caps)
 	r.AgentCapabilities.applyTo(&caps)
+	// camelCase wins at both nesting levels; the first spelling present decides.
+	for _, closeRaw := range []json.RawMessage{
+		r.AgentCapabilities.SessionCapabilities.Close,
+		r.AgentCapabilities.SessionCapabilitiesSnake.Close,
+		r.AgentCapabilitiesSnake.SessionCapabilities.Close,
+		r.AgentCapabilitiesSnake.SessionCapabilitiesSnake.Close,
+	} {
+		if len(closeRaw) > 0 {
+			caps.SupportsSessionClose = string(closeRaw) != "null" && string(closeRaw) != "false"
+			break
+		}
+	}
 	return caps
 }
 
