@@ -196,7 +196,6 @@ export function seedLiveTurn(live, stickThread = true) {
   state.turn = turn;
 
   if (live.thought) appendTurnThought(turn, live.thought);
-  if (live.text) appendTurnText(turn, live.text);
 
   for (const tool of live.tools) {
     handleToolStart(turn, { toolId: tool.id, toolName: tool.name, summary: tool.summary });
@@ -217,6 +216,8 @@ export function seedLiveTurn(live, stickThread = true) {
       tools: sub.tools,
     });
   }
+
+  if (live.text) appendTurnText(turn, live.text);
 
   syncTurnWaitingBanner(turn);
   if (stickThread) scrollToBottom();

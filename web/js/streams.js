@@ -3,11 +3,11 @@ import { OFFSET_GAP_RESYNCS, RESYNC_MIN_MS, STREAM_RETRY_MAX_MS, STREAM_RETRY_MS
 import { disposeTurn, finishTurn, seedLiveTurn } from './timeline.js';
 import { finishAgentPane, refreshOpenSubagentLive, runningSubagentsFor } from './subagents.js';
 import { renderThreads, setConn } from './sidebar.js';
-import { handleQuestionEvent } from './questions.js';
+import { handleQuestionEvent, renderQuestionModal } from './questions.js';
 import { renderContextMeter } from './composer.js';
 import { setQueueState } from './queue.js';
 import { scheduleUsageRefresh } from './drawers.js';
-import { isSubagentThread, notifyTurnFinished } from './notify.js';
+import { isSubagentThread, notifyTurnFinished, refreshAttention } from './notify.js';
 import { endRunning, fetchThreadDetail, handleStreamEvent, isThreadRunning, loadThreadDetail, markThreadRunning, renderChildBanner } from './main.js';
 import { api } from './api.js';
 import { normalizeUsage, mergeUsage } from './normalize.js';
@@ -331,9 +331,19 @@ export function reconcileLiveTurn(threadId) {
   /* Thread hydration already fetches the authoritative snapshot and merges it;
      don't duplicate that request while the initial GET is in flight. */
   if (state.loadingId === threadId) return;
-  return fetchLiveSnapshot(threadId, ({ thread, activeTurn }) => {
+  return fetchLiveSnapshot(threadId, ({ thread, activeTurn, pendingQuestion }) => {
     if (state.currentThreadId !== threadId) return;
     if (state.loadingId === threadId) return; // hydration merges the snapshot itself
+    if (pendingQuestion) {
+      state.pendingQuestions.set(threadId, pendingQuestion);
+      refreshAttention();
+      renderQuestionModal();
+      renderThreads();
+    } else if (!activeTurn && state.pendingQuestions.delete(threadId)) {
+      refreshAttention();
+      renderQuestionModal();
+      renderThreads();
+    }
     if (!activeTurn) {
       state.liveTurns.delete(threadId);
       if (!thread || thread.status !== 'running') {
@@ -361,8 +371,16 @@ export function reconcileLiveTurn(threadId) {
 
 /* Refill a background thread's cache after its stream reconnects. */
 export function refreshLiveFromDetail(threadId) {
-  return fetchLiveSnapshot(threadId, ({ thread, activeTurn }) => {
+  return fetchLiveSnapshot(threadId, ({ thread, activeTurn, pendingQuestion }) => {
     if (state.currentThreadId === threadId) return;
+    if (pendingQuestion) {
+      state.pendingQuestions.set(threadId, pendingQuestion);
+      refreshAttention();
+      renderThreads();
+    } else if (!activeTurn && state.pendingQuestions.delete(threadId)) {
+      refreshAttention();
+      renderThreads();
+    }
     if (activeTurn) {
       const remote = liveTurnFromSnapshot(activeTurn, thread, threadId);
       state.liveTurns.set(threadId, mergeLiveTurn(remote, state.liveTurns.get(threadId)));
