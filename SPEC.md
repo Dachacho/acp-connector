@@ -294,7 +294,7 @@ Vanilla HTML + CSS + native ES modules (`web/index.html`, `web/style.css`, `web/
   - Thread sidebar + draft-first creation: "New" (or ⌘N) opens an unsaved thread in the composer with inline folder, model, and worktree chips; the thread is only created on the first send, so abandoned drafts leave nothing behind. Threads group by project, and worktree threads stay under the repo they branched from with a branch badge instead of becoming a project of their own.
   - Unified model dropdown (`Gemini 4 Neon` / `DeepSeek V4.1 Flash` / `DeepSeek V4 Pro`) that switches provider mid-thread seamlessly
   - Streaming markdown renderer (lightweight inline parser for code blocks, inline code, bold, lists, links—zero heavy CDN deps)
-  - Collapsible tool-call pills + live subagent status cards
+  - Collapsible tool calls, elapsed turn times and a top-right drawer for subagent status, elapsed time and transcripts
   - During a turn, press Enter to queue, choose Stop to interrupt, or choose Steer on a queued prompt to interrupt and send it next. ⌘/Ctrl+Enter steers with the current draft. Drag a queue number or focus it and press ↑/↓ to reorder pending prompts. Click the Queue heading to collapse multiple prompts.
   - Stop/Cancel button + quick Git Diff drawer + live server RSS badge in the sidebar footer!
   - Prompt queue while a turn streams: compact queue bar with pause badge, resume/clear, per-item send-now/edit/remove, and live hydration across tabs.

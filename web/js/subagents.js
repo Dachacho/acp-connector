@@ -1,12 +1,12 @@
 /* acp-connector web UI — subagents module. Native ES module, zero build step. */
-import { dom, el, isNearBottom, loadingNote, persistedSubCards, scrollToBottom, state, svgIcon } from './state.js';
+import { dom, el, loadingNote, persistedSubCards, state, svgIcon } from './state.js';
 import { closeThreadStream, openThreadStream } from './streams.js';
 import { isFinalToolStatus, liveHasContent, liveTurnFromSnapshot, mergeLiveTurn } from './live.js';
-import { mergeActiveTools, pick } from './normalize.js';
+import { mergeActiveTools, pick, toMs } from './normalize.js';
 import { renderMarkdownInto } from './markdown.js';
 import { renderThreads } from './sidebar.js';
 import { fetchThreadDetail, isThreadRunning, markThreadRunning, selectThread } from './main.js';
-import { createStreamMarkdownCache, renderMarkdownIncremental, renderMessage, flushTextBoundary, createToolPill, toolStateFromStatus, syncToolGroupHeader } from './timeline.js';
+import { formatRunDuration, createStreamMarkdownCache, renderMarkdownIncremental, renderMessage, createToolPill, toolStateFromStatus, syncToolGroupHeader } from './timeline.js';
 import { appendToolToGroup, renderPersistedToolGroup, shortenToolDetail } from './tools.js';
 
 const SUBAGENT_SUMMARY_LIMIT = 280;
@@ -14,7 +14,6 @@ const SUBAGENT_CRLF_RE = /\r\n?/g;
 const SUBAGENT_FENCE_RE = /^\s{0,3}(```+|~~~+)\s*(.*)$/;
 const STATUS_ERROR_RE = /fail|error/;
 const STATUS_CANCELLED_RE = /cancel|interrupt|abort/;
-const STATUS_DONE_RE = /complete|done|success|finish/;
 const STATUS_DONE_IDLE_RE = /complete|done|success|finish|idle/;
 
 /* Server summaries keep only the newest 280 runes. That slice can begin in
@@ -139,6 +138,8 @@ export function mergedSubagentsFor(threadId, explicitChildren) {
     const prev = byKey.get(key);
     byKey.set(key, {
       id: childId || prev?.id || '',
+      startedAt: item.createdAt || prev?.startedAt || item.startedAt,
+      finishedAt: item.finishedAt || (subStatusClass(item.status) !== 'running' && item.updatedAt) || prev?.finishedAt,
       taskId: taskId || prev?.taskId || '',
       native: Boolean(item.native || prev?.native),
       title: item.title || prev?.title || childId || taskId || 'Subagent',
@@ -162,23 +163,6 @@ export function runningSubagentsFor(threadId) {
   return mergedSubagentsFor(threadId).filter((sub) => subStatusClass(sub.status) === 'running');
 }
 
-export function syncTurnWaitingBanner(turn = state.turn) {
-  if (!turn?.waitBanner) return;
-  if (turn.finished) {
-    turn.waitBanner.hidden = true;
-    return;
-  }
-  const running = runningSubagentsFor(state.currentThreadId);
-  if (!running.length) {
-    turn.waitBanner.hidden = true;
-    return;
-  }
-  turn.waitBanner.hidden = false;
-  const count = running.length;
-  turn.waitLabel.textContent = `Waiting on ${count} subagent${count === 1 ? '' : 's'}…`;
-
-}
-
 export function syncCurrentChildStatus(event) {
   if (!event || !state.currentThreadId) return;
   const childId = String(event.childThreadId || event.childThreadID || '');
@@ -198,42 +182,110 @@ export function syncCurrentChildStatus(event) {
 
 export function renderSubagentBar(children) {
   if (children !== undefined) state.currentChildren = (children || []).filter(Boolean);
-  dom.subagentBar.replaceChildren();
   const list = mergedSubagentsFor(state.currentThreadId);
-  registerChildren(list.filter((item) => item.id));
-
-  /* When an active turn is already rendering its inline waiting banner in the
-     timeline, suppress the floating bar above the composer to avoid duplicate
-     "Waiting on N subagents…" indicators. */
-  const activeTurnShowing = Boolean(state.turn && !state.turn.finished && state.turn.waitBanner);
-  const running = list.filter((item) => subStatusClass(item.status) === 'running');
-  if (!running.length || activeTurnShowing) {
-    dom.subagentBar.classList.remove('is-waiting');
-    dom.subagentBar.hidden = true;
+  registerChildren(list.filter(item => item.id));
+  for (const item of list) {
+    let card = persistedSubCards.get(item.id) || persistedSubCards.get(item.taskId);
+    if (!card) {
+      card = createSubagentCard({ ...item, childThreadId: item.id });
+      registerPersistedSubagent(item, card);
+    }
+    if (!card.exactStart && item.startedAt) card.startedAt = item.startedAt;
+    if (!card.exactFinish && item.finishedAt && !card.root.classList.contains('is-running')) card.finishedAt = item.finishedAt;
+  }
+  const cards = agentCards();
+  const button = dom.subagentBar;
+  if (!button) return;
+  button.hidden = !cards.length;
+  if (!cards.length) {
+    closeAgentPane();
     return;
   }
-
-  const parentRunning = isThreadRunning(state.currentThreadId);
-  dom.subagentBar.classList.add('is-waiting');
-  dom.subagentBar.hidden = false;
-
-  const frag = document.createDocumentFragment();
-  const pill = el('span', 'bar-wait-pill');
-  const label = parentRunning
-    ? `Waiting on ${running.length} subagent${running.length === 1 ? '' : 's'}…`
-    : `${running.length} subagent${running.length === 1 ? '' : 's'} running`;
-  pill.appendChild(el('span', '', label));
-  frag.appendChild(pill);
-
-  for (const child of running) {
-    const card = el('button', 'bar-card is-running');
-    card.type = 'button';
-    card.addEventListener('click', () => inspectAgent(child));
-    card.appendChild(el('span', 't', child.title || child.id));
-    card.title = `${child.title || child.id} (running)`;
-    frag.appendChild(card);
+  const running = cards.filter(card => card.root.classList.contains('is-running')).length;
+  const label = `Subagents (${running} running, ${cards.length} total)`;
+  if (button.title !== label || !button.firstChild) {
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    button.classList.toggle('is-running', running > 0);
+    button.replaceChildren(svgIcon('branch', 'ic agent-icon'), el('span', '', String(running || cards.length)));
   }
-  dom.subagentBar.appendChild(frag);
+  if (agentList) syncAgentList(cards);
+  if (agentPane) updateAgentTimes();
+}
+
+function agentCards() {
+  return [...new Set(persistedSubCards.values())];
+}
+
+let agentList = null;
+let agentClock = 0;
+
+function syncAgentList(cards) {
+  const rows = agentList.rows;
+  const roots = new Set(cards.map(card => card.root));
+  for (const row of [...rows.children]) if (!roots.has(row)) row.remove();
+  for (const root of roots) if (root.parentNode !== rows) rows.appendChild(root);
+  updateAgentTimes();
+}
+
+function updateAgentTimes() {
+  const now = Date.now();
+  for (const card of agentPane ? [agentPane.card] : agentCards()) {
+    const text = card.startedAt ? formatRunDuration((card.finishedAt || now) - card.startedAt) : '';
+    card.duration.textContent = text;
+    if (agentPane) agentPane.duration.textContent = text;
+  }
+  syncAgentClock();
+}
+
+/* Roots the open pane or drawer is actually showing. The pane shows one card,
+   the drawer shows its rows. */
+function displayedAgentRoots() {
+  if (agentPane) return [agentPane.card.root];
+  if (agentList) return [...agentList.rows.children];
+  return [];
+}
+
+/* Run the 1 Hz clock only while a displayed card is still running. Re-checked
+   on every render, so a new running subagent starts it and the last finish
+   (or a closing pane) stops it. */
+function syncAgentClock() {
+  const running = displayedAgentRoots().some(root => root.classList.contains('is-running'));
+  if (running) {
+    if (!agentClock) agentClock = setInterval(updateAgentTimes, 1000);
+  } else if (agentClock) {
+    clearInterval(agentClock);
+    agentClock = 0;
+  }
+}
+
+function showAgentPanel(pane) {
+  dom.app.appendChild(pane);
+  dom.subagentBar?.setAttribute('aria-expanded', 'true');
+  updateAgentTimes();
+}
+
+export function toggleAgentDrawer() {
+  if (agentPane || agentList) return closeAgentPane();
+  showAgentList();
+}
+
+function showAgentList() {
+  closeAgentPane();
+  const pane = el('aside', 'agent-pane');
+  pane.setAttribute('aria-label', 'Subagents');
+  const head = el('div', 'agent-pane-head');
+  const close = el('button', 'agent-close', '×');
+  close.type = 'button';
+  close.setAttribute('aria-label', 'Close subagents');
+  close.addEventListener('click', closeAgentPane);
+  head.append(svgIcon('branch', 'ic agent-icon'), el('strong', '', 'Subagents'), close);
+  const rows = el('div', 'agent-rows');
+  pane.append(head, rows);
+  agentList = { pane, rows };
+  syncAgentList(agentCards());
+  showAgentPanel(pane);
+  close.focus?.({ preventScroll: true });
 }
 
 /* Fetch a parent's children once and cache title -> childThreadId lookups. */
@@ -335,14 +387,6 @@ export async function ensureSubagentDetail(card) {
   }
 }
 
-export function subStatusFromEvent(status) {
-  const value = String(status || '').toLowerCase();
-  if (STATUS_ERROR_RE.test(value)) return 'error';
-  if (STATUS_CANCELLED_RE.test(value)) return 'cancelled';
-  if (STATUS_DONE_RE.test(value)) return 'done';
-  return 'running';
-}
-
 export const SUB_BADGES = { running: 'running', done: 'done', error: 'failed', cancelled: 'cancelled' };
 
 /* Persisted subagent cards and live subagent_update cards share this builder,
@@ -361,7 +405,8 @@ export function createSubagentCard(seed = {}) {
   head.appendChild(el('span', 'subagent-name', seed.title || 'subagent'));
   const badge = el('span', 'subagent-badge', 'running');
   const chevron = svgIcon('chevron', 'ic agent-chevron');
-  head.append(badge, chevron);
+  const duration = el('span', 'run-duration');
+  head.append(badge, duration, chevron);
 
   const body = el('div', 'subagent-body');
   const summary = el('div', 'subagent-summary md');
@@ -375,6 +420,9 @@ export function createSubagentCard(seed = {}) {
     taskId,
     root,
     badge,
+    duration,
+    startedAt: seed.startedAt || 0,
+    finishedAt: seed.finishedAt || 0,
     body,
     summary,
     toolsWrap,
@@ -387,7 +435,7 @@ export function createSubagentCard(seed = {}) {
     hasTranscript: false,
     title: String(seed.title || ''),
     native,
-    tools: mergeActiveTools([], seed.tools, seed.subagentTool),
+    tools: [],
     request: 0,
     loaded: false,
     loadedFor: '',
@@ -399,15 +447,7 @@ export function createSubagentCard(seed = {}) {
     else openSubagentChat(card);
   });
 
-  applySubagentCardState(card, {
-    title: seed.title,
-    status: seed.status,
-    summary: seed.summary,
-    childThreadId: seed.childThreadId,
-    native,
-    tools: seed.tools,
-    subagentTool: seed.subagentTool,
-  });
+  applySubagentCardState(card, seed);
   return card;
 }
 
@@ -437,7 +477,18 @@ export function applySubagentCardState(card, event = {}) {
   if (Array.isArray(event.tools) || event.subagentTool) {
     card.tools = mergeActiveTools(card.tools, event.tools, event.subagentTool);
   }
-  const statusClass = subStatusFromEvent(event.status);
+  const statusClass = subStatusClass(event.status);
+  if (event.startedAt) {
+    card.startedAt = event.startedAt;
+    card.exactStart = true;
+  }
+  if (event.finishedAt) card.exactFinish = true;
+  if (statusClass === 'running') {
+    card.startedAt ||= Date.now();
+    card.finishedAt = 0;
+  } else {
+    card.finishedAt = event.finishedAt || card.finishedAt || Date.now();
+  }
   card.root.classList.remove('is-running', 'is-done', 'is-error', 'is-cancelled');
   card.root.classList.add(`is-${statusClass}`);
   card.badge.textContent = SUB_BADGES[statusClass] || statusClass;
@@ -446,7 +497,7 @@ export function applySubagentCardState(card, event = {}) {
     const nameEl = card.root.querySelector('.subagent-name');
     if (nameEl) nameEl.textContent = card.title;
   }
-  if (inspected !== card) card.root.title = 'Open subagent in split view';
+  if (inspected !== card) card.root.title = 'View subagent activity';
 
   const text = String(event.summary || event.text || event.error || '');
   renderSubagentSummary(card, text);
@@ -506,6 +557,8 @@ export function parseSubagentPayload(content) {
   if (!taskId && !childThreadId) return null;
   return {
     taskId: taskId || childThreadId,
+    startedAt: toMs(parsed.startedAt),
+    finishedAt: toMs(parsed.finishedAt),
     childThreadId,
     title: String(pick(parsed, 'title', 'toolName') || 'subagent'),
     status: String(pick(parsed, 'status', 'state') || 'done'),
@@ -514,119 +567,52 @@ export function parseSubagentPayload(content) {
 }
 
 export function registerPersistedSubagent(seed, card) {
-  for (const key of [seed.taskId, seed.childThreadId]) {
+  for (const key of [seed.taskId, seed.childThreadId || seed.id]) {
     if (key) persistedSubCards.set(String(key), card);
   }
 }
 
-export function isPersistedSubagent(taskId, childThreadId) {
-  if (!persistedSubCards.size) return false;
-  if (taskId && persistedSubCards.has(String(taskId))) return true;
-  if (childThreadId && persistedSubCards.has(String(childThreadId))) return true;
-  return false;
-}
-
-/* A live subagent_update for a task the transcript already rendered updates
-   that persisted card instead of creating a duplicate one. */
-export function syncPersistedSubagent(event) {
-  if (!persistedSubCards.size) return false;
-  const childId = String(event.childThreadId || '');
-  let touched = false;
-  const seenCards = new Set();
-  for (const key of [String(event.toolId || ''), childId]) {
-    if (!key) continue;
-    const card = persistedSubCards.get(key);
-    if (!card || seenCards.has(card)) continue;
-    seenCards.add(card);
-    applySubagentCardState(card, {
-      title: event.toolName,
-      status: event.status || 'running',
-      summary: event.summary || event.text || event.error || '',
-      childThreadId: childId,
-      native: event.native,
-      tools: event.tools,
-      subagentTool: event.subagentTool,
-    });
-    touched = true;
-  }
-  return touched;
-}
-
-export function handleSubagentUpdate(turn, event) {
-  const id = String(event.toolId || event.childThreadId || event.threadId || event.toolName || 'subagent');
+export function handleSubagentUpdate(event) {
   const childId = String(event.childThreadId || event.childThreadID || '');
-  const native = Boolean(event.native);
-  const stick = isNearBottom();
+  const id = String(event.toolId || childId || event.toolName || 'subagent');
   const threadId = state.currentThreadId;
-  const hadRunningSub = threadId ? runningSubagentsFor(threadId).length > 0 : false;
-  if (!native) syncCurrentChildStatus(event);
-
-  /* Dedupe against persisted cards: the transcript already owns this task. */
-  if (syncPersistedSubagent(event)) {
-    syncTurnWaitingBanner(turn);
-    renderSubagentBar();
-    const hasRunningSub = threadId ? runningSubagentsFor(threadId).length > 0 : false;
-    if (hasRunningSub !== hadRunningSub) renderThreads();
-    if (stick) scrollToBottom();
-    return;
-  }
-
-  let card = turn.subs.get(id);
-  if (!card) {
-    flushTextBoundary(turn);
-    if (!turn.subsWrap) {
-      turn.subsWrap = el('div', 'subs-list');
-      turn.flow.appendChild(turn.subsWrap);
-    }
-    card = createSubagentCard({
-      taskId: id,
-      childThreadId: childId,
-      title: event.toolName,
-      native,
-      tools: event.tools,
-      subagentTool: event.subagentTool,
-    });
-    turn.subsWrap.appendChild(card.root);
-    turn.subs.set(id, card);
-  }
-
-  applySubagentCardState(card, {
-    title: event.toolName,
-    status: event.status || 'running',
+  const hadRunning = runningSubagentsFor(threadId).length > 0;
+  if (!event.native || childId) syncCurrentChildStatus(event);
+  const seed = {
+    ...event, taskId: id, childThreadId: childId, title: event.toolName,
     summary: event.summary || event.text || event.error || '',
-    childThreadId: childId,
-    native,
-    tools: event.tools,
-    subagentTool: event.subagentTool,
-  });
-  syncTurnWaitingBanner(turn);
+  };
+  let card = persistedSubCards.get(id) || persistedSubCards.get(childId);
+  if (card) applySubagentCardState(card, seed);
+  else card = createSubagentCard(seed);
+  registerPersistedSubagent(seed, card);
   renderSubagentBar();
-  const hasRunningSub = threadId ? runningSubagentsFor(threadId).length > 0 : false;
-  if (hasRunningSub !== hadRunningSub) renderThreads();
-  if (stick) scrollToBottom();
+  if (hadRunning !== (runningSubagentsFor(threadId).length > 0)) renderThreads();
 }
 
 let agentPane = null;
 
-function inspectAgent(sub) {
-  const card = state.turn?.subs.get(sub.taskId) || persistedSubCards.get(sub.taskId)
-    || persistedSubCards.get(sub.id)
-    || [...(state.turn?.subs.values() || [])].find(item => sub.id && item.childId === sub.id);
-  openSubagentChat(card || createSubagentCard({ ...sub, childThreadId: sub.id }));
-}
-
 export function closeAgentPane() {
-  if (!agentPane) return;
-  const { pane, card } = agentPane;
-  agentPane = null;
-  card.request++;
-  card.head.setAttribute('aria-expanded', 'false');
-  card.root.title = 'Open subagent in split view';
-  card.root.appendChild(card.body);
+  const pane = agentPane?.pane || agentList?.pane;
+  if (!pane) return;
+  if (agentClock) {
+    clearInterval(agentClock);
+    agentClock = 0;
+  }
+  if (agentPane) {
+    const { card } = agentPane;
+    card.request++;
+    card.head.setAttribute('aria-expanded', 'false');
+    card.root.title = 'View subagent activity';
+    card.root.appendChild(card.body);
+    closeSubagentStream(card.childId);
+  }
+  agentList?.rows.replaceChildren();
+  agentPane = agentList = null;
+  dom.subagentBar?.setAttribute('aria-expanded', 'false');
   const restoreFocus = pane.contains?.(document.activeElement);
   pane.remove();
-  if (restoreFocus) card.head.focus?.({ preventScroll: true });
-  closeSubagentStream(card.childId);
+  if (restoreFocus) dom.subagentBar?.focus?.({ preventScroll: true });
 }
 
 export function openSubagentChat(card) {
@@ -647,13 +633,18 @@ export function openSubagentChat(card) {
   close.type = 'button';
   close.setAttribute('aria-label', 'Close subagent view');
   close.addEventListener('click', closeAgentPane);
-  head.append(svgIcon('branch', 'ic agent-icon'), title, status);
+  const back = el('button', 'agent-back', '‹');
+  back.type = 'button';
+  back.setAttribute('aria-label', 'All subagents');
+  back.addEventListener('click', showAgentList);
+  const duration = el('span', 'run-duration');
+  head.append(back, title, status, duration);
   head.appendChild(close);
-  agentPane = { pane, card, title, status };
+  agentPane = { pane, card, title, status, duration };
   card.head.setAttribute('aria-expanded', 'true');
   card.root.title = 'Close subagent view';
   pane.append(head, card.body);
-  dom.app.appendChild(pane);
+  showAgentPanel(pane);
   syncSubagentSummaryVisibility(card);
   close.focus?.({ preventScroll: true });
   ensureSubagentDetail(card);
@@ -682,6 +673,8 @@ export function closeSubagentStream(childId) {
 }
 
 export function closeSubagentStreams() {
+  persistedSubCards.clear();
+  if (dom.subagentBar) dom.subagentBar.hidden = true;
   closeAgentPane();
   for (const childId of [...state.subagentStreams]) closeSubagentStream(childId);
 }

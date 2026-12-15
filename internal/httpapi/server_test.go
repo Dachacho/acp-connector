@@ -2687,6 +2687,9 @@ func TestDelegatedSubagentCardPersistsInParent(t *testing.T) {
 	if card.Title != "Child" {
 		t.Errorf("card title = %q, want Child", card.Title)
 	}
+	if card.StartedAt <= 0 || card.FinishedAt < card.StartedAt {
+		t.Errorf("invalid delegated interval: %+v", card.SubagentTiming)
+	}
 	// The summary keeps the tail (newest output), never the head.
 	if len([]rune(card.Summary)) > subagentLimit {
 		t.Errorf("card summary runes = %d, want <= %d", len([]rune(card.Summary)), subagentLimit)

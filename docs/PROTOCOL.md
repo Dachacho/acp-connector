@@ -1265,3 +1265,10 @@ fresh process has not seen `session/new` (`session/set_model` is -32601).
 exited (verified across a daemon restart, ~240 ms), so saved ids stay valid. The connector closes the
 `/api/models` probe session immediately and any session idle for 3 minutes.
 
+## 5. Connector subagent timing
+
+The connector adds `startedAt` and, on completion, `finishedAt` to
+`subagent_update` SSE events, entries in `activeTurn.subagents` and persisted
+subagent cards. Both are optional Unix timestamps in milliseconds. Delegated
+tasks start at reservation and mirrored sessions start at child creation.
+Older cards may omit both fields.

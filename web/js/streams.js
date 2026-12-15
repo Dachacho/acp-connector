@@ -242,6 +242,14 @@ export function routeStreamEvent(streamId, event) {
     return;
   }
 
+  // A child may outlive the parent turn. A late update must never seed
+  // an empty parent snapshot or become the start time of the next prompt.
+  if (type === 'subagent_update' && !event.turnId && !isThreadRunning(threadId)
+      && threadId === state.currentThreadId) {
+    handleStreamEvent(event);
+    return;
+  }
+
   let subagentRunningChanged = false;
   /* Keep the per-thread cache hot for every event, including threads that are
      not on screen. Terminal events clear it (the transcript is persisted). */
@@ -436,9 +444,10 @@ export function handleBackgroundStreamEvent(threadId, event, subagentRunningChan
     return;
   }
 
-  const wasRunning = isThreadRunning(threadId);
-  markThreadRunning(threadId);
-  if (type !== 'subagent_update') return;
+  if (type !== 'subagent_update') {
+    markThreadRunning(threadId);
+    return;
+  }
   const hasRunningSub = runningSubagentsFor(threadId).length > 0;
   const previous = lastSubagentRunning.has(threadId)
     ? lastSubagentRunning.get(threadId)
@@ -447,5 +456,5 @@ export function handleBackgroundStreamEvent(threadId, event, subagentRunningChan
   const changed = subagentRunningChanged === undefined
     ? previous !== hasRunningSub
     : Boolean(subagentRunningChanged);
-  if (changed && wasRunning) renderThreads();
+  if (changed) renderThreads();
 }

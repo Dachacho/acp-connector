@@ -62,6 +62,8 @@ export function upsertLiveSub(live, raw) {
   const previous = at === undefined ? null : live.subs[at];
   const next = {
     taskId: taskId || previous?.taskId || key,
+    startedAt: raw.startedAt || previous?.startedAt || (raw.status === 'running' ? Date.now() : 0),
+    finishedAt: raw.finishedAt || previous?.finishedAt || 0,
     childThreadId: childThreadId || previous?.childThreadId || '',
     title: String(raw.title || raw.toolName || previous?.title || 'subagent'),
     status: String(raw.status || previous?.status || 'running'),
@@ -109,6 +111,8 @@ export function applyLiveEvent(live, event) {
     case 'subagent_update':
       upsertLiveSub(live, {
         taskId: event.toolId,
+        startedAt: event.startedAt,
+        finishedAt: event.finishedAt,
         childThreadId: event.childThreadId,
         title: event.toolName,
         status: event.status || 'running',
@@ -166,6 +170,12 @@ export function mergeLiveTurn(remote, local) {
   const remoteSeq = Number(remote.seq) || 0;
   const localSeq = Number(local.seq) || 0;
   if (localSeq > remoteSeq) remote.seq = localSeq;
+
+  /* Keep the earliest real start so a reload/reconnect snapshot and the local
+     cache agree on the turn's elapsed clock. */
+  const remoteStart = Number(remote.startedAt) || 0;
+  const localStart = Number(local.startedAt) || 0;
+  if (localStart && (!remoteStart || localStart < remoteStart)) remote.startedAt = localStart;
 
   /* Text only ever grows inside a turn, so the longer prefix is the newer one. */
   if (String(local.text || '').length >= String(remote.text || '').length) remote.text = local.text;

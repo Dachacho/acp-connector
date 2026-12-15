@@ -6,12 +6,38 @@ import { isFinalToolStatus } from './live.js';
 import { copyText, markdownBlockEnd, renderMarkdown, renderMarkdownInto, splitMarkdownText } from './markdown.js';
 import { renderQuickReplies } from './questions.js';
 import { fetchThreadDetail, loadThreadDetail } from './main.js';
-import { shortenToolDetail, formatToolLabel, describeTool, toolBucketForName, isFailedTool, summarizeTools, createToolIcon, syncToolRun, appendToolToGroup, renderPersistedToolGroup } from './tools.js';
-import { syncTurnWaitingBanner, createSubagentCard, parseSubagentPayload, registerPersistedSubagent, isPersistedSubagent, handleSubagentUpdate } from './subagents.js';
+import { parseToolSummaryLine, shortenToolDetail, formatToolLabel, describeTool, toolBucketForName, isFailedTool, summarizeTools, createToolIcon, syncToolRun, appendToolToGroup, renderPersistedToolGroup } from './tools.js';
+import { renderSubagentBar, createSubagentCard, parseSubagentPayload, registerPersistedSubagent, handleSubagentUpdate } from './subagents.js';
 
 const TRAILING_BLANK_RE = /(?:\n[ \t]*)+$/;
 const TOOL_FAIL_STATUS_RE = /fail|error|denied|reject/;
 const TOOL_CANCEL_STATUS_RE = /cancel|interrupt|abort/;
+const RUN_DURATION_TICK_MS = 1000;
+
+/* Compact elapsed label for the main assistant turn: 9s, 1m 05s, 1h 02m. */
+export function formatRunDuration(ms) {
+  const total = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  if (hours) return `${hours}h ${String(minutes).padStart(2, '0')}m`;
+  if (minutes) return `${minutes}m ${String(seconds).padStart(2, '0')}s`;
+  return `${seconds}s`;
+}
+
+function syncRunDuration(turn, now = Date.now()) {
+  if (!turn?.durationEl) return;
+  const startedAt = Number(turn.startedAt) || 0;
+  if (!startedAt) return;
+  const endedAt = Number(turn.finishedAt) || now;
+  turn.durationEl.textContent = formatRunDuration(Math.max(0, endedAt - startedAt));
+}
+
+function startRunDuration(turn) {
+  syncRunDuration(turn);
+  if (typeof setInterval !== 'function') return;
+  turn.durationTimer = setInterval(() => syncRunDuration(turn), RUN_DURATION_TICK_MS);
+}
 
 export function renderEmptyConversation() {
   const wrap = el('div', 'muted-note');
@@ -55,15 +81,12 @@ export function renderUserAttachments(container, attachments) {
   return wrap;
 }
 
-export function renderMessage(message, fallbackProvider = '', editable = true) {
+export function renderMessage(message, fallbackProvider = '', editable = true, turnStartedAt = 0) {
   if (message.role === 'system') {
     const sub = parseSubagentPayload(message.content);
     if (sub) {
-      const card = createSubagentCard(sub);
-      if (runtime.collectingPersistedSubs) registerPersistedSubagent(sub, card);
-      const wrap = el('div', 'subs-list is-persisted');
-      wrap.appendChild(card.root);
-      return wrap;
+      if (runtime.collectingPersistedSubs) registerPersistedSubagent(sub, createSubagentCard(sub));
+      return document.createDocumentFragment();
     }
     const note = el('div', 'msg msg-system', message.content);
     return note;
@@ -95,6 +118,10 @@ export function renderMessage(message, fallbackProvider = '', editable = true) {
   if (PROVIDER_ORDER.includes(provider)) meta.appendChild(svgIcon(provider, 'ic speaker-icon'));
   meta.appendChild(el('span', `who prov-${provider}`, speaker || providerLabel(provider)));
   if (message.createdAt) meta.appendChild(el('span', 'time', formatClock(message.createdAt)));
+  const startedAt = Number(turnStartedAt) || 0;
+  if (startedAt && message.createdAt >= startedAt) {
+    meta.appendChild(el('span', 'run-duration', formatRunDuration(message.createdAt - startedAt)));
+  }
   if (message.content) {
     const copyBtn = el('button', 'msg-copy-btn', 'Copy');
     copyBtn.type = 'button';
@@ -126,6 +153,7 @@ function historyButton(id, before) {
       if (page.messages.length) {
         const fragment = historyFragment(page.messages, page.hasMore, !dom.messagesInner.querySelector('.msg-edit-btn'));
         dom.messagesInner.insertBefore(fragment, button);
+        renderSubagentBar();
       }
       button.remove();
       box.scrollTop = top + box.scrollHeight - height;
@@ -138,6 +166,12 @@ function historyButton(id, before) {
   return button;
 }
 
+// Successful delegation calls already have a dedicated row in the drawer.
+function isAgentTool(name, summary) {
+  const tool = name === 'call_mcp_tool' ? String(summary || '').replace(/^acp[-_]connector\//, '') : name;
+  return /^(?:mcp__acp[-_]connector__)?(?:delegate_task|task_result|wait_tasks|cancel_task|invoke_subagent)$/i.test(tool || '');
+}
+
 function historyFragment(messages, hasMore, allowEdit = true) {
   const latest = allowEdit && messages.findLast((m) => m.role === 'user' && m.id);
   const fragment = document.createDocumentFragment();
@@ -146,6 +180,7 @@ function historyFragment(messages, hasMore, allowEdit = true) {
   try {
     if (!messages.length) fragment.appendChild(renderEmptyConversation());
     let toolBatch = [];
+    let turnStartedAt = 0;
     const flushToolBatch = () => {
       if (!toolBatch.length) return;
       fragment.appendChild(renderPersistedToolGroup(toolBatch));
@@ -153,11 +188,17 @@ function historyFragment(messages, hasMore, allowEdit = true) {
     };
     for (const message of messages) {
       if (message.role === 'tool_summary' || message.role === 'tool') {
-        toolBatch.push(message);
+        const { name, detail } = parseToolSummaryLine(message.content);
+        if (!isAgentTool(name, detail) || TOOL_FAIL_STATUS_RE.test(detail)) toolBatch.push(message);
         continue;
       }
       flushToolBatch();
-      fragment.appendChild(renderMessage(message, '', message === latest));
+      if (message.role === 'user') {
+        turnStartedAt = Number(message.createdAt) || 0;
+      }
+      const startedAt = message.role === 'assistant' ? turnStartedAt : 0;
+      fragment.appendChild(renderMessage(message, '', message === latest, startedAt));
+      if (message.role === 'assistant') turnStartedAt = 0;
     }
     flushToolBatch();
   } finally {
@@ -191,6 +232,7 @@ export function seedLiveTurn(live, stickThread = true) {
   const turn = createAssistantTurn({
     provider: live.provider || state.currentThread?.provider || '',
     model: live.model || state.currentThread?.model || '',
+    startedAt: live.startedAt,
   });
   dom.messagesInner.appendChild(turn.root);
   state.turn = turn;
@@ -205,8 +247,9 @@ export function seedLiveTurn(live, stickThread = true) {
   }
 
   for (const sub of live.subs) {
-    if (isPersistedSubagent(sub.taskId, sub.childThreadId)) continue;
-    handleSubagentUpdate(turn, {
+    handleSubagentUpdate({
+      startedAt: sub.startedAt,
+      finishedAt: sub.finishedAt,
       toolId: sub.taskId,
       toolName: sub.title,
       status: sub.status,
@@ -219,7 +262,6 @@ export function seedLiveTurn(live, stickThread = true) {
 
   if (live.text) appendTurnText(turn, live.text);
 
-  syncTurnWaitingBanner(turn);
   if (stickThread) scrollToBottom();
   return turn;
 }
@@ -228,17 +270,14 @@ export function createAssistantTurn(selection) {
   const root = el('article', 'msg msg-assistant is-streaming');
   const meta = el('div', 'msg-meta');
   const provider = selection?.provider || '';
+  const startedAt = Number(selection?.startedAt) || Date.now();
   const speaker = selection?.model ? modelLabel(provider, selection.model) : '';
   if (PROVIDER_ORDER.includes(provider)) meta.appendChild(svgIcon(provider, 'ic speaker-icon'));
   meta.appendChild(el('span', `who prov-${provider}`, speaker || providerLabel(provider)));
-  meta.appendChild(el('span', 'time', formatClock(Date.now())));
+  meta.appendChild(el('span', 'time', formatClock(startedAt)));
+  const durationEl = el('span', 'run-duration');
+  meta.appendChild(durationEl);
   root.appendChild(meta);
-
-  const waitBanner = el('div', 'turn-wait-banner');
-  waitBanner.hidden = true;
-  const waitLabel = el('span', 'wait-label');
-  waitBanner.append(waitLabel);
-  root.appendChild(waitBanner);
 
   const thought = el('details', 'thought');
   thought.hidden = true;
@@ -261,25 +300,27 @@ export function createAssistantTurn(selection) {
   createdTurn = {
     root,
     meta,
-    waitBanner,
-    waitLabel,
     flow,
     thought,
     thoughtBody,
-    subsWrap: null,
     toolsWrap: null,
     textEl: null,
     textRaw: '',
     fullText: '',
     tools: new Map(),
+    agentTools: new Set(),
     toolGroups: [],
-    subs: new Map(),
     renderTimer: 0,
     mdCache: null,
     thoughtBuffer: '',
     thoughtFrame: 0,
+    startedAt,
+    finishedAt: 0,
+    durationEl,
+    durationTimer: 0,
     finished: false,
   };
+  startRunDuration(createdTurn);
   return createdTurn;
 }
 
@@ -304,7 +345,7 @@ export function removeEmptyNote() {
 
 export function ensureTurn() {
   if (state.turn && !state.turn.finished) return state.turn;
-  return beginTurn(state.selection);
+  return beginTurn({ ...state.selection, startedAt: state.liveTurns.get(state.currentThreadId)?.startedAt });
 }
 
 export const RENDER_THROTTLE_MS = 75;
@@ -507,6 +548,10 @@ export function toolStateFromStatus(status) {
 }
 
 export function handleToolStart(turn, event) {
+  if (isAgentTool(event.toolName, event.summary)) {
+    if (event.toolId) turn.agentTools.add(event.toolId);
+    return;
+  }
   const id = event.toolId || `tool-${++runtime.turnSeq}`;
   let tool = turn.tools.get(id);
   if (!tool) {
@@ -537,6 +582,8 @@ export function lastTool(turn) {
 }
 
 export function handleToolEnd(turn, event) {
+  if ((turn.agentTools.delete(event.toolId) || isAgentTool(event.toolName, event.summary))
+      && !TOOL_FAIL_STATUS_RE.test(event.status)) return;
   let tool = event.toolId ? turn.tools.get(event.toolId) : lastTool(turn);
   if (!tool) {
     const wrap = toolsContainer(turn);
@@ -606,6 +653,18 @@ export function foldActivity(turn, thoughtEl, toolEls, info) {
   return group;
 }
 
+/* A thought can share one activity line with a tool group only when nothing
+   sits between them: the thought is either a direct sibling of the group, or
+   it renders just above `flow`, whose first child is that group. Assistant
+   text in between means the group belongs to a later part of the message. */
+function thoughtTouchesGroup(turn, thoughtEl, group) {
+  if (!thoughtEl || !group || group.parentNode !== turn.flow) return false;
+  const siblings = thoughtEl.parentNode ? [...(thoughtEl.parentNode.children || [])] : [];
+  const next = siblings[siblings.indexOf(thoughtEl) + 1] || null;
+  if (next === group) return true;
+  return next === turn.flow && (turn.flow.children[0] || null) === group;
+}
+
 export function updateJumpButton() {
   const button = dom.jumpBtn;
   if (!button) return;
@@ -625,12 +684,18 @@ export function disposeTurn(turn) {
     else clearTimeout(turn.thoughtFrame);
     turn.thoughtFrame = 0;
   }
+  if (turn.durationTimer) {
+    clearInterval(turn.durationTimer);
+    turn.durationTimer = 0;
+  }
 }
 
-export function finishTurn(turn) {
+export function finishTurn(turn, at = Date.now()) {
   if (!turn || turn.finished) return;
   turn.finished = true;
+  turn.finishedAt = Number(at) || Date.now();
   disposeTurn(turn);
+  syncRunDuration(turn, turn.finishedAt);
 
   if (turn.textEl) {
     renderMarkdownInto(turn.textEl, turn.textRaw);
@@ -656,15 +721,18 @@ export function finishTurn(turn) {
   }
   const toolGroups = (turn.toolGroups || []).filter((node) => node.parentNode === turn.flow);
   const toolItems = [...turn.tools.values()];
-  if (thoughtEl || toolGroups.length) {
+  /* Fold a thought with the single closed tool group that immediately follows
+     it. A lone tool group keeps its own descriptive summary, and assistant
+     text between them means the group belongs to a later part of the message. */
+  if (thoughtEl && toolGroups.length === 1 && !toolGroups[0].open
+      && thoughtTouchesGroup(turn, thoughtEl, toolGroups[0])) {
     foldActivity(turn, thoughtEl, toolGroups, {
-      thought: Boolean(thoughtEl),
+      thought: true,
       tools: toolItems.length,
       failed: toolItems.filter((tool) => tool.state === 'failed').length,
     });
   }
 
-  if (turn.waitBanner) turn.waitBanner.hidden = true;
   turn.root.classList.remove('is-streaming');
 
   if (turn.fullText.trim() && !turn.meta.querySelector('.msg-copy-btn')) {

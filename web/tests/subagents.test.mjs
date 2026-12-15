@@ -146,7 +146,7 @@ test('delegated subagent cards keep only the header Open action and render markd
   assert.doesNotMatch(textOf(card.summary), /\*\*sidebar\*\*/);
 });
 
-test('renderSubagentBar hides duplicate bar when active turn wait banner is active', () => {
+test('agent trigger remains available throughout the parent turn', () => {
   const app = loadApp();
   app.dom.subagentBar = app.el('div', 'subagent-bar');
   app.state.currentThreadId = 't1';
@@ -154,7 +154,8 @@ test('renderSubagentBar hides duplicate bar when active turn wait banner is acti
   app.state.turn = turn;
 
   app.renderSubagentBar([{ id: 'c1', title: 'Worker', status: 'running' }]);
-  assert.equal(app.dom.subagentBar.hidden, true);
+  assert.equal(app.dom.subagentBar.hidden, false);
+  assert.equal(turn.root.querySelector('.subagent-card'), null);
 
   turn.finished = true;
   app.renderSubagentBar([{ id: 'c1', title: 'Worker', status: 'running' }]);
@@ -163,7 +164,7 @@ test('renderSubagentBar hides duplicate bar when active turn wait banner is acti
 
 const click = node => node.dispatch('click', { preventDefault() {}, stopPropagation() {} });
 
-test('running native agents share one split pane and keep the parent turn selected', () => {
+test('running native agents share one drawer and keep the parent turn selected', () => {
   const app = loadApp();
   app.dom.app = app.el('div');
   app.state.currentThreadId = 'parent';
@@ -224,7 +225,8 @@ test('switching panes discards a late child snapshot, including its running stat
   let resolve;
   app.setFetch(() => new Promise(done => { resolve = done; }));
   app.renderSubagentBar([{ id: 'child', title: 'Worker', status: 'running' }]);
-  click(app.dom.subagentBar.querySelector('.bar-card'));
+  app.toggleAgentDrawer();
+  click(app.dom.app.querySelector('.subagent-head'));
   const next = app.createSubagentCard({ native: true, title: 'Reviewer' });
   click(next.root.querySelector('.subagent-head'));
   resolve(new Response(JSON.stringify({
@@ -236,19 +238,24 @@ test('switching panes discards a late child snapshot, including its running stat
   assert.match(textOf(app.dom.app.querySelector('.agent-pane')), /Reviewer/);
 });
 
-test('clicking a completed mirrored task opens its split pane even with an empty summary', async () => {
+test('clicking a completed mirrored task opens its drawer even with an empty summary', async () => {
   const app = loadApp();
   app.dom.app = app.el('div');
   app.state.currentThreadId = 'parent';
   app.setFetch(async () => new Response(JSON.stringify({ messages: [] })));
-  const message = app.renderMessage({
+  app.dom.messagesInner = app.el('div');
+  app.dom.subagentBar = app.el('button');
+  app.renderMessages([{
     role: 'system',
     content: JSON.stringify({
       kind: 'subagent', taskId: UUID, childThreadId: 'child', title: '/root/count_ui_files',
       status: 'done', summary: '',
     }),
-  });
-  click(message.querySelector('.subagent-head'));
+  }]);
+  assert.equal(app.dom.messagesInner.querySelector('.subagent-head'), null);
+  app.renderSubagentBar();
+  app.toggleAgentDrawer();
+  click(app.dom.app.querySelector('.subagent-head'));
   await new Promise(setImmediate);
   const pane = app.dom.app.querySelector('.agent-pane');
   assert.match(textOf(pane), /count_ui_files/);
@@ -294,7 +301,7 @@ test('repeated running subagent updates do not rebuild the sidebar or close an o
     toolId: 'task-1', toolName: 'Worker', childThreadId: 'child-1', status, summary,
   });
 
-  app.handleSubagentUpdate(turn, update('running', 'starting'));
+  app.handleSubagentUpdate(update('running', 'starting'));
   const row = sidebarRow(app, 'parent');
   assert.ok(row);
   assert.equal(row.classList.contains('is-running'), true);
@@ -304,13 +311,13 @@ test('repeated running subagent updates do not rebuild the sidebar or close an o
   assert.ok(menu);
 
   for (let i = 0; i < 5; i += 1) {
-    app.handleSubagentUpdate(turn, update('running', `progress ${i}`));
+    app.handleSubagentUpdate(update('running', `progress ${i}`));
   }
   assert.equal(sidebarRow(app, 'parent'), row);
   assert.equal(app.document.body.querySelector('.thread-menu'), menu);
   assert.equal(menu.parentNode, app.document.body);
 
-  app.handleSubagentUpdate(turn, update('done', 'finished'));
+  app.handleSubagentUpdate(update('done', 'finished'));
   const nextRow = sidebarRow(app, 'parent');
   assert.notEqual(nextRow, row);
   assert.equal(nextRow.classList.contains('is-running'), false);
@@ -396,7 +403,7 @@ test('renderLiveInline keeps completed markdown blocks and thought state across 
   assert.equal(container.childNodes.length, 0);
 });
 
-test('split pane hides truncated tail summaries once full transcript or live content exists', async () => {
+test('drawer hides truncated tail summaries once full transcript or live content exists', async () => {
   const app = loadApp();
   app.dom.app = app.el('div');
   app.state.currentThreadId = 'parent';
@@ -472,7 +479,7 @@ test('truncated fallback summaries repair a stray fence instead of swallowing ma
   assert.equal(textOf(card.summary.querySelector('strong')), 'bold');
 });
 
-test('subagent split view batches consecutive persisted tool messages like the main chat', async () => {
+test('subagent drawer batches consecutive persisted tool messages like the main chat', async () => {
   const app = loadApp();
   app.dom.app = app.el('div');
   app.state.currentThreadId = 'parent';
@@ -573,7 +580,7 @@ test('persisted subagent messages render markdown with main-chat structure', asy
   assert.ok(md.querySelector('.code-block').querySelector('pre').querySelector('code'));
 });
 
-test('live subagent split view matches main-chat markdown and grouped tools', () => {
+test('live subagent drawer matches main-chat markdown and grouped tools', () => {
   const app = loadApp();
   app.dom.app = app.el('div');
   app.state.currentThreadId = 'parent';
@@ -648,4 +655,135 @@ test('live subagent split view matches main-chat markdown and grouped tools', ()
   assert.equal(liveRoot.querySelector('.tool-pill'), tool);
   assert.equal(tool.classList.contains('is-done'), true);
   assert.match(textOf(tool), /a\.go done/);
+});
+
+test('late agent updates leave the idle parent idle and preserve drawer row identity', () => {
+  const app = loadApp();
+  setupSubagentSidebar(app);
+  const update = { type: 'subagent_update', toolId: 'a', childThreadId: 'child', toolName: 'Review', startedAt: 1700000000000 };
+  app.routeStreamEvent('parent', { ...update, status: 'running' });
+  app.toggleAgentDrawer();
+  const row = app.dom.app.querySelector('.subagent-head');
+  app.routeStreamEvent('parent', { ...update, status: 'done', finishedAt: 1700000065000 });
+  assert.equal(app.dom.app.querySelector('.subagent-head'), row);
+  assert.equal(row.querySelector('.run-duration').textContent, '1m 05s');
+  assert.equal(app.state.liveTurns.has('parent'), false);
+  assert.equal(app.state.runningThreads.has('parent'), false);
+  assert.equal(app.state.turn, null);
+});
+
+test('pagination backfills an older persisted card finish time without a children argument', () => {
+  const app = loadApp();
+  app.dom.app = app.el('div');
+  app.dom.messagesInner = app.el('div');
+  app.dom.subagentBar = app.el('button');
+  app.state.currentThreadId = 'parent';
+  app.state.liveTurns.clear();
+  const startedAt = 1700000000000;
+  const updatedAt = 1700000065000;
+
+  /* An older persisted payload predates finishedAt, so the card is created
+     with Date.now() as its finish time and must be corrected later. */
+  app.renderMessages([{
+    role: 'system',
+    content: JSON.stringify({
+      kind: 'subagent',
+      taskId: 'task-old',
+      childThreadId: 'child-old',
+      title: 'Old worker',
+      status: 'done',
+      startedAt,
+    }),
+  }]);
+
+  /* "Load earlier messages" refreshes state.currentChildren and then calls
+     renderSubagentBar() with no arguments. */
+  app.state.currentChildren = [{ id: 'child-old', title: 'Old worker', status: 'done', updatedAt }];
+  app.renderSubagentBar();
+  app.toggleAgentDrawer();
+
+  const duration = app.dom.app.querySelector('.run-duration');
+  assert.equal(duration.textContent, '1m 05s');
+});
+
+/* The harness stubs setInterval, so reach the loaded app's own realm to record
+   whether the agent drawer asked for a 1 Hz ticker. */
+function clockSpy(app) {
+  const realm = app.renderSubagentBar.constructor('return globalThis')();
+  const active = new Map();
+  let next = 0;
+  realm.setInterval = (fn) => {
+    const id = ++next;
+    active.set(id, fn);
+    return id;
+  };
+  realm.clearInterval = (id) => { active.delete(id); };
+  return {
+    count: () => active.size,
+    clock: app.renderSubagentBar.constructor('return agentClock'),
+    tick: () => { for (const fn of [...active.values()]) fn(); },
+  };
+}
+
+test('the agent clock only runs while a displayed subagent is still running', () => {
+  const app = loadApp();
+  setupSubagentSidebar(app);
+  const spy = clockSpy(app);
+  const update = (extra) => ({
+    type: 'subagent_update',
+    toolId: 'a',
+    childThreadId: 'child-a',
+    toolName: 'Runner',
+    startedAt: 1700000000000,
+    ...extra,
+  });
+
+  app.routeStreamEvent('parent', update({ status: 'running' }));
+  app.toggleAgentDrawer();
+  assert.equal(spy.count(), 1);
+  assert.ok(spy.clock() > 0);
+
+  /* A finished sibling shares the existing ticker instead of adding one. */
+  app.routeStreamEvent('parent', update({
+    toolId: 'b', childThreadId: 'child-b', toolName: 'Done',
+    status: 'done', finishedAt: 1700000065000,
+  }));
+  assert.equal(spy.count(), 1);
+  spy.tick();
+  assert.equal(spy.count(), 1);
+
+  /* Once every displayed card is done, the interval is cleared. */
+  app.routeStreamEvent('parent', update({ status: 'done', finishedAt: 1700000065000 }));
+  assert.equal(spy.count(), 0);
+  assert.equal(spy.clock(), 0);
+
+  /* A new running subagent restarts it while the drawer stays open. */
+  app.routeStreamEvent('parent', update({
+    toolId: 'c', childThreadId: 'child-c', toolName: 'Next',
+    status: 'running', startedAt: 1700000100000,
+  }));
+  assert.equal(spy.count(), 1);
+  assert.ok(spy.clock() > 0);
+
+  /* Closing stops it; reopening starts a fresh one instead of inheriting a
+     stale handle. */
+  app.toggleAgentDrawer();
+  assert.equal(spy.count(), 0);
+  assert.equal(spy.clock(), 0);
+  app.toggleAgentDrawer();
+  assert.equal(spy.count(), 1);
+});
+
+test('Codex delegation tools do not break a paragraph or hide other MCP calls', () => {
+  const app = loadApp();
+  const turn = app.createAssistantTurn({ provider: 'codex' });
+  app.appendTurnText(turn, 'Before');
+  const first = turn.textEl;
+  app.handleToolStart(turn, { toolName: 'call_mcp_tool', summary: 'acp-connector/delegate_task', toolId: 'a' });
+  app.handleToolEnd(turn, { toolId: 'a', status: 'completed' });
+  app.appendTurnText(turn, ' after');
+  assert.equal(turn.textEl, first);
+  assert.equal(turn.tools.size, 0);
+  app.handleToolStart(turn, { toolName: 'call_mcp_tool', summary: 'other/read', toolId: 'b' });
+  assert.equal(turn.tools.size, 1);
 });

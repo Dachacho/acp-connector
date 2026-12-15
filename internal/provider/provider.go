@@ -258,7 +258,14 @@ type SessionWatcher interface {
 	WatchSession(ctx context.Context, sessionID, threadID, model string, emit func(StreamEvent)) (string, []string, error)
 }
 
+// SubagentTiming is stamped by the connector in Unix milliseconds.
+type SubagentTiming struct {
+	StartedAt  int64 `json:"startedAt,omitempty"`
+	FinishedAt int64 `json:"finishedAt,omitempty"`
+}
+
 type StreamEvent struct {
+	SubagentTiming
 	Type     EventType `json:"type"`
 	ThreadID string    `json:"threadId"`
 	// Seq is the per-thread monotonic stream sequence stamped by the hub. It is

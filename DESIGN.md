@@ -96,7 +96,7 @@ Supporting rules:
 - **Code blocks:** capped at `360px` height and scrollable; The header shows the language, Wrap and Copy. Unwrapped snippets up to 500 lines and 24,000 characters show a line gutter.
 - **Activity group:** collapsible, streaming live while running, then folding to a readable summary (e.g. "Read 12 files · edited 3 files · ran 8 commands", never an opaque "Used N tools"); inside, consecutive same-kind calls group into expandable run rows (e.g. "Read ×12") with small monochrome icons.
 - **Empty state:** centered brand mark, "What are we building?" heading, recent projects sorted by last activity with `~/` paths (no git pill), primary "New thread" button, and compact keyboard shortcut hints.
-- **Subagent chips:** compact, one line, expandable. MCP-delegated workers show `Open chat →`; native ACP tools are read-only chips.
+- **Subagents** open from a count in the top right. The drawer lists agents in a stable order with status and elapsed time. Selecting a row shows its transcript or native activity. Opening the drawer leaves chat width and scroll position unchanged.
 - **User messages:** compact bubbles, not full-width cards. Attachments render as `52px` thumbnails opening in a lightbox.
 - **Jump-to-bottom pill:** floating `↓` appears when scrolled away from the latest message.
 
