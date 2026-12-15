@@ -56,6 +56,39 @@ func TestFormatCommitFromFiles(t *testing.T) {
 	}
 }
 
+func TestValidateGitSuggestBase(t *testing.T) {
+	cases := []struct {
+		name    string
+		base    string
+		wantErr bool
+	}{
+		{name: "empty", base: ""},
+		{name: "branch", base: "main"},
+		{name: "remote branch", base: "origin/main"},
+		{name: "revision suffix", base: "HEAD~1"},
+		{name: "option like output", base: "--output=/tmp/x", wantErr: true},
+		{name: "short option", base: "-c", wantErr: true},
+		{name: "newline", base: "main\nHEAD", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateGitSuggestBase(tc.base)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("validateGitSuggestBase(%q) = nil, want error", tc.base)
+				}
+				if diffRange(tc.base) != "HEAD~1..HEAD" {
+					t.Fatalf("diffRange(%q) = %q, want fallback", tc.base, diffRange(tc.base))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("validateGitSuggestBase(%q) = %v, want nil", tc.base, err)
+			}
+		})
+	}
+}
+
 func TestCleanAndParseGitOutputs(t *testing.T) {
 	if got := cleanCommitOutput("```\nfeat(git): add model auto-naming.\n\n- pick model in git menu\n```"); got != "feat(git): add model auto-naming\n\n- pick model in git menu" {
 		t.Fatalf("cleanCommitOutput: %q", got)

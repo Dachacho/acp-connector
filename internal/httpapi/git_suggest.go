@@ -176,7 +176,7 @@ func collectPRContext(ctx context.Context, dir, base string) string {
 	if branch != "" {
 		fmt.Fprintf(&b, "Branch: %s\n", branch)
 	}
-	if base != "" {
+	if base != "" && validateGitSuggestBase(base) == nil {
 		fmt.Fprintf(&b, "Base: %s\n", base)
 	}
 	rangeRef := branchRange(ctx, dir, base)
@@ -224,9 +224,24 @@ func appendUntrackedPreviews(b *strings.Builder, dir string, files []gitChangedF
 	}
 }
 
+// validateGitSuggestBase rejects base refs that could be interpreted as git
+// options or contain control characters.
+func validateGitSuggestBase(base string) error {
+	if base == "" {
+		return nil
+	}
+	if strings.HasPrefix(base, "-") {
+		return fmt.Errorf("invalid base ref %q: must not start with '-'", base)
+	}
+	if strings.ContainsAny(base, "\x00\n\r") {
+		return fmt.Errorf("invalid base ref %q: contains control characters", base)
+	}
+	return nil
+}
+
 func branchRange(ctx context.Context, dir, base string) string {
-	if base != "" {
-		if _, err := runGit(ctx, dir, "rev-parse", "--verify", base); err == nil {
+	if base != "" && validateGitSuggestBase(base) == nil {
+		if _, err := runGit(ctx, dir, "rev-parse", "--verify", "--end-of-options", base); err == nil {
 			return base + "..HEAD"
 		}
 	}
@@ -237,7 +252,7 @@ func branchRange(ctx context.Context, dir, base string) string {
 }
 
 func diffRange(base string) string {
-	if base != "" {
+	if base != "" && validateGitSuggestBase(base) == nil {
 		return base + "...HEAD"
 	}
 	return "HEAD~1..HEAD"
@@ -280,7 +295,7 @@ func suggestPRDeterministic(ctx context.Context, dir, base string) (string, stri
 	title := ""
 	if len(commits) == 1 {
 		title = truncateRunes(commits[0], maxCommitSubjectRunes)
-	} else if base != "" {
+	} else if base != "" && validateGitSuggestBase(base) == nil {
 		if ns, err := runGit(ctx, dir, "diff", "--name-status", diffRange(base)); err == nil && ns != "" {
 			title = formatCommitFromFiles(parseNameStatusFiles(ns))
 		}
