@@ -174,7 +174,8 @@ func run() error {
 		Handler:           api,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
-		WriteTimeout:      0, // SSE streams stay open indefinitely
+		MaxHeaderBytes:    1 << 20, // cap request headers at 1 MiB
+		WriteTimeout:      0,       // SSE streams stay open indefinitely
 	}
 
 	serveErr := make(chan error, 1)
