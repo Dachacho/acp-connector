@@ -294,6 +294,10 @@ func (s *Server) routes() {
 // ServeHTTP applies cross-site protection, the internal MCP secret, and the
 // optional bearer token to /api/*. Static assets stay public.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !s.allowedHost(r.Host) {
+		writeError(w, http.StatusMisdirectedRequest, "host not allowed")
+		return
+	}
 	// Browsers always send Origin (or Sec-Fetch-Site) on cross-origin writes.
 	// curl and local ACP agents send neither, and pass through.
 	if !sameSiteRequest(r) && !s.tailscaleSameSiteAllowed(r) {
@@ -531,6 +535,33 @@ func (s *Server) tailscaleSameSiteAllowed(r *http.Request) bool {
 		}
 	}
 	return true
+}
+
+// allowedHost blocks DNS rebinding: a hostile page whose domain resolves to
+// loopback reaches us with its own name in Host. IP literals cannot be
+// rebound, so they (loopback, LAN, Tailscale IPs) pass, as do localhost, the
+// configured base URL host and the active Tailscale DNS name.
+func (s *Server) allowedHost(hostport string) bool {
+	host := strings.TrimSuffix(strings.TrimSpace(hostPart(hostport)), ".")
+	if host == "" || strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i]
+	}
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	if base, err := url.Parse(s.mcpBase); err == nil && base.Hostname() != "" &&
+		strings.EqualFold(host, strings.TrimSuffix(base.Hostname(), ".")) {
+		return true
+	}
+	if s.mobile != nil {
+		if ts := strings.TrimSuffix(s.mobile.ActiveTailscaleHost(), "."); ts != "" && strings.EqualFold(host, ts) {
+			return true
+		}
+	}
+	return false
 }
 
 func isMobilePairExchange(r *http.Request) bool {

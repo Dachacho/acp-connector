@@ -280,6 +280,7 @@ Turn lifecycle invariants:
 
 Security invariants:
 - `GET /api/file` and `POST /api/open` resolve symlinks and confine the result to canonical project roots plus registered thread working directories; devices, FIFOs, sockets, non-local `file://` hosts, and escapes return `403`/`400`.
+- Every route rejects a `Host` that is not `localhost`, an IP literal, the configured base URL host, or the active Tailscale name (`421`), blocking DNS rebinding.
 - State-changing methods (`POST`/`PUT`/`PATCH`/`DELETE`) reject cross-site `Origin`/`Sec-Fetch-Site` values (`403`) and require `Content-Type: application/json`; JSON bodies may not be `null` or carry trailing data.
 - `POST /api/threads` requires an absolute existing cwd and a real parent thread, and rolls back a created worktree if the insert fails.
 - `GET /api/threads/{id}/diff` bounds status (256 KiB) and diff (1 MiB) output and reports `truncated`.

@@ -168,7 +168,7 @@ func TestMobileAuthEnforcement(t *testing.T) {
 	resp.Body.Close()
 
 	// A request from a remote address must present the mobile token.
-	rec := mobileDirectRequest(env.server, http.MethodGet, "/api/health", "box.tailnet.ts.net", "100.64.0.10:41234", nil, "")
+	rec := mobileDirectRequest(env.server, http.MethodGet, "/api/health", "192.168.1.20:7337", "100.64.0.10:41234", nil, "")
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("remote health without token = %d, want 401", rec.Code)
 	}
@@ -182,7 +182,7 @@ func TestMobileAuthEnforcement(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec = mobileDirectRequest(env.server, http.MethodPost, "/api/mobile/pair/exchange",
-		"box.tailnet.ts.net", "100.64.0.10:41234",
+		"192.168.1.20:7337", "100.64.0.10:41234",
 		map[string]string{"Content-Type": "application/json"}, string(exchangeBody))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("remote exchange = %d: %s", rec.Code, rec.Body.String())
@@ -197,13 +197,13 @@ func TestMobileAuthEnforcement(t *testing.T) {
 		t.Fatal("exchange returned empty token")
 	}
 
-	rec = mobileDirectRequest(env.server, http.MethodGet, "/api/health", "box.tailnet.ts.net", "100.64.0.10:41234",
+	rec = mobileDirectRequest(env.server, http.MethodGet, "/api/health", "192.168.1.20:7337", "100.64.0.10:41234",
 		map[string]string{"Authorization": "Bearer " + exchanged.Token}, "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("remote health with bearer token = %d, want 200", rec.Code)
 	}
 	rec = mobileDirectRequest(env.server, http.MethodGet, "/api/health?token="+exchanged.Token,
-		"box.tailnet.ts.net", "100.64.0.10:41234", nil, "")
+		"192.168.1.20:7337", "100.64.0.10:41234", nil, "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("remote health with query token = %d, want 200", rec.Code)
 	}
@@ -220,8 +220,8 @@ func TestMobileAuthEnforcement(t *testing.T) {
 		t.Fatalf("tailscale-header loopback health = %d, want 401", rec.Code)
 	}
 	rec = mobileDirectRequest(env.server, http.MethodGet, "/api/health", "evil.example", "127.0.0.1:5555", nil, "")
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("non-loopback host health = %d, want 401", rec.Code)
+	if rec.Code != http.StatusMisdirectedRequest {
+		t.Fatalf("rebound host health = %d, want 421", rec.Code)
 	}
 }
 

@@ -52,7 +52,7 @@ func postOpen(t *testing.T, srv *Server, target, cwd string) *httptest.ResponseR
 	if err != nil {
 		t.Fatalf("marshal request: %v", err)
 	}
-	req := httptest.NewRequest(http.MethodPost, "/api/open", bytes.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7337/api/open", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -65,7 +65,7 @@ func getFile(t *testing.T, srv *Server, target, cwd string) *httptest.ResponseRe
 	if cwd != "" {
 		q.Set("cwd", cwd)
 	}
-	req := httptest.NewRequest(http.MethodGet, "/api/file?"+q.Encode(), nil)
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7337/api/file?"+q.Encode(), nil)
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	return rec

@@ -3511,7 +3511,7 @@ func TestResolveWorktreeKeptWhileDelegationRunning(t *testing.T) {
 // recorder, so the wire Content-Encoding is visible.
 func (e *testEnv) rawServe(t *testing.T, method, path string, headers map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest(method, "http://example.test"+path, nil)
+	req := httptest.NewRequest(method, "http://127.0.0.1:7337"+path, nil)
 	for name, value := range headers {
 		req.Header.Set(name, value)
 	}
