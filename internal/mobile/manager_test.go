@@ -61,13 +61,14 @@ func TestManagerStatusProbes(t *testing.T) {
 	if st.Enabled || st.Mode != ModeOff || st.URL != "" || st.Error != "" {
 		t.Fatalf("unexpected inactive status: %+v", st)
 	}
-	if !st.Tailscale.Installed || !st.Tailscale.Running || st.Tailscale.DNSName != "box.tailnet.ts.net" || st.Tailscale.Error != "" {
+	if !st.Tailscale.Installed || !st.Tailscale.Running || st.Tailscale.DNSName != "box.tailnet.ts.net" ||
+		st.Tailscale.OwnerLogin != "owner@example.com" || st.Tailscale.Error != "" {
 		t.Fatalf("unexpected tailscale info: %+v", st.Tailscale)
 	}
 	if !st.LAN.Available || st.LAN.IP != "192.168.5.6" {
 		t.Fatalf("unexpected LAN info: %+v", st.LAN)
 	}
-	if m.Enabled() || m.ActiveTailscaleHost() != "" {
+	if m.Enabled() || m.ActiveTailscaleHost() != "" || m.ActiveTailscaleOwner() != "" {
 		t.Fatalf("manager should be inactive")
 	}
 }
@@ -144,8 +145,9 @@ func TestManagerEnableTailscaleAndDisable(t *testing.T) {
 	if got := strings.Join(gotServeArgs, " "); got != "serve --https=443 http://127.0.0.1:7337" {
 		t.Fatalf("serve args = %q", got)
 	}
-	if !m.Enabled() || m.ActiveTailscaleHost() != "box.tailnet.ts.net" {
-		t.Fatalf("Enabled=%v ActiveTailscaleHost=%q", m.Enabled(), m.ActiveTailscaleHost())
+	if !m.Enabled() || m.ActiveTailscaleHost() != "box.tailnet.ts.net" || m.ActiveTailscaleOwner() != "owner@example.com" {
+		t.Fatalf("Enabled=%v ActiveTailscaleHost=%q ActiveTailscaleOwner=%q",
+			m.Enabled(), m.ActiveTailscaleHost(), m.ActiveTailscaleOwner())
 	}
 
 	_ = readyW.Close()
@@ -155,7 +157,7 @@ func TestManagerEnableTailscaleAndDisable(t *testing.T) {
 	if st.Enabled || st.Mode != ModeOff || st.URL != "" || st.Error != "" {
 		t.Fatalf("unexpected disabled status: %+v", st)
 	}
-	if m.Enabled() || m.ActiveTailscaleHost() != "" {
+	if m.Enabled() || m.ActiveTailscaleHost() != "" || m.ActiveTailscaleOwner() != "" {
 		t.Fatalf("manager still active after Disable")
 	}
 	data, err := os.ReadFile(marker)
@@ -169,6 +171,13 @@ func TestManagerEnableTailscaleAndDisable(t *testing.T) {
 }
 
 func TestManagerTailscaleUnexpectedExit(t *testing.T) {
+	exitR, exitW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exitR.Close()
+	defer exitW.Close()
+
 	exitCh := make(chan error, 1)
 	cfg := Config{
 		ListenAddr: "127.0.0.1:7337",
@@ -177,7 +186,9 @@ func TestManagerTailscaleUnexpectedExit(t *testing.T) {
 			if len(args) > 0 && args[0] == "status" {
 				return mobileHelperCommand(ctx, "status-ok")
 			}
-			return mobileHelperCommand(ctx, "serve-exit")
+			cmd := mobileHelperCommand(ctx, "serve-ready-then-exit")
+			cmd.Stdin = exitR
+			return cmd
 		},
 		OnServeExit: func(err error) { exitCh <- err },
 	}
@@ -188,6 +199,12 @@ func TestManagerTailscaleUnexpectedExit(t *testing.T) {
 	}
 	if !st.Enabled {
 		t.Fatalf("expected initial enabled status: %+v", st)
+	}
+	if m.ActiveTailscaleOwner() != "owner@example.com" {
+		t.Fatalf("ActiveTailscaleOwner = %q", m.ActiveTailscaleOwner())
+	}
+	if err := exitW.Close(); err != nil {
+		t.Fatal(err)
 	}
 
 	waitErr := waitChannel(t, exitCh)
@@ -202,7 +219,7 @@ func TestManagerTailscaleUnexpectedExit(t *testing.T) {
 	if !strings.Contains(st.Error, "tailscale serve exited unexpectedly") || !strings.Contains(st.Error, "serve bind failed") {
 		t.Fatalf("status error = %q", st.Error)
 	}
-	if m.Enabled() || m.ActiveTailscaleHost() != "" {
+	if m.Enabled() || m.ActiveTailscaleHost() != "" || m.ActiveTailscaleOwner() != "" {
 		t.Fatalf("manager should be disabled after child exit")
 	}
 }
@@ -284,6 +301,142 @@ func TestManagerTailscaleEnableErrors(t *testing.T) {
 				t.Fatalf("manager should remain disabled")
 			}
 		})
+	}
+}
+
+func TestManagerTailscaleServeConsentLink(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "interrupt")
+	m := NewManager(Config{
+		ListenAddr: "127.0.0.1:7337",
+		LookPath:   fakeLookPath,
+		CommandContext: func(ctx context.Context, _ string, args ...string) *exec.Cmd {
+			if len(args) > 0 && args[0] == "status" {
+				return mobileHelperCommand(ctx, "status-ok")
+			}
+			cmd := mobileHelperCommand(ctx, "serve-consent")
+			cmd.Env = append(cmd.Env, "MOBILE_HELPER_MARKER="+marker)
+			return cmd
+		},
+	})
+	m.tailscaleReadyTimeout = 2 * time.Second
+
+	st, err := m.Enable(context.Background(), ModeTailscale)
+	if err == nil {
+		t.Fatal("expected Enable to fail with consent link")
+	}
+	const wantLink = "https://login.tailscale.com/f/serve?node=node123"
+	if !strings.Contains(err.Error(), "not enabled on your tailnet") || !strings.Contains(err.Error(), wantLink) {
+		t.Fatalf("Enable error = %q, want consent link %q", err, wantLink)
+	}
+	if st.Enabled || st.Mode != ModeOff || st.URL != "" || !strings.Contains(st.Error, wantLink) {
+		t.Fatalf("unexpected failure status: %+v", st)
+	}
+	if m.Enabled() || m.ActiveTailscaleHost() != "" || m.ActiveTailscaleOwner() != "" {
+		t.Fatalf("manager should remain disabled")
+	}
+	data, err := os.ReadFile(marker)
+	if err != nil || string(data) != "interrupt" {
+		t.Fatalf("consent helper was not stopped: data=%q err=%v", string(data), err)
+	}
+}
+
+func TestManagerTailscaleServeExitsImmediately(t *testing.T) {
+	exitCh := make(chan error, 1)
+	m := NewManager(Config{
+		ListenAddr: "127.0.0.1:7337",
+		LookPath:   fakeLookPath,
+		CommandContext: func(ctx context.Context, _ string, args ...string) *exec.Cmd {
+			if len(args) > 0 && args[0] == "status" {
+				return mobileHelperCommand(ctx, "status-ok")
+			}
+			return mobileHelperCommand(ctx, "serve-exit")
+		},
+		OnServeExit: func(err error) { exitCh <- err },
+	})
+
+	st, err := m.Enable(context.Background(), ModeTailscale)
+	if err == nil {
+		t.Fatal("expected Enable to fail when serve exits immediately")
+	}
+	if !strings.Contains(err.Error(), "tailscale serve exited") || !strings.Contains(err.Error(), "serve bind failed") {
+		t.Fatalf("Enable error = %q", err)
+	}
+	if st.Enabled || st.Mode != ModeOff || st.URL != "" || !strings.Contains(st.Error, "tailscale serve exited") {
+		t.Fatalf("unexpected failure status: %+v", st)
+	}
+	if m.Enabled() || m.ActiveTailscaleHost() != "" || m.ActiveTailscaleOwner() != "" {
+		t.Fatalf("manager should remain disabled")
+	}
+	if len(exitCh) != 0 {
+		t.Fatal("failed startup must not fire OnServeExit")
+	}
+}
+
+func TestManagerTailscaleServeReadyOutput(t *testing.T) {
+	tests := []struct {
+		name     string
+		serveArg string
+	}{
+		{name: "available message", serveArg: "serve-long"},
+		{name: "explicit url", serveArg: "serve-ready-url"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewManager(Config{
+				ListenAddr: "127.0.0.1:7337",
+				LookPath:   fakeLookPath,
+				CommandContext: func(ctx context.Context, _ string, args ...string) *exec.Cmd {
+					if len(args) > 0 && args[0] == "status" {
+						return mobileHelperCommand(ctx, "status-ok")
+					}
+					return mobileHelperCommand(ctx, tc.serveArg)
+				},
+			})
+			st, err := m.Enable(context.Background(), ModeTailscale)
+			if err != nil {
+				t.Fatalf("Enable: %v", err)
+			}
+			if !st.Enabled || st.Mode != ModeTailscale || st.URL != "https://box.tailnet.ts.net" || st.Error != "" {
+				t.Fatalf("unexpected enabled status: %+v", st)
+			}
+			if m.ActiveTailscaleHost() != "box.tailnet.ts.net" || m.ActiveTailscaleOwner() != "owner@example.com" {
+				t.Fatalf("host=%q owner=%q", m.ActiveTailscaleHost(), m.ActiveTailscaleOwner())
+			}
+			st = m.Disable()
+			if st.Enabled || st.Mode != ModeOff {
+				t.Fatalf("unexpected disabled status: %+v", st)
+			}
+			m.Close()
+		})
+	}
+}
+
+func TestManagerTailscaleServeReadyTimeout(t *testing.T) {
+	m := NewManager(Config{
+		ListenAddr: "127.0.0.1:7337",
+		LookPath:   fakeLookPath,
+		CommandContext: func(ctx context.Context, _ string, args ...string) *exec.Cmd {
+			if len(args) > 0 && args[0] == "status" {
+				return mobileHelperCommand(ctx, "status-ok")
+			}
+			return mobileHelperCommand(ctx, "serve-silent")
+		},
+	})
+	m.tailscaleReadyTimeout = 20 * time.Millisecond
+
+	st, err := m.Enable(context.Background(), ModeTailscale)
+	if err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	if !st.Enabled || st.Mode != ModeTailscale || st.URL != "https://box.tailnet.ts.net" {
+		t.Fatalf("unexpected enabled status: %+v", st)
+	}
+	if m.ActiveTailscaleOwner() != "owner@example.com" {
+		t.Fatalf("ActiveTailscaleOwner = %q", m.ActiveTailscaleOwner())
+	}
+	m.Close()
+	if m.Enabled() || m.ActiveTailscaleHost() != "" || m.ActiveTailscaleOwner() != "" {
+		t.Fatalf("manager still active after Close")
 	}
 }
 

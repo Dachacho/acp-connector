@@ -586,12 +586,12 @@ func (s *Server) directLoopbackRequest(r *http.Request) bool {
 }
 
 // tailscaleUserRequest reports whether r arrived via the local `tailscale serve`
-// proxy from an authenticated Tailnet user while Tailscale mode is active.
-// Tailscale strips client-supplied Tailscale-User-Login headers before proxying,
-// so any non-empty value from loopback while Tailscale mode is active is
-// authenticated by the local Tailscale daemon. This lets Tailnet devices and
-// iOS standalone PWAs (which isolate localStorage from Safari) connect without
-// a manual token prompt.
+// proxy from the tailnet owner while Tailscale mode is active. Tailscale strips
+// client-supplied Tailscale-User-Login headers before proxying, so a loopback
+// request carrying the owner's login is authenticated by the local Tailscale
+// daemon. Only the owner is trusted: every other tailnet member and share can
+// reach the Mac but must fall back to the bearer token. If the owner login is
+// unknown, return false so the client falls back to the bearer token as well.
 func (s *Server) tailscaleUserRequest(r *http.Request) bool {
 	if s.mobile == nil || s.mobile.ActiveTailscaleHost() == "" {
 		return false
@@ -599,7 +599,12 @@ func (s *Server) tailscaleUserRequest(r *http.Request) bool {
 	if !isLoopbackRemote(r.RemoteAddr) {
 		return false
 	}
-	return strings.TrimSpace(r.Header.Get("Tailscale-User-Login")) != ""
+	owner := strings.TrimSpace(s.mobile.ActiveTailscaleOwner())
+	if owner == "" {
+		return false
+	}
+	login := strings.TrimSpace(r.Header.Get("Tailscale-User-Login"))
+	return login != "" && strings.EqualFold(login, owner)
 }
 
 // mcpAuthorized constant-time matches the per-process MCP secret. ACP sessions
