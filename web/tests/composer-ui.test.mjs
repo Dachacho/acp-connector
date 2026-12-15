@@ -127,8 +127,9 @@ test('changeModel rolls back selection on PATCH failure and defers PATCH on runn
   app.state.selection = { provider: 'acp', model: 'gemini-4-neon-high' };
 
   let calls = 0;
-  app.setFetch(async () => {
-    calls += 1;
+  app.setFetch(async (_url, init) => {
+    /* Only PATCHes matter here; the handoff preview GET is harmless. */
+    if (init?.method === 'PATCH') calls += 1;
     return { ok: false, status: 409, headers: { get: () => '' }, text: async () => 'cannot switch provider' };
   });
   await app.changeModel({ provider: 'opencode', model: 'opencode-go/deepseek-v4.1-flash' });
@@ -142,4 +143,61 @@ test('changeModel rolls back selection on PATCH failure and defers PATCH on runn
   await app.changeModel({ provider: 'codex', model: 'default' });
   assert.equal(calls, 0);
   assert.deepEqual({ ...app.state.selection }, { provider: 'codex', model: 'default' });
+});
+
+function setupHandoff() {
+  const dom = setupComposer();
+  dom.handoffBar = document.createElement('div');
+  dom.handoffPill = document.createElement('button');
+  dom.handoffText = document.createElement('pre');
+  dom.handoffBar.hidden = true;
+  dom.handoffText.hidden = true;
+  return dom;
+}
+
+function jsonResponse(body) {
+  return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify(body), json: async () => body };
+}
+
+test('handoff pill shows what the selected provider will receive and expands to the exact text', async () => {
+  const dom = setupHandoff();
+  app.state.selection = { provider: 'codex', model: 'default' };
+  const urls = [];
+  app.setFetch(async (url) => {
+    urls.push(String(url));
+    return jsonResponse({ provider: 'codex', handoff: { text: '<context_handoff>\n[user] fix it\n</context_handoff>\n', mode: 'fresh', total: 12, included: 9, dropped: 3, anchorPinned: true, chars: 11000, approxTokens: 2750 } });
+  });
+
+  await app.refreshHandoffPreview();
+  assert.match(urls[0], /\/api\/threads\/composer-thread\/handoff\?provider=codex$/);
+  assert.equal(dom.handoffBar.hidden, false);
+  assert.ok(dom.handoffBar.classList.contains('is-lossy'));
+  const label = dom.handoffPill.textContent;
+  assert.match(label, /9 msgs \(~2\.8k tok\)/);
+  assert.match(label, /3 msgs dropped/);
+  assert.match(label, /first prompt kept/);
+
+  app.toggleHandoffText();
+  assert.equal(dom.handoffText.hidden, false);
+  assert.match(dom.handoffText.textContent, /\[user\] fix it/);
+  assert.equal(dom.handoffPill.getAttribute('aria-expanded'), 'true');
+  app.toggleHandoffText();
+  assert.equal(dom.handoffText.hidden, true);
+});
+
+test('handoff pill stays hidden when nothing is unseen and ignores stale answers', async () => {
+  const dom = setupHandoff();
+  app.state.selection = { provider: 'acp', model: 'gemini-4-neon-high' };
+  app.setFetch(async () => jsonResponse({ provider: 'acp', handoff: { text: '', mode: 'delta', total: 0, included: 0, dropped: 0 } }));
+  await app.refreshHandoffPreview();
+  assert.equal(dom.handoffBar.hidden, true);
+
+  // The user switches provider while the request is in flight: drop the answer.
+  let release;
+  app.setFetch(() => new Promise((resolve) => { release = () => resolve(jsonResponse({ handoff: { text: 'x', total: 5, included: 5, dropped: 0, approxTokens: 1 } })); }));
+  const pending = app.refreshHandoffPreview();
+  app.state.selection = { provider: 'codex', model: 'default' };
+  release();
+  await pending;
+  assert.equal(dom.handoffBar.hidden, true);
 });

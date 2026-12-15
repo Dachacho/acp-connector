@@ -99,7 +99,11 @@ type delegatorBox struct{ d delegator }
 func (p *scriptedProvider) Name() string { return p.name }
 
 func (p *scriptedProvider) Models(context.Context, string) ([]provider.ModelInfo, error) {
-	return []provider.ModelInfo{{Provider: p.name, ID: mockModelID, Label: "Mock Model"}}, nil
+	label := "Mock Model"
+	if p.name != store.ProviderOpenCode {
+		label = "Mock " + p.name
+	}
+	return []provider.ModelInfo{{Provider: p.name, ID: mockModelID, Label: label}}, nil
 }
 
 func (p *scriptedProvider) Capabilities() provider.Capabilities {
@@ -267,6 +271,7 @@ func run() error {
 	addr := flag.String("addr", "127.0.0.1:0", "listen address")
 	dbPath := flag.String("db", "", "SQLite database path (required)")
 	projectRoot := flag.String("project-root", "", "directory scanned for projects (defaults to the db directory)")
+	extraProvider := flag.String("extra-provider", "", "register a second scripted provider under this name (e.g. codex) for provider-switch specs")
 	flag.Parse()
 	if *dbPath == "" {
 		return errors.New("-db is required")
@@ -293,6 +298,12 @@ func run() error {
 	}
 
 	mock := &scriptedProvider{name: store.ProviderOpenCode}
+	providers := map[string]provider.Provider{store.ProviderOpenCode: mock}
+	var extra *scriptedProvider
+	if name := strings.TrimSpace(*extraProvider); name != "" && name != store.ProviderOpenCode {
+		extra = &scriptedProvider{name: name}
+		providers[name] = extra
+	}
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {
 		return err
@@ -301,7 +312,7 @@ func run() error {
 
 	api := httpapi.New(httpapi.Config{
 		Store:          st,
-		Providers:      map[string]provider.Provider{store.ProviderOpenCode: mock},
+		Providers:      providers,
 		MCPBaseURL:     base,
 		WorktreeRoot:   filepath.Join(dataDir, "worktrees"),
 		ProjectRoots:   []string{*projectRoot},
@@ -313,6 +324,9 @@ func run() error {
 		Logger:     logger,
 	})
 	mock.delegator.Store(&delegatorBox{d: api})
+	if extra != nil {
+		extra.delegator.Store(&delegatorBox{d: api})
+	}
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/e2e/release" && r.Method == http.MethodPost {

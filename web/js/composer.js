@@ -1,5 +1,5 @@
 /* acp-connector web UI — composer module. Native ES module, zero build step. */
-import { ATTACHMENT_TYPES, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, discardDraft, dom, el, firstSelection, formatCompact, formatCost, setDraft, state, toast, runtime } from './state.js';
+import { ATTACHMENT_TYPES, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, discardDraft, dom, el, firstSelection, formatCompact, formatCost, providerLabel, setDraft, state, toast, runtime } from './state.js';
 import { api } from './api.js';
 import { groupForSelection, modelGroups } from './models.js';
 import { normalizeAttachments } from './normalize.js';
@@ -236,6 +236,8 @@ export async function sendMessage({ redirect = false } = {}) {
   /* A running turn turns this send into a queued follow-up: do not start a
      second local turn or append a bubble the server has not persisted yet. */
   const wasRunning = isThreadRunning(threadId);
+  /* An immediate send consumes the handoff; a queued one still needs it. */
+  if (!wasRunning) hideHandoffPreview();
   const optimisticAttachments = pendingAttachments.map(({ id, name, mimeType, url }) => ({ id, name, mimeType, url }));
 
   dom.prompt.value = '';
@@ -391,4 +393,75 @@ export function renderContextMeter() {
   if (usage.costUsd > 0) parts.push(formatCost(usage.costUsd));
   parts.push('Click for usage');
   meter.title = parts.join(' · ');
+}
+
+/* ---------------------------------------------------------- handoff preview */
+
+/* The handoff pill tells the user, before sending, what the selected provider
+   will be handed from this thread's history. A steady same-provider thread has
+   nothing unseen, so the pill stays hidden. */
+let handoffRequest = 0;
+
+export function hideHandoffPreview() {
+  handoffRequest++;
+  state.handoffPreview = null;
+  renderHandoffPreview();
+}
+
+export async function refreshHandoffPreview() {
+  const threadId = state.currentThreadId;
+  const provider = state.selection.provider;
+  const token = ++handoffRequest;
+  if (!threadId || !provider || state.drafting) {
+    state.handoffPreview = null;
+    renderHandoffPreview();
+    return;
+  }
+  let data;
+  try {
+    data = await api(`/api/threads/${encodeURIComponent(threadId)}/handoff?provider=${encodeURIComponent(provider)}`);
+  } catch {
+    data = null;
+  }
+  /* Ignore answers for a thread or provider the user already left. */
+  if (token !== handoffRequest || state.currentThreadId !== threadId || state.selection.provider !== provider) return;
+  state.handoffPreview = data?.handoff ? { ...data.handoff, provider, threadId } : null;
+  renderHandoffPreview();
+}
+
+export function handoffSummary(h) {
+  if (!h || !(h.total > 0) || !h.text) return '';
+  const who = providerLabel(h.provider);
+  const msgs = (n) => `${n} msg${n === 1 ? '' : 's'}`;
+  const parts = [`Handoff → ${who}`, `${msgs(h.included)} (~${formatCompact(h.approxTokens)} tok)`];
+  if (h.dropped > 0) parts.push(`${msgs(h.dropped)} dropped`);
+  if (h.anchorPinned) parts.push('first prompt kept');
+  return parts.join(' · ');
+}
+
+export function renderHandoffPreview() {
+  const bar = dom.handoffBar;
+  if (!bar) return;
+  const h = state.handoffPreview;
+  const label = handoffSummary(h);
+  if (!label || h.threadId !== state.currentThreadId) {
+    bar.hidden = true;
+    if (dom.handoffText) { dom.handoffText.hidden = true; dom.handoffText.textContent = ''; }
+    dom.handoffPill?.setAttribute('aria-expanded', 'false');
+    return;
+  }
+  bar.hidden = false;
+  bar.classList.toggle('is-lossy', h.dropped > 0);
+  dom.handoffPill.textContent = label;
+  if (dom.handoffText && !dom.handoffText.hidden) dom.handoffText.textContent = h.text;
+}
+
+export function toggleHandoffText() {
+  const text = dom.handoffText;
+  const h = state.handoffPreview;
+  if (!text || !h) return;
+  const open = text.hidden;
+  text.hidden = !open;
+  text.textContent = open ? h.text : '';
+  dom.handoffPill.setAttribute('aria-expanded', String(open));
 }
