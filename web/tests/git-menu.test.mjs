@@ -5,29 +5,36 @@ import { loadApp } from './harness.mjs';
 const response = (value, status = 200) => new Response(JSON.stringify(value), { status });
 const settled = () => new Promise(resolve => setImmediate(resolve));
 
-async function menuFixture(overrides = {}, title = 'Fix layout') {
+async function menuFixture(overrides = {}, title = 'Fix layout', opts = {}) {
   const app = loadApp();
   const { state, dom, el } = app;
   Object.assign(dom, { gitMenuBtn: el('button'), gitMenuPop: el('div'), toasts: el('div') });
   state.currentThreadId = 'one';
   state.currentThread = { id: 'one', title };
+  if (opts.models) state.models = opts.models;
+  if (opts.gitProvider) state.gitProvider = opts.gitProvider;
+  if (opts.gitModel) state.gitModel = opts.gitModel;
   const status = { isGit: true, branch: 'topic', baseBranch: 'main', hasRemote: true, hasGH: true, ...overrides };
   const requests = [];
   app.setFetch(async (path, init) => {
-    requests.push([path, init.body && JSON.parse(init.body)]);
-    return response(path.endsWith('/status') ? status : { commit: 'abc', pushed: true });
+    requests.push([path, init?.body && JSON.parse(init.body)]);
+    if (path.endsWith('/status')) return response(status);
+    if (path.endsWith('/suggest')) return response(opts.suggest || { message: 'feat(web): model commit', source: 'model' });
+    if (path === '/api/prefs') return response({ pinnedModels: [], gitProvider: state.gitProvider, gitModel: state.gitModel });
+    return response({ commit: 'abc', pushed: true });
   });
   await app.syncGitMenu();
   if (!dom.gitMenuBtn.hidden) await app.toggleGitMenu();
+  await settled();
   const pop = dom.gitMenuPop;
   const button = text => pop.querySelectorAll('button').find(node => node.textContent === text);
   return { ...app, pop, button, requests, status };
 }
 
 test('dirty menu commits and pushes once, refreshes status and diff', async () => {
-  const { pop, button, dom, el, requests, status } = await menuFixture({ dirty: true });
+  const { pop, button, dom, el, requests, status } = await menuFixture({ dirty: true, suggestedMessage: 'chore(web): update git-menu.js' });
   assert.match(pop.textContent, /Uncommitted/);
-  assert.equal(pop.querySelector('input').value, 'Fix layout');
+  assert.equal(pop.querySelector('textarea').value, 'chore(web): update git-menu.js');
   assert.equal(button('Create PR').disabled, true);
   assert.equal(button('Push'), undefined);
   dom.diffBtn = el('button');
@@ -38,7 +45,7 @@ test('dirty menu commits and pushes once, refreshes status and diff', async () =
   button('Commit').dispatch('click');
   await settled();
   assert.deepEqual(requests.slice(2), [
-    ['/api/threads/one/git/commit', { message: 'Fix layout', push: true }],
+    ['/api/threads/one/git/commit', { message: 'chore(web): update git-menu.js', push: true }],
     ['/api/threads/one/diff?view=summary', undefined],
     ['/api/threads/one/git/status', undefined],
   ]);
@@ -50,13 +57,63 @@ test('worktree merge uses live target and opt-out squash', async () => {
   const { pop, button, requests } = await menuFixture({ dirty: true, isWorktree: true, hasRemote: false }, 'New thread');
   assert.match(pop.textContent, /topic → main/);
   assert.equal(button('Commit & Push'), undefined);
-  const [message, squash] = pop.querySelectorAll('input');
+  const message = pop.querySelector('textarea');
+  const squash = pop.querySelector('input');
   assert.equal(message.value, '');
   assert.equal(squash.checked, true);
   squash.checked = false;
   message.value = 'Ready';
   button('Merge into main').dispatch('click');
   assert.deepEqual(requests[2], ['/api/threads/one/git/merge', { squash: false, commitFirst: true, message: 'Ready' }]);
+});
+
+test('git model picker persists prefs, auto-suggests, and respects user edits', async () => {
+  const models = [
+    { provider: 'opencode', id: 'deepseek/deepseek-chat', label: 'DeepSeek Chat' },
+    { provider: 'acp', id: 'gemini-flash', label: 'Gemini Flash' },
+  ];
+  const { pop, requests, state } = await menuFixture(
+    { dirty: true, suggestedMessage: 'chore: update files' },
+    'Thread',
+    { models },
+  );
+  const select = pop.querySelector('.git-model-select');
+  assert.equal(select.value, '');
+  select.value = 'opencode::deepseek/deepseek-chat';
+  select.dispatch('change');
+  await settled();
+  assert.equal(state.gitProvider, 'opencode');
+  assert.equal(state.gitModel, 'deepseek/deepseek-chat');
+  assert.ok(requests.some(([path, body]) => path === '/api/prefs' && body.gitProvider === 'opencode' && body.gitModel === 'deepseek/deepseek-chat'));
+  assert.ok(requests.some(([path, body]) => path === '/api/threads/one/git/suggest' && body.kind === 'commit'));
+  const textarea = pop.querySelector('textarea');
+  assert.equal(textarea.value, 'feat(web): model commit');
+
+  // Typing a custom message marks draft dirty; clicking regenerate forces a fresh suggestion.
+  textarea.value = 'custom manual message';
+  textarea.dispatch('input');
+  const regen = pop.querySelector('.git-regen');
+  regen.dispatch('click');
+  await settled();
+  assert.equal(textarea.value, 'feat(web): model commit');
+});
+
+test('settings popover git model selector stays synced with git menu and persists prefs', async () => {
+  const models = [
+    { provider: 'opencode', id: 'deepseek/deepseek-chat', label: 'DeepSeek Chat' },
+    { provider: 'acp', id: 'gemini-flash', label: 'Gemini Flash' },
+  ];
+  const app = await menuFixture({ dirty: true }, 'Thread', { models });
+  const settingsSelect = app.el('select');
+  app.dom.settingsGitModel = settingsSelect;
+  app.syncSettingsGitModel();
+  assert.equal(settingsSelect.value, '');
+  settingsSelect.value = 'acp::gemini-flash';
+  await app.handleSettingsGitModelChange();
+  assert.equal(app.state.gitProvider, 'acp');
+  assert.equal(app.state.gitModel, 'gemini-flash');
+  assert.equal(app.pop.querySelector('.git-model-select').value, 'acp::gemini-flash');
+  assert.ok(app.requests.some(([path, body]) => path === '/api/prefs' && body.gitProvider === 'acp' && body.gitModel === 'gemini-flash'));
 });
 
 test('running turn blocks actions, existing PR opens safely', async () => {

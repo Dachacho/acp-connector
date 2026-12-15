@@ -42,9 +42,10 @@ export function rememberRecent(group) {
 
 let prefWrites = Promise.resolve();
 
-function savePrefs(body) {
+export function savePrefs(body) {
   prefWrites = prefWrites.then(() => api('/api/prefs', { method: 'PATCH', body }))
     .catch(() => toast('Could not save model preferences.', 'error'));
+  return prefWrites;
 }
 
 export async function loadPrefs() {
@@ -56,8 +57,10 @@ export async function loadPrefs() {
     state.pinnedModels = prefs.pinnedModels;
   }
   writeList(PINNED_KEY, []);
-  state.defaultDelegateProvider = prefs.defaultDelegateProvider;
-  state.defaultDelegateModel = prefs.defaultDelegateModel;
+  state.defaultDelegateProvider = prefs.defaultDelegateProvider || '';
+  state.defaultDelegateModel = prefs.defaultDelegateModel || '';
+  state.gitProvider = prefs.gitProvider || '';
+  state.gitModel = prefs.gitModel || '';
   if (modelPick.open) renderModelList();
 }
 

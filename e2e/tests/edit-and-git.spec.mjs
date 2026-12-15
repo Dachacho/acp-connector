@@ -112,17 +112,18 @@ test('editing a message does not get stuck when a thread reload finishes after S
   errors.expectNone();
 });
 
-test('Git actions support keyboard commit, worktree options and narrow screens', async ({ app, page, daemon }) => {
+test('Git actions support keyboard commit, model auto-naming, worktree options and narrow screens', async ({ app, page, daemon }) => {
   const status = {
     isGit: true, branch: 'feature/layout', baseBranch: 'main', isWorktree: true,
-    dirty: true, hasRemote: true, hasGH: true,
+    dirty: true, hasRemote: true, hasGH: true, suggestedMessage: 'docs: update README.md and notes.txt',
   };
   await page.route('**/git/status', route => route.fulfill({ json: status }));
+  await page.route('**/git/suggest', route => route.fulfill({ json: { message: 'feat(layout): improve workspace layout', source: 'model' } }));
   let body;
   await page.route('**/git/commit', route => {
     body = route.request().postDataJSON();
     Object.assign(status, { dirty: false, ahead: 2, prUrl: 'https://example.org/pull/7' });
-    return route.fulfill({ json: { commit: 'abc' } });
+    return route.fulfill({ json: { commit: 'abc', message: body.message } });
   });
   await app.open();
   await app.newThread('Improve workspace layout');
@@ -136,18 +137,33 @@ test('Git actions support keyboard commit, worktree options and narrow screens',
   const trigger = page.locator('#gitMenuBtn');
   const pop = page.locator('#gitMenuPop');
   await trigger.click();
+  const msgInput = pop.getByLabel('Commit message', { exact: true });
+  await expect(msgInput).toHaveValue('docs: update README.md and notes.txt');
   await expect(pop.getByRole('button', { name: 'Create PR' })).toBeDisabled();
+  // Pick a model for git auto-naming; it persists and auto-fills the commit box.
+  const modelSelect = pop.getByLabel('Auto-naming model');
+  const firstModelValue = await modelSelect.locator('option:not([value=""])').first().getAttribute('value');
+  expect(firstModelValue).toBeTruthy();
+  await modelSelect.selectOption(firstModelValue);
+  await expect(msgInput).toHaveValue('feat(layout): improve workspace layout');
   const squash = pop.getByRole('switch', { name: 'Squash' });
   await expect(squash).toBeChecked();
   await squash.click();
   await expect(squash).not.toBeChecked();
-  await pop.getByLabel('Commit message').press('Meta+Enter');
+  await msgInput.press('Meta+Enter');
   await expect(pop.getByText('2 ahead')).toBeVisible();
-  expect(body).toEqual({ message: 'Improve workspace layout', push: false });
+  expect(body).toEqual({ message: 'feat(layout): improve workspace layout', push: false });
   await expect(pop.getByRole('button', { name: 'Push' })).toBeEnabled();
   await expect(pop.getByRole('link')).toHaveAttribute('href', status.prUrl);
   await page.keyboard.press('Escape');
   await expect(trigger).toBeFocused();
+  // Settings dropdown (three dots) also exposes the same Git auto-naming model selector.
+  await page.locator('#settingsBtn').click();
+  const settingsSelect = page.locator('#settingsGitModel');
+  await expect(settingsSelect).toBeVisible();
+  await expect(settingsSelect).toHaveValue(firstModelValue);
+  await page.keyboard.press('Escape');
+
   await page.setViewportSize({ width: 360, height: 640 });
   Object.assign(status, { dirty: true, prUrl: '' });
   await trigger.click();

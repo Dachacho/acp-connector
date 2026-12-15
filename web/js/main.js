@@ -17,7 +17,7 @@ import { cycleEffort, loadPrefs, closeModelPicker, handleModelSearchKey, renderM
 import { closeSlashPop, currentCommandCwd, handleSlashKey, loadCommands, syncCommandsForThread, updateSlashPop } from './commands.js';
 import { loadDiff, refreshDiffBadge, activeCodeTab, closeCodeViewer, closeUsageDrawer, loadUsage, openCodeTarget, openUsageDrawer, resetCodeViewer, scheduleUsageRefresh, toggleCodeWrap } from './drawers.js';
 import { closeSettingsPop, installAudioUnlock, isSubagentThread, notifyTurnFinished, refreshAttention, renderNotifyButton, toggleNotifications, toggleSettingsPop } from './notify.js';
-import { closeGitMenu, syncGitMenu, toggleGitMenu } from './git-menu.js';
+import { closeGitMenu, handleSettingsGitModelChange, syncGitMenu, syncSettingsGitModel, toggleGitMenu } from './git-menu.js';
 import { logoMark } from './logo.js';
 
 export async function loadModels() {
@@ -47,6 +47,7 @@ export async function loadModels() {
   state.modelsFallback = fallback;
   state.modelsFallbackProviders = fallback ? fallbackProviders : [];
   renderModelPill();
+  syncSettingsGitModel();
   if (fallback) scheduleModelsRetry();
   else resetModelsRetry();
 }
@@ -800,7 +801,7 @@ export function cacheDom() {
     'messages', 'messagesInner', 'subagentBar', 'childBanner', 'worktreeMissingBanner', 'composer', 'queueBar', 'promptInput', 'sendBtn',
     'composerShell', 'attachmentTray', 'attachBtn', 'attachInput',
     'lightbox', 'lightboxImg', 'lightboxClose',
-    'settingsBtn', 'settingsPop', 'notifySwitch', 'settingsConnText', 'drawerBackdrop',
+    'settingsBtn', 'settingsPop', 'notifySwitch', 'settingsGitModel', 'settingsConnText', 'drawerBackdrop',
     'draftBar', 'draftCwdBtn', 'draftCwdLabel', 'draftWorktreeBadge',
     'draftFolderPop', 'draftProjects', 'draftCwdInput', 'draftBrowseBtn',
     'draftWorktree', 'draftBranchField', 'draftBranch',
@@ -850,7 +851,8 @@ export function wireEvents() {
     dom.threadSearch?.blur?.();
   });
   dom.notifySwitch?.addEventListener('click', toggleNotifications);
-  dom.settingsBtn?.addEventListener('click', (event) => { event.stopPropagation(); closeGitMenu(); toggleSettingsPop(); });
+  dom.settingsGitModel?.addEventListener('change', handleSettingsGitModelChange);
+  dom.settingsBtn?.addEventListener('click', (event) => { event.stopPropagation(); closeGitMenu(); syncSettingsGitModel(); toggleSettingsPop(); });
   dom.gitMenuBtn.addEventListener('click', (event) => {
     event.stopPropagation();
     closeSettingsPop();
@@ -1314,6 +1316,7 @@ export async function boot() {
   setRunningUI();
 
   await Promise.allSettled([loadHealth(), loadModels(), loadPrefs()]);
+  syncSettingsGitModel();
   loadUsage();
 
   await loadThreads();

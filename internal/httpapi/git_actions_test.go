@@ -38,7 +38,7 @@ func TestGitActions(t *testing.T) {
 	writeGitFile(t, bin, "gh", `#!/bin/sh
 case "$*" in
 "pr view --json url -q .url") ;;
-"pr create --title new subject --body details --base main") echo created ;;
+"pr create --title feat: add new --body details --base main") echo created ;;
 *) exit 1 ;;
 esac
 echo https://example.org/pull/1
@@ -50,14 +50,14 @@ echo https://example.org/pull/1
 	env.gitRequest(t, id, "commit", map[string]string{"message": "clean"}, 400)
 	writeGitFile(t, repo, "new", "hello")
 	status := env.gitRequest(t, id, "status", nil, 200)
-	if status["dirty"] != true || status["branch"] != "topic" || status["prUrl"] != "https://example.org/pull/1" {
+	if status["dirty"] != true || status["branch"] != "topic" || status["prUrl"] != "https://example.org/pull/1" || status["suggestedMessage"] != "feat: add new" {
 		t.Fatal(status)
 	}
 	env.gitRequest(t, id, "pr", map[string]string{}, 409)
-	env.gitRequest(t, id, "commit", map[string]string{"message": " "}, 400)
-	result := env.gitRequest(t, id, "commit", map[string]any{"message": "first", "push": true}, 200)
-	if result["pushed"] != true || result["commit"] != gitInDir(t, remote, "rev-parse", "--short", "topic") {
-		t.Fatal(result)
+	// Blank commit message auto-generates a conventional commit instead of failing.
+	auto := env.gitRequest(t, id, "commit", map[string]any{"message": " ", "push": true}, 200)
+	if auto["pushed"] != true || auto["message"] != "feat: add new" || auto["commit"] != gitInDir(t, remote, "rev-parse", "--short", "topic") {
+		t.Fatal(auto)
 	}
 	writeGitFile(t, repo, "new", "updated")
 	env.gitRequest(t, id, "commit", map[string]string{"message": "new subject"}, 200)
@@ -147,8 +147,8 @@ func TestGitMerge(t *testing.T) {
 				if out["mergedBranch"] != "live" || out["targetBranch"] != "main" || gitInDir(t, repo, "show", "HEAD:README.md") != "topic" {
 					t.Fatal(out)
 				}
-				if tc.squash && gitInDir(t, repo, "log", "-1", "--format=%s") != "Merge live" {
-					t.Fatal("wrong squash message")
+				if tc.squash && gitInDir(t, repo, "log", "-1", "--format=%s") != "docs: update README.md" {
+					t.Fatalf("wrong squash message: %q", gitInDir(t, repo, "log", "-1", "--format=%s"))
 				}
 			}
 			if changes := gitInDir(t, repo, "status", "--porcelain"); changes != "" {

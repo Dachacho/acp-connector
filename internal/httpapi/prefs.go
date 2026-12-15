@@ -9,14 +9,22 @@ import (
 )
 
 type preferences struct {
-	Pins     []string `json:"pinnedModels"`
-	Provider string   `json:"defaultDelegateProvider"`
-	Model    string   `json:"defaultDelegateModel"`
+	Pins        []string `json:"pinnedModels"`
+	Provider    string   `json:"defaultDelegateProvider"`
+	Model       string   `json:"defaultDelegateModel"`
+	GitProvider string   `json:"gitProvider"`
+	GitModel    string   `json:"gitModel"`
 }
 
 func (s *Server) preferences() (preferences, error) {
 	values, err := s.store.ListPrefs()
-	p := preferences{Pins: []string{}, Provider: values[store.PrefDefaultDelegateProvider], Model: values[store.PrefDefaultDelegateModel]}
+	p := preferences{
+		Pins:        []string{},
+		Provider:    values[store.PrefDefaultDelegateProvider],
+		Model:       values[store.PrefDefaultDelegateModel],
+		GitProvider: values[store.PrefGitProvider],
+		GitModel:    values[store.PrefGitModel],
+	}
 	if raw := values[store.PrefPinnedModels]; raw != "" {
 		err = json.Unmarshal([]byte(raw), &p.Pins)
 	}
@@ -31,12 +39,18 @@ func (p preferences) worker() (string, string) {
 	return name, firstNonEmpty(p.Model, defaultModel(name))
 }
 
+func (p preferences) gitHelper() (string, string) {
+	return providerAlias(p.GitProvider), strings.TrimSpace(p.GitModel)
+}
+
 func (s *Server) handlePrefs(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPatch {
 		var patch struct {
-			Pins     *[]string `json:"pinnedModels"`
-			Provider *string   `json:"defaultDelegateProvider"`
-			Model    *string   `json:"defaultDelegateModel"`
+			Pins        *[]string `json:"pinnedModels"`
+			Provider    *string   `json:"defaultDelegateProvider"`
+			Model       *string   `json:"defaultDelegateModel"`
+			GitProvider *string   `json:"gitProvider"`
+			GitModel    *string   `json:"gitModel"`
 		}
 		if err := decodeJSONLimit(w, r, &patch, 32768); err != nil {
 			writeError(w, 400, err.Error())
@@ -63,6 +77,12 @@ func (s *Server) handlePrefs(w http.ResponseWriter, r *http.Request) {
 		}
 		if patch.Model != nil {
 			changes[store.PrefDefaultDelegateModel] = strings.TrimSpace(*patch.Model)
+		}
+		if patch.GitProvider != nil {
+			changes[store.PrefGitProvider] = strings.TrimSpace(*patch.GitProvider)
+		}
+		if patch.GitModel != nil {
+			changes[store.PrefGitModel] = strings.TrimSpace(*patch.GitModel)
 		}
 		if err := s.store.SetPrefs(changes); err != nil {
 			writeError(w, 500, err.Error())

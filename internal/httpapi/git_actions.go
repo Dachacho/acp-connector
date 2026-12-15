@@ -67,7 +67,7 @@ func gitBaseBranch(ctx context.Context, t *store.Thread) string {
 	return ""
 }
 
-func gitStatus(w http.ResponseWriter, r *http.Request, t *store.Thread) {
+func (s *Server) gitStatus(w http.ResponseWriter, r *http.Request, t *store.Thread) {
 	ctx := r.Context()
 	dirty, err := gitDirty(ctx, t.CWD)
 	if err != nil {
@@ -89,12 +89,41 @@ func gitStatus(w http.ResponseWriter, r *http.Request, t *store.Thread) {
 	}
 	ahead, _ := strconv.Atoi(count)
 	status := map[string]any{"isGit": true, "branch": branch, "baseBranch": base, "isWorktree": t.WorktreeBranch != nil, "dirty": dirty, "ahead": ahead, "hasRemote": remote != "", "hasGH": ghErr == nil}
+	if dirty {
+		status["suggestedMessage"] = suggestCommitDeterministic(ctx, t.CWD, base)
+	}
 	if ghErr == nil && remote != "" && branch != "" && branch != base {
 		if link, err := ghPR(ctx, t.CWD, 2*time.Second, "view", "--json", "url", "-q", ".url"); err == nil {
 			status["prUrl"] = link
 		}
 	}
 	writeJSON(w, 200, status)
+}
+
+func (s *Server) gitSuggest(w http.ResponseWriter, r *http.Request, t *store.Thread) {
+	var in struct {
+		Kind string `json:"kind"`
+		Base string `json:"base"`
+	}
+	if r.ContentLength != 0 {
+		if err := decodeJSON(w, r, &in); err != nil {
+			writeError(w, 400, err.Error())
+			return
+		}
+	}
+	ctx := r.Context()
+	base := strings.TrimSpace(in.Base)
+	if base == "" {
+		base = gitBaseBranch(ctx, t)
+	}
+	switch strings.ToLower(strings.TrimSpace(in.Kind)) {
+	case "pr":
+		writeJSON(w, 200, s.suggestPR(ctx, t.CWD, base, true))
+	case "", "commit":
+		writeJSON(w, 200, s.suggestCommit(ctx, t.CWD, base, true))
+	default:
+		writeError(w, 400, "Unknown suggest kind")
+	}
 }
 
 func ghPR(ctx context.Context, dir string, timeout time.Duration, args ...string) (string, error) {
@@ -133,18 +162,13 @@ func pushHead(ctx context.Context, dir string) error {
 	return err
 }
 
-func gitCommit(w http.ResponseWriter, r *http.Request, t *store.Thread) {
+func (s *Server) gitCommit(w http.ResponseWriter, r *http.Request, t *store.Thread) {
 	var in struct {
 		Message string
 		Push    bool
 	}
 	if err := decodeJSON(w, r, &in); err != nil {
 		writeError(w, 400, err.Error())
-		return
-	}
-	msg := strings.TrimSpace(in.Message)
-	if msg == "" {
-		writeError(w, 400, "Commit message is required")
 		return
 	}
 	ctx := r.Context()
@@ -156,6 +180,10 @@ func gitCommit(w http.ResponseWriter, r *http.Request, t *store.Thread) {
 	if !dirty {
 		writeError(w, 400, "No changes to commit")
 		return
+	}
+	msg := strings.TrimSpace(in.Message)
+	if msg == "" {
+		msg = s.suggestCommit(ctx, t.CWD, gitBaseBranch(ctx, t), true).Message
 	}
 	if err := commitChanges(ctx, t.CWD, msg); err != nil {
 		writeError(w, 409, err.Error())
@@ -172,10 +200,10 @@ func gitCommit(w http.ResponseWriter, r *http.Request, t *store.Thread) {
 			return
 		}
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "commit": hash, "pushed": in.Push})
+	writeJSON(w, 200, map[string]any{"ok": true, "commit": hash, "message": msg, "pushed": in.Push})
 }
 
-func gitPush(w http.ResponseWriter, r *http.Request, t *store.Thread) {
+func (s *Server) gitPush(w http.ResponseWriter, r *http.Request, t *store.Thread) {
 	branch := gitCurrentBranch(r.Context(), t.CWD)
 	if err := pushHead(r.Context(), t.CWD); err != nil {
 		writeError(w, 409, err.Error())
@@ -184,7 +212,7 @@ func gitPush(w http.ResponseWriter, r *http.Request, t *store.Thread) {
 	writeJSON(w, 200, map[string]any{"ok": true, "branch": branch})
 }
 
-func gitPR(w http.ResponseWriter, r *http.Request, t *store.Thread) {
+func (s *Server) gitPR(w http.ResponseWriter, r *http.Request, t *store.Thread) {
 	var in struct{ Title, Body, Base string }
 	if err := decodeJSON(w, r, &in); err != nil {
 		writeError(w, 400, err.Error())
@@ -208,19 +236,23 @@ func gitPR(w http.ResponseWriter, r *http.Request, t *store.Thread) {
 		writeError(w, 409, "Commit local changes before creating a PR")
 		return
 	}
+	base := strings.TrimSpace(in.Base)
+	if base == "" {
+		base = gitBaseBranch(ctx, t)
+	}
 	title := strings.TrimSpace(in.Title)
-	if title == "" {
-		title = strings.TrimSpace(t.Title)
-		if isPlaceholderTitle(title) {
-			title, err = runGit(ctx, t.CWD, "log", "-1", "--format=%s")
-			if err != nil {
-				writeError(w, 409, err.Error())
-				return
-			}
+	body := strings.TrimSpace(in.Body)
+	if title == "" || body == "" {
+		suggested := s.suggestPR(ctx, t.CWD, base, true)
+		if title == "" {
+			title = suggested.Title
+		}
+		if body == "" {
+			body = suggested.Body
 		}
 	}
-	args := []string{"create", "--title", title, "--body", in.Body}
-	if base := strings.TrimSpace(in.Base); base != "" {
+	args := []string{"create", "--title", title, "--body", body}
+	if base != "" {
 		args = append(args, "--base", base)
 	}
 	if err := pushHead(ctx, t.CWD); err != nil {
@@ -232,10 +264,10 @@ func gitPR(w http.ResponseWriter, r *http.Request, t *store.Thread) {
 		writeError(w, 409, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "url": link})
+	writeJSON(w, 200, map[string]any{"ok": true, "url": link, "title": title, "body": body})
 }
 
-func gitMerge(w http.ResponseWriter, r *http.Request, t *store.Thread) {
+func (s *Server) gitMerge(w http.ResponseWriter, r *http.Request, t *store.Thread) {
 	if t.WorktreeBranch == nil || t.WorktreeRepo == nil {
 		writeError(w, 400, "Merge requires a worktree thread")
 		return
@@ -267,7 +299,7 @@ func gitMerge(w http.ResponseWriter, r *http.Request, t *store.Thread) {
 		}
 		commitMsg := msg
 		if commitMsg == "" {
-			commitMsg = t.Title
+			commitMsg = s.suggestCommit(ctx, t.CWD, target, true).Message
 		}
 		if err := commitChanges(ctx, t.CWD, commitMsg); err != nil {
 			writeError(w, 409, err.Error())
@@ -290,7 +322,7 @@ func gitMerge(w http.ResponseWriter, r *http.Request, t *store.Thread) {
 	_, err = runGit(ctx, repo, "merge", mode, "--", branch)
 	if err == nil && in.Squash {
 		if msg == "" {
-			msg = "Merge " + branch
+			msg = s.suggestCommit(ctx, t.CWD, target, true).Message
 		}
 		_, err = runGit(ctx, repo, "commit", "-m", msg)
 	}

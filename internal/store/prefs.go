@@ -14,6 +14,8 @@ const (
 	PrefPinnedModels            = "pinnedModels"
 	PrefDefaultDelegateProvider = "defaultDelegateProvider"
 	PrefDefaultDelegateModel    = "defaultDelegateModel"
+	PrefGitProvider             = "gitProvider"
+	PrefGitModel                = "gitModel"
 )
 
 // GetPref returns the stored value for key and whether it exists.

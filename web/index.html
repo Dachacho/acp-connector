@@ -96,20 +96,27 @@
             <div class="settings-pop" id="gitMenuPop" role="dialog" aria-label="Git actions" hidden></div>
           </div>
           <div class="settings-wrap">
-            <button class="icon-btn settings-trigger" id="settingsBtn" type="button" title="Notifications &amp; connection" aria-label="Notifications and connection" aria-haspopup="dialog" aria-expanded="false" aria-controls="settingsPop">
-              <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path class="bell-on" d="M6 9a6 6 0 0 1 12 0c0 5 2 6 2 8H4c0-2 2-3 2-8Z"/>
-                <path class="bell-off" d="M3 3l18 18M6.4 6.4Q6 7.5 6 9c0 5-2 6-2 8h13M10 3.35A6 6 0 0 1 18 9q0 2 .5 3.5"/>
-                <path d="M10 20q2 2 4 0"/>
+            <button class="icon-btn settings-trigger" id="settingsBtn" type="button" title="Settings" aria-label="Settings" aria-haspopup="dialog" aria-expanded="false" aria-controls="settingsPop">
+              <svg class="ic" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <circle cx="5" cy="12" r="1.75"/>
+                <circle cx="12" cy="12" r="1.75"/>
+                <circle cx="19" cy="12" r="1.75"/>
               </svg>
             </button>
-            <div class="settings-pop" id="settingsPop" role="dialog" aria-label="Notifications and connection" hidden>
+            <div class="settings-pop" id="settingsPop" role="dialog" aria-label="Settings" hidden>
               <div class="settings-row">
                 <span class="settings-meta">
                   <span class="settings-label">Notifications</span>
                   <span class="settings-hint">Chime + desktop alert when an agent needs input</span>
                 </span>
                 <button class="settings-switch" id="notifySwitch" type="button" role="switch" aria-checked="true" aria-label="Notifications"><span class="settings-knob"></span></button>
+              </div>
+              <div class="settings-row settings-row-stack">
+                <span class="settings-meta">
+                  <span class="settings-label">Git auto-naming</span>
+                  <span class="settings-hint">Model for commit messages, squash merges &amp; PR descriptions</span>
+                </span>
+                <select class="git-model-select" id="settingsGitModel" aria-label="Git auto-naming model"></select>
               </div>
               <div class="settings-row">
                 <span class="settings-meta">

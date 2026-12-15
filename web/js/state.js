@@ -141,6 +141,8 @@ export const state = {
   recentModels: readList(RECENT_KEY),
   defaultDelegateProvider: '',
   defaultDelegateModel: '',
+  gitProvider: '',
+  gitModel: '',
   pinnedModels: readList(PINNED_KEY),
   showResolved: readStored(RESOLVED_OPEN_KEY) === '1',
   sidebarCollapsed: readStored(SIDEBAR_KEY) === '1',
