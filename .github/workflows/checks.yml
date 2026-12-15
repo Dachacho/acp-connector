@@ -25,13 +25,23 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 24
-      - name: Check formatting and dependencies
+          cache: npm
+          cache-dependency-path: e2e/package-lock.json
+      - name: Install dev-only E2E & typecheck tooling
+        run: |
+          npm --prefix e2e ci
+          npx --prefix e2e playwright install chromium
+      - name: Check formatting, lint, staticcheck, and dependencies
         run: make lint
-      - name: Run Go tests
+      - name: Typecheck vanilla web JS (JSDoc)
+        run: make typecheck-web
+      - name: Run Go tests (including architecture rules)
         run: make test-go
-      - name: Run web tests
+      - name: Run web unit tests
         run: make test-web
       - name: Check for data races
         run: make race
-      - name: Build standalone daemon
-        run: CGO_ENABLED=0 go build -o "$RUNNER_TEMP/acp-connector" ./cmd/server
+      - name: Run Playwright E2E tests
+        run: make test-e2e
+      - name: Build standalone daemon and verify binary size budget
+        run: make check-binary

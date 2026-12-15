@@ -12,7 +12,7 @@ export function notificationsEnabled() {
 
 function audioContext() {
   if (audioCtx) return audioCtx;
-  const Ctor = window.AudioContext || window.webkitAudioContext;
+  const Ctor = window.AudioContext || /** @type {any} */ (window).webkitAudioContext;
   if (!Ctor) return null;
   try { audioCtx = new Ctor(); } catch { return null; }
   return audioCtx;

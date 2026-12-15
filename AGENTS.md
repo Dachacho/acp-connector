@@ -1,4 +1,4 @@
-Always verify changes with `go test ./...` and `go vet ./...` before committing.
+Always verify changes with `make check-fast` while iterating and `make check` before committing.
 
 ## Project
 
@@ -12,11 +12,11 @@ Always verify changes with `go test ./...` and `go vet ./...` before committing.
 ## Commands
 
 ```bash
+make check-fast                          # fast loop: lint, staticcheck, JS typecheck, go test, web tests
+make check                               # full gate: check-fast + -race + Playwright E2E + binary size check
 go build -o acp-connector ./cmd/server   # build single binary with embedded web/
-go test ./...                            # run all unit tests
+go test ./...                            # run all Go unit + architecture tests
 go test -race ./...                      # run race detector on concurrency changes
-go vet ./...                             # static checks
-gofmt -l .                               # must output nothing
 node --test web/tests/*.test.mjs         # web UI smoke tests (zero deps)
 ```
 
@@ -29,6 +29,7 @@ node --test web/tests/*.test.mjs         # web UI smoke tests (zero deps)
 - `internal/httpapi/` — REST API, SSE multiplexer, `git worktree` helper, embedded `web/` static handler.
 - `web/` — Vanilla HTML/CSS/JS embedded via `//go:embed`. Zero Node, zero Vite, zero bundlers.
 - `web/tests/` — Node smoke tests only; `harness.mjs` loads `web/js/*.js` in topological order in a VM with a DOM shim, no build step.
+- `e2e/` — Dev-only Playwright real-browser E2E harness + scripted mock Go server (`e2e/server/`) + JSDoc `jsconfig.json`. Never imported by `cmd/server` or embedded into the binary.
 
 ## Skills
 
@@ -38,8 +39,9 @@ node --test web/tests/*.test.mjs         # web UI smoke tests (zero deps)
 
 ## Hard Rules
 
-- **Memory budget first:** Never add Electron, Node build steps, heavy JS frameworks, or unbounded in-memory caches. Keep the Go binary under ~30 MB RSS and the browser tab under ~60 MB.
-- **No `time.Sleep` in tests:** Use channels, `context.Context`, mock pipes, or `httptest.Server` to synchronize tests deterministically.
+- **Memory budget first:** Never add Electron, Node build steps, heavy JS frameworks, or unbounded in-memory caches. Keep the Go binary under ~25 MB (`make check-binary` enforces this) and ~30 MB RSS, and the browser tab under ~60 MB.
+- **No `time.Sleep` in tests:** Enforced mechanically by `internal/arch_test.go`. Use channels, `context.Context`, mock pipes, or `httptest.Server` to synchronize tests deterministically.
+- **Test every fix at the right layer:** UI/SSE bug fixes and new UI features should add a Playwright regression test in `e2e/tests/`; concurrency/lifecycle fixes should add a deterministic or stateful `-race` Go test.
 - **Keep protocol truth in one place:** Update `docs/PROTOCOL.md` when a live wire behavior changes; do not duplicate wire specs across code comments or `AGENTS.md`.
 - **SQLite hygiene:** All schema changes are additive migrations in `internal/store/`. Never edit existing migration statements. Always enable `PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;`.
 - **ACP gotchas:**

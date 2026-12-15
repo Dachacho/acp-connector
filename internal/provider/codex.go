@@ -727,15 +727,6 @@ func (r *codexRPC) discardPreTurnTerminals(currentTurnID string) {
 	}
 }
 
-// next returns a notification queued during an RPC call before reading further
-// from the wire, preserving the order the server emitted it.
-func (r *codexRPC) next() (codexFrame, error) {
-	if f, ok := r.popPending(); ok {
-		return f, nil
-	}
-	return r.read()
-}
-
 func (r *codexRPC) popPending() (codexFrame, bool) {
 	if len(r.pending) == 0 {
 		return codexFrame{}, false

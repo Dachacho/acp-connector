@@ -392,6 +392,7 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 		defer o.releaseSession(origSessionID)
 		// Wait out an idle close that already claimed this session.
 		o.closeMu.Lock()
+		//lint:ignore SA2001 intentional barrier waiting for an in-flight idle close
 		o.closeMu.Unlock()
 	}
 	o.mu.Lock()

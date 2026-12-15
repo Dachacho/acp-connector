@@ -11,6 +11,7 @@ export class ApiError extends Error {
 }
 
 export function apiHeaders(extra = {}) {
+  /** @type {Record<string, string>} */
   const headers = { Accept: 'application/json', ...extra };
   if (state.token) headers.Authorization = `Bearer ${state.token}`;
   return headers;
@@ -34,6 +35,7 @@ export async function readBody(res) {
 
 export async function api(path, options = {}, retried = false) {
   const { method = 'GET', body, headers = {} } = options;
+  /** @type {RequestInit} */
   const init = { method, headers: apiHeaders(headers), cache: 'no-store' };
   if (body !== undefined) {
     init.headers['Content-Type'] = 'application/json';

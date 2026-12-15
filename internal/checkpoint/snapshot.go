@@ -73,7 +73,7 @@ type limitedOutput struct{ buf bytes.Buffer }
 
 func (b *limitedOutput) Write(p []byte) (int, error) {
 	if b.buf.Len()+len(p) > 4<<20 {
-		return 0, errors.New("Git listing too large")
+		return 0, errors.New("git listing too large")
 	}
 	return b.buf.Write(p)
 }
@@ -157,7 +157,7 @@ func safePath(root *os.Root, path string, checked map[string]struct{}) error {
 	}
 	for part := range strings.SplitSeq(path, "/") {
 		if strings.EqualFold(part, ".git") {
-			return errors.New("Git metadata path")
+			return errors.New("git metadata path")
 		}
 	}
 	for dir := filepath.Dir(path); dir != "."; dir = filepath.Dir(dir) {

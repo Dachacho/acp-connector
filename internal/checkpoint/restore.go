@@ -55,7 +55,7 @@ func (w Workspace) Restore(ctx context.Context, state string, changes []Change, 
 		pending = append(pending, c)
 	}
 	if current, err := w.stateHash(ctx); err != nil || current != state {
-		return fmt.Errorf("Git state changed during verification")
+		return fmt.Errorf("git state changed during verification")
 	}
 	if err := journal(); err != nil {
 		return err

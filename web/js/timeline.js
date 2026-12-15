@@ -798,7 +798,7 @@ function openMessageEditor(article, message, editButton) {
       toast('Prompt cannot be empty.', 'error');
       return;
     }
-    const selection = state.selection || {};
+    const selection = /** @type {{ provider?: string, model?: string }} */ (state.selection || {});
     const provider = selection.provider || state.currentThread?.provider || '';
     const model = selection.model || state.currentThread?.model || '';
     const revert = Boolean(revertBox?.checked);

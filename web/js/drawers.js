@@ -532,7 +532,8 @@ export function renderUsageDrawer() {
   fragment.appendChild(buildUsageToday(summary));
   if (quotas) fragment.append(el('h2', 'usage-limits-title', 'Limits'), quotas);
   fragment.appendChild(buildUsageOverviewSection(summary));
-  const focused = document.activeElement?.classList.contains('usage-toggle') && document.activeElement.dataset.provider;
+  const focused = document.activeElement?.classList.contains('usage-toggle')
+    && document.activeElement.getAttribute('data-provider');
   body.replaceChildren(fragment);
   if (PROVIDER_ORDER.includes(focused)) {
     body.querySelector(`button[data-provider="${focused}"]`)?.focus({ preventScroll: true });
