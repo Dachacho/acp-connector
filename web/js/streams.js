@@ -1,6 +1,6 @@
 /* acp-connector web UI — streams module. Native ES module, zero build step. */
 import { OFFSET_GAP_RESYNCS, RESYNC_MIN_MS, STREAM_RETRY_MAX_MS, STREAM_RETRY_MS, STREAM_TYPES, isNearBottom, state } from './state.js';
-import { finishTurn, seedLiveTurn } from './timeline.js';
+import { disposeTurn, finishTurn, seedLiveTurn } from './timeline.js';
 import { finishAgentPane, refreshOpenSubagentLive, runningSubagentsFor } from './subagents.js';
 import { renderThreads, setConn } from './sidebar.js';
 import { handleQuestionEvent } from './questions.js';
@@ -335,6 +335,7 @@ export function reconcileLiveTurn(threadId) {
     const stick = isNearBottom();
     const existing = state.turn && !state.turn.finished ? state.turn : null;
     if (existing) {
+      disposeTurn(existing);
       existing.root.remove();
       state.turn = null;
     }

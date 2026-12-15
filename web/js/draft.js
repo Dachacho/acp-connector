@@ -9,6 +9,7 @@ import { renderModelPill, closeModelPicker } from './model-picker.js';
 import { loadCommands, syncCommandsForThread, closeSlashPop } from './commands.js';
 import { renderQuestionModal } from './questions.js';
 import { autosize, revokeAttachmentUrls, clearPendingAttachments, renderAttachmentTray, sendMessage } from './composer.js';
+import { disposeTurn } from './timeline.js';
 
 /* -------------------------------------------------------------- new thread */
 
@@ -90,6 +91,7 @@ export function openDraftThread(prefill) {
   state.currentChildren = [];
   state.loadingId = null;
   state.detailLoaded = false;
+  disposeTurn(state.turn);
   state.turn = null;
   state.lastAssistantText = '';
   state.messages = [];

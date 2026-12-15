@@ -294,7 +294,7 @@ export function loadApp() {
     'handlePromptKey', 'renderMarkdown', 'renderMarkdownInto', 'renderInline', 'renderListBlock',
     'splitTableRow', 'highlightCode', 'codeBlock', 'shouldHighlightLine',
     'splitMarkdownText', 'renderMarkdownIncremental', 'createStreamMarkdownCache',
-    'appendTurnText', 'scheduleTurnRender', 'finishTurn', 'flushTurnThought',
+    'appendTurnText', 'scheduleTurnRender', 'finishTurn', 'disposeTurn', 'flushTurnThought',
     'flushDraft', 'flushDrafts', 'initSidebarHints', 'refreshOpenSubagentLive', 'renderLiveInline',
     'renderCodeViewer', 'codeViewer', 'activateCodeTab', 'closeCodeTab', 'activeCodeTab',
     'closeCodeViewer', 'openCodeTarget', 'reconcileLiveTurn', 'resyncThread', 'appendUserMessage', 'applyUserMessageEvent', 'attachEditButton', 'beginTurn', 'clearPendingUserEchoes', 'adoptServerAttachments',
@@ -326,6 +326,7 @@ export function loadApp() {
     'normalizeThread', 'normalizeThreads',
     'handleQuestionEvent', 'playChime', 'notifyQuestion', 'shouldNotifyTurn', 'notifyTurnFinished', 'isSubagentThread', 'hasPendingQueuedWork',
     'logoMark', 'renderEmptyState', 'sortProjectsByActivity', 'tildePath', 'projectCard', 'changeModel',
+    'sendMessage',
   ];
   const trailer = `\n;globalThis.__testApp = { ${exposure.join(', ')} };\n`;
 

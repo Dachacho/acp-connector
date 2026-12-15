@@ -317,6 +317,7 @@ export async function sendMessage({ redirect = false } = {}) {
     if (updatedTitle) applyThreadTitle(threadId, updatedTitle);
   } catch (err) {
     const stillHere = state.currentThreadId === threadId;
+    if (!wasRunning) dropPendingUserEcho(threadId, content);
     if (turn) {
       turn.flow.appendChild(el('div', 'error-note', err.message || 'Could not send message.'));
       finishTurn(turn);
