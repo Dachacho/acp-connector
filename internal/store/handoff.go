@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -289,7 +290,34 @@ func renderHandoffEntry(role, content string) string {
 	if role == "" {
 		role = "message"
 	}
+	if role == RoleSystem {
+		if card, ok := subagentCardText(content); ok {
+			return card
+		}
+	}
 	return "[" + role + "] " + content
+}
+
+// subagentCardText renders a persisted delegated-task card as one readable
+// line instead of handing the model its raw UI JSON.
+func subagentCardText(content string) (string, bool) {
+	if !strings.HasPrefix(content, `{"kind":"subagent"`) {
+		return "", false
+	}
+	var card struct {
+		TaskID  string `json:"taskId"`
+		Title   string `json:"title"`
+		Status  string `json:"status"`
+		Summary string `json:"summary"`
+	}
+	if err := json.Unmarshal([]byte(content), &card); err != nil {
+		return "", false
+	}
+	text := fmt.Sprintf("[subagent] %s (%s): %s", card.Title, card.TaskID, card.Status)
+	if summary := strings.TrimSpace(card.Summary); summary != "" && card.Status != "running" {
+		text += "\n" + summary
+	}
+	return text, true
 }
 
 // fitNewestEntries keeps as many of the newest entries as fit in budget and
