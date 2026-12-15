@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -91,6 +92,10 @@ func loadClaudeKeychainCredentials(ctx context.Context) (*claudeOAuthCredentials
 	probeCtx, cancel := context.WithTimeout(ctx, claudeKeychainTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(probeCtx, "security", "find-generic-password", "-s", claudeKeychainService, "-w")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
 	cmd.WaitDelay = time.Second
 	out, err := cmd.Output()
 	if err != nil {

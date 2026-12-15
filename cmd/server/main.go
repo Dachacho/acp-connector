@@ -324,6 +324,7 @@ func ensureOpenCode(ctx context.Context, baseURL, password string, auto bool, lo
 	port := portOf(baseURL)
 	generated := randomToken()
 	cmd := exec.Command(binary, "serve", "--hostname", "127.0.0.1", "--port", strconv.Itoa(port))
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Env = append(os.Environ(), "OPENCODE_PASSWORD="+generated)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -348,13 +349,13 @@ func ensureOpenCode(ctx context.Context, baseURL, password string, auto bool, lo
 			default:
 			}
 			if cmd.Process != nil {
-				_ = cmd.Process.Signal(syscall.SIGTERM)
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 			}
 			select {
 			case <-waitDone:
 			case <-time.After(3 * time.Second):
 				if cmd.Process != nil {
-					_ = cmd.Process.Kill()
+					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 				}
 				<-waitDone
 			}

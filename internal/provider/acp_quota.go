@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -167,6 +168,10 @@ func defaultACPUsageProbe(cfg ACPConfig) func(context.Context) ([]QuotaWindow, e
 		cmd := exec.CommandContext(probeCtx, binary, "usage", "--json")
 		cmd.Dir = cfg.WorkDir
 		cmd.Env = acpUsageEnvironment(os.Environ())
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
 		// Never let a helper that inherited stdout keep Output blocked.
 		cmd.WaitDelay = 2 * time.Second
 		out, err := cmd.Output()
