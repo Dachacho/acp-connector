@@ -7,9 +7,15 @@ not inferred from docs. Versions:
 |---|---|---|
 | OpenCode | `2.4.6` | `/Users/mr.mgeli/.opencode/bin/opencode` |
 | Antigravity | `1.5.27` | `/Users/mr.mgeli/.t3/tools/antigravity-acp/darwin-arm64/versions/3a6b3b50c27d2977439518818bfedb18f76df7248be7b0a9fe8cfdc2fd70e1fd/antigravity` |
+| Codex | `0.164.0` (core app-server); `0.177.4` (`supportedReasoningEfforts` / `defaultReasoningEffort`) | `codex` |
+| Claude Code (`claude-agent-acp`) | `0.117.1` | `claude-agent-acp` (`@agentclientprotocol/claude-agent-acp`) |
 
 `agy` is **not on PATH** on this machine. T3 Code launches the vendored
 `antigravity` binary above with `acp ...`.
+
+§3 was verified on Codex CLI `0.164.0` (generated v2 schema, live ChatGPT
+session, vanished-thread resume error), with the reasoning-effort fields added
+from CLI `0.177.4`.
 
 ---
 
@@ -1021,7 +1027,9 @@ to inspect the installed protocol.
   `account/rateLimits/read` returns the same snapshot on demand:
   `primary`/`secondary` windows with `usedPercent`, `windowDurationMins`
   (300 and 10080 on a Plus plan) and `resetsAt` in **unix seconds**, while the
-  UI compares milliseconds. `planType` is the subscription name.
+  UI compares milliseconds. `planType` is the subscription name. When both
+  top-level windows are absent, read `rateLimitsByLimitId`, preferring the
+  `"codex"` key, else sorted keys.
 - Attachments: `localImage` with an absolute `path` is accepted by
   `turn/start` even though the generated schema only advertises `url` and
   `fileId`. A `data:` URL also works.
@@ -1045,7 +1053,8 @@ to inspect the installed protocol.
   timer closes it after 2 minutes so idle RAM returns to zero while follow-up
   turns skip the cold spawn plus `initialize`/`account/read` tax. A single
   persistent stdout reader goroutine per process owns `bufio.Scanner.Scan()` so
-  the warm process can be reused across turns; a dead cached process is
+  the warm process can be reused across turns; its buffer is capped at 8 MiB,
+  so a longer line fails the turn; a dead cached process is
   replaced once on a pre-turn transport failure.
 - Close stdin when discarding a process or after idle reaping; a clean turn
   returns the process to the warm pool instead. Unsupported server requests
@@ -1075,7 +1084,7 @@ updates, usage, cost and quota.
   terminal auth methods in the source, but live `initialize` returned
   `"authMethods": []`. `claude-agent-acp --cli auth status` prints
   `{"loggedIn": ...}` JSON. Signed out, `initialize` and `session/new` still
-  succeed (followed by `auth/status_update {"state":"unauthenticated"}`
+  succeed (followed by `_auth/status_update {"state":"unauthenticated"}`
   notifications) and the turn fails on `session/prompt`:
 
   ```json
