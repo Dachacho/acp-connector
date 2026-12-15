@@ -65,6 +65,8 @@ type OpenCodeProvider struct {
 	password string
 	client   *http.Client
 	turnIdle time.Duration
+	// cancelDrain bounds the wait for an aborted run's terminal event.
+	cancelDrain time.Duration
 
 	mu        sync.Mutex
 	broker    *sessionBroker[openCodeEvent]
@@ -101,11 +103,14 @@ type OpenCodeProvider struct {
 	quotaNegUntil time.Time
 
 	// modelsMu guards the short-lived model catalog cache and the in-flight
-	// probe shared so /api/models bursts hit the server once.
+	// probes shared so /api/models bursts hit the server once. The catalog is
+	// location-scoped, so the single cache entry remembers its directory and
+	// probes are keyed by directory (entries live only while in flight).
 	modelsMu       sync.Mutex
 	modelsCache    []ModelInfo
+	modelsCacheCWD string
 	modelsCachedAt time.Time
-	modelsFlight   *modelCall
+	modelsFlights  map[string]*modelCall
 }
 
 // NewOpenCode returns an adapter for the OpenCode server at cfg.BaseURL.
@@ -140,6 +145,7 @@ func NewOpenCode(cfg OpenCodeConfig) *OpenCodeProvider {
 		password:      cfg.Password,
 		client:        client,
 		turnIdle:      turnIdle,
+		cancelDrain:   openCodeCancelDrain,
 		broker:        newSessionBroker[openCodeEvent](),
 		closedCh:      make(chan struct{}),
 		connectWait:   make(chan struct{}),
