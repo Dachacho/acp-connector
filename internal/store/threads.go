@@ -15,6 +15,11 @@ const threadSelect = `SELECT t.id, t.title, t.cwd, t.worktree_branch, t.worktree
 	(SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id)
 	FROM threads t`
 
+// The child count above stays a correlated subquery on purpose: SQLite plans
+// it as one covering probe of idx_threads_parent per row. A LEFT JOIN against
+// a GROUP BY aggregate was measured ~45% slower for ListThreads because it
+// materializes the aggregate and builds an automatic index on every call.
+
 type rowScanner interface {
 	Scan(dest ...any) error
 }
@@ -93,19 +98,50 @@ func (s *Store) CreateThread(p CreateThreadParams) (*Thread, error) {
 
 	id := newID("thr")
 	now := nowMillis()
+	branch := nullText(p.WorktreeBranch)
+	repo := nullText(p.WorktreeRepo)
+	base := nullText(p.WorktreeBase)
+	parent := nullText(p.ParentThreadID)
 
 	if _, err := s.db.Exec(`INSERT INTO threads (
 		id, title, cwd, worktree_branch, worktree_repo, worktree_base, parent_thread_id, active_provider, active_model,
 		opencode_session_id, acp_session_id, opencode_synced_seq, acp_synced_seq,
 		status, created_at, updated_at
 	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, 0, ?, ?, ?)`,
-		id, title, cwd, nullText(p.WorktreeBranch), nullText(p.WorktreeRepo), nullText(p.WorktreeBase), nullText(p.ParentThreadID),
+		id, title, cwd, branch, repo, base, parent,
 		provider, model, status, now, now,
 	); err != nil {
 		return nil, fmt.Errorf("store: create thread: %w", err)
 	}
 
-	return s.GetThread(id)
+	// Build the row we just wrote instead of reading it back. It mirrors
+	// scanThread exactly: optional text goes through nullText then stringPtr
+	// (stored verbatim when non-blank, nil otherwise), session ids are NULL,
+	// synced seqs and codex columns take their zero defaults, resolved_at is
+	// NULL, and a brand-new id cannot have children yet.
+	return &Thread{
+		ID:             id,
+		Title:          title,
+		CWD:            cwd,
+		WorktreeBranch: textPtr(branch),
+		WorktreeRepo:   textPtr(repo),
+		WorktreeBase:   textPtr(base),
+		ParentThreadID: textPtr(parent),
+		ActiveProvider: provider,
+		ActiveModel:    model,
+		Status:         status,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}, nil
+}
+
+// textPtr converts a nullText value to the pointer scanThread would produce.
+func textPtr(v any) *string {
+	s, ok := v.(string)
+	if !ok || s == "" {
+		return nil
+	}
+	return &s
 }
 
 // GetThread fetches one thread, or sql.ErrNoRows when it does not exist.

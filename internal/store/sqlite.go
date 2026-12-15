@@ -266,6 +266,15 @@ func sqliteDSN(path string) string {
 	query.Add("_pragma", "busy_timeout(5000)")
 	query.Add("_pragma", "foreign_keys(1)")
 	query.Add("_pragma", "journal_mode(WAL)")
+	// WAL makes synchronous=NORMAL durable against application crashes (only
+	// an OS crash/power loss can roll back the last commits), and it skips the
+	// per-commit fsync. The cache/mmap sizes are bounded for 8 GB machines:
+	// an 8 MB page cache (negative = KiB) and up to 32 MB of mapped reads,
+	// which are file-backed pages the OS can evict at will.
+	query.Add("_pragma", "synchronous(NORMAL)")
+	query.Add("_pragma", "temp_store(MEMORY)")
+	query.Add("_pragma", "cache_size(-8000)")
+	query.Add("_pragma", "mmap_size(33554432)")
 	query.Set("_txlock", "immediate")
 
 	separator := "?"
@@ -322,12 +331,22 @@ func nowMillis() int64 {
 	return time.Now().UnixMilli()
 }
 
+// newID returns prefix + "_" + 24 hex chars, built in one allocation.
 func newID(prefix string) string {
 	var b [12]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return fmt.Sprintf("%s_%d", prefix, time.Now().UnixNano())
 	}
-	return prefix + "_" + hex.EncodeToString(b[:])
+	const hexDigits = "0123456789abcdef"
+	var sb strings.Builder
+	sb.Grow(len(prefix) + 1 + hex.EncodedLen(len(b)))
+	sb.WriteString(prefix)
+	sb.WriteByte('_')
+	for _, v := range b {
+		sb.WriteByte(hexDigits[v>>4])
+		sb.WriteByte(hexDigits[v&0x0f])
+	}
+	return sb.String()
 }
 
 func nullText(s string) any {

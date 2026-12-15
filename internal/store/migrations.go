@@ -176,6 +176,15 @@ var migrations = []migration{
 			`ALTER TABLE threads ADD COLUMN worktree_base TEXT`,
 		},
 	},
+	{
+		// Covering lookups for the latest user message (edit/truncate checks)
+		// and for per-thread attachment hydration in display order.
+		version: 12,
+		statements: []string{
+			`CREATE INDEX IF NOT EXISTS idx_messages_thread_role_seq ON messages(thread_id, role, seq DESC)`,
+			`CREATE INDEX IF NOT EXISTS idx_message_attachments_thread_order ON message_attachments(thread_id, created_at, id)`,
+		},
+	},
 }
 
 func migrate(db *sql.DB) error {
