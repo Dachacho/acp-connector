@@ -1209,3 +1209,38 @@ func TestCodexParentReceivesMCPURLAndDelegatesToAllProviders(t *testing.T) {
 		}
 	}
 }
+
+// A cancellation that lands before the parent card exists cannot update it;
+// persisting the card afterwards must still record the terminal status.
+func TestPersistSubagentCardAfterCancelRecordsTerminal(t *testing.T) {
+	env := newTestEnv(t, "")
+	parent := env.createThread(t, map[string]any{"title": "Parent", "cwd": t.TempDir()})
+
+	task := newDelegateTask(parent.ID, store.ProviderOpenCode, "late card")
+	if !task.finish("cancelled", "", "") {
+		t.Fatal("finish returned false for a running task")
+	}
+	env.server.persistSubagentCard(task)
+
+	messages, err := env.store.ListMessages(parent.ID)
+	if err != nil {
+		t.Fatalf("list parent messages: %v", err)
+	}
+	var card subagentCard
+	found := false
+	for _, msg := range messages {
+		if msg.Role != store.RoleSystem || !strings.Contains(msg.Content, `"kind":"subagent"`) {
+			continue
+		}
+		if err := json.Unmarshal([]byte(msg.Content), &card); err != nil {
+			t.Fatalf("decode card: %v", err)
+		}
+		found = true
+	}
+	if !found {
+		t.Fatal("no subagent card persisted")
+	}
+	if card.Status != "cancelled" {
+		t.Fatalf("card status = %q, want cancelled", card.Status)
+	}
+}

@@ -335,7 +335,8 @@ func (s *Server) DelegateTask(ctx context.Context, req mcp.DelegateRequest) (mcp
 	taskCtx, turn, err := s.beginTurn(child.ID, targetProvider, model)
 	if err != nil {
 		s.releaseDelegation(task)
-		_ = s.store.SetThreadStatus(child.ID, store.StatusIdle)
+		// The child was created for this task alone; don't leave it behind.
+		_, _ = s.store.DeleteThreadTree(child.ID)
 		if errors.Is(err, errServerClosed) {
 			return mcp.DelegateStatus{}, err
 		}
@@ -364,7 +365,6 @@ func (s *Server) DelegateTask(ctx context.Context, req mcp.DelegateRequest) (mcp
 		turn.cancel()
 	}
 
-	s.persistSubagentCard(task)
 	if !s.spawn(func() {
 		s.runDelegated(taskCtx, turn, task, child, taskText, model)
 	}) {
@@ -373,6 +373,9 @@ func (s *Server) DelegateTask(ctx context.Context, req mcp.DelegateRequest) (mcp
 		s.releaseDelegation(task)
 		return mcp.DelegateStatus{}, errServerClosed
 	}
+	// Persist the card only once the child really runs, so a failed spawn
+	// leaves no card behind.
+	s.persistSubagentCard(task)
 
 	if req.Wait {
 		select {
@@ -548,6 +551,12 @@ func (s *Server) persistSubagentCard(task *delegateTask) {
 	}
 	card := newSubagentCard(task.id, task.childID(), task.title, "running", "")
 	task.setCardID(s.storeSubagentCard("", task.parentID, card))
+	// A terminal transition that ran before the card id existed could not
+	// update the card. finish and setCardID both hold task.mu, so either that
+	// update saw the id or this check sees the terminal status.
+	if snap := task.snapshot(); snap.Status != "running" {
+		s.updateSubagentCard(task, snap.Status, firstNonEmpty(snap.Summary, snap.Error, snap.Status))
+	}
 }
 
 // updateSubagentCard rewrites the persisted card with the terminal status and a
