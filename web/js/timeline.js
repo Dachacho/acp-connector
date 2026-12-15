@@ -14,6 +14,39 @@ const TOOL_FAIL_STATUS_RE = /fail|error|denied|reject/;
 const TOOL_CANCEL_STATUS_RE = /cancel|interrupt|abort/;
 const RUN_DURATION_TICK_MS = 1000;
 
+/* Server-sent wake that hands finished subagent results back to the parent
+   (internal/httpapi/wake.go). It is a user-role message to the agent, but the
+   user did not type it, so it renders as a collapsed notice. */
+export const WAKE_PREFIX = '[subagent results]';
+
+export function isWakeMessage(content) {
+  return String(content || '').startsWith(WAKE_PREFIX);
+}
+
+function wakeLabel(content) {
+  const count = /(\d+) delegated tasks finished/.exec(content);
+  return count ? `Subagent results · ${count[1]} tasks` : 'Subagent results · 1 task';
+}
+
+/* Fills a .msg-user article with its body: markdown, or the wake notice. */
+function fillUserBody(article, content) {
+  if (!content) return;
+  if (isWakeMessage(content)) {
+    article.classList.add('msg-wake');
+    const details = el('details', 'wake-details');
+    const summary = el('summary', 'wake-summary');
+    summary.append(svgIcon('branch', 'ic wake-icon'), el('span', '', wakeLabel(content)));
+    const body = el('div', 'md wake-body');
+    renderMarkdownInto(body, content.slice(WAKE_PREFIX.length).trim());
+    details.append(summary, body);
+    article.appendChild(details);
+    return;
+  }
+  const body = el('div', 'md user-body');
+  renderMarkdownInto(body, content);
+  article.appendChild(body);
+}
+
 /* Compact elapsed label for the main assistant turn: 9s, 1m 05s, 1h 02m. */
 export function formatRunDuration(ms) {
   const total = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
@@ -95,13 +128,9 @@ export function renderMessage(message, fallbackProvider = '', editable = true, t
   if (message.role === 'user') {
     const article = el('article', 'msg msg-user');
     if (message.id) article.dataset.messageId = message.id;
-    if (message.content) {
-      const body = el('div', 'md user-body');
-      renderMarkdownInto(body, message.content);
-      article.appendChild(body);
-    }
+    fillUserBody(article, message.content);
     renderUserAttachments(article, message.attachments);
-    if (editable && message.id) article.appendChild(createEditButton(article, message));
+    if (editable && message.id && !isWakeMessage(message.content)) article.appendChild(createEditButton(article, message));
     return article;
   }
 
@@ -173,7 +202,7 @@ function isAgentTool(name, summary) {
 }
 
 function historyFragment(messages, hasMore, allowEdit = true) {
-  const latest = allowEdit && messages.findLast((m) => m.role === 'user' && m.id);
+  const latest = allowEdit && messages.findLast((m) => m.role === 'user' && m.id && !isWakeMessage(m.content));
   const fragment = document.createDocumentFragment();
   if (hasMore && messages[0]?.seq) fragment.appendChild(historyButton(state.currentThreadId, messages[0].seq));
   runtime.collectingPersistedSubs = true;
@@ -755,11 +784,7 @@ export function finishTurn(turn, at = Date.now()) {
 
 export function appendUserMessage(content, optimistic = false, attachments = [], beforeNode = null) {
   const article = el('article', 'msg msg-user');
-  if (content) {
-    const body = el('div', 'md user-body');
-    renderMarkdownInto(body, content);
-    article.appendChild(body);
-  }
+  fillUserBody(article, content);
   renderUserAttachments(article, attachments);
   if (beforeNode && beforeNode.parentNode === dom.messagesInner) {
     dom.messagesInner.insertBefore(article, beforeNode);
@@ -798,7 +823,7 @@ export function syncMessageEditState() {
 }
 
 export function attachEditButton(article, message) {
-  if (!article || !message?.id) return null;
+  if (!article || !message?.id || isWakeMessage(message.content)) return null;
   if (article.dataset && !article.dataset.messageId) article.dataset.messageId = message.id;
   const existing = article.querySelector?.('.msg-edit-btn');
   if (existing) return existing;

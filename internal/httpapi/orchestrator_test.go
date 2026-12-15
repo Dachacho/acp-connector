@@ -657,7 +657,7 @@ func TestPruneIdleRuntimeState(t *testing.T) {
 		Text:     "old",
 	})
 
-	task := newDelegateTask(thread.ID, store.ProviderOpenCode, "finished")
+	task := newDelegateTask(thread.ID, store.ProviderOpenCode, "", "finished")
 	task.finish("done", "ok", "")
 	env.server.mu.Lock()
 	env.server.tasks[task.id] = task
@@ -925,7 +925,7 @@ func TestCancelTaskDuringReservationWindow(t *testing.T) {
 
 	// Publish a reservation exactly as reserveDelegation does, but leave the
 	// turn unarmed to model a cancellation landing inside that window.
-	task := newDelegateTask(parent.ID, store.ProviderOpenCode, "reserved")
+	task := newDelegateTask(parent.ID, store.ProviderOpenCode, "", "reserved")
 	env.server.mu.Lock()
 	env.server.tasks[task.id] = task
 	env.server.mu.Unlock()
@@ -1243,7 +1243,7 @@ func TestPersistSubagentCardAfterCancelRecordsTerminal(t *testing.T) {
 	env := newTestEnv(t, "")
 	parent := env.createThread(t, map[string]any{"title": "Parent", "cwd": t.TempDir()})
 
-	task := newDelegateTask(parent.ID, store.ProviderOpenCode, "late card")
+	task := newDelegateTask(parent.ID, store.ProviderOpenCode, "", "late card")
 	if !task.finish("cancelled", "", "") {
 		t.Fatal("finish returned false for a running task")
 	}

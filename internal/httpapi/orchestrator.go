@@ -501,7 +501,11 @@ func (s *Server) runTurn(
 	clean := false
 	// Registered first so it runs last (defers are LIFO): endTurn releases the
 	// slot before the next queued turn tries to reserve it.
-	defer func() { s.dispatchAfterTurn(thread.ID, clean) }()
+	defer func() {
+		s.dispatchAfterTurn(thread.ID, clean)
+		// Results of delegated tasks that finished during this turn.
+		s.deliverWakes(thread.ID)
+	}()
 	defer s.endTurn(thread.ID, turn)
 	defer func() {
 		if r := recover(); r != nil {
@@ -648,6 +652,8 @@ func (s *Server) handleCancelTurn(w http.ResponseWriter, r *http.Request) {
 	// A pending ask_question tool blocks the provider turn; unblock it before
 	// cancelling so the agent sees the cancellation instead of hanging.
 	s.cancelPendingQuestion(id)
+	// Stop means the user took over: finished children must not restart it.
+	s.suppressWakes(id)
 
 	if turn != nil {
 		turn.cancel()

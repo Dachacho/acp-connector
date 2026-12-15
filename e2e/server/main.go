@@ -14,6 +14,9 @@
 //	ERROR:<message>  streams a token then returns an error.
 //	DELEGATE:<task>  delegates <task> to a child thread via Server.DelegateTask
 //	                 (wait=true), then reports the child's summary.
+//	ASYNC:<task>     delegates <task> without waiting and ends the turn; the
+//	                 server then wakes the parent with the child's result.
+//	[subagent results] anywhere: replies "Got subagent results."
 //	anything else    streams a deterministic echo reply and finishes.
 package main
 
@@ -241,6 +244,34 @@ func (p *scriptedProvider) Send(ctx context.Context, sp provider.SendParams, emi
 			return sessionID, out.String(), nil, err
 		}
 		return sessionID, out.String(), []string{"delegate_task: " + status.Status}, nil
+
+	case strings.Contains(prompt, "[subagent results]"):
+		if err := stream("Got ", "subagent ", "results."); err != nil {
+			return sessionID, out.String(), nil, err
+		}
+		return sessionID, out.String(), nil, nil
+
+	case strings.HasPrefix(prompt, "ASYNC:"):
+		task := strings.TrimSpace(strings.TrimPrefix(prompt, "ASYNC:"))
+		box := p.delegator.Load()
+		if box == nil {
+			return sessionID, "", nil, errors.New("delegation not wired")
+		}
+		status, err := box.d.DelegateTask(ctx, mcp.DelegateRequest{
+			ParentThreadID: sp.ThreadID,
+			Title:          "Async subagent",
+			Task:           "CHILD:" + task,
+			Provider:       p.name,
+			Model:          mockModelID,
+			CWD:            sp.CWD,
+		})
+		if err != nil {
+			return sessionID, out.String(), nil, err
+		}
+		if err := stream("Dispatched ", status.TaskID, "; ending turn."); err != nil {
+			return sessionID, out.String(), nil, err
+		}
+		return sessionID, out.String(), nil, nil
 
 	case strings.HasPrefix(prompt, "CHILD:"):
 		task := strings.TrimSpace(strings.TrimPrefix(prompt, "CHILD:"))

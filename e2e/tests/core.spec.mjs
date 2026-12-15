@@ -122,6 +122,24 @@ test('journey 2: delegation stays in the drawer without shifting chat', async ({
   errors.expectNone();
 });
 
+test('async delegation wakes the idle parent with the result', async ({ page, app, errors }) => {
+  await app.open();
+  await app.newThread('ASYNC: summarize');
+
+  const wake = page.locator('#messagesInner .msg-wake');
+  await expect(wake).toHaveCount(1);
+  await expect(wake.locator('.wake-summary')).toHaveText('Subagent results · 1 task');
+  await expect(wake.locator('.msg-edit-btn')).toHaveCount(0);
+  await expect(page.locator('.msg-assistant').last()).toContainText('Got subagent results.');
+  await app.expectSettled();
+
+  await wake.locator('.wake-summary').click();
+  await expect(wake.locator('.wake-body')).toContainText('Child handled: summarize');
+  await page.reload();
+  await expect(page.locator('#messagesInner .msg-wake .wake-summary')).toHaveText('Subagent results · 1 task');
+  errors.expectNone();
+});
+
 test('agent progress leaves streamed text intact and both timers advance', async ({ page, app, daemon, errors }) => {
   await app.open();
   await app.newThread('DELEGATE: HOLD:worker');

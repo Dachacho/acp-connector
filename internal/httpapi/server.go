@@ -114,10 +114,14 @@ type Server struct {
 	queueMu sync.Mutex
 	queues  map[string]*promptQueue
 
-	mu            sync.Mutex
-	hubs          map[string]*hub
-	turns         map[string]*turnState
-	tasks         map[string]*delegateTask
+	mu    sync.Mutex
+	hubs  map[string]*hub
+	turns map[string]*turnState
+	tasks map[string]*delegateTask
+	// wakes holds finished delegated tasks owed to a busy parent (wake.go).
+	wakes map[string][]*delegateTask
+	// taskWaitLimit overrides defaultTaskWaitLimit (tests).
+	taskWaitLimit time.Duration
 	questions     map[string]*pendingQuestionState
 	threadUsage   map[string]*usageRecord
 	nativeMirrors map[string]*nativeMirror
@@ -179,6 +183,7 @@ func New(cfg Config) *Server {
 		turns:              make(map[string]*turnState),
 		queues:             make(map[string]*promptQueue),
 		tasks:              make(map[string]*delegateTask),
+		wakes:              make(map[string][]*delegateTask),
 		questions:          make(map[string]*pendingQuestionState),
 		threadUsage:        make(map[string]*usageRecord),
 		nativeMirrors:      make(map[string]*nativeMirror),

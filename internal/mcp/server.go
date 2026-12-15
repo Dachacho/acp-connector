@@ -60,6 +60,13 @@ type DelegateStatus struct {
 	Status        string `json:"status"` // running | done | error | cancelled
 	Summary       string `json:"summary,omitempty"`
 	Error         string `json:"error,omitempty"`
+	Provider      string `json:"provider,omitempty"`
+	Model         string `json:"model,omitempty"`
+	// WaitTimedOut is set only on a bounded wait that returned while the task
+	// was still running. The task keeps running.
+	WaitTimedOut bool `json:"waitTimedOut,omitempty"`
+	// Next tells the agent what to do with a still-running task.
+	Next string `json:"next,omitempty"`
 }
 
 // QuestionItem is one multiple-choice question presented to the user.
@@ -533,7 +540,7 @@ func buildToolDefinitions(summary string) []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "delegate_task",
-			"description": "Create a child thread and run a task on another model. Returns immediately unless wait is true. For parallel work, dispatch multiple tasks without wait and collect them with wait_tasks.",
+			"description": "Create a child thread and run a task on another model. Returns immediately. Do not wait on or poll running tasks: when a task finishes, its result is sent to this thread as a new message, so dispatch everything you need, continue other work, and end your turn when none is left.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -559,7 +566,7 @@ func buildToolDefinitions(summary string) []map[string]any {
 					},
 					"wait": map[string]any{
 						"type":        "boolean",
-						"description": "Block until the child turn finishes and return its summary.",
+						"description": "Only if this turn cannot continue without the result: block up to 45 s for it. A timeout returns waitTimedOut and does not cancel the child; its result still arrives as a new message.",
 					},
 				},
 				"required":             []string{"task"},
@@ -583,7 +590,7 @@ func buildToolDefinitions(summary string) []map[string]any {
 		},
 		{
 			"name":        "task_result",
-			"description": "Return the current status and summary of a delegated task. Set wait to true to block until the task finishes or the request is cancelled.",
+			"description": "Return the current status and summary of a delegated task. Set wait to true to block up to 45 s for it to finish.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -593,7 +600,7 @@ func buildToolDefinitions(summary string) []map[string]any {
 					},
 					"wait": map[string]any{
 						"type":        "boolean",
-						"description": "Block until the task finishes before returning its status and summary.",
+						"description": "Block up to 45 s for the task to finish before returning its status and summary.",
 					},
 				},
 				"required":             []string{"taskId"},
@@ -602,7 +609,7 @@ func buildToolDefinitions(summary string) []map[string]any {
 		},
 		{
 			"name":        "wait_tasks",
-			"description": "Block until all listed delegated tasks finish (or the request is cancelled) and return their statuses and summaries in order.",
+			"description": "Wait up to 45 s for the listed delegated tasks and return their statuses and summaries in order. Usually unnecessary: finished results arrive as a new message on their own. Still-running tasks come back with waitTimedOut and keep running.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{

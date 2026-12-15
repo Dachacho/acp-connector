@@ -32,6 +32,7 @@ type delegateTask struct {
 	id        string
 	parentID  string
 	provider  string
+	model     string
 	title     string
 	createdAt time.Time
 	// cancel is installed once at reservation and never replaced, so Close and
@@ -53,15 +54,23 @@ type delegateTask struct {
 	summary       string
 	errText       string
 	finishedAt    time.Time
+	// Wake bookkeeping (see wake.go): blocked tool-call waiters, whether the
+	// parent already received the terminal status, whether a wake is queued,
+	// and whether the user's Stop on the parent cancelled wakes.
+	waiters    int
+	delivered  bool
+	wakeQueued bool
+	noWake     bool
 }
 
 // newDelegateTask reserves a task slot in the running state. The caller must
 // publish it under s.mu before doing any slow work.
-func newDelegateTask(parentID, providerName, title string) *delegateTask {
+func newDelegateTask(parentID, providerName, model, title string) *delegateTask {
 	task := &delegateTask{
 		id:        "task_" + shortID(),
 		parentID:  parentID,
 		provider:  providerName,
+		model:     model,
 		title:     title,
 		createdAt: time.Now(),
 		done:      make(chan struct{}),
@@ -181,6 +190,8 @@ func (t *delegateTask) snapshot() mcp.DelegateStatus {
 		Status:        t.status,
 		Summary:       t.summary,
 		Error:         t.errText,
+		Provider:      t.provider,
+		Model:         t.model,
 	}
 }
 
@@ -216,7 +227,7 @@ func (s *Server) hasActiveDelegations(threadID string) bool {
 // publishes a running placeholder for the new task. The placeholder is what
 // makes the reservation visible to concurrent delegates; it is removed again by
 // releaseDelegation if the child thread or its turn cannot be created.
-func (s *Server) reserveDelegation(parentID, providerName, title string) (*delegateTask, error) {
+func (s *Server) reserveDelegation(parentID, providerName, model, title string) (*delegateTask, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -246,7 +257,7 @@ func (s *Server) reserveDelegation(parentID, providerName, title string) (*deleg
 		return nil, fmt.Errorf("delegation limit reached: %d tasks already running for this thread", maxActiveDelegationsPerParent)
 	}
 
-	task := newDelegateTask(parentID, providerName, title)
+	task := newDelegateTask(parentID, providerName, model, title)
 	s.tasks[task.id] = task
 	return task, nil
 }
@@ -344,7 +355,7 @@ func (s *Server) DelegateTask(ctx context.Context, req mcp.DelegateRequest) (mcp
 
 	// Check the caps and reserve the slot in one critical section so racing
 	// delegates cannot both observe a free slot and overshoot the limit.
-	task, err := s.reserveDelegation(parentID, targetProvider, title)
+	task, err := s.reserveDelegation(parentID, targetProvider, model, title)
 	if err != nil {
 		return mcp.DelegateStatus{}, err
 	}
@@ -407,20 +418,44 @@ func (s *Server) DelegateTask(ctx context.Context, req mcp.DelegateRequest) (mcp
 	// leaves no card behind.
 	s.persistSubagentCard(task)
 
-	if req.Wait {
-		select {
-		case <-task.done:
-		case <-ctx.Done():
-			// The client disconnected; the child keeps running so CancelTask or
-			// TaskResult can still reach it.
-		}
+	if !req.Wait {
+		return waitOutcome(task, false), nil
 	}
-	return task.snapshot(), nil
+	return s.boundedWait(ctx, task), nil
+}
+
+// boundedWait blocks until task finishes, the caller goes away, or the wait
+// limit passes. A wait that ends without delivering a terminal status hands
+// the task back to the wake path, so its result still reaches the parent.
+func (s *Server) boundedWait(ctx context.Context, task *delegateTask) mcp.DelegateStatus {
+	task.beginWait()
+	timer := time.NewTimer(s.taskWaitTimeout())
+	defer timer.Stop()
+	timedOut := false
+	select {
+	case <-task.done:
+	case <-ctx.Done():
+	case <-timer.C:
+		timedOut = true
+	}
+	out := waitOutcome(task, timedOut)
+	delivered := out.Status != "running" && ctx.Err() == nil
+	task.endWait(delivered)
+	if !delivered {
+		s.maybeWake(task)
+	}
+	return out
 }
 
 func (s *Server) runDelegated(ctx context.Context, turn *turnState, task *delegateTask, child *store.Thread, taskText, model string) {
 	clean := false
-	defer func() { s.dispatchAfterTurn(child.ID, clean) }()
+	defer func() {
+		s.dispatchAfterTurn(child.ID, clean)
+		// The child may itself be a parent whose tasks finished meanwhile.
+		s.deliverWakes(child.ID)
+		// done is closed by now, so a blocked waiter has had its chance.
+		s.maybeWake(task)
+	}()
 	defer close(task.done)
 	defer s.endTurn(child.ID, turn)
 	defer s.finishNativeMirrors(child.ID)
@@ -625,8 +660,10 @@ func (s *Server) CancelTask(_ context.Context, taskID string) (mcp.DelegateStatu
 		return mcp.DelegateStatus{}, fmt.Errorf("unknown task: %s", taskID)
 	}
 	if !task.finish("cancelled", "", "") {
+		task.markDelivered()
 		return task.snapshot(), nil
 	}
+	task.markDelivered()
 
 	// cancelTurn records a pending cancellation when the turn is not armed yet,
 	// so a cancellation during the reservation window is never dropped.
@@ -660,28 +697,22 @@ func (s *Server) TaskResult(_ context.Context, taskID string) (mcp.DelegateStatu
 	if task == nil {
 		return mcp.DelegateStatus{}, fmt.Errorf("unknown task: %s", taskID)
 	}
-	return task.snapshot(), nil
+	task.markDelivered()
+	return waitOutcome(task, false), nil
 }
 
-// WaitTask implements mcp.TaskWaiter by blocking until the task finishes or the
-// wait context is cancelled.
+// WaitTask implements mcp.TaskWaiter with the same bounded wait as WaitTasks.
 func (s *Server) WaitTask(ctx context.Context, taskID string) (mcp.DelegateStatus, error) {
-	s.mu.Lock()
-	task := s.tasks[strings.TrimSpace(taskID)]
-	s.mu.Unlock()
-	if task == nil {
-		return mcp.DelegateStatus{}, fmt.Errorf("unknown task: %s", taskID)
+	results, err := s.WaitTasks(ctx, []string{taskID})
+	if err != nil {
+		return mcp.DelegateStatus{}, err
 	}
-	select {
-	case <-task.done:
-		return task.snapshot(), nil
-	case <-ctx.Done():
-		return mcp.DelegateStatus{}, ctx.Err()
-	}
+	return results[0], nil
 }
 
-// WaitTasks implements mcp.TaskWaiter by blocking until every listed task
-// finishes or the wait context is cancelled, returning snapshots in request order.
+// WaitTasks implements mcp.TaskWaiter. It returns when every listed task has
+// finished or the wait limit passes, whichever is first; still-running tasks
+// come back with waitTimedOut and will wake the parent when they finish.
 func (s *Server) WaitTasks(ctx context.Context, taskIDs []string) ([]mcp.DelegateStatus, error) {
 	tasks := make([]*delegateTask, len(taskIDs))
 	s.mu.Lock()
@@ -695,14 +726,35 @@ func (s *Server) WaitTasks(ctx context.Context, taskIDs []string) ([]mcp.Delegat
 	}
 	s.mu.Unlock()
 
-	results := make([]mcp.DelegateStatus, len(tasks))
-	for i, task := range tasks {
+	for _, task := range tasks {
+		task.beginWait()
+	}
+	timer := time.NewTimer(s.taskWaitTimeout())
+	defer timer.Stop()
+	timedOut := false
+wait:
+	for _, task := range tasks {
 		select {
 		case <-task.done:
-			results[i] = task.snapshot()
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			break wait
+		case <-timer.C:
+			timedOut = true
+			break wait
 		}
+	}
+	cancelled := ctx.Err() != nil
+	results := make([]mcp.DelegateStatus, len(tasks))
+	for i, task := range tasks {
+		results[i] = waitOutcome(task, timedOut)
+		delivered := !cancelled && results[i].Status != "running"
+		task.endWait(delivered)
+		if !delivered {
+			s.maybeWake(task)
+		}
+	}
+	if cancelled {
+		return nil, ctx.Err()
 	}
 	return results, nil
 }

@@ -28,7 +28,7 @@ func TestDelegationStateful(t *testing.T) {
 
 			// Hold a real reservation open across cancellation, before DelegateTask's
 			// usual armTurn step. Only this manually reserved task needs manual release.
-			early, err := s.reserveDelegation(parent.ID, store.ProviderOpenCode, "early")
+			early, err := s.reserveDelegation(parent.ID, store.ProviderOpenCode, "", "early")
 			if err != nil {
 				t.Fatal(err)
 			}

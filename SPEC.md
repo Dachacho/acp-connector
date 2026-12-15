@@ -221,15 +221,15 @@ Every request must carry the per-process secret in `?key=...` (the URL placed in
 Exposes 6 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1 Flash workers):
 1. `delegate_task({ title, task, provider?, model?, cwd?, wait? })`:
    - Creates a child thread (`parent_thread_id` set), uses the configured worker when both provider and model are omitted, falling back to `opencode` + `opencode-go/deepseek-v4.1-flash`. Explicit model queries resolve against the live catalog. Unknown and ambiguous choices return suggestions.
-   - Runs the child turn asynchronously in a goroutine, emits `subagent_update` events to the parent thread's SSE stream, and returns `{ taskId, childThreadId, status: "running" }` immediately (or supports `wait: true` to block and return the child's final summary directly!).
-   - For parallel work, dispatch multiple tasks without `wait` and collect them with `wait_tasks`.
+   - Runs the child turn asynchronously in a goroutine, emits `subagent_update` events to the parent thread's SSE stream, and returns `{ taskId, childThreadId, status: "running", provider, model, next }` immediately. `wait: true` blocks at most 45 s; a timeout returns `waitTimedOut: true` and never cancels the child.
+   - **Completion wakes the parent** (`wake.go`). A finished task is owed to its parent until a tool call returns its terminal status (`wait_tasks`, `task_result`, `cancel_task`, `delegate_task` with `wait`). Otherwise the server sends the parent a user-role message starting with `[subagent results]` that carries each task's status and summary: immediately when the parent is idle, or when its current turn ends (siblings that finish meanwhile are batched into one message). Stop on the parent drops its pending wakes. `next` tells agents to end their turn instead of waiting or polling; the UI renders wake messages as a collapsed notice.
    - At most 4 active tasks per parent thread and 8 globally; extra calls return a tool error instead of forking more provider turns.
 2. `cancel_task({ taskId })`:
    - Cancels the running child turn via `provider.Cancel` and returns the task's actual status; the first terminal transition (done/error/cancelled) wins.
 3. `task_result({ taskId, wait? })`:
-   - Returns `{ status, summary }` for a delegated child task immediately, or blocks until the task finishes when `wait` is true.
+   - Returns `{ status, summary }` for a delegated child task immediately, or blocks at most 45 s for it when `wait` is true.
 4. `wait_tasks({ taskIds })`:
-   - Blocks until every listed delegated task finishes (or the request is cancelled), then returns `{"results": [...]}` with each status and summary in the requested order.
+   - Blocks until every listed delegated task finishes, the request is cancelled, or 45 s pass, then returns `{"results": [...]}` in the requested order. Still-running tasks carry `waitTimedOut` and `next`, keep running, and wake the parent when they finish. The cap stays under Node MCP clients' ~5 min header timeout and the providers' turn idle timers.
    - Bounded to 16 task ids; every id must be known and non-empty.
 5. `ask_question({ questions: [{ question, options, is_multi_select? }] })`:
    - Publishes `question` on the parent SSE stream and blocks until the UI answers, the turn is cancelled, or the thread is deleted.

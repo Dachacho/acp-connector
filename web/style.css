@@ -1028,6 +1028,30 @@ kbd {
   color: var(--text);
   box-shadow: none;
 }
+/* Server wake carrying finished subagent results: a quiet notice, not a bubble. */
+.msg-user.msg-wake {
+  align-self: stretch;
+  max-width: 100%;
+  padding: 0;
+  background: none;
+  border: 0;
+  box-shadow: none;
+}
+.wake-details { border: 1px dashed var(--line); border-radius: var(--r-md); color: var(--faint); }
+.wake-summary {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-5);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  cursor: pointer;
+  list-style: none;
+}
+.wake-summary::-webkit-details-marker { display: none; }
+.wake-summary:hover { color: var(--text); }
+.wake-icon { width: 14px; height: 14px; }
+.wake-body { padding: 0 var(--sp-5) var(--sp-5); color: var(--text); font-size: var(--fs-sm); }
 .msg-user.is-editing { width: min(100%, 620px); max-width: 100%; }
 /* Add space between turns. Scoped to the
    main timeline so user cards inside subagent cards are unaffected. */
