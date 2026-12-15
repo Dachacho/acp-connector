@@ -15,7 +15,7 @@ const PWA_ASSETS = [
 /* Hosts without a private LAN interface (some CI sandboxes) cannot really
    start the LAN listener. In that case stub the /api/mobile/* state machine
    so the pairing UI + hash/token flow can still be exercised end to end. */
-function installMobileMock(context, daemon) {
+function createMobileMock(daemon) {
   const token = 'a'.repeat(64);
   const lan = { available: true, ip: '192.168.1.20' };
   const tailscale = { installed: false, running: false, dnsName: '', error: 'tailscale is not installed' };
@@ -46,55 +46,86 @@ function installMobileMock(context, daemon) {
     pairing: enabled ? pairing : null,
   });
 
-  context.route(
-    (url) => url.pathname.startsWith('/api/mobile/'),
-    async (route) => {
-      const req = route.request();
-      const path = new URL(req.url()).pathname;
-      const method = req.method();
-      if (method === 'GET' && path === '/api/mobile/status') {
-        await route.fulfill({ json: status() });
-        return;
-      }
-      if (method === 'POST' && path === '/api/mobile/enable') {
-        const body = req.postDataJSON() || {};
-        enabled = true;
-        mode = body.mode === 'lan' ? 'lan' : 'tailscale';
-        pairing = rotate();
-        await route.fulfill({ json: status() });
-        return;
-      }
-      if (method === 'POST' && path === '/api/mobile/disable') {
-        enabled = false;
-        mode = 'off';
-        pairing = null;
-        validCodes.clear();
-        await route.fulfill({ json: status() });
-        return;
-      }
-      if (method === 'POST' && path === '/api/mobile/pair') {
-        if (!enabled) {
-          await route.fulfill({ status: 409, json: { error: 'mobile access is disabled' } });
+  const attach = (context, { enforceAuth = false } = {}) => {
+    context.route(
+      (url) => url.pathname.startsWith('/api/mobile/'),
+      async (route) => {
+        const req = route.request();
+        const path = new URL(req.url()).pathname;
+        const method = req.method();
+        if (method === 'GET' && path === '/api/mobile/status') {
+          await route.fulfill({ json: status() });
           return;
         }
-        pairing = rotate();
-        await route.fulfill({ json: pairing });
-        return;
-      }
-      if (method === 'POST' && path === '/api/mobile/pair/exchange') {
-        const body = req.postDataJSON() || {};
-        const code = String(body.code || '');
-        if (enabled && validCodes.delete(code)) {
-          await route.fulfill({ json: { token } });
+        if (method === 'POST' && path === '/api/mobile/enable') {
+          const body = req.postDataJSON() || {};
+          enabled = true;
+          mode = body.mode === 'lan' ? 'lan' : 'tailscale';
+          pairing = rotate();
+          await route.fulfill({ json: status() });
           return;
         }
-        await route.fulfill({ status: 401, json: { error: 'invalid or expired pairing code' } });
-        return;
-      }
-      await route.continue();
-    },
-  );
-  return { status };
+        if (method === 'POST' && path === '/api/mobile/disable') {
+          enabled = false;
+          mode = 'off';
+          pairing = null;
+          validCodes.clear();
+          await route.fulfill({ json: status() });
+          return;
+        }
+        if (method === 'POST' && path === '/api/mobile/pair') {
+          if (!enabled) {
+            await route.fulfill({ status: 409, json: { error: 'mobile access is disabled' } });
+            return;
+          }
+          pairing = rotate();
+          await route.fulfill({ json: pairing });
+          return;
+        }
+        if (method === 'POST' && path === '/api/mobile/pair/exchange') {
+          const body = req.postDataJSON() || {};
+          const code = String(body.code || '');
+          if (enabled && validCodes.delete(code)) {
+            await route.fulfill({ json: { token } });
+            return;
+          }
+          await route.fulfill({ status: 401, json: { error: 'invalid or expired pairing code' } });
+          return;
+        }
+        await route.continue();
+      },
+    );
+    if (enforceAuth) {
+      /* Registered last so it runs first (Playwright routes are LIFO):
+         simulate a non-loopback LAN client that needs the bearer token. */
+      context.route(
+        (url) => url.pathname.startsWith('/api/'),
+        async (route) => {
+          const req = route.request();
+          const path = new URL(req.url()).pathname;
+          if (path !== '/api/mobile/pair/exchange') {
+            const authorization = req.headers().authorization || '';
+            if (authorization !== `Bearer ${token}`) {
+              await route.fulfill({
+                status: 401,
+                headers: { 'WWW-Authenticate': 'Bearer realm="acp-connector"' },
+                json: { error: 'unauthorized' },
+              });
+              return;
+            }
+          }
+          await route.fallback();
+        },
+      );
+    }
+  };
+  return { attach, status, token };
+}
+
+function installMobileMock(context, daemon, options) {
+  const mock = createMobileMock(daemon);
+  mock.attach(context, options);
+  return mock;
 }
 
 test('PWA assets are served with valid content types and manifest', async ({ request, daemon }) => {
@@ -170,7 +201,7 @@ test('mobile modal enables LAN, rotates QR pairing, pairs a fresh context, and d
 
   // A fresh context with no stored token pairs via the hashed URL.
   const phoneContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
-  if (mock) installMobileMock(phoneContext, daemon);
+  if (mock) mock.attach(phoneContext);
   const phonePage = await phoneContext.newPage();
   const phoneErrors = [];
   const unauthorized = [];
@@ -219,6 +250,57 @@ test('mobile modal enables LAN, rotates QR pairing, pairs a fresh context, and d
   await expect(page.locator('#mobileStatusPill')).toHaveText('Off');
   await expect(page.locator('#mobileHint')).toHaveText('Mobile access is off.');
   errors.expectNone();
+});
+
+test('LAN mode shows a browser tip and pair code, and a stranded client pairs from the 401 prompt', async ({ page, context, app, browser, daemon }) => {
+  const mock = installMobileMock(context, daemon);
+
+  await app.open();
+  await page.locator('#settingsBtn').click();
+  await page.locator('#mobileAccessBtn').click();
+  await expect(page.locator('#mobileModal')).toBeVisible();
+  await expect(page.locator('#mobileInstallTip')).toHaveText('Enable mobile access to pair your phone.');
+
+  await page.locator('#mobileModeLan').click();
+  await expect(page.locator('#mobileStatusPill')).toHaveText('LAN');
+  await expect(page.locator('#mobileQrCard')).toBeVisible();
+  await expect(page.locator('#mobileInstallTip')).toHaveText('Scan with your phone camera to open in the browser. For an installable app, use Tailscale mode.');
+  const firstCode = mock.status().pairing?.code;
+  expect(firstCode).toBeTruthy();
+  await expect(page.locator('#mobilePairCode')).toHaveText(firstCode);
+
+  // Rotate through the mock's pair endpoint; the new code is shown under the QR.
+  await page.locator('#mobileRefreshBtn').click();
+  await expect.poll(() => mock.status().pairing?.code).not.toBe(firstCode);
+  const code = mock.status().pairing.code;
+  await expect(page.locator('#mobilePairCode')).toHaveText(code);
+
+  const phoneContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  mock.attach(phoneContext, { enforceAuth: true });
+  const phonePage = await phoneContext.newPage();
+  const prompts = [];
+  const unauthorized = [];
+  phonePage.on('dialog', async (dialog) => {
+    prompts.push(dialog.message());
+    await dialog.accept(code);
+  });
+  phonePage.on('response', (res) => {
+    if (res.status() === 401) unauthorized.push(`${res.request().method()} ${res.url()}`);
+  });
+
+  try {
+    await phonePage.goto(daemon.url + '/', { waitUntil: 'domcontentloaded' });
+    await expect.poll(() => phonePage.evaluate((key) => localStorage.getItem(key), TOKEN_KEY)).toBe(mock.token);
+    await expect(phonePage.locator('#sidebar')).toBeVisible();
+    await expect(phonePage.locator('#newThreadBtn')).toBeVisible();
+    await expect(phonePage.locator('#settingsBtn')).toHaveClass(/is-live/);
+    expect(prompts.length).toBe(1);
+    expect(prompts[0]).toContain('Paste a pairing code');
+    expect(unauthorized.length).toBeGreaterThan(0);
+    expect(await phonePage.evaluate(() => window.location.hash)).toBe('');
+  } finally {
+    await phoneContext.close();
+  }
 });
 
 test.describe('mobile viewport (390x844)', () => {

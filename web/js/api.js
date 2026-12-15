@@ -33,6 +33,32 @@ export async function readBody(res) {
   return text;
 }
 
+let tokenPromptPromise = null;
+
+async function exchangePairingCode(code) {
+  try {
+    const res = await fetch('/api/mobile/pair/exchange', {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      cache: 'no-store',
+      body: JSON.stringify({ code }),
+    });
+    if (!res.ok) return '';
+    const payload = await readBody(res);
+    return typeof payload?.token === 'string' ? payload.token.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+async function promptForToken() {
+  const entered = window.prompt('This device isn\'t paired.\nPaste a pairing code from the computer (Mobile access → Pair code), or an API token:');
+  if (entered === null) return;
+  const value = entered.trim();
+  const pairedToken = value ? await exchangePairingCode(value) : '';
+  persistToken(pairedToken || value);
+}
+
 export async function api(path, options = {}, retried = false) {
   const { method = 'GET', body, headers = {} } = options;
   /** @type {RequestInit} */
@@ -51,11 +77,13 @@ export async function api(path, options = {}, retried = false) {
 
   if (res.status === 401) {
     const payload = await readBody(res);
-    if (!retried && !state.tokenPrompted) {
-      state.tokenPrompted = true;
-      const entered = window.prompt('This server requires a bearer token.\nPaste ACP_CONNECTOR_TOKEN:');
-      if (entered !== null) {
-        persistToken(entered.trim());
+    if (!retried) {
+      if (!state.tokenPrompted) {
+        state.tokenPrompted = true;
+        tokenPromptPromise = promptForToken();
+      }
+      if (tokenPromptPromise) {
+        await tokenPromptPromise;
         if (state.token) return api(path, options, true);
       }
     }

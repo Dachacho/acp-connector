@@ -248,6 +248,17 @@ export function renderMobileModal(status) {
     sw.classList?.toggle('is-off', !enabled);
   }
 
+  const installTip = mobileById('mobileInstallTip');
+  if (installTip) {
+    if (enabled && mode === 'lan') {
+      installTip.textContent = 'Scan with your phone camera to open in the browser. For an installable app, use Tailscale mode.';
+    } else if (enabled && mode === 'tailscale') {
+      installTip.textContent = 'Scan with your phone camera, then tap Share → Add to Home Screen.';
+    } else {
+      installTip.textContent = 'Enable mobile access to pair your phone.';
+    }
+  }
+
   const tsInfo = s.tailscale || {};
   const lanInfo = s.lan || {};
   const tsAvailable = tsInfo.installed === undefined && tsInfo.running === undefined
@@ -299,6 +310,12 @@ export function renderMobileModal(status) {
 
   const qrBox = mobileById('mobileQrBox');
   if (qrBox) mobileRenderQr(qrBox, pairing?.qrSvg || '');
+
+  const pairCode = mobileById('mobilePairCode');
+  if (pairCode) {
+    const code = pairing?.code ? String(pairing.code).trim() : '';
+    pairCode.textContent = code;
+  }
 
   const urlText = mobileById('mobileUrlText');
   if (urlText) {

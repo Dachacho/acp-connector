@@ -327,7 +327,7 @@
       <header class="mobile-head">
         <div class="mobile-head-text">
           <h2 class="mobile-title" id="mobileModalTitle">Mobile access</h2>
-          <p class="mobile-install-tip">Scan with your phone camera, then tap Share → Add to Home Screen.</p>
+          <p class="mobile-install-tip" id="mobileInstallTip">Enable mobile access to pair your phone.</p>
         </div>
         <button class="icon-btn" id="mobileModalClose" type="button" title="Close" aria-label="Close mobile access">
           <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
@@ -352,6 +352,10 @@
         </div>
         <div class="mobile-qr-card" id="mobileQrCard" hidden>
           <div class="mobile-qr-box" id="mobileQrBox"></div>
+          <div class="mobile-pair-code-row">
+            <span class="mobile-pair-label">Pair code</span>
+            <code class="mobile-pair-code" id="mobilePairCode"></code>
+          </div>
           <div class="mobile-pair-foot">
             <span class="mobile-expiry" id="mobileExpiry"></span>
             <button class="btn btn-ghost" id="mobileRefreshBtn" type="button" data-mobile-pair>New code</button>

@@ -933,6 +933,21 @@ kbd {
 }
 #mobileQrBox svg,
 #mobileQrBox img { display: block; width: 100%; height: 100%; }
+.mobile-pair-code-row { display: flex; align-items: center; gap: var(--sp-3); }
+.mobile-pair-label { font-size: var(--fs-xs); color: var(--faint); }
+.mobile-pair-code {
+  font-family: var(--mono);
+  font-size: var(--fs-sm);
+  color: var(--text);
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: rgba(255, 255, 255, 0.045);
+  user-select: all;
+  -webkit-user-select: all;
+  overflow-wrap: anywhere;
+}
+.mobile-pair-code:empty { display: none; }
 .mobile-pair-foot { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-4); width: 100%; }
 .mobile-expiry { font-size: var(--fs-xs); color: var(--faint); font-variant-numeric: tabular-nums; }
 .mobile-expiry:empty { display: none; }
