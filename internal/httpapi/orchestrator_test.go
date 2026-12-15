@@ -313,6 +313,9 @@ func TestActiveTurnSnapshotCollectsNativeSubagents(t *testing.T) {
 	if sub.Native || sub.ChildThreadID == "" || sub.TaskID != uuid || sub.Title != "Explorer" {
 		t.Errorf("subagent = %+v, want an openable Explorer with a mirrored thread", sub)
 	}
+	if sub.StartedAt <= 0 || sub.FinishedAt != 0 {
+		t.Errorf("running native subagent timing = %d/%d, want start only", sub.StartedAt, sub.FinishedAt)
+	}
 	mirror, err := env.store.GetThread(sub.ChildThreadID)
 	if err != nil {
 		t.Fatalf("get mirrored thread: %v", err)
@@ -385,6 +388,27 @@ func TestNativeSubagentRepeatedTerminalKeepsOneMirror(t *testing.T) {
 	}
 	if len(children) != 1 {
 		t.Fatalf("child mirrors = %d (%+v), want exactly 1", len(children), children)
+	}
+	messages, err := env.store.ListMessages(parent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var card subagentCard
+	found := false
+	for _, message := range messages {
+		if message.Role != store.RoleSystem || !strings.Contains(message.Content, `"kind":"subagent"`) {
+			continue
+		}
+		if err := json.Unmarshal([]byte(message.Content), &card); err != nil {
+			t.Fatalf("decode native card %q: %v", message.Content, err)
+		}
+		found = true
+	}
+	if !found {
+		t.Fatal("parent transcript has no native subagent card")
+	}
+	if card.StartedAt <= 0 || card.FinishedAt < card.StartedAt {
+		t.Errorf("native card timing = %d/%d, want completed interval", card.StartedAt, card.FinishedAt)
 	}
 }
 
@@ -525,6 +549,9 @@ func TestOpenCodeChildSessionIsMirroredAsThread(t *testing.T) {
 	}
 	if card.TaskID != childSessionID || card.ChildThreadID != childID || card.Status != "done" {
 		t.Errorf("card = %+v, want done %s -> %s", card, childSessionID, childID)
+	}
+	if card.StartedAt <= 0 || card.FinishedAt < card.StartedAt {
+		t.Errorf("mirrored card timing = %d/%d, want completed interval", card.StartedAt, card.FinishedAt)
 	}
 }
 

@@ -530,10 +530,11 @@ func (s *Server) runTurn(
 			return
 		}
 		if event.Type == provider.EventSubagent && event.Native {
-			if childID := s.mirrorNativeSubagent(thread, providerName, event); childID != "" {
+			if childID, timing := s.mirrorNativeSubagent(thread, providerName, event); childID != "" {
 				// The mirror is a real thread now, so the card opens like a
 				// delegated child instead of staying a read-only chip.
 				event.ChildThreadID = childID
+				event.SubagentTiming = timing
 				event.Native = false
 			}
 		}

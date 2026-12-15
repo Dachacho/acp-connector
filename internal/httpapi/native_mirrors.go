@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"strings"
+	"time"
 
 	"github.com/Dachacho/acp-connector/internal/provider"
 	"github.com/Dachacho/acp-connector/internal/store"
@@ -22,6 +23,10 @@ type nativeMirror struct {
 	cardID   string
 	parentID string
 	title    string
+	// startedAt is epoch ms from the synthetic child thread's createdAt.
+	startedAt int64
+	// finishedAt is epoch ms set once on the first terminal transition.
+	finishedAt int64
 	// provider is the parent's provider (acp or codex): the mirror belongs to
 	// whichever agent declared the subagent, not to ACP by default.
 	provider  string
@@ -46,20 +51,22 @@ func nativeMirrorTerminal(status string) bool {
 // mirrorNativeSubagent folds one native subagent update into its synthetic
 // thread and returns that thread's id (empty when the mirror could not be set
 // up). The caller still publishes the update to the parent card.
-func (s *Server) mirrorNativeSubagent(parent *store.Thread, providerName string, event provider.StreamEvent) string {
+func (s *Server) mirrorNativeSubagent(parent *store.Thread, providerName string, event provider.StreamEvent) (string, provider.SubagentTiming) {
 	if parent == nil {
-		return ""
+		return "", provider.SubagentTiming{}
 	}
 	subID := strings.TrimSpace(event.ToolID)
 	if subID == "" {
-		return ""
+		return "", provider.SubagentTiming{}
 	}
 
 	s.mu.Lock()
 	m := s.nativeMirrors[subID]
 	if m != nil && m.done {
+		threadID := m.threadID
+		timing := provider.SubagentTiming{StartedAt: m.startedAt, FinishedAt: m.finishedAt}
 		s.mu.Unlock()
-		return m.threadID
+		return threadID, timing
 	}
 	s.mu.Unlock()
 
@@ -78,7 +85,7 @@ func (s *Server) mirrorNativeSubagent(parent *store.Thread, providerName string,
 		})
 		if err != nil {
 			s.logger.Printf("mirror native subagent %s: create thread: %v", subID, err)
-			return ""
+			return "", provider.SubagentTiming{}
 		}
 		if err := s.store.SetProviderSession(child.ID, providerName, subID); err != nil {
 			s.logger.Printf("mirror native subagent %s: set session id: %v", subID, err)
@@ -87,16 +94,17 @@ func (s *Server) mirrorNativeSubagent(parent *store.Thread, providerName string,
 		if err != nil {
 			s.logger.Printf("mirror native subagent %s: begin turn: %v", subID, err)
 			_ = s.store.SetThreadStatus(child.ID, store.StatusIdle)
-			return ""
+			return "", provider.SubagentTiming{}
 		}
 		m = &nativeMirror{
-			threadID: child.ID,
-			cardID:   s.persistChildCard(parent.ID, subID, child.ID, title),
-			parentID: parent.ID,
-			title:    title,
-			provider: providerName,
-			turn:     turn,
-			tools:    make(map[string]struct{}),
+			threadID:  child.ID,
+			cardID:    s.persistChildCard(parent.ID, subID, child.ID, title, provider.SubagentTiming{StartedAt: child.CreatedAt}),
+			parentID:  parent.ID,
+			title:     title,
+			startedAt: child.CreatedAt,
+			provider:  providerName,
+			turn:      turn,
+			tools:     make(map[string]struct{}),
 		}
 		s.mu.Lock()
 		s.nativeMirrors[subID] = m
@@ -159,7 +167,10 @@ func (s *Server) mirrorNativeSubagent(parent *store.Thread, providerName string,
 	if nativeMirrorTerminal(event.Status) {
 		s.finishNativeMirror(subID, m, event.Status, event.Summary)
 	}
-	return m.threadID
+	s.mu.Lock()
+	timing := provider.SubagentTiming{StartedAt: m.startedAt, FinishedAt: m.finishedAt}
+	s.mu.Unlock()
+	return m.threadID, timing
 }
 
 // finishNativeMirror closes one synthetic subagent thread and its passive turn.
@@ -173,7 +184,10 @@ func (s *Server) finishNativeMirror(subID string, m *nativeMirror, status, summa
 		return
 	}
 	m.done = true
+	m.finishedAt = time.Now().UnixMilli()
+	startedAt, finishedAt := m.startedAt, m.finishedAt
 	s.mu.Unlock()
+	timing := provider.SubagentTiming{StartedAt: startedAt, FinishedAt: finishedAt}
 
 	h := s.hubFor(m.threadID)
 	threadStatus := store.StatusIdle
@@ -197,7 +211,7 @@ func (s *Server) finishNativeMirror(subID string, m *nativeMirror, status, summa
 		}
 	}
 	_ = s.store.SetThreadStatus(m.threadID, threadStatus)
-	s.updateChildCard(m.cardID, m.parentID, subID, m.threadID, m.title, cardStatus, text)
+	s.updateChildCard(m.cardID, m.parentID, subID, m.threadID, m.title, cardStatus, text, timing)
 	s.finishTurn(h, m.turn, m.threadID, provider.StreamEvent{
 		Type:     provider.EventDone,
 		ThreadID: m.threadID,

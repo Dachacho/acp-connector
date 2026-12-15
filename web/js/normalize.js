@@ -170,6 +170,8 @@ export function normalizeActiveSubagent(raw) {
   if (!taskId && !childThreadId) return null;
   return {
     taskId: String(taskId || childThreadId),
+    startedAt: toMs(raw.startedAt),
+    finishedAt: toMs(raw.finishedAt),
     childThreadId: String(childThreadId || ''),
     title: String(raw.title || ''),
     status: String(raw.status || 'running'),

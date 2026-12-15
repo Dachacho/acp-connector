@@ -1,12 +1,12 @@
 /* acp-connector web UI — main module. Native ES module, zero build step. */
-import { FALLBACK_MODELS, HEALTH_MS, LAST_MODEL_KEY, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, basename, dom, el, firstSelection, flushDrafts, getDraft, loadingNote, modelLabel, modelPick, persistedSubCards, providerLabel, providerOk, scrollToBottom, setDraft, slashPick, state, threadIdFromHash, toast, writeStored, runtime, svgIcon } from './state.js';
+import { FALLBACK_MODELS, HEALTH_MS, LAST_MODEL_KEY, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, basename, dom, el, firstSelection, flushDrafts, getDraft, loadingNote, modelLabel, modelPick, providerLabel, providerOk, scrollToBottom, setDraft, slashPick, state, threadIdFromHash, toast, writeStored, runtime, svgIcon } from './state.js';
 import { api } from './api.js';
 import { closeAllStreams, closeEvents, closeThreadStream, connectEvents } from './streams.js';
 import { isStaleTurnEvent, liveTurnFromSnapshot, mergeLiveTurn } from './live.js';
 import { normalizeModels, normalizeThreadDetail, resolveModels } from './normalize.js';
 import { copyText, openExternalTarget } from './markdown.js';
 import { appendTurnText, appendTurnThought, closeLightbox, disposeTurn, ensureTurn, finishTurn, handleToolEnd, handleToolStart, renderMessages, seedLiveTurn, syncMessageEditState, updateJumpButton } from './timeline.js';
-import { closeAgentPane, closeSubagentStreams, handleSubagentUpdate, registerChildren, renderSubagentBar } from './subagents.js';
+import { toggleAgentDrawer, closeAgentPane, closeSubagentStreams, handleSubagentUpdate, registerChildren, renderSubagentBar } from './subagents.js';
 import { applySidebarState, applyThreadTitle, closeSidebar, closeThreadMenu, loadHealth, loadProjects, loadThreads, openThreadMenu, projectCard, renameThread, renderThreads, setConn, setThreadQuery, startSidebarRename, toggleResolveThread, toggleSidebar, toggleSidebarCollapsed } from './sidebar.js';
 import { addFilesToComposer, autosize, cancelTurn, clearPendingAttachments, clearPendingUserEchoes, hideHandoffPreview, refreshHandoffPreview, renderContextMeter, sendMessage, toggleHandoffText } from './composer.js';
 import { applyUserMessageEvent, renderQueueBar } from './queue.js';
@@ -409,7 +409,6 @@ export function clearThread() {
   state.messages = [];
   state.selection = { provider: '', model: '' };
   clearPendingAttachments();
-  persistedSubCards.clear();
   renderQuestionModal();
 
   dom.threadTitle.textContent = 'Select a thread';
@@ -457,7 +456,6 @@ export async function selectThread(id) {
   if (state.activeStreamId && state.activeStreamId !== id && !isThreadRunning(state.activeStreamId)) {
     closeThreadStream(state.activeStreamId);
   }
-  /* Leaving this thread drops its expanded subagent cards; tear down idle ones. */
   closeSubagentStreams();
   /* Drafts are per thread so switching never carries text across conversations. */
   const previousThreadId = state.currentThreadId;
@@ -724,7 +722,7 @@ export function handleStreamEvent(event) {
     return;
   }
 
-  if (type !== 'done' && type !== 'error' && !isThreadRunning(state.currentThreadId)) {
+  if (type !== 'subagent_update' && type !== 'done' && type !== 'error' && !isThreadRunning(state.currentThreadId)) {
     markThreadRunning(state.currentThreadId);
   }
 
@@ -742,12 +740,12 @@ export function handleStreamEvent(event) {
       handleToolEnd(ensureTurn(), event);
       break;
     case 'subagent_update':
-      handleSubagentUpdate(ensureTurn(), event);
+      handleSubagentUpdate(event);
       break;
     case 'done': {
       if (isStaleTurnEvent(state.currentThreadId, event)) return;
       const turn = state.turn && !state.turn.finished ? state.turn : null;
-      const empty = !turn || (!turn.fullText.trim() && turn.tools.size === 0 && turn.subs.size === 0);
+      const empty = !turn || (!turn.fullText.trim() && turn.tools.size === 0);
       const threadId = state.currentThreadId;
       const isSubagent = isSubagentThread(threadId);
       const wasActive = isThreadRunning(threadId) || Boolean(state.liveTurns.get(threadId)) || Boolean(turn);
@@ -954,8 +952,7 @@ export function wireEvents() {
   });
   dom.modelSearch.addEventListener('keydown', handleModelSearchKey);
 
-  /* File links render in both the main transcript and the subagent split
-     pane, which sits beside .main rather than inside .messages. */
+  /* File links appear in the main transcript and the agent drawer. */
   dom.app?.addEventListener('click', (event) => {
     const target = event.target;
     const link = typeof target?.closest === 'function'
@@ -1061,6 +1058,8 @@ export function wireEvents() {
     });
   }, { passive: true });
 
+  dom.subagentBar?.addEventListener('click', toggleAgentDrawer);
+
   dom.diffBtn.addEventListener('click', () => {
     dom.diffDrawer.showModal();
     loadDiff();
@@ -1117,6 +1116,7 @@ export function wireEvents() {
   /* One outside-click dispatcher for every dismissible popover. */
   document.addEventListener('click', (event) => {
     const target = event.target instanceof Node ? event.target : null;
+    if (target && dom.messages?.contains(target)) closeAgentPane();
     if (modelPick.open && !(target && dom.modelPicker?.contains(target))) closeModelPicker();
     if (slashPick.open && !(target && (dom.slashPop?.contains(target) || dom.prompt?.contains(target)))) closeSlashPop();
     if (draftFolderOpen() && !(target && dom.draftBar?.contains(target))) closeDraftFolderPop();

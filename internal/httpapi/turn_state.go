@@ -26,6 +26,7 @@ type ActiveTool struct {
 
 // ActiveSubagent is one delegated child task visible in an in-flight turn.
 type ActiveSubagent struct {
+	provider.SubagentTiming
 	TaskID        string `json:"taskId"`
 	ChildThreadID string `json:"childThreadId,omitempty"`
 	Title         string `json:"title,omitempty"`
@@ -182,12 +183,13 @@ func (t *turnState) observe(event *provider.StreamEvent) {
 		}
 	case provider.EventSubagent:
 		next := ActiveSubagent{
-			TaskID:        firstNonEmpty(event.ToolID, event.ChildThreadID),
-			ChildThreadID: event.ChildThreadID,
-			Title:         event.ToolName,
-			Status:        firstNonEmpty(event.Status, "running"),
-			Summary:       truncateText(firstNonEmpty(event.Summary, event.Text, event.Error), subagentLimit),
-			Native:        event.Native,
+			SubagentTiming: event.SubagentTiming,
+			TaskID:         firstNonEmpty(event.ToolID, event.ChildThreadID),
+			ChildThreadID:  event.ChildThreadID,
+			Title:          event.ToolName,
+			Status:         firstNonEmpty(event.Status, "running"),
+			Summary:        truncateText(firstNonEmpty(event.Summary, event.Text, event.Error), subagentLimit),
+			Native:         event.Native,
 		}
 		if event.SubagentTool != nil {
 			status := event.SubagentTool.Status
@@ -277,6 +279,12 @@ func updateActiveSubagent(subs *[]ActiveSubagent, next ActiveSubagent) {
 			}
 			if next.Summary != "" {
 				current.Summary = next.Summary
+			}
+			if current.StartedAt == 0 {
+				current.StartedAt = next.StartedAt
+			}
+			if current.FinishedAt == 0 {
+				current.FinishedAt = next.FinishedAt
 			}
 			if next.Native {
 				current.Native = true

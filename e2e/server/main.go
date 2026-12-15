@@ -216,10 +216,17 @@ func (p *scriptedProvider) Send(ctx context.Context, sp provider.SendParams, emi
 			return sessionID, "", nil, errors.New("delegation not wired")
 		}
 		emit(provider.StreamEvent{Type: provider.EventToolStart, ThreadID: sp.ThreadID, ToolID: "call-delegate", ToolName: "delegate_task", Status: "running"})
+		childPrompt := "CHILD:" + task
+		if strings.HasPrefix(task, "HOLD:") {
+			childPrompt = task
+			if err := stream("Before delegation. "); err != nil {
+				return sessionID, out.String(), nil, err
+			}
+		}
 		status, err := box.d.DelegateTask(ctx, mcp.DelegateRequest{
 			ParentThreadID: sp.ThreadID,
 			Title:          "Mock subagent",
-			Task:           "CHILD:" + task,
+			Task:           childPrompt,
 			Provider:       p.name,
 			Model:          mockModelID,
 			CWD:            sp.CWD,
