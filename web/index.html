@@ -138,6 +138,7 @@
       <form class="composer" id="composer" autocomplete="off">
         <div class="composer-shell" id="composerShell">
           <div class="queue-bar" id="queueBar" role="region" aria-label="Queued prompts" hidden></div>
+          <div class="slash-pop" id="mentionPop" role="listbox" aria-label="Model references" hidden></div>
           <div class="slash-pop" id="slashPop" role="listbox" aria-label="Slash commands and skills" hidden></div>
           <div class="handoff-bar" id="handoffBar" hidden>
             <button class="handoff-pill" id="handoffPill" type="button" aria-expanded="false" aria-controls="handoffText" title="Show exactly what the next model will receive"></button>
@@ -185,7 +186,7 @@
               <div class="model-picker" id="modelPicker">
                 <button class="model-pill" id="modelPillBtn" type="button" disabled aria-haspopup="dialog" aria-expanded="false" aria-controls="modelPop" title="Switch model — the provider can change mid-thread">
                   <span class="model-pill-label" id="modelPillLabel">No thread</span>
-                  <span class="effort-badge" id="modelPillEffort" hidden></span>
+                  <span class="effort-badge" id="modelPillEffort" title="Cycle effort (Shift+Tab)" hidden></span>
                   <svg class="chip-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
                 </button>
                 <div class="model-pop" id="modelPop" role="dialog" aria-label="Choose a model" hidden>

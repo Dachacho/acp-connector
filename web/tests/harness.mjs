@@ -19,7 +19,7 @@ import vm from 'node:vm';
 const here = dirname(fileURLToPath(import.meta.url));
 /* Topological order: dependencies first. Must stay in lockstep with the real
    /js/main.js import graph. */
-export const MODULE_ORDER = ['state', 'logo', 'notify', 'api', 'normalize', 'usage', 'models', 'live', 'streams', 'markdown', 'timeline', 'tools', 'subagents', 'sidebar', 'model-picker', 'commands', 'questions', 'composer', 'queue', 'draft', 'drawers', 'git-menu', 'main'];
+export const MODULE_ORDER = ['state', 'logo', 'notify', 'api', 'normalize', 'usage', 'models', 'live', 'streams', 'markdown', 'timeline', 'tools', 'subagents', 'sidebar', 'model-picker', 'mentions', 'commands', 'questions', 'composer', 'queue', 'draft', 'drawers', 'git-menu', 'main'];
 
 function readModules() {
   const chunks = MODULE_ORDER.map((name) => (
@@ -291,7 +291,7 @@ export function loadApp() {
   sandbox.window.document = document;
 
   const exposure = [
-    'handlePromptKey', 'renderMarkdown', 'renderMarkdownInto', 'renderInline', 'renderListBlock',
+    'submittedMentions', 'storeMentions', 'mentionGroups', 'cycleEffort', 'loadPrefs', 'handlePromptKey', 'renderMarkdown', 'renderMarkdownInto', 'renderInline', 'renderListBlock',
     'splitTableRow', 'highlightCode', 'codeBlock', 'shouldHighlightLine',
     'splitMarkdownText', 'renderMarkdownIncremental', 'createStreamMarkdownCache',
     'appendTurnText', 'scheduleTurnRender', 'finishTurn', 'disposeTurn', 'flushTurnThought',

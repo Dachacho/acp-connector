@@ -12,7 +12,8 @@ import { addFilesToComposer, autosize, cancelTurn, clearPendingAttachments, clea
 import { applyUserMessageEvent, renderQueueBar } from './queue.js';
 import { browseDraftFolder, closeDraft, closeDraftFolderPop, discardNewThreadDraft, draftFolderOpen, openDraftThread, setDraftBranch, setDraftCwd, setDraftWorktree, toggleDraftFolderPop } from './draft.js';
 import { cancelQuestion, handleQuestionEvent, handleQuestionKey, removeQuickReplies, renderQuestionModal, renderQuickReplies, submitQuestion } from './questions.js';
-import { closeModelPicker, handleModelSearchKey, renderModelList, renderModelPill, toggleModelPicker } from './model-picker.js';
+import { updateMentions, handleMentionKey, closeMentions } from './mentions.js';
+import { cycleEffort, loadPrefs, closeModelPicker, handleModelSearchKey, renderModelList, renderModelPill, toggleModelPicker } from './model-picker.js';
 import { closeSlashPop, currentCommandCwd, handleSlashKey, loadCommands, syncCommandsForThread, updateSlashPop } from './commands.js';
 import { loadDiff, refreshDiffBadge, activeCodeTab, closeCodeViewer, closeUsageDrawer, loadUsage, openCodeTarget, openUsageDrawer, resetCodeViewer, scheduleUsageRefresh, toggleCodeWrap } from './drawers.js';
 import { closeSettingsPop, installAudioUnlock, isSubagentThread, notifyTurnFinished, refreshAttention, renderNotifyButton, toggleNotifications, toggleSettingsPop } from './notify.js';
@@ -325,7 +326,11 @@ export function scheduleThreadsRefresh() {
 }
 
 export function handlePromptKey(event) {
-  if (handleSlashKey(event)) return;
+  if (event.isComposing || runtime.composing || handleMentionKey(event) || handleSlashKey(event)) return;
+  if (event.key === 'Tab' && event.shiftKey && !modelPick.open && !slashPick.open && !draftFolderOpen() && cycleEffort()) {
+    event.preventDefault();
+    return;
+  }
   if (event.key !== 'Enter' || event.shiftKey || event.isComposing || runtime.composing) return;
   event.preventDefault();
   if (dom.sendBtn.disabled || event.repeat) return;
@@ -803,7 +808,7 @@ export function cacheDom() {
     'wrapCodeBtn', 'copyCodeBtn', 'openExternalBtn', 'closeCodeBtn', 'toasts',
     'questionOverlay', 'questionModal', 'questionTitle',
     'questionBody', 'submitQuestionBtn', 'cancelQuestionBtn', 'closeQuestionBtn',
-    'slashPop', 'ctxMeter', 'ctxFill', 'ctxText', 'handoffBar', 'handoffPill', 'handoffText',
+    'mentionPop', 'slashPop', 'ctxMeter', 'ctxFill', 'ctxText', 'handoffBar', 'handoffPill', 'handoffText',
     'gitMenuBtn', 'gitMenuPop', 'diffBtn', 'diffBadge', 'diffDrawer', 'diffBody', 'diffTotals', 'closeDiffBtn', 'refreshDiffBtn',
     'usageDrawer', 'usageBody',
     'refreshUsageBtn', 'closeUsageBtn',
@@ -933,6 +938,9 @@ export function wireEvents() {
     if (state.currentThreadId) startHeaderRename();
   });
 
+  dom.modelPillEffort.addEventListener('click', event => {
+    if (cycleEffort()) event.stopPropagation();
+  });
   dom.modelPillBtn.addEventListener('click', (event) => {
     event.stopPropagation();
     toggleModelPicker();
@@ -1012,7 +1020,11 @@ export function wireEvents() {
     if (state.currentThreadId) setDraft(state.currentThreadId, dom.prompt.value, true);
     setRunningUI();
     updateSlashPop();
+    updateMentions();
   });
+  dom.prompt.addEventListener('blur', closeMentions);
+  dom.prompt.addEventListener('focus', closeModelPicker);
+  dom.prompt.addEventListener('click', closeMentions);
 
   dom.prompt.setAttribute('aria-controls', 'slashPop');
   dom.prompt.setAttribute('aria-expanded', 'false');
@@ -1118,6 +1130,13 @@ export function wireEvents() {
     }
     if (dom.diffDrawer.open) return;
     if (handleQuestionKey(event)) return;
+    if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'm') {
+      event.preventDefault();
+      closeSlashPop();
+      toggleModelPicker();
+      if (!modelPick.open) dom.prompt.focus();
+      return;
+    }
     if (dom.usageDrawer?.classList.contains('is-open')) {
       if (event.key === 'Escape') closeUsageDrawer();
       return;
@@ -1225,10 +1244,14 @@ export function wireEvents() {
   });
 }
 
+// Keep rapid effort switches in click order while updating the pill immediately.
+let modelWrites = Promise.resolve();
+
 export async function changeModel(selection) {
   if (!selection?.provider || !selection?.model) return;
   const previous = { ...state.selection };
-  state.selection = { provider: selection.provider, model: selection.model };
+  const requested = { provider: selection.provider, model: selection.model };
+  state.selection = requested;
   writeStored(LAST_MODEL_KEY, JSON.stringify(state.selection));
   renderModelPill();
   renderThreadMeta();
@@ -1246,17 +1269,21 @@ export async function changeModel(selection) {
   }
 
   try {
-    await patchThread(threadId, { active_provider: selection.provider, active_model: selection.model });
+    const write = modelWrites.then(() => patchThread(threadId, { active_provider: selection.provider, active_model: selection.model }));
+    modelWrites = write.catch(() => {});
+    await write;
     if (state.currentThread?.id === threadId) {
       state.currentThread.provider = selection.provider;
       state.currentThread.model = selection.model;
     }
+    if (state.selection !== requested) return;
     renderThreads();
     refreshHandoffPreview();
     toast(`${providerLabel(selection.provider)} · ${modelLabel(selection.provider, selection.model)}`, 'info', 2200);
   } catch (err) {
-    if (state.currentThreadId === threadId) {
+    if (state.currentThreadId === threadId && state.selection === requested) {
       state.selection = previous;
+      writeStored(LAST_MODEL_KEY, JSON.stringify(previous));
       renderModelPill();
       renderThreadMeta();
     }
@@ -1286,7 +1313,7 @@ export async function boot() {
   autosize();
   setRunningUI();
 
-  await Promise.allSettled([loadHealth(), loadModels()]);
+  await Promise.allSettled([loadHealth(), loadModels(), loadPrefs()]);
   loadUsage();
 
   await loadThreads();

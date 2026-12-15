@@ -34,15 +34,16 @@ const (
 )
 
 type sendMessageRequest struct {
-	RedirectTurnID      string            `json:"redirectTurnId"`
-	Content             string            `json:"content"`
-	Provider            string            `json:"provider"`
-	ActiveProvider      string            `json:"active_provider"`
-	ActiveProviderCamel string            `json:"activeProvider"`
-	Model               string            `json:"model"`
-	ActiveModel         string            `json:"active_model"`
-	ActiveModelCamel    string            `json:"activeModel"`
-	Attachments         []attachmentInput `json:"attachments"`
+	ModelMentions       []provider.ModelMention `json:"modelMentions"`
+	RedirectTurnID      string                  `json:"redirectTurnId"`
+	Content             string                  `json:"content"`
+	Provider            string                  `json:"provider"`
+	ActiveProvider      string                  `json:"active_provider"`
+	ActiveProviderCamel string                  `json:"activeProvider"`
+	Model               string                  `json:"model"`
+	ActiveModel         string                  `json:"active_model"`
+	ActiveModelCamel    string                  `json:"activeModel"`
+	Attachments         []attachmentInput       `json:"attachments"`
 }
 
 // resolveThreadProviderModel falls back to the thread's active provider and
@@ -136,6 +137,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 
 	if req.RedirectTurnID != "" {
 		item := queuedPrompt(content, providerName, model, attachmentMetas(attachments))
+		item.ModelMentions = req.ModelMentions
 		queued, err := s.enqueueIfBusy(id, item, req.RedirectTurnID)
 		if err != nil {
 			writeError(w, queueErrorStatus(err), err.Error())
@@ -153,7 +155,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	// A running turn turns this POST into an enqueue. If the slot frees in the
 	// race window, retry the start instead of stranding the prompt in a queue.
 	for attempt := 0; attempt < 3; attempt++ {
-		userMsg, newTitle, err := s.launchTurn(r.Context(), thread, providerName, model, content, attachments)
+		userMsg, newTitle, err := s.launchTurn(r.Context(), thread, providerName, model, content, attachments, req.ModelMentions...)
 		if err == nil {
 			keepAttachments = true
 			response := map[string]any{
@@ -185,6 +187,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		}
 
 		item := queuedPrompt(content, providerName, model, attachmentMetas(attachments))
+		item.ModelMentions = req.ModelMentions
 		queued, queueErr := s.enqueueIfBusy(id, item, "")
 		if queueErr != nil {
 			writeError(w, queueErrorStatus(queueErr), queueErr.Error())
@@ -230,11 +233,11 @@ func queueErrorStatus(err error) int {
 // reopen, provider/model persistence, handoff, user-message append, slash
 // expansion, and the runTurn goroutine. Immediate sends, queued dispatches, and
 // send-now all flow through here so they behave identically.
-func (s *Server) launchTurn(reqCtx context.Context, thread *store.Thread, providerName, model, content string, attachments []store.Attachment) (store.Message, string, error) {
-	return s.launchPrompt(reqCtx, thread, providerName, model, content, attachments, "")
+func (s *Server) launchTurn(reqCtx context.Context, thread *store.Thread, providerName, model, content string, attachments []store.Attachment, mentions ...provider.ModelMention) (store.Message, string, error) {
+	return s.launchPrompt(reqCtx, thread, providerName, model, content, attachments, "", mentions)
 }
 
-func (s *Server) launchPrompt(reqCtx context.Context, thread *store.Thread, providerName, model, content string, attachments []store.Attachment, queueID string) (store.Message, string, error) {
+func (s *Server) launchPrompt(reqCtx context.Context, thread *store.Thread, providerName, model, content string, attachments []store.Attachment, queueID string, mentions []provider.ModelMention) (store.Message, string, error) {
 	threadID := thread.ID
 	ctx, turn, err := s.beginTurn(threadID, providerName, model)
 	if err != nil {
@@ -248,7 +251,7 @@ func (s *Server) launchPrompt(reqCtx context.Context, thread *store.Thread, prov
 		default:
 		}
 	}
-	return s.launchReservedPrompt(ctx, turn, thread, providerName, model, content, attachments, queueID, nil)
+	return s.launchReservedPrompt(ctx, turn, thread, providerName, model, content, attachments, queueID, nil, mentions)
 }
 
 // launchReservedPrompt runs the shared send pipeline on a turn slot already
@@ -256,7 +259,7 @@ func (s *Server) launchPrompt(reqCtx context.Context, thread *store.Thread, prov
 // the reservation so no concurrent send can interleave between truncate and
 // launch. beforeRun, when non-nil, publishes after the user message is
 // persisted and before the provider goroutine starts.
-func (s *Server) launchReservedPrompt(ctx context.Context, turn *turnState, thread *store.Thread, providerName, model, content string, attachments []store.Attachment, queueID string, beforeRun func()) (store.Message, string, error) {
+func (s *Server) launchReservedPrompt(ctx context.Context, turn *turnState, thread *store.Thread, providerName, model, content string, attachments []store.Attachment, queueID string, beforeRun func(), mentions []provider.ModelMention) (store.Message, string, error) {
 	threadID := thread.ID
 
 	// Coalesce the placeholder-title, reopen, and provider/model writes into a
@@ -371,7 +374,7 @@ func (s *Server) launchReservedPrompt(ctx context.Context, turn *turnState, thre
 	if strings.TrimSpace(promptText) == "" && len(attachments) > 0 {
 		promptText = attachmentPromptFallback
 	}
-	prompt := expandSlashPrompt(thread.CWD, promptText)
+	prompt := expandSlashPrompt(thread.CWD, promptText) + routingNote(content, mentions)
 	if handoff != "" {
 		prompt = handoff + prompt
 	}
@@ -721,4 +724,28 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 		response["added"], response["deleted"] = added, deleted
 	}
 	writeJSON(w, http.StatusOK, response)
+}
+
+func routingNote(content string, mentions []provider.ModelMention) string {
+	if len(mentions) == 0 {
+		return ""
+	}
+	present := map[string]bool{}
+	for token := range strings.FieldsSeq(content) {
+		if strings.HasPrefix(token, "@") {
+			present[strings.TrimRight(token, ",.!?:;)]}")] = true
+		}
+	}
+	var refs []string
+	for _, m := range mentions {
+		if !present[m.Token] || !strings.HasPrefix(m.Token, "@") || m.Provider == "" || m.Model == "" {
+			continue
+		}
+		delete(present, m.Token)
+		refs = append(refs, fmt.Sprintf(`%s -> provider=%q, model=%q`, m.Token, m.Provider, m.Model))
+	}
+	if len(refs) == 0 {
+		return ""
+	}
+	return "\n\n[Model references: " + strings.Join(refs, "; ") + "]"
 }

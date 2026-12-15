@@ -185,6 +185,19 @@ var migrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_message_attachments_thread_order ON message_attachments(thread_id, created_at, id)`,
 		},
 	},
+	{
+		// UI/delegation preferences (pinned models, default delegate worker)
+		// and the exact @model mention mappings of queued prompts.
+		version: 13,
+		statements: []string{
+			`CREATE TABLE IF NOT EXISTS app_prefs (
+				key        TEXT PRIMARY KEY,
+				value      TEXT NOT NULL,
+				updated_at INTEGER NOT NULL
+			)`,
+			`ALTER TABLE queued_prompts ADD COLUMN model_mentions TEXT NOT NULL DEFAULT ''`,
+		},
+	},
 }
 
 func migrate(db *sql.DB) error {

@@ -223,7 +223,23 @@ func (s *Server) handle(ctx context.Context, req rpcRequest, parentThreadID stri
 	case "ping":
 		return map[string]any{}, nil
 	case "tools/list":
-		return map[string]any{"tools": toolDefs}, nil
+		defs := toolDefs
+		if catalog, ok := s.delegator.(ModelCatalog); ok {
+			defs = buildToolDefinitions(catalog.ModelSummary(ctx))
+			defs = append(defs, map[string]any{
+				"name":        "list_models",
+				"description": "List live provider / model IDs for delegate_task. Optionally filter by provider and query.",
+				"inputSchema": map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"provider": map[string]string{"type": "string"},
+						"query":    map[string]string{"type": "string"},
+					},
+				},
+			})
+		}
+		return map[string]any{"tools": defs}, nil
 	case "tools/call":
 		return s.handleToolCall(ctx, req.Params, parentThreadID)
 	default:
@@ -244,6 +260,25 @@ func (s *Server) handleToolCall(ctx context.Context, raw json.RawMessage, parent
 	}
 
 	switch params.Name {
+	case "list_models":
+		catalog, ok := s.delegator.(ModelCatalog)
+		if !ok {
+			return nil, invalidParams("model catalog unavailable")
+		}
+		var args struct {
+			Provider string `json:"provider"`
+			Query    string `json:"query"`
+		}
+		if len(params.Arguments) > 0 {
+			if err := decodeArguments(params.Arguments, &args); err != nil {
+				return nil, invalidParams(err.Error())
+			}
+		}
+		result, err := catalog.ListModels(ctx, args.Provider, args.Query)
+		if err != nil {
+			return errorToolResult(err), nil
+		}
+		return toolResult{Content: []toolContent{{Type: "text", Text: result}}}, nil
 	case "delegate_task":
 		return s.callDelegateTask(ctx, params.Arguments, parentThreadID)
 	case "cancel_task":
@@ -486,10 +521,15 @@ func errorToolResult(err error) any {
 
 // --- tools --------------------------------------------------------------
 
-// toolDefs is built once at package init; tools/list only reads it.
-var toolDefs = buildToolDefinitions()
+// ModelCatalog is optional so delegators without model discovery still work.
+type ModelCatalog interface {
+	ModelSummary(context.Context) string
+	ListModels(context.Context, string, string) (string, error)
+}
 
-func buildToolDefinitions() []map[string]any {
+var toolDefs = buildToolDefinitions("")
+
+func buildToolDefinitions(summary string) []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "delegate_task",
@@ -507,11 +547,11 @@ func buildToolDefinitions() []map[string]any {
 					},
 					"provider": map[string]any{
 						"type":        "string",
-						"description": "Optional target provider name (for example opencode, acp, claude, or codex). Defaults to opencode.",
+						"description": "Optional target provider name (for example opencode, acp, claude, or codex). Inferred from model when omitted." + summary,
 					},
 					"model": map[string]any{
 						"type":        "string",
-						"description": "Optional model id, for example opencode-go/deepseek-v4.1-flash.",
+						"description": "Optional model id, for example opencode-go/deepseek-v4.1-flash." + summary,
 					},
 					"cwd": map[string]any{
 						"type":        "string",

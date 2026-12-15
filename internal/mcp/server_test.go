@@ -1481,3 +1481,30 @@ func TestAskQuestionBounds(t *testing.T) {
 		}
 	})
 }
+
+type catalogDelegator struct {
+	*fakeDelegator
+	summary string
+}
+
+func (d *catalogDelegator) ModelSummary(context.Context) string { return d.summary }
+func (d *catalogDelegator) ListModels(_ context.Context, p, q string) (string, error) {
+	return p + " / " + q, nil
+}
+
+func TestModelCatalogTools(t *testing.T) {
+	d := &catalogDelegator{fakeDelegator: &fakeDelegator{}}
+	s := NewServer(d)
+	for _, summary := range []string{"Pinned: acp / gemini", "Default worker: claude / opus"} {
+		d.summary = summary
+		result, err := s.handle(t.Context(), rpcRequest{Method: "tools/list"}, "")
+		data, _ := json.Marshal(result)
+		if err != nil || !strings.Contains(string(data), "list_models") || strings.Count(string(data), summary) != 2 {
+			t.Fatal(string(data), err)
+		}
+	}
+	result, err := s.handleToolCall(t.Context(), json.RawMessage(`{"name":"list_models","arguments":{"provider":"claude","query":"opus"}}`), "")
+	if err != nil || result.(toolResult).Content[0].Text != "claude / opus" {
+		t.Fatal(result, err)
+	}
+}

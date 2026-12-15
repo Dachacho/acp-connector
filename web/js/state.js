@@ -139,6 +139,8 @@ export const state = {
   token: readStored(TOKEN_KEY),
   tokenPrompted: false,
   recentModels: readList(RECENT_KEY),
+  defaultDelegateProvider: '',
+  defaultDelegateModel: '',
   pinnedModels: readList(PINNED_KEY),
   showResolved: readStored(RESOLVED_OPEN_KEY) === '1',
   sidebarCollapsed: readStored(SIDEBAR_KEY) === '1',
@@ -328,6 +330,7 @@ export function discardDraft(threadId) {
   cancelPendingDraftWrite(threadId);
   state.drafts.delete(threadId);
   writeStored(draftKey(threadId), '');
+  writeStored('acp-connector.mentions.' + threadId, '');
 }
 
 /* ------------------------------------------------------------------ api */

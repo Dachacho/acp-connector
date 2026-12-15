@@ -298,15 +298,27 @@ func (s *Server) DelegateTask(ctx context.Context, req mcp.DelegateRequest) (mcp
 		return mcp.DelegateStatus{}, fmt.Errorf("delegation depth limit reached (max %d)", maxDelegationDepth)
 	}
 
-	targetProvider := strings.TrimSpace(req.Provider)
-	if targetProvider == "" {
-		targetProvider = store.ProviderOpenCode
+	prefs, err := s.preferences()
+	if err != nil {
+		return mcp.DelegateStatus{}, err
+	}
+	targetProvider, model := prefs.worker()
+	if strings.TrimSpace(req.Model) == "" {
+		// Warm discovery even when this task uses a provider default.
+		s.liveModels(ctx, cwd)
+		if err := ctx.Err(); err != nil {
+			return mcp.DelegateStatus{}, err
+		}
+	}
+	if strings.TrimSpace(req.Provider) != "" || strings.TrimSpace(req.Model) != "" {
+		targetProvider, model, err = s.ResolveModel(ctx, cwd, req.Provider, req.Model, prefs.Pins)
+		if err != nil {
+			return mcp.DelegateStatus{}, err
+		}
 	}
 	if s.providers[targetProvider] == nil {
 		return mcp.DelegateStatus{}, fmt.Errorf("provider %q unavailable", targetProvider)
 	}
-
-	model := firstNonEmpty(req.Model, defaultModel(targetProvider))
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
 		title = truncateText(firstLine(taskText), 60)

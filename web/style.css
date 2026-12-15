@@ -3495,3 +3495,39 @@ summary.diff-row:hover, .diff-file[open] summary { background: var(--hover); }
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+.worker-btn {
+  flex: none;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--r-pill);
+  background: transparent;
+  font-family: var(--font);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  line-height: var(--lh-none);
+  color: var(--faint);
+  cursor: pointer;
+  opacity: .7;
+  transition: opacity 120ms var(--ease-out), background 120ms var(--ease-out), color 120ms var(--ease-out), border-color 120ms var(--ease-out);
+}
+.model-row:hover .worker-btn,
+.worker-btn[aria-pressed="true"],
+.worker-btn:focus-visible { opacity: 1; }
+.worker-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.worker-btn[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+#modelPillEffort { cursor: pointer; }
+#modelPillEffort:hover {
+  background: var(--hover);
+  color: var(--accent-strong);
+}
+.mention-provider { color: var(--muted); font-size: var(--fs-xs); }
+#mentionPop .model-row { flex-shrink: 0; }

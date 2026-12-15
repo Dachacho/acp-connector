@@ -1,3 +1,4 @@
+import { submittedMentions, storeMentions } from './mentions.js';
 /* acp-connector web UI — draft module. Native ES module, zero build step. */
 import { closeSubagentStreams } from './subagents.js';
 import { logoMark } from './logo.js';
@@ -282,6 +283,7 @@ export async function sendDraftMessage() {
   if (state.creating) return;
   const cwd = draftCwd();
   const content = dom.prompt.value.trim();
+  const modelMentions = submittedMentions(content);
   if (!content && !state.pendingAttachments.length) return;
   if (!cwd) {
     toast('Choose a working directory first.', 'error');
@@ -328,6 +330,7 @@ export async function sendDraftMessage() {
     renderAttachmentTray();
     dom.prompt.value = content;
     autosize();
+    storeMentions(modelMentions);
     await sendMessage();
     if (worktree) toast(branch ? `Thread created on ${branch}` : 'Thread created on a new worktree', 'info', 2200);
   } catch (err) {
