@@ -6,6 +6,11 @@
 // Prompt triggers understood by the scripted provider:
 //
 //	SLOW:<text>      streams a few tokens, then blocks until the turn is cancelled.
+//	HOLD:<key>       streams a few tokens, then blocks until POST /e2e/release?key=<key>
+//	                 (or cancel), then finishes cleanly.
+//	ASK:<question>   calls Server.AskQuestion with two options ("Alpha", "Beta"),
+//	                 then streams the selected answer.
+//	ERROR:<message>  streams a token then returns an error.
 //	DELEGATE:<task>  delegates <task> to a child thread via Server.DelegateTask
 //	                 (wait=true), then reports the child's summary.
 //	anything else    streams a deterministic echo reply and finishes.
@@ -44,6 +49,7 @@ const (
 // delegator is the slice of *httpapi.Server the scripted provider needs.
 type delegator interface {
 	DelegateTask(ctx context.Context, req mcp.DelegateRequest) (mcp.DelegateStatus, error)
+	AskQuestion(ctx context.Context, req mcp.AskQuestionRequest) (mcp.AskQuestionResult, error)
 }
 
 // scriptedProvider is a deterministic provider.Provider for browser tests.
@@ -51,6 +57,40 @@ type scriptedProvider struct {
 	name      string
 	delegator atomic.Pointer[delegatorBox]
 	sessions  atomic.Int64
+	holdMu    sync.Mutex
+	holds     map[string]chan struct{}
+}
+
+func (p *scriptedProvider) holdChan(key string) chan struct{} {
+	p.holdMu.Lock()
+	defer p.holdMu.Unlock()
+	if p.holds == nil {
+		p.holds = make(map[string]chan struct{})
+	}
+	ch, ok := p.holds[key]
+	if !ok {
+		ch = make(chan struct{})
+		p.holds[key] = ch
+	}
+	return ch
+}
+
+func (p *scriptedProvider) releaseHold(key string) {
+	p.holdMu.Lock()
+	defer p.holdMu.Unlock()
+	if p.holds == nil {
+		p.holds = make(map[string]chan struct{})
+	}
+	ch, ok := p.holds[key]
+	if !ok {
+		ch = make(chan struct{})
+		p.holds[key] = ch
+	}
+	select {
+	case <-ch:
+	default:
+		close(ch)
+	}
 }
 
 type delegatorBox struct{ d delegator }
@@ -96,6 +136,69 @@ func (p *scriptedProvider) Send(ctx context.Context, sp provider.SendParams, emi
 		// Block until the user cancels: the test controls the turn's end.
 		<-ctx.Done()
 		return sessionID, out.String(), nil, ctx.Err()
+
+	case strings.HasPrefix(prompt, "HOLD:"):
+		key := strings.TrimSpace(strings.TrimPrefix(prompt, "HOLD:"))
+		if err := stream("Holding ", key); err != nil {
+			return sessionID, out.String(), nil, err
+		}
+		select {
+		case <-p.holdChan(key):
+		case <-ctx.Done():
+			return sessionID, out.String(), nil, ctx.Err()
+		}
+		if err := stream(" released"); err != nil {
+			return sessionID, out.String(), nil, err
+		}
+		return sessionID, out.String(), nil, nil
+
+	case strings.HasPrefix(prompt, "ASK:"):
+		q := strings.TrimSpace(strings.TrimPrefix(prompt, "ASK:"))
+		if q == "" {
+			q = "Pick an option"
+		}
+		box := p.delegator.Load()
+		if box == nil {
+			return sessionID, "", nil, errors.New("question asker not wired")
+		}
+		res, err := box.d.AskQuestion(ctx, mcp.AskQuestionRequest{
+			ParentThreadID: sp.ThreadID,
+			Questions: []mcp.QuestionItem{{
+				Question: q,
+				Options:  []string{"Alpha", "Beta"},
+			}},
+		})
+		if err != nil {
+			return sessionID, out.String(), nil, err
+		}
+		if res.Cancelled {
+			if err := stream("Question cancelled"); err != nil {
+				return sessionID, out.String(), nil, err
+			}
+			return sessionID, out.String(), nil, nil
+		}
+		choice := ""
+		if len(res.Answers) > 0 {
+			if len(res.Answers[0].Selected) > 0 {
+				choice = strings.Join(res.Answers[0].Selected, ", ")
+			} else {
+				choice = res.Answers[0].Other
+			}
+		}
+		if err := stream("Answered: ", choice); err != nil {
+			return sessionID, out.String(), nil, err
+		}
+		return sessionID, out.String(), nil, nil
+
+	case strings.HasPrefix(prompt, "ERROR:"):
+		msg := strings.TrimSpace(strings.TrimPrefix(prompt, "ERROR:"))
+		if msg == "" {
+			msg = "mock provider failure"
+		}
+		if err := stream("Starting "); err != nil {
+			return sessionID, out.String(), nil, err
+		}
+		return sessionID, out.String(), nil, errors.New(msg)
 
 	case strings.HasPrefix(prompt, "DELEGATE:"):
 		task := strings.TrimSpace(strings.TrimPrefix(prompt, "DELEGATE:"))
@@ -206,7 +309,18 @@ func run() error {
 	})
 	mock.delegator.Store(&delegatorBox{d: api})
 
-	server := &http.Server{Handler: api, ReadHeaderTimeout: 10 * time.Second}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/e2e/release" && r.Method == http.MethodPost {
+			key := strings.TrimSpace(r.URL.Query().Get("key"))
+			mock.releaseHold(key)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		api.ServeHTTP(w, r)
+	})
+
+	server := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
