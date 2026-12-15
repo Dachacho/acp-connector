@@ -62,6 +62,25 @@ func (s *Server) resolveThreadProviderModel(thread *store.Thread, providerName, 
 	return providerName, model
 }
 
+// prepareThreadWorktree makes a thread's worktree usable before a prompt runs:
+// a resolved worktree thread gets its worktree recreated, and a worktree
+// directory that vanished is an error. Immediate and queued sends share it.
+func (s *Server) prepareThreadWorktree(ctx context.Context, thread *store.Thread) error {
+	if thread.Resolved && thread.WorktreeBranch != nil {
+		newBase, err := s.recreateThreadWorktree(ctx, thread)
+		if err != nil {
+			return err
+		}
+		if newBase != "" {
+			thread.WorktreeBase = &newBase
+		}
+	}
+	if worktreeMissing(thread) {
+		return errors.New("Worktree directory is missing: " + thread.CWD)
+	}
+	return nil
+}
+
 func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 
@@ -82,18 +101,8 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if thread.Resolved && thread.WorktreeBranch != nil {
-		newBase, err := s.recreateThreadWorktree(r.Context(), thread)
-		if err != nil {
-			writeError(w, http.StatusConflict, err.Error())
-			return
-		}
-		if newBase != "" {
-			thread.WorktreeBase = &newBase
-		}
-	}
-	if worktreeMissing(thread) {
-		writeError(w, http.StatusConflict, "Worktree directory is missing: "+thread.CWD)
+	if err := s.prepareThreadWorktree(r.Context(), thread); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
 
