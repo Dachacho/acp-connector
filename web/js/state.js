@@ -43,11 +43,11 @@ export const OFFSET_GAP_RESYNCS = 3;
 
 export const STREAM_TYPES = ['text_delta', 'thought_delta', 'tool_start', 'tool_end', 'subagent_update', 'thread_updated', 'usage_update', 'snapshot_required', 'done', 'error', 'question', 'question_resolved', 'queue_updated', 'user_message'];
 
-export const PROVIDER_ORDER = ['acp', 'opencode', 'codex'];
+export const PROVIDER_ORDER = ['acp', 'claude', 'opencode', 'codex'];
 
-export const PROVIDER_LABELS = { acp: 'Antigravity', opencode: 'OpenCode', codex: 'Codex' };
+export const PROVIDER_LABELS = { acp: 'Antigravity', claude: 'Claude', opencode: 'OpenCode', codex: 'Codex' };
 
-export const PROVIDER_SECTIONS = { acp: 'Antigravity (ACP)', opencode: 'OpenCode', codex: 'Codex' };
+export const PROVIDER_SECTIONS = { acp: 'Antigravity (ACP)', claude: 'Claude Code', opencode: 'OpenCode', codex: 'Codex' };
 
 export const IS_MAC = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
 
@@ -204,6 +204,7 @@ export const ICONS = {
   star: ['M12 3l2.9 5.8 6.4 1-4.7 4.5 1.1 6.4-5.7-3-5.7 3 1.1-6.4-4.7-4.5 6.4-1Z'],
   acp: ['M12 2c1 6 4 9 10 10-6 1-9 4-10 10-1-6-4-9-10-10 6-1 9-4 10-10Z'],
   codex: ['m5 6 6 6-6 6M13 18h7'],
+  claude: ['M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6 5.6 18.4'],
   opencode: ['M12 2 22 7 12 12 2 7Z','m2 12 10 5 10-5M2 17l10 5 10-5'],
   trash: ['M4 7h16', 'M10 11v6', 'M14 11v6', 'M6 7l1 13h10l1-13', 'M9 7V4h6v3'],
   check: ['M20 6L9 17l-5-5'],

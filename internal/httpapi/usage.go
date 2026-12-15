@@ -91,8 +91,10 @@ func (s *Server) trackUsage(threadID, providerName, model string, u *provider.Us
 	}
 	s.mu.Unlock()
 
-	// Context-only updates are live telemetry, not billable usage rows.
-	if !u.Final && u.InputTokens <= 0 && u.OutputTokens <= 0 && u.TotalTokens <= 0 && u.CostUSD <= 0 {
+	// Only a turn's Final update is a billable row (rows count as turns).
+	// Non-final updates are live telemetry: Codex streams running per-turn
+	// totals, so recording them summed every partial total into the usage.
+	if !u.Final {
 		return
 	}
 
@@ -125,9 +127,13 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The UI always renders provider cards, even with no usage yet.
-	providers := make(map[string]usageProviderSummary, 3)
-	for _, name := range []string{store.ProviderACP, store.ProviderOpenCode, store.ProviderCodex} {
-		entry := summary[name]
+	providers := make(map[string]usageProviderSummary, 4)
+	for _, name := range []string{store.ProviderACP, store.ProviderClaude, store.ProviderOpenCode, store.ProviderCodex} {
+		entry, used := summary[name]
+		if name == store.ProviderClaude && !used && s.providers[name] == nil {
+			// Optional provider: no card until it is installed or has history.
+			continue
+		}
 		providers[name] = usageProviderSummary{
 			Today:   entry.Today,
 			Week:    entry.Week,

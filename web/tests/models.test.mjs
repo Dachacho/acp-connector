@@ -112,3 +112,21 @@ test('modelLabel strips effort suffixes when the exact model or catalog is absen
   assert.equal(app.modelLabel('opencode', 'gpt-6.3-astra#effort=high'), 'gpt-6.3-astra');
   assert.equal(app.modelLabel('codex', 'gpt-other#effort=high'), 'gpt-other');
 });
+
+test('Claude effort levels expand like Codex and keep the base model as default', () => {
+  const app = loadApp();
+  const reasoningEfforts = ['low', 'medium', 'high', 'xhigh', 'max'];
+  app.state.models = app.normalizeModels({ models: [
+    { provider: 'claude', id: 'default', label: 'Default (recommended)', reasoningEfforts },
+    { provider: 'claude', id: 'haiku', label: 'Haiku 5.5', reasoningEfforts },
+  ] });
+  const groups = app.modelGroups();
+  assert.equal(groups.length, 2);
+  const haiku = groups.find(group => group.baseId === 'haiku');
+  assert.equal(app.groupDefaultModel(haiku).id, 'haiku');
+  app.state.selection = { provider: 'claude', model: 'haiku#effort=high' };
+  const row = app.modelRow(haiku, 0);
+  assert.deepEqual(Array.from(row.querySelectorAll('.effort-pill'), pill => pill.dataset.effort), reasoningEfforts);
+  assert.equal(row.querySelector('.effort-pill.is-on').textContent, 'High');
+  assert.equal(app.providerLabel('claude'), 'Claude');
+});

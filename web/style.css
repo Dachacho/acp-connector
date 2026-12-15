@@ -2141,6 +2141,7 @@ kbd {
 }
 .slash-kind.kind-native { color: var(--text); border-color: var(--line-strong); background: var(--accent-soft); }
 .slash-kind.kind-acp,
+.slash-kind.kind-claude,
 .slash-kind.kind-command,
 .slash-kind.kind-skill { color: var(--dim); border-color: var(--line); background: transparent; }
 

@@ -23,6 +23,9 @@ const (
 	ProviderOpenCode = "opencode"
 	ProviderCodex    = "codex"
 	ProviderACP      = "acp"
+	// ProviderClaude is Claude Code driven through its ACP adapter
+	// (claude-agent-acp). It only uses thread_sessions, never legacy columns.
+	ProviderClaude = "claude"
 )
 
 // Default models used when a caller does not pin one.
@@ -30,6 +33,7 @@ const (
 	DefaultOpenCodeModel = "opencode-go/deepseek-v4.1-flash"
 	DefaultCodexModel    = "default"
 	DefaultACPModel      = "gemini-4-neon-high"
+	DefaultClaudeModel   = "default"
 )
 
 // Thread run states.
@@ -371,6 +375,8 @@ func defaultModel(provider string) string {
 		return DefaultCodexModel
 	case ProviderACP:
 		return DefaultACPModel
+	case ProviderClaude:
+		return DefaultClaudeModel
 	case ProviderOpenCode:
 		return DefaultOpenCodeModel
 	default:

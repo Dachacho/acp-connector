@@ -1,4 +1,4 @@
-# Verified wire protocols: OpenCode v2 HTTP API and Antigravity ACP
+# Verified wire protocols: OpenCode v2 HTTP API, Antigravity ACP, Codex, Claude ACP
 
 Captured live on this macOS machine on 2026-12-11. Everything below was observed,
 not inferred from docs. Versions:
@@ -1050,3 +1050,178 @@ to inspect the installed protocol.
 - Close stdin when discarding a process or after idle reaping; a clean turn
   returns the process to the warm pool instead. Unsupported server requests
   receive error -32601.
+
+## 4. Claude Code (`claude-agent-acp`) — ACP over stdio
+
+**Status:** captured live from `claude-agent-acp` 0.117.1 on 2026-12-15, both
+signed out and signed in (Claude Pro, `haiku`), including permissions, tool
+updates, usage, cost and quota.
+
+### 4.1 Install, launch and auth
+
+- `npm i -g @agentclientprotocol/claude-agent-acp` (Node ≥ 22). The older
+  `@zed-industries/claude-code-acp` (`claude-code-acp`) and
+  `@zed-industries/claude-agent-acp` names are deprecated; the connector still
+  detects `claude-code-acp`.
+- Launch with **no arguments**; it serves ACP v1 NDJSON on stdin/stdout and logs
+  to stderr. No `--app-data-dir`. The process exits when stdin closes.
+- The npm bin is a `#!/usr/bin/env node` script: `node` must be on the child's
+  PATH. The connector prepends the binary's directory to PATH (nvm and Homebrew
+  install node next to global npm bins).
+- The adapter bundles the Claude Agent SDK's native Claude Code binary; no global
+  `claude` is required. `CLAUDE_CODE_EXECUTABLE` overrides it (≥ 2.1.328).
+- Sign-in is out of band: `claude-agent-acp --cli auth login --claudeai`
+  (subscription) or `--cli auth login --console` (API billing). These are the
+  terminal auth methods in the source, but live `initialize` returned
+  `"authMethods": []`. `claude-agent-acp --cli auth status` prints
+  `{"loggedIn": ...}` JSON. Signed out, `initialize` and `session/new` still
+  succeed (followed by `auth/status_update {"state":"unauthenticated"}`
+  notifications) and the turn fails on `session/prompt`:
+
+  ```json
+  {"jsonrpc":"2.0","id":4,"error":{"code":-32000,"message":"Authentication required"}}
+  ```
+
+### 4.2 `initialize`
+
+`agentCapabilities`: `loadSession: true`, `promptCapabilities.image: true`,
+`mcpCapabilities.http: true` (also `sse`). The generic capability negotiation in
+§2.3 applies unchanged.
+
+### 4.3 `session/new` and model selection
+
+The response has `sessionId`, `modes`, and `configOptions`; there is **no**
+top-level `models`, and `session/set_model` returns
+`{"code":-32601,"message":"\"Method not found\": session/set_model"}`.
+Observed `configOptions` (all `type:"select"`):
+
+| id | category | values |
+|---|---|---|
+| `model` | `model` | `default` (Opus), `opus`, `claude-fable-5-2[1m]`, `sonnet`, `haiku` |
+| `effort` | `thought_level` | `default`, `low`, `medium`, `high`, `xhigh`, `max` (same list for every model) |
+| `fast` | `speed` | `off`, `on` |
+| `ultracode` | `model_config` | `off`, `on` |
+| `mode` | `mode` | `default`, `acceptEdits`, `plan`, `auto`, `bypassPermissions` |
+
+```json
+{"id":"model","name":"Model","category":"model","type":"select","currentValue":"default",
+ "options":[{"value":"default","name":"Default (recommended)","description":"Opus"},
+            {"value":"haiku","name":"Haiku 5.5","description":"..."}]}
+```
+
+The effort value **survives a model change**, so a client that drops effort
+must set it back to `default` explicitly.
+
+Entries may also be groups without `value` whose own `options` hold entries;
+flatten them. Switch with:
+
+```json
+{"method":"session/set_config_option","params":{"sessionId":"...","configId":"model","value":"opus"}}
+-> {"result":{"configOptions":[...]}}
+```
+
+New sessions start in `currentModeId: "auto"`, where Claude's own classifier
+decides permissions and can refuse actions without asking the client. The
+connector sets `configId:"mode"` to `bypassPermissions` on every new or loaded
+session (override with `CLAUDE_ACP_MODE`) to match Antigravity's full access;
+`session/set_mode {sessionId, modeId}` also works and returns `{}`.
+
+`mcpServers` http entries take `headers` as an array of `{name,value}`; the
+connector's `{type:"http",name,url,headers:[]}` shape (§2.4) is accepted.
+
+### 4.4 Permissions
+
+Sent in `default` mode (never in `bypassPermissions`). Observed for a `Write`:
+
+```json
+{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{
+  "toolCall":{"toolCallId":"toolu_01...","name":"Write","status":"pending",
+    "rawInput":{"file_path":"/abs/a.txt","content":"ok\n"},"title":"Write a.txt","kind":"edit",
+    "content":[{"type":"diff","path":"/abs/a.txt","oldText":null,"newText":"ok\n"}]},
+  "options":[{"optionId":"allow-once","name":"Yes","kind":"allow_once"},
+             {"optionId":"allow-with-updates","name":"Yes, allow all edits during this session","kind":"allow_always"},
+             {"optionId":"reject","name":"No","kind":"reject_once"}]}}
+```
+
+Note the numeric id `0`. Options are always `allow-once` and `reject`,
+sometimes `allow-with-updates`, plus `exit-plan-*` choices on ExitPlanMode. The ids are **not** `allow`, and an id that was not offered is
+rejected, so pick the first `allow_once`/`allow_always` option. Any outcome
+other than `{"outcome":{"outcome":"selected","optionId":...}}` aborts the tool.
+
+### 4.5 `session/update`
+
+Observed kinds: `agent_message_chunk` (with `messageId`), `tool_call`,
+`tool_call_update`, `usage_update`, `current_mode_update`,
+`session_info_update` (`title`), `available_commands_update`; per the source
+also `agent_thought_chunk`, `plan`, `config_option_update`.
+
+Tool calls open with a **placeholder** and fill in later:
+
+```json
+{"sessionUpdate":"tool_call","toolCallId":"toolu_01...","name":"Write","rawInput":{},
+ "status":"pending","title":"Preparing file…","kind":"edit","_meta":{"claudeCode":{"toolName":"Write"}}}
+{"sessionUpdate":"tool_call_update","toolCallId":"toolu_01...","rawInput":{"file_path":"/abs/a.txt"},"title":"Write a.txt"}
+{"sessionUpdate":"tool_call_update","toolCallId":"toolu_01...","status":"completed","rawOutput":"File created successfully at: ..."}
+```
+
+Arguments are in `rawInput` (not `args`). Bash opens with title `"Terminal"`.
+MCP tools are named `mcp__<server>__<tool>`.
+
+`usage_update` streams `used`/`size` (context; `size` 1000000 for haiku) many
+times per turn, with `_meta["_claude/model"]` and sometimes
+`_meta["_claude/rateLimit"]`. The last one adds
+`cost: {"amount": 0.00800877, "currency": "USD"}`.
+
+`session/prompt` result:
+
+```json
+{"stopReason":"end_turn","usage":{"inputTokens":4,"outputTokens":107,
+ "cachedReadTokens":31357,"cachedWriteTokens":37570,"totalTokens":69038},
+ "_meta":{"quota":{"token_count":{...},"model_usage":[{"model":"claude-haiku-5-5",...}]}}}
+```
+
+### 4.6 Account notifications (not `session/update`)
+
+```json
+{"method":"_auth/status_update","params":{"authStatus":{"kind":"account","label":"Claude Pro","account":{...}}}}
+{"method":"quota/status_update","params":{"pools":[
+  {"poolId":"plan","label":"Plan usage","state":"available","meters":[
+    {"meterId":"five_hour","label":"5-hour limit","usedPercent":18.9,"window":"PT5H","resetsAt":"2026-12-15T14:10:00.000Z","status":"ok"},
+    {"meterId":"seven_day","label":"Weekly limit","usedPercent":2.5,"window":"P7D","resetsAt":"2026-12-18T21:00:00.000Z"}]},
+  {"poolId":"extra_usage","state":"unavailable","meters":[]}]}}
+```
+
+The first `quota/status_update` (before any turn) omits `usedPercent`. The
+connector keeps only the plan label and the meters; the `account` object
+(email, organization) is ignored.
+
+### 4.7 Cancel
+
+`session/cancel` works as in §2.8, but a long shell command may already have
+been moved into a Claude Code background task: the prompt then resolves
+`stopReason:"end_turn"` immediately and the background shell keeps running
+until it finishes or the adapter's per-session Claude Code process exits
+(idle reap, daemon shutdown). Observed with `sleep 45`.
+
+### 4.8 Session close and reload (memory)
+
+Each open session is its own Claude Code process (~150–170 MB RSS observed;
+the adapter itself ~30–50 MB). `initialize` advertises
+`sessionCapabilities.close: {}`:
+
+```json
+{"method":"session/close","params":{"sessionId":"..."}} -> {"result":{}}
+```
+
+The session's process exits. A prompt on a closed session fails with
+`{"code":-32002,"message":"Resource not found","data":{"sessionId":"..."}}`.
+`session/load {sessionId, cwd, mcpServers}` restores it (replaying history as
+`user_message_chunk` / `agent_message_chunk` updates before the response, which
+carries `modes` and `configOptions` with the session's saved model and effort
+`currentValue`s); the mode resets to `auto`, so the connector reapplies its
+mode, and it reads the model/effort switch from these `configOptions`, since a
+fresh process has not seen `session/new` (`session/set_model` is -32601).
+`session/load` also works from a **new adapter process** after the old one
+exited (verified across a daemon restart, ~240 ms), so saved ids stay valid. The connector closes the
+`/api/models` probe session immediately and any session idle for 3 minutes.
+

@@ -1,5 +1,6 @@
-// Command server runs the acp-connector daemon: SQLite store, OpenCode and
-// Antigravity ACP providers, REST/SSE API, embedded web UI, and delegation MCP.
+// Command server runs the acp-connector daemon: SQLite store, OpenCode,
+// Antigravity ACP, Claude Code (ACP) and Codex providers, REST/SSE API,
+// embedded web UI, and delegation MCP.
 package main
 
 import (
@@ -43,6 +44,7 @@ type config struct {
 	AutoOpenCode     bool
 	ACPBin           string
 	ACPIdleTimeout   time.Duration
+	ClaudeBin        string
 	Token            string
 }
 
@@ -124,6 +126,13 @@ func run() error {
 		store.ProviderOpenCode: opencode,
 		store.ProviderACP:      acp,
 	}
+	if bin := cfg.ClaudeBin; bin != "" {
+		logger.Printf("claude acp binary: %s", bin)
+		providers[store.ProviderClaude] = newClaudeProvider(bin, cfg.ACPIdleTimeout)
+		defer providers[store.ProviderClaude].Close()
+	} else {
+		logger.Printf("claude acp binary: not found (install with `npm i -g @agentclientprotocol/claude-agent-acp`, then sign in with `claude-agent-acp --cli auth login --claudeai`)")
+	}
 	if bin := codexBinary(); bin != "" {
 		logger.Printf("codex binary: %s", bin)
 		codex := provider.NewCodex(bin)
@@ -131,9 +140,10 @@ func run() error {
 		providers[store.ProviderCodex] = codex
 	}
 
-	// Clear cached sessions for ephemeral providers (such as stdio ACP) so a
+	// Clear cached sessions for ephemeral providers (Antigravity ACP) so a
 	// daemon restart forces a full context handoff instead of assuming an
-	// in-memory session survived the previous process.
+	// in-memory session survived the previous process. Claude keeps its
+	// sessions on disk and resumes them with session/load.
 	for name, p := range providers {
 		if p != nil && !provider.CapabilitiesOf(p).PersistentSessions {
 			if err := st.ClearProviderSessions(name); err != nil {
@@ -203,6 +213,7 @@ func parseConfig() config {
 		AutoOpenCode:     envBool("ACP_CONNECTOR_AUTO_OPENCODE", true),
 		ACPBin:           os.Getenv("ACP_BIN"),
 		ACPIdleTimeout:   10 * time.Minute,
+		ClaudeBin:        os.Getenv("CLAUDE_ACP_BIN"),
 		Token:            os.Getenv("ACP_CONNECTOR_TOKEN"),
 	}
 
@@ -213,6 +224,7 @@ func parseConfig() config {
 	flag.BoolVar(&cfg.AutoOpenCode, "auto-opencode", cfg.AutoOpenCode, "spawn `opencode serve` when unreachable")
 	flag.StringVar(&cfg.ACPBin, "acp-bin", cfg.ACPBin, "antigravity/agy binary (ACP_BIN; auto-detected when empty)")
 	flag.DurationVar(&cfg.ACPIdleTimeout, "acp-idle-timeout", cfg.ACPIdleTimeout, "kill idle ACP child after this long")
+	flag.StringVar(&cfg.ClaudeBin, "claude-bin", cfg.ClaudeBin, "claude-agent-acp binary (CLAUDE_ACP_BIN; auto-detected when empty, \"off\" disables)")
 	flag.StringVar(&cfg.Token, "token", cfg.Token, "optional bearer token for /api/* (ACP_CONNECTOR_TOKEN)")
 	flag.Parse()
 
@@ -222,6 +234,12 @@ func parseConfig() config {
 	cfg.ACPBin = strings.TrimSpace(cfg.ACPBin)
 	if cfg.ACPBin == "" {
 		cfg.ACPBin = provider.DetectACPBinary()
+	}
+	switch cfg.ClaudeBin = strings.TrimSpace(cfg.ClaudeBin); cfg.ClaudeBin {
+	case "":
+		cfg.ClaudeBin = provider.DetectClaudeACPBinary()
+	case "off", "none", "0", "false":
+		cfg.ClaudeBin = ""
 	}
 	if cfg.ACPIdleTimeout <= 0 {
 		cfg.ACPIdleTimeout = 10 * time.Minute

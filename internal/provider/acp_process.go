@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -31,6 +32,9 @@ type acpAgentCapabilities struct {
 	PromptCapabilitiesSnake acpPromptCapabilities `json:"prompt_capabilities"`
 	MCPCapabilities         acpMCPCapabilities    `json:"mcpCapabilities"`
 	MCPCapabilitiesSnake    acpMCPCapabilities    `json:"mcp_capabilities"`
+	SessionCapabilities     struct {
+		Close json.RawMessage `json:"close"`
+	} `json:"sessionCapabilities"`
 }
 
 type acpPromptCapabilities struct {
@@ -59,6 +63,9 @@ func (a acpAgentCapabilities) applyTo(caps *Capabilities) {
 	}
 	if v := firstBool(a.LoadSession, a.LoadSessionSnake); v != nil {
 		caps.SupportsSessionLoad = *v
+	}
+	if c := a.SessionCapabilities.Close; len(c) > 0 && string(c) != "null" && string(c) != "false" {
+		caps.SupportsSessionClose = true
 	}
 }
 
@@ -112,8 +119,10 @@ func (o *ACPProvider) reap() {
 	transport := o.transport
 	o.transport = nil
 	o.initialized = false
-	o.caps = defaultACPCapabilities()
+	o.caps = o.baseCaps()
 	o.sessions = make(map[string]string)
+	o.sessionCost = make(map[string]float64)
+	o.stopSessionTimersLocked()
 	o.modelCache = nil
 	// Forget the current process handle so its readLoop's exit is not treated
 	// as an unexpected death (OnReap already fired below).
@@ -159,7 +168,7 @@ func (o *ACPProvider) ensureStarted(ctx context.Context) error {
 		return fmt.Errorf("acp: initialize: %w", err)
 	}
 
-	caps := defaultACPCapabilities()
+	caps := o.baseCaps()
 	if len(result) > 0 {
 		var parsed acpInitializeResult
 		if err := json.Unmarshal(result, &parsed); err == nil {
@@ -212,7 +221,7 @@ func (o *ACPProvider) spawnLocked() error {
 	}
 	o.transport = transport
 	o.initialized = false
-	o.caps = defaultACPCapabilities()
+	o.caps = o.baseCaps()
 	o.procDone = done
 	o.transportGen++
 	gen := o.transportGen
@@ -298,7 +307,7 @@ func defaultACPCommandFactory(cfg ACPConfig) func() (*ACPTransport, error) {
 			binaryMu.Lock()
 			binary = cachedBinary
 			if binary == "" {
-				if found := DetectACPBinary(); found != "" {
+				if found := cfg.DetectBinary(); found != "" {
 					cachedBinary = found
 					binary = found
 				}
@@ -306,13 +315,13 @@ func defaultACPCommandFactory(cfg ACPConfig) func() (*ACPTransport, error) {
 			binaryMu.Unlock()
 		}
 		if binary == "" {
-			return nil, errors.New("acp: no antigravity binary found (set ACPConfig.Binary)")
+			return nil, fmt.Errorf("%s: no agent binary found (set ACPConfig.Binary)", cfg.Name)
 		}
 		appData := cfg.AppDataDir
 		if appData == "" {
 			appData = defaultACPAppDataDir
 		}
-		if filepath.IsAbs(appData) {
+		if !cfg.NoAppDataDir && filepath.IsAbs(appData) {
 			return nil, fmt.Errorf("acp: --app-data-dir must be relative, got %q", appData)
 		}
 		workDir := cfg.WorkDir
@@ -324,9 +333,17 @@ func defaultACPCommandFactory(cfg ACPConfig) func() (*ACPTransport, error) {
 		}
 
 		args := append([]string{}, cfg.Args...)
-		args = append(args, "--app-data-dir", appData)
+		if !cfg.NoAppDataDir {
+			args = append(args, "--app-data-dir", appData)
+		}
 
 		cmd := exec.Command(binary, args...)
+		// Node-based agents (claude-agent-acp) use `#!/usr/bin/env node`; a
+		// launchd or GUI start may lack the nvm/Homebrew bin dir on PATH, and
+		// node is installed next to its global npm bins.
+		// An explicit Env keeps the daemon's inherited PWD, so restate it
+		// (exec dedups to the last value).
+		cmd.Env = append(prependPath(os.Environ(), filepath.Dir(binary)), "PWD="+workDir)
 		// Run in a stable directory so --app-data-dir never lands in whatever
 		// CWD the daemon was launched from (launchd, a test runner, /).
 		cmd.Dir = workDir
@@ -415,4 +432,30 @@ func defaultACPCommandFactory(cfg ACPConfig) func() (*ACPTransport, error) {
 			},
 		}, nil
 	}
+}
+
+// prependPath returns env with dir first on PATH unless it is already listed.
+func prependPath(env []string, dir string) []string {
+	if dir == "" || dir == "." {
+		return env
+	}
+	out := make([]string, 0, len(env)+1)
+	found := false
+	for _, kv := range env {
+		value, ok := strings.CutPrefix(kv, "PATH=")
+		if !ok {
+			out = append(out, kv)
+			continue
+		}
+		found = true
+		if slices.Contains(filepath.SplitList(value), dir) {
+			out = append(out, kv)
+		} else {
+			out = append(out, "PATH="+dir+string(os.PathListSeparator)+value)
+		}
+	}
+	if !found {
+		out = append(out, "PATH="+dir)
+	}
+	return out
 }

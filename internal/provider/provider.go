@@ -358,6 +358,9 @@ type Capabilities struct {
 	// SupportsSessionLoad reports whether the provider can reload a saved
 	// session ID into a new process (e.g. ACP session/load).
 	SupportsSessionLoad bool
+	// SupportsSessionClose reports whether the agent can end one session
+	// (ACP session/close) without killing the whole process.
+	SupportsSessionClose bool
 }
 
 // CapableProvider is an optional Provider capability interface. Providers that

@@ -250,3 +250,13 @@ test('renderPersistedToolGroup keeps distinct unknown tools separate instead of 
   });
   assert.deepEqual(labels, ['Updated plan ×2', 'Scheduled check', 'MCP call ×2']);
 });
+
+test('Claude Code tool names render verbs and buckets instead of falling into other tools', () => {
+  assert.equal(summarizeTools([tool('Edit', 'a.go'), tool('Edit', 'b.go')]), 'Edited 2 files');
+  assert.equal(
+    summarizeTools([tool('Edit', 'a.go'), tool('MultiEdit', 'b.go'), tool('NotebookEdit', 'c.ipynb'), tool('Bash', 'go test')]),
+    'Edited 3 files · ran 1 command',
+  );
+  assert.equal(summarizeTools([tool('WebFetch', 'https://example.com')]), 'Fetched https://example.com');
+  assert.equal(summarizeTools([tool('TodoWrite', '')]), 'Updated plan');
+});

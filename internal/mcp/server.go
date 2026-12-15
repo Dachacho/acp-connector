@@ -507,7 +507,7 @@ func buildToolDefinitions() []map[string]any {
 					},
 					"provider": map[string]any{
 						"type":        "string",
-						"description": "Optional target provider name (for example opencode, acp, or codex). Defaults to opencode.",
+						"description": "Optional target provider name (for example opencode, acp, claude, or codex). Defaults to opencode.",
 					},
 					"model": map[string]any{
 						"type":        "string",

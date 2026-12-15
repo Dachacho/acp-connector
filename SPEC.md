@@ -14,7 +14,8 @@ Flags / environment variables (with sensible defaults):
 - `--opencode-url` / `OPENCODE_URL` (default `http://127.0.0.1:4096`; if unreachable and `--auto-opencode` is true, spawn `opencode serve --hostname 127.0.0.1 --port 4096` with generated `OPENCODE_PASSWORD`)
 - `--opencode-password` / `OPENCODE_PASSWORD`
 - `--acp-bin` / `ACP_BIN` (auto-detect `agy` on PATH, else newest `~/.t3/tools/antigravity-acp/darwin-arm64/versions/*/antigravity`)
-- `--acp-idle-timeout` (default `10m`, kills idle ACP child process to reclaim RAM)
+- `--acp-idle-timeout` (default `10m`, kills idle ACP child process to reclaim RAM; also applies to the Claude adapter)
+- `--claude-bin` / `CLAUDE_ACP_BIN` (auto-detect `claude-agent-acp`, then `claude-code-acp`, on PATH and in nvm/Homebrew/`~/.npm-global` bin dirs; `off` disables the Claude provider)
 - `--token` / `ACP_CONNECTOR_TOKEN` (optional bearer token for LAN / Tailscale mobile access)
 
 The daemon holds an exclusive advisory lock on `<db>.lock` before opening SQLite and recovering interrupted turns. The lock file remains after exit.
@@ -42,7 +43,7 @@ CREATE TABLE IF NOT EXISTS threads (
   worktree_branch     TEXT,                      -- nullable
   worktree_repo       TEXT,                      -- nullable; source repo of a worktree thread
   parent_thread_id    TEXT,                      -- non-null for delegated subagent threads
-  active_provider     TEXT NOT NULL,             -- 'opencode' | 'acp' | 'codex'
+  active_provider     TEXT NOT NULL,             -- 'opencode' | 'acp' | 'claude' | 'codex'
   active_model        TEXT NOT NULL,
   opencode_session_id TEXT,
   acp_session_id      TEXT,
@@ -79,7 +80,7 @@ Migration 7 adds `checkpoints(root TEXT PRIMARY KEY, thread_id TEXT NOT NULL REF
 `internal/checkpoint` streams raw regular files to private, content-addressed storage under `<db>.checkpoints/<worktree-hash>/`. The database must be outside the worktree. A pre-turn manifest (`before.json`) remains available for manual recovery if the daemon exits during the provider call. A completed checkpoint keeps only the blobs needed for revert and undo. Starting another turn in that worktree replaces the checkpoint, including when a queued prompt dispatches. Deleting the owning thread removes its checkpoint.
 
 ### Mid-thread Handoff Rule (`BuildDeltaHandoff`)
-When sending a user message to `targetProvider` (`opencode`, `acp` or `codex`):
+When sending a user message to `targetProvider` (`opencode`, `acp`, `claude` or `codex`):
 1. If `targetProvider`'s session ID is empty (first use or after idle-reap), treat `synced_seq = 0`.
 2. Query `messages WHERE thread_id = ? AND seq > synced_seq ORDER BY seq DESC`
    in a read transaction, stopping once the rune budget is reached (the
@@ -187,6 +188,29 @@ clients. No API-key fallback is allowed. Each request starts a short-lived
 app server. Threads resume from Codex's own local history. Tools run with
 workspace write access and cannot request elevated permissions in the UI.
 
+### Provider 4: Claude Code (`claude`, generic ACP client)
+
+Claude Code runs through its ACP adapter as a second `ACPProvider` instance
+named `claude` (`cmd/server/claude.go`); there is no Claude-specific Go client.
+Install it with `npm i -g @agentclientprotocol/claude-agent-acp` (Node ≥ 22),
+sign in once with `claude-agent-acp --cli auth login --claudeai` (or
+`--console`), and restart the daemon. The provider is registered only when the
+binary is found. The adapter takes no arguments and no `--app-data-dir`; the
+model is a `configOptions` select switched with `session/set_config_option`.
+Every session is switched to the `bypassPermissions` mode (`CLAUDE_ACP_MODE`
+overrides it) and permission requests are auto-approved, matching Antigravity's
+full access. Effort levels are exposed as `<model>#effort=<level>` variants like
+Codex. The delegation MCP is attached on `session/new`, and per-turn spend comes from `usage_update.cost`.
+Each open Claude session is its own ~150 MB Claude Code process, so the
+connector closes the model-list probe session at once and any session idle for
+3 minutes (`session/close`); the next turn reloads it with `session/load`,
+keeping Claude's native context. Claude stores sessions on disk, so the
+provider reports `PersistentSessions`: saved `claude` session ids are kept
+across the 10-minute adapter reap and daemon restarts (no `OnReap` clearing,
+no startup clearing) and resumed with `session/load`, whose `configOptions`
+also tell a fresh process how to switch model and effort. If the load fails,
+the turn starts a new session with the normal bounded history handoff. Wire details: docs/PROTOCOL.md §4.
+
 ## 4. Built-in Delegation MCP (`internal/mcp/server.go`)
 
 Served directly at `POST /mcp` (Streamable HTTP JSON-RPC 2.0) inside the same Go binary.
@@ -217,7 +241,7 @@ Exposes 5 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1
 
 - `GET /` — serves embedded `web/index.html` (+ `js/*.js` ES modules, `style.css`).
 - `GET /api/health` — `{ ok, rssMB, providers }`.
-- `GET /api/models` — unified model list across `opencode`, `acp` and `codex`; `fallback` plus `fallbackProviders` name any provider serving a placeholder list.
+- `GET /api/models` — unified model list across `opencode`, `acp`, `claude` and `codex`; `fallback` plus `fallbackProviders` name any provider serving a placeholder list.
 - `GET /api/threads` — list top-level threads (with child task counts and any live `pendingQuestion` blocking a thread).
 - `POST /api/threads` — `{ title?, cwd, provider, model, createWorktree?, branch? }` → creates thread (and optional `git worktree add`; a worktree thread records the source repo in `worktreeRepo`).
 - `GET /api/threads/{id}` — thread details + newest 75 messages in ascending sequence order + `hasMore` + child subagent summaries; includes the live `activeTurn` snapshot while a turn runs, the checked-out `gitBranch` (transient, empty for detached HEAD/non-git; taken from the worktree branch when set), and, when non-empty or paused, the persisted `queue` + `queuePaused`.

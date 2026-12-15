@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -38,14 +39,38 @@ const (
 type ACPConfig struct {
 	// Name identifies this provider instance. Defaults to "acp".
 	Name string
-	// Binary is the antigravity/agy executable. When empty, DetectACPBinary
-	// resolves it at spawn time.
+	// Binary is the agent executable. When empty, DetectBinary (default
+	// DetectACPBinary) resolves it at spawn time.
 	Binary string
+	// DetectBinary resolves the executable when Binary is empty. Defaults to
+	// DetectACPBinary (antigravity/agy).
+	DetectBinary func() string
 	// Args are the base arguments; defaults to ["acp"].
 	Args []string
 	// AppDataDir is passed to --app-data-dir and MUST be relative
 	// (absolute paths break session/new with JSON-RPC -32603).
 	AppDataDir string
+	// NoAppDataDir omits --app-data-dir for agents that do not accept it
+	// (for example claude-agent-acp).
+	NoAppDataDir bool
+	// SessionMode, when set, is applied to every created or loaded session
+	// through the "mode" config option (claude-agent-acp: "bypassPermissions"
+	// for the same full access Antigravity runs with).
+	SessionMode string
+	// AuthHint is appended to an "Authentication required" prompt error so
+	// the UI tells the user how to sign in.
+	AuthHint string
+	// PersistentSessions declares that the agent keeps sessions on disk, so
+	// a saved session id survives a process exit and is resumed with
+	// session/load (claude-agent-acp). The daemon then keeps those ids across
+	// restarts instead of clearing them. Antigravity sessions die with the
+	// process, so it leaves this false.
+	PersistentSessions bool
+	// SessionIdleTimeout closes one session (ACP session/close) after this
+	// long without a turn, when the agent supports it. The next turn reloads
+	// it with session/load. claude-agent-acp runs one ~150 MB Claude Code
+	// process per open session, so idle ones must not pile up. 0 disables.
+	SessionIdleTimeout time.Duration
 	// IdleTimeout kills the child process after this long with no active
 	// turns. Defaults to 10m.
 	IdleTimeout time.Duration
@@ -97,12 +122,22 @@ func (e *ACPError) Error() string {
 type ACPProvider struct {
 	cfg ACPConfig
 
-	mu           sync.Mutex
-	transport    *ACPTransport
-	writeMu      sync.Mutex
-	nextID       int64
-	pending      map[string]chan acpResponse
-	sessions     map[string]string
+	mu        sync.Mutex
+	transport *ACPTransport
+	writeMu   sync.Mutex
+	nextID    int64
+	pending   map[string]chan acpResponse
+	sessions  map[string]string
+	// sessionCost is the last cumulative session spend an agent reported
+	// (claude-agent-acp usage_update.cost); turns emit only the delta.
+	sessionCost map[string]float64
+	// sessionBusy counts in-flight turns per session and sessionTimers holds
+	// the pending idle close; both are guarded by mu.
+	sessionBusy   map[string]int
+	sessionTimers map[string]*time.Timer
+	// closeMu serializes an idle session/close with the next turn's lookup,
+	// so a close can never land after that turn reloaded the session.
+	closeMu      sync.Mutex
 	modelCache   []ModelInfo
 	tier         *TierInfo
 	quotaWindows []QuotaWindow
@@ -112,6 +147,14 @@ type ACPProvider struct {
 	usageCheckedAt time.Time
 	usageProbed    bool
 	commands       []CommandInfo
+	// modelConfigID is the config option id that selects the model when the
+	// agent exposes models through configOptions instead of `models`.
+	modelConfigID string
+	// effortConfigID and efforts describe the agent's thought_level option
+	// when models come from configOptions; models then carry
+	// "<id>#effort=<level>" variants like Codex.
+	effortConfigID string
+	efforts        []string
 	caps           Capabilities
 	broker         *sessionBroker[acpEnvelope]
 	activeTurns    int
@@ -155,6 +198,13 @@ func defaultACPCapabilities() Capabilities {
 	}
 }
 
+// baseCaps is the capability set before (or between) initialize handshakes.
+func (o *ACPProvider) baseCaps() Capabilities {
+	caps := defaultACPCapabilities()
+	caps.PersistentSessions = o.cfg.PersistentSessions
+	return caps
+}
+
 // NewACP returns an ACP adapter. Call Send or Models to lazy-spawn the child.
 func NewACP(cfg ACPConfig) *ACPProvider {
 	if cfg.Name == "" {
@@ -162,6 +212,9 @@ func NewACP(cfg ACPConfig) *ACPProvider {
 	}
 	if cfg.Args == nil {
 		cfg.Args = []string{"acp"}
+	}
+	if cfg.DetectBinary == nil {
+		cfg.DetectBinary = DetectACPBinary
 	}
 	if cfg.IdleTimeout <= 0 {
 		cfg.IdleTimeout = defaultACPIdleTimeout
@@ -182,12 +235,15 @@ func NewACP(cfg ACPConfig) *ACPProvider {
 		cfg.UsageProbe = defaultACPUsageProbe(cfg)
 	}
 	return &ACPProvider{
-		cfg:      cfg,
-		pending:  make(map[string]chan acpResponse),
-		sessions: make(map[string]string),
-		caps:     defaultACPCapabilities(),
-		broker:   newSessionBroker[acpEnvelope](),
-		closedCh: make(chan struct{}),
+		cfg:           cfg,
+		pending:       make(map[string]chan acpResponse),
+		sessions:      make(map[string]string),
+		sessionCost:   make(map[string]float64),
+		sessionBusy:   make(map[string]int),
+		sessionTimers: make(map[string]*time.Timer),
+		caps:          Capabilities{SupportsMCP: true, SupportsImages: true, PersistentSessions: cfg.PersistentSessions},
+		broker:        newSessionBroker[acpEnvelope](),
+		closedCh:      make(chan struct{}),
 	}
 }
 
@@ -255,9 +311,15 @@ func (o *ACPProvider) Models(ctx context.Context, cwd string) ([]ModelInfo, erro
 	if err := o.ensureStarted(ctx); err != nil {
 		return nil, err
 	}
-	_, _, available, err := o.createSession(ctx, cwd, "")
+	probeID, _, available, err := o.createSession(ctx, cwd, "")
 	if err != nil {
 		return nil, err
+	}
+	if o.Capabilities().SupportsSessionClose {
+		// The probe only lists models; do not keep its agent process alive.
+		if err := o.call(ctx, "session/close", map[string]any{"sessionId": probeID}, nil); err != nil {
+			log.Printf("%s: close model probe session: %v", o.cfg.Name, err)
+		}
 	}
 
 	models := make([]ModelInfo, 0, len(available))
@@ -270,10 +332,15 @@ func (o *ACPProvider) Models(ctx context.Context, cwd string) ([]ModelInfo, erro
 		if label == "" {
 			label = id
 		}
-		models = append(models, ModelInfo{Provider: "acp", ID: id, Label: label})
+		models = append(models, ModelInfo{Provider: o.cfg.Name, ID: id, Label: label})
 	}
 
 	o.mu.Lock()
+	if len(o.efforts) > 0 {
+		for i := range models {
+			models[i].ReasoningEfforts = append([]string(nil), o.efforts...)
+		}
+	}
 	if len(models) > 0 {
 		o.modelCache = models
 	}
@@ -314,6 +381,15 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 	}
 
 	sessionID = p.SessionID
+	if origSessionID := p.SessionID; origSessionID != "" {
+		o.markSessionBusy(origSessionID)
+		// Not the named result: a failed session/load replaces sessionID
+		// with a new session, which is claimed and released separately.
+		defer o.releaseSession(origSessionID)
+		// Wait out an idle close that already claimed this session.
+		o.closeMu.Lock()
+		o.closeMu.Unlock()
+	}
 	o.mu.Lock()
 	currentModel, known := o.sessions[sessionID]
 	o.mu.Unlock()
@@ -331,11 +407,14 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 				"cwd":        p.CWD,
 				"mcpServers": acpMCPServers(mcpURL),
 			}
-			if err := o.call(ctx, "session/load", params, nil); err == nil {
+			// The load response carries the same models/configOptions as
+			// session/new: a fresh process learns how to switch models here.
+			var result acpSessionResult
+			if err := o.call(ctx, "session/load", params, &result); err == nil {
+				currentModel, _ = o.applySessionResult(result)
 				o.mu.Lock()
-				o.sessions[sessionID] = ""
+				o.sessions[sessionID] = currentModel
 				o.mu.Unlock()
-				currentModel = ""
 				loaded = true
 			}
 		}
@@ -367,12 +446,31 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 		o.mu.Lock()
 		o.sessions[sid] = createdModel
 		o.mu.Unlock()
+		o.markSessionBusy(sid)
+		defer func() { o.releaseSession(sid) }()
+	}
+	if (needCreate || loaded) && o.cfg.SessionMode != "" {
+		params := map[string]any{"sessionId": sessionID, "configId": "mode", "value": o.cfg.SessionMode}
+		if err := o.call(ctx, "session/set_config_option", params, nil); err != nil {
+			// The agent's own default mode still works; only log it.
+			log.Printf("%s: set session mode %q: %v", o.cfg.Name, o.cfg.SessionMode, err)
+		}
 	}
 
 	if p.Model != "" && p.Model != currentModel {
 		var out json.RawMessage
+		method := "session/set_model"
 		params := map[string]any{"sessionId": sessionID, "modelId": p.Model}
-		if err := o.call(ctx, "session/set_model", params, &out); err != nil {
+		o.mu.Lock()
+		configID := o.modelConfigID
+		o.mu.Unlock()
+		if configID != "" {
+			// Agents that expose the model as a session config option (for
+			// example claude-agent-acp) have no session/set_model handler.
+			if err := o.applyConfigModel(ctx, sessionID, configID, currentModel, p.Model); err != nil {
+				return sessionID, "", nil, err
+			}
+		} else if err := o.call(ctx, method, params, &out); err != nil {
 			return sessionID, "", nil, fmt.Errorf("acp: set model: %w", err)
 		}
 		o.mu.Lock()
@@ -412,6 +510,17 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 	defer o.removePending(promptKey)
 
 	turn := newACPTurn(p.ThreadID, p.Model, emit)
+	turn.provider = o.cfg.Name
+	o.mu.Lock()
+	turn.costSeen = o.sessionCost[sessionID]
+	o.mu.Unlock()
+	defer func() {
+		o.mu.Lock()
+		if _, live := o.sessions[sessionID]; live {
+			o.sessionCost[sessionID] = turn.costSeen
+		}
+		o.mu.Unlock()
+	}()
 	ctxDone := ctx.Done()
 	cancelled := false
 	// Close out every running native subagent on every exit path, including
@@ -448,17 +557,15 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 			return resp.Err
 		}
 		var result struct {
-			Usage *struct {
-				InputTokens       int64 `json:"inputTokens"`
-				OutputTokens      int64 `json:"outputTokens"`
-				CachedReadTokens  int64 `json:"cachedReadTokens"`
-				CachedWriteTokens int64 `json:"cachedWriteTokens"`
-				ThoughtTokens     int64 `json:"thoughtTokens"`
-				TotalTokens       int64 `json:"totalTokens"`
-			} `json:"usage"`
+			Usage *acpPromptUsage `json:"usage"`
 		}
 		if len(resp.Result) > 0 {
 			_ = json.Unmarshal(resp.Result, &result)
+		}
+		if result.Usage == nil && turn.turnCost > 0 {
+			// Agents that report spend only on usage_update (claude-agent-acp)
+			// still close the turn with one billable usage record.
+			result.Usage = &acpPromptUsage{}
 		}
 		if result.Usage != nil {
 			total := result.Usage.TotalTokens
@@ -469,7 +576,7 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 				Type:     EventUsage,
 				ThreadID: p.ThreadID,
 				Usage: &UsageInfo{
-					Provider:          "acp",
+					Provider:          o.cfg.Name,
 					Model:             p.Model,
 					InputTokens:       result.Usage.InputTokens,
 					OutputTokens:      result.Usage.OutputTokens,
@@ -479,6 +586,7 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 					TotalTokens:       total,
 					ContextUsed:       turn.contextUsed,
 					ContextSize:       turn.contextSize,
+					CostUSD:           turn.turnCost,
 					Final:             true,
 				},
 			})
@@ -509,14 +617,14 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 			idle.Reset(o.cfg.TurnIdleTimeout)
 			turn.apply(env.update)
 		case resp := <-responses:
-			err := applyPromptResponse(resp)
+			err := o.authHint(applyPromptResponse(resp))
 			return sessionID, turn.text(), turn.summaries, err
 		case <-procDone:
 			// A response written just before the process exited is already in
 			// the channel; prefer it over reporting a spurious exit.
 			select {
 			case resp := <-responses:
-				err := applyPromptResponse(resp)
+				err := o.authHint(applyPromptResponse(resp))
 				return sessionID, turn.text(), turn.summaries, err
 			default:
 				return sessionID, turn.text(), turn.summaries, errors.New("acp: process exited during turn")
@@ -545,6 +653,7 @@ func (o *ACPProvider) Close() error {
 	o.closeOne.Do(func() {
 		o.mu.Lock()
 		o.closed = true
+		o.stopSessionTimersLocked()
 		if o.idleTimer != nil {
 			o.idleTimer.Stop()
 			o.idleTimer = nil
@@ -553,7 +662,7 @@ func (o *ACPProvider) Close() error {
 		o.transport = nil
 		o.initialized = false
 		o.procDone = nil
-		o.caps = defaultACPCapabilities()
+		o.caps = o.baseCaps()
 		o.transportGen++
 		o.mu.Unlock()
 
@@ -577,34 +686,49 @@ func acpMCPServers(mcpURL string) []any {
 	return servers
 }
 
-func (o *ACPProvider) createSession(ctx context.Context, cwd, mcpURL string) (string, string, []struct {
+// acpModelEntry is one selectable model reported by the agent.
+type acpModelEntry struct {
 	ModelID string `json:"modelId"`
 	Name    string `json:"name"`
-}, error) {
-	servers := acpMCPServers(mcpURL)
-	var result struct {
-		SessionID string `json:"sessionId"`
-		Models    struct {
-			AvailableModels []struct {
-				ModelID string `json:"modelId"`
-				Name    string `json:"name"`
-			} `json:"availableModels"`
-			CurrentModelID string `json:"currentModelId"`
-		} `json:"models"`
-		Meta *struct {
-			Antigravity *struct {
-				Tier  *TierInfo       `json:"tier"`
-				Quota json.RawMessage `json:"quota"`
-			} `json:"antigravity"`
-		} `json:"_meta"`
-	}
-	params := map[string]any{"cwd": cwd, "mcpServers": servers}
+}
+
+// acpSessionResult is the shared shape of session/new and session/load
+// responses (docs/PROTOCOL.md §2.4, §4.3).
+type acpSessionResult struct {
+	SessionID string `json:"sessionId"`
+	Models    struct {
+		AvailableModels []acpModelEntry `json:"availableModels"`
+		CurrentModelID  string          `json:"currentModelId"`
+	} `json:"models"`
+	ConfigOptions []acpConfigOption `json:"configOptions"`
+	Meta          *struct {
+		Antigravity *struct {
+			Tier  *TierInfo       `json:"tier"`
+			Quota json.RawMessage `json:"quota"`
+		} `json:"antigravity"`
+	} `json:"_meta"`
+}
+
+func (o *ACPProvider) createSession(ctx context.Context, cwd, mcpURL string) (string, string, []acpModelEntry, error) {
+	var result acpSessionResult
+	params := map[string]any{"cwd": cwd, "mcpServers": acpMCPServers(mcpURL)}
 	if err := o.call(ctx, "session/new", params, &result); err != nil {
 		return "", "", nil, err
 	}
 	if result.SessionID == "" {
 		return "", "", nil, errors.New("acp: session/new returned no sessionId")
 	}
+	current, available := o.applySessionResult(result)
+	return result.SessionID, current, available, nil
+}
+
+// applySessionResult records what a session/new or session/load response says
+// about models and account metadata, and returns the session's current model
+// selection plus the selectable models. Agents that expose the model as a
+// config option (claude-agent-acp) report the selection as "<model>" or
+// "<model>#effort=<level>", the same form Send receives, so an unchanged
+// selection sends no calls and a dropped effort is reset.
+func (o *ACPProvider) applySessionResult(result acpSessionResult) (string, []acpModelEntry) {
 	if result.Meta != nil && result.Meta.Antigravity != nil {
 		anti := result.Meta.Antigravity
 		o.mu.Lock()
@@ -617,10 +741,206 @@ func (o *ACPProvider) createSession(ctx context.Context, cwd, mcpURL string) (st
 		}
 		o.mu.Unlock()
 	}
-	return result.SessionID, result.Models.CurrentModelID, result.Models.AvailableModels, nil
+	available := result.Models.AvailableModels
+	current := result.Models.CurrentModelID
+	if len(available) > 0 {
+		return current, available
+	}
+	opt, ok := modelConfigOption(result.ConfigOptions)
+	if !ok {
+		return current, nil
+	}
+	current = opt.CurrentValue
+	for _, v := range opt.values() {
+		available = append(available, acpModelEntry{ModelID: v.Value, Name: v.Name})
+	}
+	effortID, efforts := "", []string(nil)
+	if eff, ok := configOptionByCategory(result.ConfigOptions, "thought_level"); ok {
+		effortID = eff.ID
+		for _, v := range eff.values() {
+			if v.Value != "default" {
+				efforts = append(efforts, v.Value)
+			}
+		}
+		if level := strings.TrimSpace(eff.CurrentValue); current != "" && level != "" && level != "default" {
+			current += "#effort=" + level
+		}
+	}
+	o.mu.Lock()
+	o.modelConfigID = opt.ID
+	o.effortConfigID, o.efforts = effortID, efforts
+	o.mu.Unlock()
+	return current, available
 }
 
-// Commands returns the latest slash commands advertised by Antigravity ACP.
+// markSessionBusy records an in-flight turn on sessionID and cancels its
+// pending idle close.
+func (o *ACPProvider) markSessionBusy(sessionID string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.sessionBusy[sessionID]++
+	if t := o.sessionTimers[sessionID]; t != nil {
+		t.Stop()
+		delete(o.sessionTimers, sessionID)
+	}
+}
+
+// releaseSession ends one turn's claim and, once the session is idle, arms
+// the idle close when the agent supports it.
+func (o *ACPProvider) releaseSession(sessionID string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.sessionBusy[sessionID] > 1 {
+		o.sessionBusy[sessionID]--
+		return
+	}
+	delete(o.sessionBusy, sessionID)
+	if o.closed || o.cfg.SessionIdleTimeout <= 0 || !o.caps.SupportsSessionClose {
+		return
+	}
+	if _, live := o.sessions[sessionID]; !live {
+		return
+	}
+	gen := o.transportGen
+	o.sessionTimers[sessionID] = time.AfterFunc(o.cfg.SessionIdleTimeout, func() {
+		o.closeIdleSession(sessionID, gen)
+	})
+}
+
+// closeIdleSession ends an idle session so the agent frees its process. The
+// session id stays valid in the store: the next turn reloads it.
+func (o *ACPProvider) closeIdleSession(sessionID string, gen uint64) {
+	o.closeMu.Lock()
+	defer o.closeMu.Unlock()
+	o.mu.Lock()
+	_, live := o.sessions[sessionID]
+	if o.closed || o.transportGen != gen || o.sessionBusy[sessionID] > 0 || !live {
+		o.mu.Unlock()
+		return
+	}
+	delete(o.sessionTimers, sessionID)
+	delete(o.sessions, sessionID)
+	delete(o.sessionCost, sessionID)
+	o.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), acpCancelWaitTimeout)
+	defer cancel()
+	if err := o.call(ctx, "session/close", map[string]any{"sessionId": sessionID}, nil); err != nil && !errors.Is(err, errNoProcess) {
+		log.Printf("%s: close idle session %s: %v", o.cfg.Name, sessionID, err)
+	}
+}
+
+// stopSessionTimersLocked drops every pending idle close; callers hold mu and
+// are discarding the process (and so every session) anyway.
+func (o *ACPProvider) stopSessionTimersLocked() {
+	for id, t := range o.sessionTimers {
+		t.Stop()
+		delete(o.sessionTimers, id)
+	}
+}
+
+// acpPromptUsage is the optional token tally on a session/prompt result.
+type acpPromptUsage struct {
+	InputTokens       int64 `json:"inputTokens"`
+	OutputTokens      int64 `json:"outputTokens"`
+	CachedReadTokens  int64 `json:"cachedReadTokens"`
+	CachedWriteTokens int64 `json:"cachedWriteTokens"`
+	ThoughtTokens     int64 `json:"thoughtTokens"`
+	TotalTokens       int64 `json:"totalTokens"`
+}
+
+// acpConfigOption is one session config option (docs/PROTOCOL.md §4.3).
+// Select options may be flat {value,name} entries or groups whose own
+// `options` hold the entries.
+type acpConfigOption struct {
+	ID           string           `json:"id"`
+	Category     string           `json:"category"`
+	Type         string           `json:"type"`
+	CurrentValue string           `json:"currentValue"`
+	Options      []acpConfigValue `json:"options"`
+}
+
+type acpConfigValue struct {
+	Value   string           `json:"value"`
+	Name    string           `json:"name"`
+	Options []acpConfigValue `json:"options"`
+}
+
+func (c acpConfigOption) values() []acpConfigValue {
+	var out []acpConfigValue
+	for _, entry := range c.Options {
+		if entry.Value != "" {
+			out = append(out, entry)
+			continue
+		}
+		for _, nested := range entry.Options {
+			if nested.Value != "" {
+				out = append(out, nested)
+			}
+		}
+	}
+	return out
+}
+
+// configOptionByCategory finds the first select option in category.
+func configOptionByCategory(options []acpConfigOption, category string) (acpConfigOption, bool) {
+	for _, opt := range options {
+		if opt.Type == "select" && opt.Category == category {
+			return opt, true
+		}
+	}
+	return acpConfigOption{}, false
+}
+
+// applyConfigModel switches a config-option model selection ("<model>" or
+// "<model>#effort=<level>") from current to want. The effort option survives
+// a model change, so an effort-less pick resets it to "default".
+func (o *ACPProvider) applyConfigModel(ctx context.Context, sessionID, modelID, current, want string) error {
+	base, effort, _ := strings.Cut(want, "#effort=")
+	prevBase, prevEffort, _ := strings.Cut(current, "#effort=")
+	if base != prevBase {
+		params := map[string]any{"sessionId": sessionID, "configId": modelID, "value": base}
+		if err := o.call(ctx, "session/set_config_option", params, nil); err != nil {
+			return fmt.Errorf("%s: set model: %w", o.cfg.Name, err)
+		}
+	}
+	o.mu.Lock()
+	effortID := o.effortConfigID
+	o.mu.Unlock()
+	if effortID == "" || effort == prevEffort {
+		return nil
+	}
+	value := effort
+	if value == "" {
+		value = "default"
+	}
+	params := map[string]any{"sessionId": sessionID, "configId": effortID, "value": value}
+	if err := o.call(ctx, "session/set_config_option", params, nil); err != nil {
+		return fmt.Errorf("%s: set effort: %w", o.cfg.Name, err)
+	}
+	return nil
+}
+
+// authHint makes a signed-out agent's prompt error actionable.
+func (o *ACPProvider) authHint(err error) error {
+	var acpErr *ACPError
+	if o.cfg.AuthHint == "" || !errors.As(err, &acpErr) || !strings.Contains(strings.ToLower(acpErr.Message), "authentication required") {
+		return err
+	}
+	return fmt.Errorf("%s: %s. %s", o.cfg.Name, acpErr.Message, o.cfg.AuthHint)
+}
+
+// modelConfigOption finds the select option that picks the session model.
+func modelConfigOption(options []acpConfigOption) (acpConfigOption, bool) {
+	for _, opt := range options {
+		if opt.Type == "select" && (opt.Category == "model" || opt.ID == "model") {
+			return opt, true
+		}
+	}
+	return acpConfigOption{}, false
+}
+
+// Commands returns the latest slash commands advertised by the ACP agent.
 func (o *ACPProvider) Commands() []CommandInfo {
 	o.mu.Lock()
 	defer o.mu.Unlock()

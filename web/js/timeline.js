@@ -1,5 +1,5 @@
 /* acp-connector web UI — timeline module. Native ES module, zero build step. */
-import { dom, el, formatClock, isNearBottom, modelLabel, persistedSubCards, providerLabel, scrollToBottom, state, toast, runtime, svgIcon } from './state.js';
+import { PROVIDER_ORDER, dom, el, formatClock, isNearBottom, modelLabel, persistedSubCards, providerLabel, scrollToBottom, state, toast, runtime, svgIcon } from './state.js';
 import { refreshDiffBadge } from './drawers.js';
 import { api } from './api.js';
 import { isFinalToolStatus } from './live.js';
@@ -88,7 +88,7 @@ export function renderMessage(message, fallbackProvider = '', editable = true) {
   /* Speaker is the actual model when known (e.g. an OpenCode-hosted model is
      not "DeepSeek"); the backend name is only the fallback. */
   const speaker = message.model ? modelLabel(provider, message.model) : '';
-  if (['acp', 'opencode', 'codex'].includes(provider)) meta.appendChild(svgIcon(provider, 'ic speaker-icon'));
+  if (PROVIDER_ORDER.includes(provider)) meta.appendChild(svgIcon(provider, 'ic speaker-icon'));
   meta.appendChild(el('span', `who prov-${provider}`, speaker || providerLabel(provider)));
   if (message.createdAt) meta.appendChild(el('span', 'time', formatClock(message.createdAt)));
   if (message.content) {
@@ -221,7 +221,7 @@ export function createAssistantTurn(selection) {
   const meta = el('div', 'msg-meta');
   const provider = selection?.provider || '';
   const speaker = selection?.model ? modelLabel(provider, selection.model) : '';
-  if (['acp', 'opencode', 'codex'].includes(provider)) meta.appendChild(svgIcon(provider, 'ic speaker-icon'));
+  if (PROVIDER_ORDER.includes(provider)) meta.appendChild(svgIcon(provider, 'ic speaker-icon'));
   meta.appendChild(el('span', `who prov-${provider}`, speaker || providerLabel(provider)));
   meta.appendChild(el('span', 'time', formatClock(Date.now())));
   root.appendChild(meta);

@@ -42,6 +42,12 @@ export const TOOL_VERBS = {
   define_subagent: 'Defined subagent',
   manage_task: 'Managed task',
   task_result: 'Checked task',
+  /* Claude Code tool names (claude-agent-acp), lowercased by formatToolLabel. */
+  edit: 'Edited',
+  multiedit: 'Edited',
+  notebookedit: 'Edited',
+  webfetch: 'Fetched',
+  todowrite: 'Updated plan',
 };
 
 export function shortenToolDetail(raw) {

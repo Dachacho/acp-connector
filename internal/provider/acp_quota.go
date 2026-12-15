@@ -48,7 +48,7 @@ func (o *ACPProvider) Quota(ctx context.Context) (*QuotaInfo, error) {
 		return nil, nil
 	}
 	info := &QuotaInfo{
-		Provider:  "acp",
+		Provider:  o.cfg.Name,
 		Source:    "tier",
 		FetchedAt: time.Now().UnixMilli(),
 	}
@@ -321,4 +321,66 @@ func (w acpQuotaWindow) toQuotaWindow(fallbackLabel string) (QuotaWindow, bool) 
 		return QuotaWindow{}, false
 	}
 	return quotaWindowFromPercent(label, used, w.Limited, w.ResetsAt), true
+}
+
+// handleQuotaStatus caches the subscription meters claude-agent-acp pushes as
+// `quota/status_update` (docs/PROTOCOL.md §4.6). Meters without a percentage
+// (sent before the first turn) are skipped.
+func (o *ACPProvider) handleQuotaStatus(raw json.RawMessage) {
+	var params struct {
+		Pools []struct {
+			State  string `json:"state"`
+			Meters []struct {
+				Label       string   `json:"label"`
+				UsedPercent *float64 `json:"usedPercent"`
+				ResetsAt    string   `json:"resetsAt"`
+				Status      string   `json:"status"`
+			} `json:"meters"`
+		} `json:"pools"`
+	}
+	if err := json.Unmarshal(raw, &params); err != nil {
+		return
+	}
+	var windows []QuotaWindow
+	for _, pool := range params.Pools {
+		if pool.State == "unavailable" {
+			continue
+		}
+		for _, m := range pool.Meters {
+			if m.UsedPercent == nil || strings.TrimSpace(m.Label) == "" {
+				continue
+			}
+			var resets int64
+			if t, err := time.Parse(time.RFC3339, m.ResetsAt); err == nil {
+				resets = t.UnixMilli()
+			}
+			limited := m.Status != "" && m.Status != "ok" && m.Status != "allowed"
+			windows = append(windows, quotaWindowFromPercent(m.Label, *m.UsedPercent, limited, resets))
+		}
+	}
+	if len(windows) == 0 {
+		return
+	}
+	o.mu.Lock()
+	o.quotaWindows = windows
+	o.mu.Unlock()
+}
+
+// handleAuthStatus keeps only the plan label ("Claude Pro") from
+// `_auth/status_update`; account identity fields are deliberately ignored.
+func (o *ACPProvider) handleAuthStatus(raw json.RawMessage) {
+	var params struct {
+		AuthStatus struct {
+			Kind  string `json:"kind"`
+			Label string `json:"label"`
+		} `json:"authStatus"`
+	}
+	if err := json.Unmarshal(raw, &params); err != nil || params.AuthStatus.Kind != "account" {
+		return
+	}
+	if label := strings.TrimSpace(params.AuthStatus.Label); label != "" {
+		o.mu.Lock()
+		o.tier = &TierInfo{Name: label}
+		o.mu.Unlock()
+	}
 }

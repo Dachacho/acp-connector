@@ -58,6 +58,15 @@ func (s *Server) discoverCommands(cwd string) []provider.CommandInfo {
 			groups = append(groups, normalizeACPCommands(lister.Commands()))
 		}
 	}
+	if claude := s.providers[store.ProviderClaude]; claude != nil {
+		if lister, ok := claude.(interface{ Commands() []provider.CommandInfo }); ok {
+			commands := lister.Commands()
+			for i := range commands {
+				commands[i].Kind, commands[i].Source = store.ProviderClaude, store.ProviderClaude
+			}
+			groups = append(groups, commands)
+		}
+	}
 	groups = append(groups,
 		fallbackACPCommands(),
 		projectCommands(cwd),

@@ -26,6 +26,8 @@ export function normalizeUsageSummary(raw) {
     const entry = src[name] && typeof src[name] === 'object' ? src[name] : {};
     const tierRaw = entry.tier && typeof entry.tier === 'object' ? entry.tier : null;
     providers[name] = {
+      /* Only providers the daemon reported get a usage row. */
+      present: Object.hasOwn(src, name),
       tier: tierRaw && (tierRaw.name || tierRaw.id)
         ? {
           name: String(tierRaw.name || ''),

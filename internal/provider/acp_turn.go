@@ -6,6 +6,8 @@ import (
 )
 
 type acpTurn struct {
+	// provider names the ACP instance ("acp", "claude") on usage events.
+	provider    string
 	threadID    string
 	model       string
 	emit        func(StreamEvent)
@@ -16,6 +18,11 @@ type acpTurn struct {
 	toolStarted map[string]bool
 	contextUsed int64
 	contextSize int64
+	// costSeen is the cumulative session cost already accounted for, so a
+	// usage_update's running total becomes a per-turn delta (turnCost),
+	// reported once on the turn's final usage event.
+	costSeen float64
+	turnCost float64
 	// nativeSubagents tracks invoke_subagent children so their prefixed tool
 	// calls can be grouped and every one is finalized when the turn ends.
 	nativeSubagents map[string]*nativeSubagent
@@ -40,6 +47,7 @@ type nativeSubagentInvoke struct {
 
 func newACPTurn(threadID, model string, emit func(StreamEvent)) *acpTurn {
 	return &acpTurn{
+		provider:        "acp",
 		threadID:        threadID,
 		model:           model,
 		emit:            emit,
@@ -62,8 +70,15 @@ type acpUpdatePayload struct {
 	Title         string          `json:"title"`
 	Status        string          `json:"status"`
 	Args          map[string]any  `json:"args"`
-	Used          int64           `json:"used"`
-	Size          int64           `json:"size"`
+	// RawInput carries the tool arguments on claude-agent-acp updates; they
+	// arrive on a tool_call_update after a placeholder tool_call.
+	RawInput map[string]any `json:"rawInput"`
+	Used     int64          `json:"used"`
+	Size     int64          `json:"size"`
+	Cost     *struct {
+		Amount   float64 `json:"amount"`
+		Currency string  `json:"currency"`
+	} `json:"cost"`
 }
 
 func (t *acpTurn) apply(raw json.RawMessage) {
@@ -89,16 +104,18 @@ func (t *acpTurn) apply(raw json.RawMessage) {
 		if u.Used > 0 || u.Size > 0 {
 			t.contextUsed = u.Used
 			t.contextSize = u.Size
-			t.emit(StreamEvent{
-				Type:     EventUsage,
-				ThreadID: t.threadID,
-				Usage: &UsageInfo{
-					Provider:    "acp",
-					Model:       t.model,
-					ContextUsed: u.Used,
-					ContextSize: u.Size,
-				},
-			})
+			usage := &UsageInfo{
+				Provider:    t.provider,
+				Model:       t.model,
+				ContextUsed: u.Used,
+				ContextSize: u.Size,
+			}
+			if u.Cost != nil && (u.Cost.Currency == "" || u.Cost.Currency == "USD") && u.Cost.Amount > t.costSeen {
+				t.turnCost += u.Cost.Amount - t.costSeen
+				t.costSeen = u.Cost.Amount
+			}
+			usage.CostUSD = t.turnCost
+			t.emit(StreamEvent{Type: EventUsage, ThreadID: t.threadID, Usage: usage})
 		}
 	case "tool_call":
 		t.handleToolUpdate(u, true)
@@ -113,6 +130,7 @@ func (t *acpTurn) apply(raw json.RawMessage) {
 // list. invoke_subagent itself is represented by the subagent card instead of
 // a parent tool row.
 func (t *acpTurn) handleToolUpdate(u acpUpdatePayload, initial bool) {
+	u.Name = acpToolName(u.Name)
 	id := strings.TrimSpace(u.ToolCallID)
 	name := strings.TrimSpace(u.Name)
 	if id != "" && name != "" {
@@ -137,6 +155,14 @@ func (t *acpTurn) handleToolUpdate(u acpUpdatePayload, initial bool) {
 	terminal := u.Status == "completed" || u.Status == "failed"
 	if initial || (!terminal && !t.toolStarted[id]) {
 		t.startTool(u)
+	} else if !terminal && id != "" {
+		// Claude opens a tool with a placeholder title ("Terminal",
+		// "Preparing file…") and sends the real arguments later: refresh the
+		// running row once a better label exists.
+		if summary := acpToolLabel(u); summary != "" && summary != t.toolSummary[id] && !isPlaceholderTitle(summary) {
+			t.toolSummary[id] = summary
+			t.emit(StreamEvent{Type: EventToolStart, ThreadID: t.threadID, ToolID: u.ToolCallID, ToolName: name, Summary: summary})
+		}
 	}
 	if terminal {
 		t.finishTool(u)
@@ -155,10 +181,7 @@ func (t *acpTurn) startTool(u acpUpdatePayload) {
 	if name == "" {
 		name = "tool"
 	}
-	summary := summarizeToolArgs(u.Args, acpToolArgKeys...)
-	if summary == "" {
-		summary = truncate(oneLine(u.Title), 160)
-	}
+	summary := acpToolLabel(u)
 	if id != "" {
 		t.toolNames[id] = name
 		t.toolSummary[id] = summary
@@ -182,7 +205,8 @@ func (t *acpTurn) finishTool(u acpUpdatePayload) {
 	if name == "" {
 		name = "tool"
 	}
-	output := acpToolOutputText(u.Content)
+	// Claude reports results in rawOutput rather than content.
+	output := acpToolOutput(u)
 	emitSummary := truncate(oneLine(output), 200)
 	if emitSummary == "" {
 		emitSummary = truncate(oneLine(u.Title), 200)
@@ -250,6 +274,35 @@ func acpToolOutput(u acpUpdatePayload) string {
 		return text
 	}
 	return string(u.RawOutput)
+}
+
+// acpToolLabel is the one-line description of a tool call: its arguments
+// (Antigravity `args`, Claude `rawInput`), else its title.
+func acpToolLabel(u acpUpdatePayload) string {
+	if summary := summarizeToolArgs(u.Args, acpToolArgKeys...); summary != "" {
+		return summary
+	}
+	if summary := summarizeToolArgs(u.RawInput, acpToolArgKeys...); summary != "" {
+		return summary
+	}
+	return truncate(oneLine(u.Title), 160)
+}
+
+// isPlaceholderTitle reports a title Claude shows before arguments stream in.
+func isPlaceholderTitle(title string) bool {
+	return title == "Terminal" || strings.HasSuffix(title, "…") || strings.HasSuffix(title, "...")
+}
+
+// acpToolName shortens Claude's MCP tool names ("mcp__acp-connector__
+// delegate_task") to the tool itself, matching how Antigravity names them.
+func acpToolName(name string) string {
+	name = strings.TrimSpace(name)
+	if rest, ok := strings.CutPrefix(name, "mcp__"); ok {
+		if _, tool, ok := strings.Cut(rest, "__"); ok && tool != "" {
+			return tool
+		}
+	}
+	return name
 }
 
 var acpToolArgKeys = []string{

@@ -93,6 +93,29 @@ func TestTrackUsagePersistsAndMerges(t *testing.T) {
 	}
 }
 
+// Codex streams running per-turn totals on non-final updates before its final
+// tally. Only the final one is a billable row, or one turn is counted many
+// times over.
+func TestTrackUsageRecordsOnlyFinalRunningTotals(t *testing.T) {
+	env := newTestEnv(t, "")
+	const threadID = "thr_usage_running"
+	for _, total := range []int64{13000, 27000, 41000, 56000} {
+		env.server.trackUsage(threadID, store.ProviderCodex, "default", &provider.UsageInfo{
+			Provider: store.ProviderCodex, InputTokens: total, TotalTokens: total,
+		})
+	}
+	env.server.trackUsage(threadID, store.ProviderCodex, "default", &provider.UsageInfo{
+		Provider: store.ProviderCodex, InputTokens: 56000, TotalTokens: 56000, Final: true,
+	})
+	summary, err := env.store.UsageSummary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := summary[store.ProviderCodex].Today; got.Turns != 1 || got.TotalTokens != 56000 {
+		t.Fatalf("codex today = %+v, want one 56000-token turn", got)
+	}
+}
+
 func TestUsageAggregatesProviders(t *testing.T) {
 	env := newTestEnv(t, "")
 	env.acp.setTier(&provider.TierInfo{

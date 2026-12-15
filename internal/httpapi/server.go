@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -122,7 +123,8 @@ type Server struct {
 	closeDone chan struct{}
 }
 
-// New returns a Server. The provider map keys are "opencode" and "acp".
+// New returns a Server. The provider map keys are store.Provider* names
+// ("opencode", "acp", "claude", "codex").
 func New(cfg Config) *Server {
 	logger := cfg.Logger
 	if logger == nil {
@@ -653,15 +655,17 @@ func fallbackModels(providerName string) []provider.ModelInfo {
 		return []provider.ModelInfo{
 			{Provider: store.ProviderACP, ID: store.DefaultACPModel, Label: "Gemini 4 Neon (High)"},
 		}
+	case store.ProviderClaude:
+		return []provider.ModelInfo{{Provider: store.ProviderClaude, ID: store.DefaultClaudeModel, Label: "Claude (default)"}}
 	default:
 		return nil
 	}
 }
 
 func sortedProviders(providers map[string]provider.Provider) []string {
-	// The UI orders ACP (Gemini) before OpenCode (DeepSeek); any other
+	// The UI orders ACP (Gemini), Claude, then OpenCode (DeepSeek); any other
 	// providers follow in deterministic alphabetical order.
-	order := []string{store.ProviderACP, store.ProviderOpenCode}
+	order := []string{store.ProviderACP, store.ProviderClaude, store.ProviderOpenCode}
 	names := make([]string, 0, len(providers))
 	for _, name := range order {
 		if _, ok := providers[name]; ok {
@@ -670,7 +674,7 @@ func sortedProviders(providers map[string]provider.Provider) []string {
 	}
 	var rest []string
 	for name := range providers {
-		if name != store.ProviderACP && name != store.ProviderOpenCode {
+		if !slices.Contains(order, name) {
 			rest = append(rest, name)
 		}
 	}
@@ -729,6 +733,8 @@ func defaultModel(providerName string) string {
 		return store.DefaultCodexModel
 	case store.ProviderACP:
 		return store.DefaultACPModel
+	case store.ProviderClaude:
+		return store.DefaultClaudeModel
 	case store.ProviderOpenCode:
 		return store.DefaultOpenCodeModel
 	default:
@@ -764,7 +770,9 @@ func sessionIDFor(thread *store.Thread, providerName string) string {
 		}
 		return ""
 	}
-	if thread.OpenCodeSessionID != nil {
+	// Only OpenCode owns the remaining legacy column: a generic provider
+	// (such as claude) must never resume another provider's session id.
+	if providerName == store.ProviderOpenCode && thread.OpenCodeSessionID != nil {
 		return *thread.OpenCodeSessionID
 	}
 	return ""

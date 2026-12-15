@@ -73,11 +73,13 @@ func (o *ACPProvider) transportExited(done chan struct{}, gen uint64) {
 		o.procDone = nil
 		o.transport = nil
 		o.initialized = false
-		o.caps = defaultACPCapabilities()
+		o.caps = o.baseCaps()
 		// The child process died: every session id handed out by it is dead too.
 		// Dropping them makes the next turn cleanly call session/new, and the
 		// model cache is invalidated with the process that produced it.
 		o.sessions = make(map[string]string)
+		o.sessionCost = make(map[string]float64)
+		o.stopSessionTimersLocked()
 		o.modelCache = nil
 		pending = o.pending
 		o.pending = make(map[string]chan acpResponse)
@@ -112,8 +114,13 @@ func (o *ACPProvider) handleMessage(msg rpcMessage) {
 			}()
 			return
 		}
-		if msg.Method == "session/update" {
+		switch msg.Method {
+		case "session/update":
 			o.handleSessionUpdate(msg.Params)
+		case "quota/status_update":
+			o.handleQuotaStatus(msg.Params)
+		case "_auth/status_update":
+			o.handleAuthStatus(msg.Params)
 		}
 		return
 	}

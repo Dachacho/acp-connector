@@ -389,6 +389,7 @@ export function buildUsageOverviewSection(summary) {
   const body = el('tbody');
   const tokens = (bucket) => formatCompact(bucketTotal(bucket));
   for (const name of PROVIDER_ORDER) {
+    if (summary?.providers?.[name]?.present === false) continue;
     const buckets = periods.map(([key]) => summary?.providers?.[name]?.[key] || normalizeUsageBucket({}));
     const toggle = el('button', 'usage-toggle', providerLabel(name));
     toggle.type = 'button';

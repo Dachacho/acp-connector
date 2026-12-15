@@ -411,7 +411,7 @@ export function normalizeModels(raw) {
     const label = String(rawModel.label || id);
     const model = { provider, id, label };
     out.push(model);
-    if (provider === 'codex' && Array.isArray(rawModel.reasoningEfforts)) {
+    if (Array.isArray(rawModel.reasoningEfforts) && rawModel.reasoningEfforts.length) {
       model.defaultEffort = rawModel.defaultEffort;
       for (const effort of rawModel.reasoningEfforts) {
         if (typeof effort !== 'string' || !effort) continue;
