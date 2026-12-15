@@ -766,6 +766,44 @@ func TestProviderQuestionAnswerErrorRestoresPrompt(t *testing.T) {
 	readUntil(t, scanner, isDone)
 }
 
+// A failed provider answer must not resurrect the prompt when the thread was
+// deleted (or the server closed) while the provider call was in flight.
+func TestProviderQuestionAnswerErrorAfterDeleteStaysGone(t *testing.T) {
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"title": "Provider question gone",
+		"cwd":   t.TempDir(),
+	})
+
+	env.opencode.setAnswer(func(context.Context, string, string, provider.QuestionReply) error {
+		// The thread disappears while the provider call is in flight.
+		env.server.mu.Lock()
+		env.server.deleted[thread.ID] = struct{}{}
+		env.server.mu.Unlock()
+		return errors.New("upstream unavailable")
+	})
+
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	beginProviderQuestion(t, env, thread.ID, "frm_gone", release)
+
+	resp := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/questions/frm_gone", map[string]any{"cancelled": true}, "")
+	if resp.StatusCode != http.StatusBadGateway {
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("failed answer status = %d, want 502: %s", resp.StatusCode, payload)
+	}
+	resp.Body.Close()
+
+	env.server.mu.Lock()
+	st := env.server.questions[thread.ID]
+	env.server.mu.Unlock()
+	if st != nil {
+		t.Fatalf("question restored for a deleted thread: %+v", st.pq)
+	}
+}
+
 func TestProviderQuestionCancelForwardsCancelled(t *testing.T) {
 	env := newTestEnv(t, "")
 	thread := env.createThread(t, map[string]any{

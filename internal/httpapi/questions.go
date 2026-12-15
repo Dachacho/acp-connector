@@ -14,6 +14,10 @@ import (
 	"github.com/Dachacho/acp-connector/internal/provider"
 )
 
+// questionRespondWait bounds delivering an answer to a provider-backed prompt,
+// so a wedged provider cannot hang the answering HTTP request.
+const questionRespondWait = 10 * time.Second
+
 // pendingQuestionState is one interactive prompt waiting for the UI. MCP-backed
 // questions (answerCh) unblock a tool call; provider-backed questions (respond)
 // forward the answer back to the provider.
@@ -326,11 +330,17 @@ func (s *Server) handleAnswerQuestion(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	if st.respond != nil {
-		if err := st.respond(r.Context(), res); err != nil {
-			// Put the prompt back unless a newer one replaced it while the
-			// provider call was in flight, so the user can retry.
+		ctx, cancel := context.WithTimeout(r.Context(), questionRespondWait)
+		err := st.respond(ctx, res)
+		cancel()
+		if err != nil {
+			// Put the prompt back so the user can retry, unless a newer one
+			// replaced it, the thread was deleted, or the server closed while
+			// the provider call was in flight.
 			s.mu.Lock()
-			if _, replaced := s.questions[id]; !replaced {
+			_, replaced := s.questions[id]
+			_, gone := s.deleted[id]
+			if !replaced && !gone && !s.closed {
 				s.questions[id] = st
 			}
 			s.mu.Unlock()
