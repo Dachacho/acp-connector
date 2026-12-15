@@ -109,6 +109,7 @@ func (s *Server) handleMobileEnable(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	s.persistMobileMode(mode)
 	resp := mobileStatusResponse{Status: st}
 	if st.Enabled {
 		pairing, perr := s.ensurePairingCode(st.URL)
@@ -127,7 +128,39 @@ func (s *Server) handleMobileDisable(w http.ResponseWriter, r *http.Request) {
 		st = s.mobile.Disable()
 	}
 	s.clearPairingCodes()
+	s.persistMobileMode(mobile.ModeOff)
 	writeJSON(w, http.StatusOK, mobileStatusResponse{Status: st, Pairing: nil})
+}
+
+// SavedMobileMode returns the user's persisted mobile mode ("tailscale" or
+// "lan"), or "" when none is saved, it is "off", invalid, or there is no store.
+func (s *Server) SavedMobileMode() string {
+	if s.store == nil {
+		return ""
+	}
+	value, ok, err := s.store.GetPref(store.PrefMobileMode)
+	if err != nil {
+		s.logf("mobile: load mode: %v", err)
+		return ""
+	}
+	if !ok {
+		return ""
+	}
+	switch mode := strings.ToLower(strings.TrimSpace(value)); mode {
+	case mobile.ModeTailscale, mobile.ModeLAN:
+		return mode
+	default:
+		return ""
+	}
+}
+
+func (s *Server) persistMobileMode(mode string) {
+	if s.store == nil {
+		return
+	}
+	if err := s.store.SetPref(store.PrefMobileMode, mode); err != nil {
+		s.logf("mobile: persist mode: %v", err)
+	}
 }
 
 func (s *Server) handleMobilePair(w http.ResponseWriter, r *http.Request) {

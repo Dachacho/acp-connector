@@ -48,6 +48,7 @@ type config struct {
 	ClaudeBin        string
 	Token            string
 	Mobile           string
+	MobileExplicit   bool
 }
 
 func main() {
@@ -166,10 +167,17 @@ func run() error {
 	})
 	defer api.Close()
 
-	if cfg.Mobile != "" && cfg.Mobile != mobile.ModeOff {
-		st, err := api.EnableMobile(ctx, cfg.Mobile)
+	mobileMode := cfg.Mobile
+	if !cfg.MobileExplicit {
+		if saved := api.SavedMobileMode(); saved != "" {
+			mobileMode = saved
+			logger.Printf("mobile: restoring saved mode %s", saved)
+		}
+	}
+	if mobileMode != "" && mobileMode != mobile.ModeOff {
+		st, err := api.EnableMobile(ctx, mobileMode)
 		if err != nil {
-			logger.Printf("mobile: enable %s failed: %v", cfg.Mobile, err)
+			logger.Printf("mobile: enable %s failed: %v", mobileMode, err)
 		} else if st.URL != "" {
 			logger.Printf("mobile: enabled (%s) at %s", st.Mode, st.URL)
 		} else {
@@ -220,6 +228,7 @@ func run() error {
 
 func parseConfig() config {
 	home, _ := os.UserHomeDir()
+	envMobile, envMobileSet := os.LookupEnv("ACP_CONNECTOR_MOBILE")
 	cfg := config{
 		Addr:             envOr("ACP_CONNECTOR_ADDR", defaultAddr),
 		DB:               envOr("ACP_CONNECTOR_DB", filepath.Join(home, ".local", "share", "acp-connector", "state.db")),
@@ -244,6 +253,15 @@ func parseConfig() config {
 	flag.StringVar(&cfg.Token, "token", cfg.Token, "optional bearer token for /api/* (ACP_CONNECTOR_TOKEN)")
 	flag.StringVar(&cfg.Mobile, "mobile", cfg.Mobile, "mobile access at startup: off, tailscale, or lan (ACP_CONNECTOR_MOBILE)")
 	flag.Parse()
+
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "mobile" {
+			cfg.MobileExplicit = true
+		}
+	})
+	if envMobileSet && strings.TrimSpace(envMobile) != "" {
+		cfg.MobileExplicit = true
+	}
 
 	cfg.Addr = strings.TrimSpace(cfg.Addr)
 	cfg.DB = expandHome(strings.TrimSpace(cfg.DB))

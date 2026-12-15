@@ -17,6 +17,7 @@ const (
 	PrefGitProvider             = "gitProvider"
 	PrefGitModel                = "gitModel"
 	PrefMobileToken             = "mobileToken"
+	PrefMobileMode              = "mobileMode"
 )
 
 // GetPref returns the stored value for key and whether it exists.
