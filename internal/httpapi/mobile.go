@@ -17,8 +17,14 @@ import (
 const (
 	mobilePairExchangePath = "/api/mobile/pair/exchange"
 	pairingTTL             = 5 * time.Minute
-	maxPairingCodes        = 10
+
+	mobileExchangeMaxFailures = 10
+	mobileExchangeFailWindow  = time.Minute
 )
+
+// mobileNow is the clock used by mobile pairing and rate limiting. Tests swap
+// it to advance time deterministically.
+var mobileNow = time.Now
 
 type pairingCode struct {
 	code      string
@@ -64,6 +70,7 @@ func (s *Server) EnableMobile(ctx context.Context, mode string) (mobile.Status, 
 }
 
 func (s *Server) handleMobileStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	resp := mobileStatusResponse{Status: mobile.Status{Mode: mobile.ModeOff}}
 	if s.mobile != nil {
 		resp.Status = s.mobile.Status(r.Context())
@@ -82,6 +89,7 @@ func (s *Server) handleMobileStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMobileEnable(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	var req struct {
 		Mode string `json:"mode"`
 	}
@@ -123,6 +131,7 @@ func (s *Server) handleMobileEnable(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMobileDisable(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	st := mobile.Status{Mode: mobile.ModeOff}
 	if s.mobile != nil {
 		st = s.mobile.Disable()
@@ -164,6 +173,7 @@ func (s *Server) persistMobileMode(mode string) {
 }
 
 func (s *Server) handleMobilePair(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if s.mobile == nil || !s.mobile.Enabled() {
 		writeError(w, http.StatusConflict, "mobile access is disabled")
 		return
@@ -182,6 +192,11 @@ func (s *Server) handleMobilePair(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMobilePairExchange(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.exchangeRateLimited(mobileNow()) {
+		writeError(w, http.StatusTooManyRequests, "too many failed pairing attempts; try again later")
+		return
+	}
 	var req struct {
 		Code string `json:"code"`
 	}
@@ -190,14 +205,40 @@ func (s *Server) handleMobilePairExchange(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if s.mobile == nil || !s.mobile.Enabled() {
+		s.recordExchangeFailure(mobileNow())
 		writeError(w, http.StatusUnauthorized, "invalid or expired pairing code")
 		return
 	}
 	if !s.consumePairingCode(strings.TrimSpace(req.Code)) {
+		s.recordExchangeFailure(mobileNow())
 		writeError(w, http.StatusUnauthorized, "invalid or expired pairing code")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"token": s.effectiveMobileToken()})
+}
+
+func (s *Server) exchangeRateLimited(now time.Time) bool {
+	s.pairingMu.Lock()
+	defer s.pairingMu.Unlock()
+	if s.mobileExchangeFailures == 0 {
+		return false
+	}
+	if now.Sub(s.mobileExchangeWindowStart) >= mobileExchangeFailWindow {
+		s.mobileExchangeFailures = 0
+		s.mobileExchangeWindowStart = time.Time{}
+		return false
+	}
+	return s.mobileExchangeFailures >= mobileExchangeMaxFailures
+}
+
+func (s *Server) recordExchangeFailure(now time.Time) {
+	s.pairingMu.Lock()
+	defer s.pairingMu.Unlock()
+	if s.mobileExchangeFailures == 0 || now.Sub(s.mobileExchangeWindowStart) >= mobileExchangeFailWindow {
+		s.mobileExchangeWindowStart = now
+		s.mobileExchangeFailures = 0
+	}
+	s.mobileExchangeFailures++
 }
 
 func (s *Server) effectiveMobileToken() string {
@@ -261,7 +302,7 @@ func (s *Server) prunePairingCodesLocked(now time.Time) {
 }
 
 func (s *Server) ensurePairingCode(baseURL string) (*pairingResponse, error) {
-	now := time.Now()
+	now := mobileNow()
 	s.pairingMu.Lock()
 	s.prunePairingCodesLocked(now)
 	if len(s.pairingCodes) == 0 {
@@ -282,7 +323,7 @@ func (s *Server) ensurePairingCode(baseURL string) (*pairingResponse, error) {
 }
 
 func (s *Server) rotatePairingCode(baseURL string) (*pairingResponse, error) {
-	now := time.Now()
+	now := mobileNow()
 	code, err := newPairingCodeValue()
 	if err != nil {
 		return nil, err
@@ -290,11 +331,8 @@ func (s *Server) rotatePairingCode(baseURL string) (*pairingResponse, error) {
 	entry := pairingCode{code: code, expiresAt: now.Add(pairingTTL)}
 
 	s.pairingMu.Lock()
-	s.prunePairingCodesLocked(now)
-	s.pairingCodes = append(s.pairingCodes, entry)
-	if len(s.pairingCodes) > maxPairingCodes {
-		s.pairingCodes = s.pairingCodes[len(s.pairingCodes)-maxPairingCodes:]
-	}
+	// Rotation replaces all outstanding codes: only the newest code is valid.
+	s.pairingCodes = []pairingCode{entry}
 	s.pairingMu.Unlock()
 
 	resp := s.buildPairingResponse(entry, baseURL)
@@ -305,7 +343,7 @@ func (s *Server) consumePairingCode(code string) bool {
 	if code == "" {
 		return false
 	}
-	now := time.Now()
+	now := mobileNow()
 	s.pairingMu.Lock()
 	defer s.pairingMu.Unlock()
 	s.prunePairingCodesLocked(now)

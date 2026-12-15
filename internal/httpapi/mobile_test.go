@@ -414,6 +414,174 @@ func TestMobileEnableFailureStatus(t *testing.T) {
 	}
 }
 
+func TestMobilePairingRotationInvalidatesOldCode(t *testing.T) {
+	env := newMobileTestEnv(t, "", nil)
+
+	resp := env.do(t, http.MethodPost, "/api/mobile/enable", map[string]any{"mode": "lan"}, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("enable status = %d", resp.StatusCode)
+	}
+	enabled := decodeResponse[mobileStatusResponse](t, resp)
+	oldCode := enabled.Pairing.Code
+
+	resp = env.do(t, http.MethodPost, "/api/mobile/pair", nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("pair status = %d", resp.StatusCode)
+	}
+	rotated := decodeResponse[pairingResponse](t, resp)
+	if rotated.Code == "" || rotated.Code == oldCode {
+		t.Fatalf("pair did not rotate code: old=%q new=%q", oldCode, rotated.Code)
+	}
+
+	// Old code is rejected immediately after rotation.
+	resp = exchangeCode(t, env, oldCode)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("old code exchange status = %d, want 401", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = exchangeCode(t, env, rotated.Code)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("rotated code exchange status = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// The new code is single-use.
+	resp = exchangeCode(t, env, rotated.Code)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("reused code exchange status = %d, want 401", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+func TestMobileDisableClearsPairingCodes(t *testing.T) {
+	env := newMobileTestEnv(t, "", nil)
+
+	resp := env.do(t, http.MethodPost, "/api/mobile/enable", map[string]any{"mode": "lan"}, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("enable status = %d", resp.StatusCode)
+	}
+	enabled := decodeResponse[mobileStatusResponse](t, resp)
+	oldCode := enabled.Pairing.Code
+
+	resp = env.do(t, http.MethodPost, "/api/mobile/disable", nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("disable status = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	env.server.pairingMu.Lock()
+	remaining := len(env.server.pairingCodes)
+	env.server.pairingMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("pairing codes after disable = %d, want 0", remaining)
+	}
+
+	// Re-enabling must not revive the pre-disable code.
+	resp = env.do(t, http.MethodPost, "/api/mobile/enable", map[string]any{"mode": "lan"}, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("re-enable status = %d", resp.StatusCode)
+	}
+	reenabled := decodeResponse[mobileStatusResponse](t, resp)
+	if reenabled.Pairing == nil || reenabled.Pairing.Code == oldCode {
+		t.Fatalf("re-enable pairing = %+v, want new code != %q", reenabled.Pairing, oldCode)
+	}
+
+	resp = exchangeCode(t, env, oldCode)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("pre-disable code exchange status = %d, want 401", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+func TestMobilePairExchangeRateLimit(t *testing.T) {
+	env := newMobileTestEnv(t, "", nil)
+
+	now := time.Unix(1_700_000_000, 0)
+	originalNow := mobileNow
+	mobileNow = func() time.Time { return now }
+	defer func() {
+		mobileNow = originalNow
+	}()
+
+	resp := env.do(t, http.MethodPost, "/api/mobile/enable", map[string]any{"mode": "lan"}, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("enable status = %d", resp.StatusCode)
+	}
+	enabled := decodeResponse[mobileStatusResponse](t, resp)
+	validCode := enabled.Pairing.Code
+
+	for i := 0; i < mobileExchangeMaxFailures; i++ {
+		resp = exchangeCode(t, env, "wrong-code")
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("failed exchange %d status = %d, want 401", i+1, resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
+
+	resp = exchangeCode(t, env, "wrong-code")
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("exchange after limit status = %d, want 429", resp.StatusCode)
+	}
+	limited := decodeResponse[struct {
+		Error string `json:"error"`
+	}](t, resp)
+	if limited.Error == "" {
+		t.Fatal("rate-limited exchange returned empty error")
+	}
+
+	// Once the window passes, exchanges are allowed again.
+	now = now.Add(mobileExchangeFailWindow + time.Second)
+	resp = exchangeCode(t, env, validCode)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("exchange after window status = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+func TestMobilePairingResponsesNoStore(t *testing.T) {
+	env := newMobileTestEnv(t, "", nil)
+
+	resp := env.do(t, http.MethodPost, "/api/mobile/enable", map[string]any{"mode": "lan"}, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("enable status = %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("enable Cache-Control = %q, want no-store", got)
+	}
+	resp.Body.Close()
+
+	resp = env.do(t, http.MethodGet, "/api/mobile/status", nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("status Cache-Control = %q, want no-store", got)
+	}
+	status := decodeResponse[mobileStatusResponse](t, resp)
+	if status.Pairing == nil {
+		t.Fatal("status missing pairing code")
+	}
+
+	resp = env.do(t, http.MethodPost, "/api/mobile/pair", nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("pair status = %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("pair Cache-Control = %q, want no-store", got)
+	}
+	rotated := decodeResponse[pairingResponse](t, resp)
+
+	resp = exchangeCode(t, env, rotated.Code)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("exchange status = %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("exchange Cache-Control = %q, want no-store", got)
+	}
+	resp.Body.Close()
+}
+
 func TestMobileTailscaleOwnerLoginAuthorized(t *testing.T) {
 	env := newMobileTestEnv(t, "", configureFakeTailscale)
 

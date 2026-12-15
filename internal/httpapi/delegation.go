@@ -578,6 +578,7 @@ func (s *Server) runDelegated(ctx context.Context, turn *turnState, task *delega
 		CWD:       child.CWD,
 		Model:     model,
 		Prompt:    taskText,
+		Busy:      s.mcpBusy(child.ID),
 	}
 	if cp, ok := p.(provider.CapableProvider); ok {
 		if cp.Capabilities().SupportsMCP {

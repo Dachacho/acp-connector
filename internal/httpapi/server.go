@@ -95,8 +95,10 @@ type Server struct {
 	mobileTokenMu sync.Mutex
 	mobileToken   string
 
-	pairingMu    sync.Mutex
-	pairingCodes []pairingCode
+	pairingMu                 sync.Mutex
+	pairingCodes              []pairingCode
+	mobileExchangeFailures    int
+	mobileExchangeWindowStart time.Time
 
 	// attachmentsDir roots the per-thread image bytes on disk.
 	attachmentsDir string
@@ -118,10 +120,15 @@ type Server struct {
 	hubs  map[string]*hub
 	turns map[string]*turnState
 	tasks map[string]*delegateTask
+	// mcpCalls counts in-flight MCP tool calls per calling thread, so a turn
+	// blocked in one (ask_question, a task wait) is not mistaken for idle.
+	mcpCalls map[string]int
 	// wakes holds finished delegated tasks owed to a busy parent (wake.go).
 	wakes map[string][]*delegateTask
-	// taskWaitLimit overrides defaultTaskWaitLimit (tests).
+	// taskWaitLimit overrides defaultTaskWaitLimit and cancelWait overrides
+	// cancelReleaseWait (tests).
 	taskWaitLimit time.Duration
+	cancelWait    time.Duration
 	questions     map[string]*pendingQuestionState
 	threadUsage   map[string]*usageRecord
 	nativeMirrors map[string]*nativeMirror
@@ -184,6 +191,7 @@ func New(cfg Config) *Server {
 		queues:             make(map[string]*promptQueue),
 		tasks:              make(map[string]*delegateTask),
 		wakes:              make(map[string][]*delegateTask),
+		mcpCalls:           make(map[string]int),
 		questions:          make(map[string]*pendingQuestionState),
 		threadUsage:        make(map[string]*usageRecord),
 		nativeMirrors:      make(map[string]*nativeMirror),
@@ -293,7 +301,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/mobile/disable", s.handleMobileDisable)
 	s.mux.HandleFunc("POST /api/mobile/pair", s.handleMobilePair)
 	s.mux.HandleFunc("POST /api/mobile/pair/exchange", s.handleMobilePairExchange)
-	s.mux.Handle("POST /mcp", mcp.NewServer(s))
+	s.mux.Handle("POST /mcp", s.trackMCP(mcp.NewServer(s)))
 }
 
 // ServeHTTP applies cross-site protection, the internal MCP secret, and the
@@ -540,6 +548,37 @@ func (s *Server) tailscaleSameSiteAllowed(r *http.Request) bool {
 		}
 	}
 	return true
+}
+
+// trackMCP counts the request as an in-flight MCP call of its thread.
+func (s *Server) trackMCP(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		thread := strings.TrimSpace(firstNonEmpty(r.URL.Query().Get("thread_id"), r.Header.Get("X-Thread-ID")))
+		if thread == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		s.mu.Lock()
+		s.mcpCalls[thread]++
+		s.mu.Unlock()
+		defer func() {
+			s.mu.Lock()
+			if s.mcpCalls[thread]--; s.mcpCalls[thread] <= 0 {
+				delete(s.mcpCalls, thread)
+			}
+			s.mu.Unlock()
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+// mcpBusy reports whether threadID has an MCP tool call in flight.
+func (s *Server) mcpBusy(threadID string) func() bool {
+	return func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.mcpCalls[threadID] > 0
+	}
 }
 
 // allowedHost blocks DNS rebinding: a hostile page whose domain resolves to

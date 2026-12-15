@@ -16,9 +16,12 @@ import (
 )
 
 const (
-	subagentLimit      = 280
-	summaryLimit       = 2000
-	cancelReleaseWait  = 5 * time.Second
+	subagentLimit = 280
+	summaryLimit  = 2000
+	// cancelReleaseWait must outlast every provider's own cancel bound (ACP
+	// waits 10s for the agent, OpenCode 3s cancel + 3s drain) so Stop
+	// normally returns with the slot already free.
+	cancelReleaseWait  = 15 * time.Second
 	cancelProviderWait = 3 * time.Second
 	subagentThrottle   = 200 * time.Millisecond
 	// A native subagent's live tool list is bounded so a long-lived ACP
@@ -558,6 +561,7 @@ func (s *Server) runTurn(
 		Model:       model,
 		Prompt:      prompt,
 		Attachments: attachments,
+		Busy:        s.mcpBusy(thread.ID),
 	}
 	if cp, ok := p.(provider.CapableProvider); ok {
 		if cp.Capabilities().SupportsMCP {
@@ -637,6 +641,13 @@ func (s *Server) persistTurnOutput(threadID, providerName, model string, lastSeq
 	}
 }
 
+func (s *Server) cancelReleaseWait() time.Duration {
+	if s.cancelWait > 0 {
+		return s.cancelWait
+	}
+	return cancelReleaseWait
+}
+
 func (s *Server) handleCancelTurn(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	thread, err := s.store.GetThread(id)
@@ -669,13 +680,16 @@ func (s *Server) handleCancelTurn(w http.ResponseWriter, r *http.Request) {
 		// and persist the terminal status, so an immediate resend is accepted
 		// instead of racing into a 409. runTurn normally publishes the terminal
 		// event itself; finishTurn makes this a one-time safety net.
-		if turn.waitReleased(cancelReleaseWait) {
-			s.finishTurn(s.hubFor(id), turn, id, provider.StreamEvent{
-				Type:     provider.EventDone,
-				ThreadID: id,
-				Status:   "cancelled",
-			})
+		if wait := s.cancelReleaseWait(); !turn.waitReleased(wait) {
+			// The provider ignored the cancel. Settle the UI anyway; the slot
+			// stays reserved (a resend is queued) until the provider returns.
+			s.logger.Printf("cancel %s: provider still running after %s", id, wait)
 		}
+		s.finishTurn(s.hubFor(id), turn, id, provider.StreamEvent{
+			Type:     provider.EventDone,
+			ThreadID: id,
+			Status:   "cancelled",
+		})
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true})
 }
