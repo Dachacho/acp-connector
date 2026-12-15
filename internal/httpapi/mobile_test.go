@@ -36,9 +36,10 @@ func configureFakeTailscale(cfg *mobile.Config) {
 	cfg.CommandContext = func(ctx context.Context, _ string, args ...string) *exec.Cmd {
 		if len(args) > 0 && args[0] == "status" {
 			return exec.CommandContext(ctx, "/bin/sh", "-c",
-				`printf '%s' '{"BackendState":"Running","Self":{"DNSName":"box.tailnet.ts.net."}}'`)
+				`printf '%s' '{"BackendState":"Running","Self":{"UserID":1,"DNSName":"box.tailnet.ts.net."},"User":{"1":{"LoginName":"user@example.com"}}}'`)
 		}
-		return exec.CommandContext(ctx, "/bin/sleep", "60")
+		return exec.CommandContext(ctx, "/bin/sh", "-c",
+			`printf 'Available within your tailnet:\n'; exec /bin/sleep 60`)
 	}
 }
 
@@ -410,5 +411,97 @@ func TestMobileEnableFailureStatus(t *testing.T) {
 	failed := decodeResponse[mobileStatusResponse](t, resp)
 	if failed.Enabled || !strings.Contains(failed.Error, "no private LAN IP") {
 		t.Fatalf("failed enable status = %+v", failed)
+	}
+}
+
+func TestMobileTailscaleOwnerLoginAuthorized(t *testing.T) {
+	env := newMobileTestEnv(t, "", configureFakeTailscale)
+
+	resp := env.do(t, http.MethodPost, "/api/mobile/enable", map[string]any{"mode": "tailscale"}, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("enable tailscale status = %d", resp.StatusCode)
+	}
+	enabled := decodeResponse[mobileStatusResponse](t, resp)
+	if !enabled.Enabled || enabled.Mode != mobile.ModeTailscale {
+		t.Fatalf("unexpected tailscale status: %+v", enabled)
+	}
+
+	tests := []struct {
+		name  string
+		login string
+		want  int
+	}{
+		{name: "owner login", login: "user@example.com", want: http.StatusOK},
+		{name: "owner login case-insensitive and trimmed", login: "  USER@Example.com  ", want: http.StatusOK},
+		{name: "different tailnet member", login: "mallory@example.com", want: http.StatusUnauthorized},
+		{name: "empty login", login: "  ", want: http.StatusUnauthorized},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := mobileDirectRequest(env.server, http.MethodGet, "/api/health",
+				"127.0.0.1:7337", "127.0.0.1:5555",
+				map[string]string{
+					"X-Forwarded-For":      "100.64.0.10",
+					"Tailscale-User-Login": tc.login,
+				}, "")
+			if rec.Code != tc.want {
+				t.Fatalf("health with Tailscale-User-Login %q = %d, want %d: %s",
+					tc.login, rec.Code, tc.want, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestMobileTailscaleUnknownOwnerFallsBackToToken(t *testing.T) {
+	env := newMobileTestEnv(t, "", func(cfg *mobile.Config) {
+		cfg.LookPath = func(string) (string, error) { return "/fake/tailscale", nil }
+		cfg.CommandContext = func(ctx context.Context, _ string, args ...string) *exec.Cmd {
+			if len(args) > 0 && args[0] == "status" {
+				return exec.CommandContext(ctx, "/bin/sh", "-c",
+					`printf '%s' '{"BackendState":"Running","Self":{"UserID":1,"DNSName":"box.tailnet.ts.net."}}'`)
+			}
+			return exec.CommandContext(ctx, "/bin/sh", "-c",
+				`printf 'Available within your tailnet:\n'; exec /bin/sleep 60`)
+		}
+	})
+
+	resp := env.do(t, http.MethodPost, "/api/mobile/enable", map[string]any{"mode": "tailscale"}, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("enable tailscale status = %d", resp.StatusCode)
+	}
+	enabled := decodeResponse[mobileStatusResponse](t, resp)
+	if !enabled.Enabled || enabled.Mode != mobile.ModeTailscale || enabled.Pairing == nil {
+		t.Fatalf("unexpected tailscale status: %+v", enabled)
+	}
+
+	rec := mobileDirectRequest(env.server, http.MethodGet, "/api/health",
+		"127.0.0.1:7337", "127.0.0.1:5555",
+		map[string]string{
+			"X-Forwarded-For":      "100.64.0.10",
+			"Tailscale-User-Login": "user@example.com",
+		}, "")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unknown owner tailscale-user health = %d, want 401", rec.Code)
+	}
+
+	resp = exchangeCode(t, env, enabled.Pairing.Code)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("pair exchange status = %d", resp.StatusCode)
+	}
+	exchanged := decodeResponse[struct {
+		Token string `json:"token"`
+	}](t, resp)
+	if exchanged.Token == "" {
+		t.Fatal("exchange returned empty token")
+	}
+	rec = mobileDirectRequest(env.server, http.MethodGet, "/api/health",
+		"127.0.0.1:7337", "127.0.0.1:5555",
+		map[string]string{
+			"X-Forwarded-For":      "100.64.0.10",
+			"Tailscale-User-Login": "user@example.com",
+			"Authorization":        "Bearer " + exchanged.Token,
+		}, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bearer fallback health = %d, want 200: %s", rec.Code, rec.Body.String())
 	}
 }

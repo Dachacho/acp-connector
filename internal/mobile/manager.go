@@ -64,13 +64,16 @@ type Manager struct {
 	listen         func(network, address string) (net.Listener, error)
 	onServeExit    func(error)
 
-	enabled       bool
-	mode          string
-	url           string
-	lastErr       string
-	tailscaleHost string
-	lastTailscale TailscaleInfo
-	lastLAN       LANInfo
+	enabled        bool
+	mode           string
+	url            string
+	lastErr        string
+	tailscaleHost  string
+	tailscaleOwner string
+	lastTailscale  TailscaleInfo
+	lastLAN        LANInfo
+
+	tailscaleReadyTimeout time.Duration
 
 	ts  *serveProcess
 	lan *lanServer
@@ -79,16 +82,17 @@ type Manager struct {
 // NewManager creates a Manager in the disabled state.
 func NewManager(cfg Config) *Manager {
 	m := &Manager{
-		listenAddr:     cfg.ListenAddr,
-		handler:        cfg.Handler,
-		logger:         cfg.Logger,
-		lookPath:       cfg.LookPath,
-		stat:           cfg.Stat,
-		commandContext: cfg.CommandContext,
-		detectLANIP:    cfg.DetectLANIP,
-		listen:         cfg.Listen,
-		onServeExit:    cfg.OnServeExit,
-		mode:           ModeOff,
+		listenAddr:            cfg.ListenAddr,
+		handler:               cfg.Handler,
+		logger:                cfg.Logger,
+		lookPath:              cfg.LookPath,
+		stat:                  cfg.Stat,
+		commandContext:        cfg.CommandContext,
+		detectLANIP:           cfg.DetectLANIP,
+		listen:                cfg.Listen,
+		onServeExit:           cfg.OnServeExit,
+		mode:                  ModeOff,
+		tailscaleReadyTimeout: tailscaleReadyTimeout,
 	}
 	if m.lookPath == nil {
 		m.lookPath = exec.LookPath
@@ -164,6 +168,17 @@ func (m *Manager) ActiveTailscaleHost() string {
 		return ""
 	}
 	return m.tailscaleHost
+}
+
+// ActiveTailscaleOwner returns the tailnet owner's login name while Tailscale
+// mode is active, or an empty string otherwise.
+func (m *Manager) ActiveTailscaleOwner() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.enabled || m.mode != ModeTailscale {
+		return ""
+	}
+	return m.tailscaleOwner
 }
 
 // Enabled reports whether a mobile-access mode is currently active.
@@ -242,18 +257,35 @@ func (m *Manager) enableTailscale(ctx context.Context) (Status, error) {
 	if err != nil {
 		return m.failEnable(ctx, err)
 	}
+	// Watch before the readiness wait while sp is not yet assigned to m.ts, so
+	// an early exit is observed through done and handleServeExit is a no-op.
+	sp.watch(m)
+	if err := m.waitServeReady(sp, info.DNSName); err != nil {
+		return m.failEnable(ctx, err)
+	}
 
 	dnsName := info.DNSName
+	var exitedErr error
 	m.mu.Lock()
-	m.ts = sp
-	m.enabled = true
-	m.mode = ModeTailscale
-	m.url = "https://" + dnsName
-	m.tailscaleHost = dnsName
-	m.lastErr = ""
-	m.lastTailscale = info
+	select {
+	case <-sp.done:
+		exitedErr = sp.exitError()
+	default:
+	}
+	if exitedErr == nil {
+		m.ts = sp
+		m.enabled = true
+		m.mode = ModeTailscale
+		m.url = "https://" + dnsName
+		m.tailscaleHost = dnsName
+		m.tailscaleOwner = info.OwnerLogin
+		m.lastErr = ""
+		m.lastTailscale = info
+	}
 	m.mu.Unlock()
-	sp.watch(m)
+	if exitedErr != nil {
+		return m.failEnable(ctx, exitedErr)
+	}
 
 	return m.statusFromState(ctx, false), nil
 }
@@ -349,6 +381,7 @@ func (m *Manager) stopActive() {
 	m.mode = ModeOff
 	m.url = ""
 	m.tailscaleHost = ""
+	m.tailscaleOwner = ""
 	m.mu.Unlock()
 
 	if ts != nil {

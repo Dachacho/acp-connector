@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -31,7 +32,7 @@ func TestMobileHelperProcess(t *testing.T) {
 	}
 	switch os.Args[sep+1] {
 	case "status-ok":
-		fmt.Print(`{"BackendState":"Running","Self":{"DNSName":"box.tailnet.ts.net."}}`)
+		fmt.Print(`{"BackendState":"Running","Self":{"UserID":1,"DNSName":"box.tailnet.ts.net."},"User":{"1":{"LoginName":"owner@example.com"}}}`)
 		os.Exit(0)
 	case "status-stopped":
 		fmt.Print(`{"BackendState":"Stopped","Self":{"DNSName":"box.tailnet.ts.net."}}`)
@@ -46,25 +47,43 @@ func TestMobileHelperProcess(t *testing.T) {
 		fmt.Fprintln(os.Stderr, "tailscale daemon unavailable")
 		os.Exit(1)
 	case "serve-long":
-		sig := make(chan os.Signal, 1)
-		signal.Notify(sig, os.Interrupt)
-		if os.Getenv("MOBILE_HELPER_READY") == "1" {
-			f := os.NewFile(3, "ready")
-			if f != nil {
-				_, _ = f.Write([]byte{1})
-				_ = f.Close()
-			}
-		}
-		<-sig
-		if path := os.Getenv("MOBILE_HELPER_MARKER"); path != "" {
-			_ = os.WriteFile(path, []byte("interrupt"), 0600)
-		}
-		os.Exit(0)
+		fmt.Println("Available within your tailnet:")
+		serveWaitForInterrupt()
+	case "serve-silent":
+		serveWaitForInterrupt()
+	case "serve-ready-url":
+		fmt.Println("Serving at https://box.tailnet.ts.net")
+		serveWaitForInterrupt()
+	case "serve-consent":
+		fmt.Println("To enable Serve, visit: https://login.tailscale.com/f/serve?node=node123")
+		serveWaitForInterrupt()
+	case "serve-ready-then-exit":
+		fmt.Println("Available within your tailnet:")
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		fmt.Fprintln(os.Stderr, "serve bind failed")
+		os.Exit(1)
 	case "serve-exit":
 		fmt.Fprintln(os.Stderr, "serve bind failed")
 		os.Exit(1)
 	}
 	os.Exit(2)
+}
+
+func serveWaitForInterrupt() {
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt)
+	if os.Getenv("MOBILE_HELPER_READY") == "1" {
+		f := os.NewFile(3, "ready")
+		if f != nil {
+			_, _ = f.Write([]byte{1})
+			_ = f.Close()
+		}
+	}
+	<-sig
+	if path := os.Getenv("MOBILE_HELPER_MARKER"); path != "" {
+		_ = os.WriteFile(path, []byte("interrupt"), 0600)
+	}
+	os.Exit(0)
 }
 
 func mobileHelperCommand(ctx context.Context, mode string) *exec.Cmd {
@@ -135,13 +154,36 @@ func TestParseTailscaleStatus(t *testing.T) {
 		data        string
 		wantRunning bool
 		wantDNS     string
+		wantOwner   string
 		wantErr     bool
 	}{
 		{
-			name:        "running trims trailing dot",
-			data:        `{"BackendState":"Running","Self":{"DNSName":"box.tailnet.ts.net."}}`,
+			name:        "running trims trailing dot and extracts owner",
+			data:        `{"BackendState":"Running","Self":{"UserID":1,"DNSName":"box.tailnet.ts.net."},"User":{"1":{"LoginName":"owner@example.com"},"2":{"LoginName":"other@example.com"}}}`,
 			wantRunning: true,
 			wantDNS:     "box.tailnet.ts.net",
+			wantOwner:   "owner@example.com",
+		},
+		{
+			name:        "owner with numeric key from Self UserID",
+			data:        `{"BackendState":"Running","Self":{"UserID":4242,"DNSName":"box.tailnet.ts.net."},"User":{"4242":{"LoginName":"  boss@example.com  "}}}`,
+			wantRunning: true,
+			wantDNS:     "box.tailnet.ts.net",
+			wantOwner:   "boss@example.com",
+		},
+		{
+			name:        "missing User map leaves owner empty",
+			data:        `{"BackendState":"Running","Self":{"UserID":1,"DNSName":"box.tailnet.ts.net."}}`,
+			wantRunning: true,
+			wantDNS:     "box.tailnet.ts.net",
+			wantOwner:   "",
+		},
+		{
+			name:        "missing owner entry leaves owner empty",
+			data:        `{"BackendState":"Running","Self":{"UserID":1,"DNSName":"box.tailnet.ts.net."},"User":{"2":{"LoginName":"other@example.com"}}}`,
+			wantRunning: true,
+			wantDNS:     "box.tailnet.ts.net",
+			wantOwner:   "",
 		},
 		{
 			name:        "stopped",
@@ -157,7 +199,7 @@ func TestParseTailscaleStatus(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			running, dns, err := parseTailscaleStatus([]byte(tc.data))
+			running, dns, owner, err := parseTailscaleStatus([]byte(tc.data))
 			if tc.wantErr {
 				if err == nil {
 					t.Fatal("expected error, got nil")
@@ -167,8 +209,9 @@ func TestParseTailscaleStatus(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if running != tc.wantRunning || dns != tc.wantDNS {
-				t.Fatalf("got (running=%v, dns=%q), want (%v, %q)", running, dns, tc.wantRunning, tc.wantDNS)
+			if running != tc.wantRunning || dns != tc.wantDNS || owner != tc.wantOwner {
+				t.Fatalf("got (running=%v, dns=%q, owner=%q), want (%v, %q, %q)",
+					running, dns, owner, tc.wantRunning, tc.wantDNS, tc.wantOwner)
 			}
 		})
 	}
@@ -219,7 +262,8 @@ func TestProbeTailscaleSuccess(t *testing.T) {
 	m := NewManager(cfg)
 	info := m.probeTailscale(context.Background())
 
-	if !info.Installed || !info.Running || info.DNSName != "box.tailnet.ts.net" || info.Error != "" {
+	if !info.Installed || !info.Running || info.DNSName != "box.tailnet.ts.net" ||
+		info.OwnerLogin != "owner@example.com" || info.Error != "" {
 		t.Fatalf("unexpected info: %+v", info)
 	}
 	if gotName != "/fake/tailscale" {
@@ -345,9 +389,55 @@ func TestCappedBuffer(t *testing.T) {
 	if got := b.String(); got != "hello" {
 		t.Fatalf("String() = %q, want hello", got)
 	}
+	select {
+	case <-b.Written():
+	default:
+		t.Fatal("Write did not signal Written()")
+	}
 	_, _ = b.Write([]byte("!"))
 	if got := b.String(); got != "hello" {
 		t.Fatalf("String() after cap = %q, want hello", got)
+	}
+	select {
+	case <-b.Written():
+	default:
+		t.Fatal("Write at cap did not signal Written()")
+	}
+	select {
+	case <-b.Written():
+		t.Fatal("spurious second notification")
+	default:
+	}
+}
+
+func TestFindTailscaleConsentURL(t *testing.T) {
+	tests := []struct {
+		name string
+		out  string
+		want string
+	}{
+		{
+			name: "plain url",
+			out:  "To enable Serve, visit: https://login.tailscale.com/f/serve?node=abc123\n",
+			want: "https://login.tailscale.com/f/serve?node=abc123",
+		},
+		{
+			name: "url with trailing punctuation and ansi",
+			out:  "\x1b[1mEnable at https://login.tailscale.com/f/serve?node=xyz.\x1b[0m",
+			want: "https://login.tailscale.com/f/serve?node=xyz",
+		},
+		{
+			name: "no consent url",
+			out:  "Available within your tailnet:\nhttps://box.tailnet.ts.net",
+			want: "",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := findTailscaleConsentURL(tc.out); got != tc.want {
+				t.Fatalf("findTailscaleConsentURL(%q) = %q, want %q", tc.out, got, tc.want)
+			}
+		})
 	}
 }
 
