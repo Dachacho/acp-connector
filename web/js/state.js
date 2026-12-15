@@ -151,6 +151,7 @@ export const state = {
   commands: new Map(), // cwd -> normalized CommandInfo[]
   commandsPending: new Map(), // cwd -> Promise
   threadUsage: new Map(), // threadId -> normalized usage
+  handoffPreview: null, // HandoffReport + {provider, threadId} for the composer pill
   usageSummary: null,
 };
 

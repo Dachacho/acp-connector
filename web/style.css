@@ -3408,3 +3408,34 @@ summary.diff-row:hover, .diff-file[open] summary { background: var(--hover); }
   }
   .agent-pane .subagent-messages { gap: var(--sp-6); }
 }
+
+/* Handoff preview: what the selected provider will be handed on the next send. */
+.handoff-bar { padding: var(--sp-3) var(--sp-5) 0; }
+.handoff-pill {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px var(--sp-3);
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--dim);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+.handoff-pill:hover { color: var(--text); }
+.handoff-bar.is-lossy .handoff-pill { border-color: var(--warn); color: var(--warn); }
+.handoff-text {
+  margin: var(--sp-3) 0 0;
+  max-height: 220px;
+  overflow: auto;
+  padding: var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--code-bg);
+  color: var(--dim);
+  font-size: var(--fs-xs);
+  white-space: pre-wrap;
+  word-break: break-word;
+}

@@ -8,7 +8,7 @@ import { copyText, openExternalTarget } from './markdown.js';
 import { appendTurnText, appendTurnThought, closeLightbox, disposeTurn, ensureTurn, finishTurn, handleToolEnd, handleToolStart, renderMessages, seedLiveTurn, syncMessageEditState, updateJumpButton } from './timeline.js';
 import { closeAgentPane, closeSubagentStreams, handleSubagentUpdate, registerChildren, renderSubagentBar } from './subagents.js';
 import { applySidebarState, applyThreadTitle, closeSidebar, closeThreadMenu, loadHealth, loadProjects, loadThreads, openThreadMenu, projectCard, renameThread, renderThreads, setConn, setThreadQuery, startSidebarRename, toggleResolveThread, toggleSidebar, toggleSidebarCollapsed } from './sidebar.js';
-import { addFilesToComposer, autosize, cancelTurn, clearPendingAttachments, clearPendingUserEchoes, renderContextMeter, sendMessage } from './composer.js';
+import { addFilesToComposer, autosize, cancelTurn, clearPendingAttachments, clearPendingUserEchoes, hideHandoffPreview, refreshHandoffPreview, renderContextMeter, sendMessage, toggleHandoffText } from './composer.js';
 import { applyUserMessageEvent, renderQueueBar } from './queue.js';
 import { browseDraftFolder, closeDraft, closeDraftFolderPop, discardNewThreadDraft, draftFolderOpen, openDraftThread, setDraftBranch, setDraftCwd, setDraftWorktree, toggleDraftFolderPop } from './draft.js';
 import { cancelQuestion, handleQuestionEvent, handleQuestionKey, removeQuickReplies, renderQuestionModal, renderQuickReplies, submitQuestion } from './questions.js';
@@ -413,6 +413,7 @@ export function clearThread() {
   closeModelPicker();
   closeSlashPop();
   renderModelPill();
+  hideHandoffPreview();
   dom.prompt.value = '';
   dom.prompt.placeholder = 'Select or create a thread to start…';
   autosize();
@@ -478,6 +479,7 @@ export async function selectThread(id) {
   removeQuickReplies();
   closeModelPicker();
   closeSlashPop();
+  hideHandoffPreview();
   syncCommandsForThread(listThread);
   dom.prompt.value = getDraft(id);
   autosize();
@@ -641,6 +643,7 @@ export async function loadThreadDetail(id, retry = 0) {
 
   registerChildren(children, id);
   renderModelPill();
+  refreshHandoffPreview();
   /* The snapshot replaces every bubble, so optimistic echoes are stale. */
   clearPendingUserEchoes(id);
   renderMessages(messages, hasMore);
@@ -752,6 +755,7 @@ export function handleStreamEvent(event) {
       } else {
         renderQuickReplies();
         refreshCheckpoint(threadId);
+        refreshHandoffPreview();
       }
       break;
     }
@@ -799,7 +803,7 @@ export function cacheDom() {
     'wrapCodeBtn', 'copyCodeBtn', 'openExternalBtn', 'closeCodeBtn', 'toasts',
     'questionOverlay', 'questionModal', 'questionTitle',
     'questionBody', 'submitQuestionBtn', 'cancelQuestionBtn', 'closeQuestionBtn',
-    'slashPop', 'ctxMeter', 'ctxFill', 'ctxText',
+    'slashPop', 'ctxMeter', 'ctxFill', 'ctxText', 'handoffBar', 'handoffPill', 'handoffText',
     'gitMenuBtn', 'gitMenuPop', 'diffBtn', 'diffBadge', 'diffDrawer', 'diffBody', 'diffTotals', 'closeDiffBtn', 'refreshDiffBtn',
     'usageDrawer', 'usageBody',
     'refreshUsageBtn', 'closeUsageBtn',
@@ -1054,6 +1058,7 @@ export function wireEvents() {
   });
   dom.diffDrawer.addEventListener('close', () => dom.diffBody.replaceChildren());
   dom.ctxMeter?.addEventListener('click', openUsageDrawer);
+  dom.handoffPill?.addEventListener('click', toggleHandoffText);
   dom.usageBtn?.addEventListener('click', openUsageDrawer);
   dom.refreshUsageBtn?.addEventListener('click', loadUsage);
   dom.closeUsageBtn?.addEventListener('click', () => closeUsageDrawer());
@@ -1236,6 +1241,7 @@ export async function changeModel(selection) {
      provider for the next queued or steered prompt. */
   if (isThreadRunning(threadId) && state.currentThread?.provider && selection.provider !== state.currentThread.provider) {
     toast(`Next prompt: ${providerLabel(selection.provider)} · ${modelLabel(selection.provider, selection.model)}`, 'info', 2200);
+    refreshHandoffPreview();
     return;
   }
 
@@ -1246,6 +1252,7 @@ export async function changeModel(selection) {
       state.currentThread.model = selection.model;
     }
     renderThreads();
+    refreshHandoffPreview();
     toast(`${providerLabel(selection.provider)} · ${modelLabel(selection.provider, selection.model)}`, 'info', 2200);
   } catch (err) {
     if (state.currentThreadId === threadId) {

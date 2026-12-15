@@ -138,6 +138,10 @@
         <div class="composer-shell" id="composerShell">
           <div class="queue-bar" id="queueBar" role="region" aria-label="Queued prompts" hidden></div>
           <div class="slash-pop" id="slashPop" role="listbox" aria-label="Slash commands and skills" hidden></div>
+          <div class="handoff-bar" id="handoffBar" hidden>
+            <button class="handoff-pill" id="handoffPill" type="button" aria-expanded="false" aria-controls="handoffText" title="Show exactly what the next model will receive"></button>
+            <pre class="handoff-text" id="handoffText" hidden></pre>
+          </div>
           <div class="attachment-tray" id="attachmentTray" aria-label="Attached images" hidden></div>
           <textarea id="promptInput" rows="1" placeholder="Select or create a thread to start…" disabled aria-label="Message"></textarea>
           <div class="composer-tools">

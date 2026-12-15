@@ -8,7 +8,7 @@ import { renderEmptyState, renderTopbarMeta, selectThread, setRunningUI } from '
 import { renderModelPill, closeModelPicker } from './model-picker.js';
 import { loadCommands, syncCommandsForThread, closeSlashPop } from './commands.js';
 import { renderQuestionModal } from './questions.js';
-import { autosize, revokeAttachmentUrls, clearPendingAttachments, renderAttachmentTray, sendMessage } from './composer.js';
+import { autosize, revokeAttachmentUrls, clearPendingAttachments, hideHandoffPreview, renderAttachmentTray, sendMessage } from './composer.js';
 import { disposeTurn } from './timeline.js';
 
 /* -------------------------------------------------------------- new thread */
@@ -99,6 +99,7 @@ export function openDraftThread(prefill) {
   clearPendingAttachments();
   closeModelPicker();
   closeSlashPop();
+  hideHandoffPreview();
   renderQuestionModal();
   dom.prompt.value = '';
   autosize();

@@ -16,7 +16,9 @@ const LISTEN_PREFIX = 'E2E_LISTENING ';
 const TRANSIENT_NETWORK = /net::ERR_(CONNECTION_REFUSED|CONNECTION_RESET|EMPTY_RESPONSE|CONNECTION_CLOSED|INCOMPLETE_CHUNKED_ENCODING|NETWORK_CHANGED)|Failed to load resource|Failed to fetch|EventSource/i;
 
 export class Daemon {
-  constructor() {
+  /** @param {string[]} [extraArgs] extra e2e-server flags */
+  constructor(extraArgs = []) {
+    this.extraArgs = extraArgs;
     this.dir = mkdtempSync(join(tmpdir(), 'acp-e2e-'));
     this.db = join(this.dir, 'state.db');
     this.workspace = join(this.dir, 'workspace');
@@ -53,7 +55,7 @@ export class Daemon {
 
   #spawnOnce() {
     const addr = `127.0.0.1:${this.port}`;
-    const proc = spawn(SERVER_BIN, ['-db', this.db, '-addr', addr, '-project-root', this.workspace], {
+    const proc = spawn(SERVER_BIN, ['-db', this.db, '-addr', addr, '-project-root', this.workspace, ...this.extraArgs], {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     this.proc = proc;
@@ -108,8 +110,11 @@ export class Daemon {
 }
 
 export const test = base.extend({
-  daemon: async ({}, use, testInfo) => {
-    const daemon = new Daemon();
+  /* Extra e2e-server flags, set per spec with test.use({ daemonArgs: [...] }). */
+  daemonArgs: [[], { option: true }],
+
+  daemon: async ({ daemonArgs }, use, testInfo) => {
+    const daemon = new Daemon(daemonArgs);
     await daemon.start();
     try {
       await use(daemon);

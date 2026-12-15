@@ -243,6 +243,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/threads/{id}/queue/resume", s.handleResumeQueue)
 	s.mux.HandleFunc("POST /api/threads/{id}/queue/{qid}/send-now", s.handleSendNow)
 	s.mux.HandleFunc("GET /api/threads/{id}/events", s.handleEvents)
+	s.mux.HandleFunc("GET /api/threads/{id}/handoff", s.handleHandoffPreview)
 	s.mux.HandleFunc("GET /api/threads/{id}/checkpoint", s.handleCheckpoint)
 	s.mux.HandleFunc("POST /api/threads/{id}/revert", s.handleRevert)
 	s.mux.HandleFunc("GET /api/threads/{id}/git/status", s.gitAction(gitStatus))
