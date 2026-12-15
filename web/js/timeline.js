@@ -167,6 +167,7 @@ export function renderMessages(messages, hasMore = false) {
   persistedSubCards.clear();
   dom.messagesInner.replaceChildren(historyFragment(messages, hasMore));
   /* Any in-flight streamed turn was just replaced; start fresh on the next delta. */
+  disposeTurn(state.turn);
   state.turn = null;
   state.lastAssistantText = '';
   renderQuickReplies();
@@ -598,14 +599,24 @@ export function updateJumpButton() {
   button.hidden = !(state.currentThreadId && away);
 }
 
-export function finishTurn(turn) {
-  if (!turn || turn.finished) return;
-  turn.finished = true;
-
+export function disposeTurn(turn) {
+  if (!turn) return;
   if (turn.renderTimer) {
     clearTimeout(turn.renderTimer);
     turn.renderTimer = 0;
   }
+  if (turn.thoughtFrame) {
+    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(turn.thoughtFrame);
+    else clearTimeout(turn.thoughtFrame);
+    turn.thoughtFrame = 0;
+  }
+}
+
+export function finishTurn(turn) {
+  if (!turn || turn.finished) return;
+  turn.finished = true;
+  disposeTurn(turn);
+
   if (turn.textEl) {
     renderMarkdownInto(turn.textEl, turn.textRaw);
     turn.mdCache = null;
@@ -613,11 +624,6 @@ export function finishTurn(turn) {
       turn.textEl.remove();
       turn.textEl = null;
     }
-  }
-  if (turn.thoughtFrame) {
-    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(turn.thoughtFrame);
-    else clearTimeout(turn.thoughtFrame);
-    turn.thoughtFrame = 0;
   }
   flushTurnThought(turn, true);
 

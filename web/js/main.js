@@ -5,7 +5,7 @@ import { closeAllStreams, closeEvents, closeThreadStream, connectEvents } from '
 import { isStaleTurnEvent, liveTurnFromSnapshot, mergeLiveTurn } from './live.js';
 import { normalizeModels, normalizeThreadDetail, resolveModels } from './normalize.js';
 import { copyText, openExternalTarget } from './markdown.js';
-import { appendTurnText, appendTurnThought, closeLightbox, ensureTurn, finishTurn, handleToolEnd, handleToolStart, renderMessages, seedLiveTurn, syncMessageEditState, updateJumpButton } from './timeline.js';
+import { appendTurnText, appendTurnThought, closeLightbox, disposeTurn, ensureTurn, finishTurn, handleToolEnd, handleToolStart, renderMessages, seedLiveTurn, syncMessageEditState, updateJumpButton } from './timeline.js';
 import { closeAgentPane, closeSubagentStreams, handleSubagentUpdate, registerChildren, renderSubagentBar } from './subagents.js';
 import { applySidebarState, applyThreadTitle, closeSidebar, closeThreadMenu, loadHealth, loadProjects, loadThreads, openThreadMenu, projectCard, renameThread, renderThreads, setConn, setThreadQuery, startSidebarRename, toggleResolveThread, toggleSidebar, toggleSidebarCollapsed } from './sidebar.js';
 import { addFilesToComposer, autosize, cancelTurn, clearPendingAttachments, clearPendingUserEchoes, renderContextMeter, sendMessage } from './composer.js';
@@ -392,6 +392,7 @@ export function clearThread() {
   state.currentChildren = [];
   state.loadingId = null;
   state.detailLoaded = false;
+  disposeTurn(state.turn);
   state.turn = null;
   state.lastAssistantText = '';
   state.messages = [];
@@ -462,6 +463,7 @@ export async function selectThread(id) {
   state.currentThread = listThread || null;
   state.currentChildren = [];
   state.detailLoaded = false;
+  disposeTurn(state.turn);
   state.turn = null;
   state.lastAssistantText = '';
   state.messages = [];
