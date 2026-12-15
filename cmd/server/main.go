@@ -291,13 +291,20 @@ func parseConfig() config {
 // is spawned.
 func ensureOpenCode(ctx context.Context, baseURL, password string, auto bool, logger *log.Logger) (string, func()) {
 	noop := func() {}
-	switch probeOpenCode(ctx, baseURL, password) {
+	switch state, status := probeOpenCode(ctx, baseURL, password); state {
 	case openCodeUp:
 		return password, noop
-	case openCodeUnauthorized:
+	case openCodeInvalidURL:
+		logger.Printf("invalid opencode URL %q: expected http(s)://host[:port]; OpenCode requests will fail", baseURL)
+		return password, noop
+	case openCodeRejected:
 		// The port is taken by a server we cannot use; spawning another one
 		// would only fail to bind. Surface the misconfiguration instead.
-		logger.Printf("opencode at %s rejected credentials: check OPENCODE_PASSWORD; OpenCode requests will fail", baseURL)
+		if status == http.StatusUnauthorized {
+			logger.Printf("opencode at %s rejected credentials (HTTP 401): check OPENCODE_PASSWORD; OpenCode requests will fail", baseURL)
+		} else {
+			logger.Printf("opencode at %s returned HTTP %d: check OPENCODE_URL or what owns the port; OpenCode requests will fail", baseURL, status)
+		}
 		return password, noop
 	}
 	if !auto {
@@ -358,12 +365,12 @@ func ensureOpenCode(ctx context.Context, baseURL, password string, auto bool, lo
 	ticker := time.NewTicker(150 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		switch probeOpenCode(ctx, baseURL, generated) {
+		switch state, status := probeOpenCode(ctx, baseURL, generated); state {
 		case openCodeUp:
 			return generated, stop
-		case openCodeUnauthorized:
+		case openCodeRejected:
 			// Another server owns the port and does not accept our password.
-			logger.Printf("auto-opencode: %s is served by another process that rejected the generated password", baseURL)
+			logger.Printf("auto-opencode: %s is served by another process (HTTP %d)", baseURL, status)
 			stop()
 			return password, noop
 		}
@@ -387,31 +394,34 @@ type openCodeProbe int
 const (
 	openCodeDown openCodeProbe = iota
 	openCodeUp
-	openCodeUnauthorized
+	openCodeRejected
+	openCodeInvalidURL
 )
 
 // probeOpenCode reports whether OpenCode answers at baseURL with the given
-// password. A 401 is distinct from "down": the server exists but is unusable.
-func probeOpenCode(ctx context.Context, baseURL, password string) openCodeProbe {
+// password, along with the HTTP status code when a response was received.
+// Any non-2xx is distinct from "down": the server exists but is unusable
+// (wrong password, or another service owns the port).
+func probeOpenCode(ctx context.Context, baseURL, password string) (openCodeProbe, int) {
 	reqCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, baseURL+"/api/info", nil)
-	if err != nil {
-		return openCodeDown
+	if err != nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") || req.URL.Host == "" {
+		return openCodeInvalidURL, 0
 	}
 	if password != "" {
 		req.SetBasicAuth("opencode", password)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return openCodeDown
+		return openCodeDown, 0
 	}
 	resp.Body.Close()
-	if resp.StatusCode == http.StatusUnauthorized {
-		return openCodeUnauthorized
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return openCodeRejected, resp.StatusCode
 	}
-	return openCodeUp
+	return openCodeUp, resp.StatusCode
 }
 
 // mcpBaseURL turns the listen address into a URL an ACP child can dial. A

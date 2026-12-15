@@ -116,6 +116,8 @@ func TestProbeOpenCode(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
+	notFound := httptest.NewServer(http.NotFoundHandler())
+	defer notFound.Close()
 	down := httptest.NewServer(http.NotFoundHandler())
 	downURL := down.URL
 	down.Close()
@@ -123,15 +125,21 @@ func TestProbeOpenCode(t *testing.T) {
 	cases := []struct {
 		name, url, password string
 		want                openCodeProbe
+		wantStatus          int
 	}{
-		{"accepted", srv.URL, "right", openCodeUp},
-		{"rejected", srv.URL, "wrong", openCodeUnauthorized},
-		{"down", downURL, "right", openCodeDown},
+		{"accepted", srv.URL, "right", openCodeUp, http.StatusOK},
+		{"unauthorized", srv.URL, "wrong", openCodeRejected, http.StatusUnauthorized},
+		{"not opencode", notFound.URL, "right", openCodeRejected, http.StatusNotFound},
+		{"down", downURL, "right", openCodeDown, 0},
+		{"malformed url", "http://[::1", "right", openCodeInvalidURL, 0},
+		{"missing scheme", "127.0.0.1:4096", "right", openCodeInvalidURL, 0},
+		{"empty url", "", "right", openCodeInvalidURL, 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := probeOpenCode(context.Background(), tc.url, tc.password); got != tc.want {
-				t.Fatalf("probeOpenCode = %v, want %v", got, tc.want)
+			got, status := probeOpenCode(context.Background(), tc.url, tc.password)
+			if got != tc.want || status != tc.wantStatus {
+				t.Fatalf("probeOpenCode = (%v, %d), want (%v, %d)", got, status, tc.want, tc.wantStatus)
 			}
 		})
 	}
