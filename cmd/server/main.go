@@ -252,7 +252,13 @@ func parseConfig() config {
 // is spawned.
 func ensureOpenCode(ctx context.Context, baseURL, password string, auto bool, logger *log.Logger) (string, func()) {
 	noop := func() {}
-	if openCodeReachable(ctx, baseURL, password, logger) {
+	switch probeOpenCode(ctx, baseURL, password) {
+	case openCodeUp:
+		return password, noop
+	case openCodeUnauthorized:
+		// The port is taken by a server we cannot use; spawning another one
+		// would only fail to bind. Surface the misconfiguration instead.
+		logger.Printf("opencode at %s rejected credentials: check OPENCODE_PASSWORD; OpenCode requests will fail", baseURL)
 		return password, noop
 	}
 	if !auto {
@@ -313,8 +319,14 @@ func ensureOpenCode(ctx context.Context, baseURL, password string, auto bool, lo
 	ticker := time.NewTicker(150 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if openCodeReachable(ctx, baseURL, generated, logger) {
+		switch probeOpenCode(ctx, baseURL, generated) {
+		case openCodeUp:
 			return generated, stop
+		case openCodeUnauthorized:
+			// Another server owns the port and does not accept our password.
+			logger.Printf("auto-opencode: %s is served by another process that rejected the generated password", baseURL)
+			stop()
+			return password, noop
 		}
 		if time.Now().After(deadline) {
 			logger.Printf("auto-opencode: timed out waiting for %s", baseURL)
@@ -331,26 +343,36 @@ func ensureOpenCode(ctx context.Context, baseURL, password string, auto bool, lo
 	}
 }
 
-func openCodeReachable(ctx context.Context, baseURL, password string, logger *log.Logger) bool {
+type openCodeProbe int
+
+const (
+	openCodeDown openCodeProbe = iota
+	openCodeUp
+	openCodeUnauthorized
+)
+
+// probeOpenCode reports whether OpenCode answers at baseURL with the given
+// password. A 401 is distinct from "down": the server exists but is unusable.
+func probeOpenCode(ctx context.Context, baseURL, password string) openCodeProbe {
 	reqCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, baseURL+"/api/info", nil)
 	if err != nil {
-		return false
+		return openCodeDown
 	}
 	if password != "" {
 		req.SetBasicAuth("opencode", password)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return false
+		return openCodeDown
 	}
-	defer resp.Body.Close()
+	resp.Body.Close()
 	if resp.StatusCode == http.StatusUnauthorized {
-		logger.Printf("opencode reachable at %s but rejected credentials", baseURL)
+		return openCodeUnauthorized
 	}
-	return true
+	return openCodeUp
 }
 
 // mcpBaseURL turns the listen address into a URL an ACP child can dial. A
