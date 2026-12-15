@@ -56,3 +56,58 @@ test('editing the latest user message replaces its reply while keeping earlier t
   await expect(replies.first()).toContainText('Echo: first message');
   await expect(replies.filter({ hasText: 'Echo: second message' })).toHaveCount(0);
 });
+
+test('editing a message does not get stuck when a thread reload finishes after SSE done', async ({ app, daemon, page, errors }) => {
+  await app.open();
+  await app.newThread('first message');
+  const replies = page.locator('.msg-assistant');
+  await expect(replies.last()).toContainText('Echo: first message');
+  await app.expectSettled();
+
+  await app.send('second message');
+  await expect(replies.last()).toContainText('Echo: second message');
+  await app.expectSettled();
+
+  const id = app.currentThreadId();
+  let holdSnapshots = true;
+  const captured = Promise.withResolvers();
+  const deliver = Promise.withResolvers();
+  await page.route(`**/api/threads/${id}`, async (route) => {
+    if (!holdSnapshots || route.request().method() !== 'GET') {
+      await route.continue();
+      return;
+    }
+    const response = await route.fetch();
+    captured.resolve(await response.json());
+    await deliver.promise;
+    await route.fulfill({ response });
+  });
+
+  const users = page.locator('.msg-user');
+  const latest = users.last();
+  await latest.hover();
+  await latest.getByRole('button', { name: 'Edit message' }).click();
+  await latest.getByLabel('Edit prompt').fill('HOLD:edit-snap');
+  await latest.getByRole('button', { name: 'Resend' }).click();
+
+  try {
+    const snap = await captured.promise;
+    expect(snap.activeTurn).toBeTruthy();
+    await expect(replies.last()).toContainText('Holding edit-snap');
+    holdSnapshots = false;
+    await daemon.api('/e2e/release?key=edit-snap', { method: 'POST' });
+    await expect(replies.last()).toContainText('released');
+    await app.expectSettled();
+  } finally {
+    holdSnapshots = false;
+    deliver.resolve();
+  }
+
+  await expect(users).toHaveCount(2);
+  await expect(users.last()).toContainText('HOLD:edit-snap');
+  await expect(replies).toHaveCount(2);
+  await expect(replies.first()).toContainText('Echo: first message');
+  await expect(replies.last()).toContainText('Holding edit-snap released');
+  await app.expectSettled();
+  errors.expectNone();
+});

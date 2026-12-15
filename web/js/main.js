@@ -304,6 +304,11 @@ export function markThreadRunning(threadId) {
   }
   const changed = !state.runningThreads.has(threadId);
   state.runningThreads.add(threadId);
+  if (changed) {
+    threadEpoch.set(threadId, (threadEpoch.get(threadId) || 0) + 1);
+    const stream = state.streams.get(threadId);
+    if (stream) stream.pendingSnapshot = null;
+  }
   const listed = state.threads.find((thread) => thread.id === threadId);
   if (listed && listed.status !== 'running') listed.status = 'running';
   if (state.currentThread?.id === threadId) state.currentThread.status = 'running';
@@ -574,10 +579,21 @@ export function renderCheckpoint(id, checkpoint) {
   dom.messagesInner.appendChild(bar);
 }
 
-export async function loadThreadDetail(id) {
+let detailLoadSeq = 0;
+const threadEpoch = new Map();
+
+export async function loadThreadDetail(id, retry = 0) {
+  const loadSeq = ++detailLoadSeq;
+  const epochAtStart = threadEpoch.get(id) || 0;
   const { thread, messages, hasMore, children, activeTurn, usage, pendingQuestion, queue, queuePaused, checkpoint, worktreeMissing } = await fetchThreadDetail(id);
-  if (state.currentThreadId !== id) return;
+  if (state.currentThreadId !== id || loadSeq !== detailLoadSeq) return;
   if (!thread) throw new Error('Thread not found.');
+  /* A turn started or finished over SSE while this GET was in flight; applying
+     the pre-transition snapshot would either wipe the new turn or resurrect a
+     stuck streaming bubble. Re-fetch the current state instead. */
+  if ((threadEpoch.get(id) || 0) !== epochAtStart && retry < 3) {
+    return loadThreadDetail(id, retry + 1);
+  }
 
   state.currentThread = thread;
   state.worktreeMissing = Boolean(worktreeMissing);
@@ -650,6 +666,7 @@ export async function loadThreadDetail(id) {
 export function endRunning(threadId, status = 'idle') {
   const id = threadId || state.currentThreadId;
   if (!id) return;
+  threadEpoch.set(id, (threadEpoch.get(id) || 0) + 1);
   state.runningThreads.delete(id);
   state.cancelling.delete(id);
   state.liveTurns.delete(id);
