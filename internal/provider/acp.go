@@ -24,6 +24,14 @@ const (
 	// acpCancelWaitTimeout bounds how long a cancelled prompt may wait for the
 	// agent's terminal response before the turn is released anyway.
 	acpCancelWaitTimeout = 10 * time.Second
+	// defaultACPWriteTimeout bounds one stdin write. An agent that stops
+	// reading its stdin for this long is wedged; its process is killed so
+	// every caller blocked on it is released.
+	defaultACPWriteTimeout = 10 * time.Second
+	// defaultACPDrainWait bounds how long a new turn waits for the previous
+	// turn on the same session to really finish after a cancel or idle
+	// timeout released it. Past it the agent is treated as wedged.
+	defaultACPDrainWait = 60 * time.Second
 	// acpReadDrainWait bounds how long process exit waits for the stdout reader
 	// to drain the final record before state is cleared anyway.
 	acpReadDrainWait = 5 * time.Second
@@ -75,8 +83,13 @@ type ACPConfig struct {
 	// turns. Defaults to 10m.
 	IdleTimeout time.Duration
 	// TurnIdleTimeout aborts one turn after this long with no session updates.
-	// Defaults to 4m; tests inject short values.
+	// Defaults to 4m; tests inject short values. SendParams.Busy suspends it.
 	TurnIdleTimeout time.Duration
+	// WriteTimeout bounds one stdin write (default 10s); DrainWait bounds the
+	// wait for a released turn's prompt to finish (default 60s). Tests inject
+	// short values.
+	WriteTimeout time.Duration
+	DrainWait    time.Duration
 	// OnReap is invoked after an idle child process has been killed so the
 	// caller can mark cached session IDs stale.
 	OnReap func()
@@ -138,6 +151,11 @@ type ACPProvider struct {
 	// the pending idle close; both are guarded by mu.
 	sessionBusy   map[string]int
 	sessionTimers map[string]*time.Timer
+	// draining holds sessions whose turn was released (cancel or idle
+	// timeout) before the agent answered session/prompt. The channel closes
+	// once that prompt is really over; the next turn on the session waits
+	// for it so late updates never leak into it and prompts never overlap.
+	draining map[string]chan struct{}
 	// closeMu serializes an idle session/close with the next turn's lookup,
 	// so a close can never land after that turn reloaded the session.
 	closeMu        sync.Mutex
@@ -249,6 +267,7 @@ func NewACP(cfg ACPConfig) *ACPProvider {
 		sessions:      make(map[string]string),
 		sessionCost:   make(map[string]float64),
 		sessionBusy:   make(map[string]int),
+		draining:      make(map[string]chan struct{}),
 		sessionTimers: make(map[string]*time.Timer),
 		caps:          Capabilities{SupportsMCP: true, SupportsImages: true, PersistentSessions: cfg.PersistentSessions},
 		broker:        newSessionBroker[acpEnvelope](),
@@ -378,6 +397,13 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 	if err := o.ensureStarted(ctx); err != nil {
 		return p.SessionID, "", nil, err
 	}
+	if err := o.awaitDrain(ctx, p.SessionID); err != nil {
+		return p.SessionID, "", nil, err
+	}
+	// A wedged agent killed by awaitDrain is restarted here.
+	if err := o.ensureStarted(ctx); err != nil {
+		return p.SessionID, "", nil, err
+	}
 
 	caps := o.Capabilities()
 	if len(p.Attachments) > 0 && !caps.SupportsImages {
@@ -489,7 +515,14 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 	}
 
 	updates, unsubscribe := o.subscribe(sessionID)
-	defer unsubscribe()
+	// handedOff moves the subscription and the pending prompt to a drain
+	// goroutine when the turn is released before the agent answered.
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			unsubscribe()
+		}
+	}()
 
 	// Prompt content blocks: a text block plus one image block per attachment.
 	// ACP `promptCapabilities.image: true` is verified in docs/PROTOCOL.md §2.3.
@@ -517,7 +550,15 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 	if err != nil {
 		return sessionID, "", nil, err
 	}
-	defer o.removePending(promptKey)
+	defer func() {
+		if !handedOff {
+			o.removePending(promptKey)
+		}
+	}()
+	release := func() {
+		handedOff = true
+		o.startDrain(sessionID, promptKey, responses, updates, unsubscribe, procDone)
+	}
 
 	turn := newACPTurn(p.ThreadID, p.Model, emit)
 	turn.provider = o.cfg.Name
@@ -618,9 +659,17 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 			cancelTimer = time.NewTimer(acpCancelWaitTimeout)
 			cancelWait = cancelTimer.C
 		case <-cancelWait:
+			release()
 			return sessionID, turn.text(), turn.summaries, ctx.Err()
 		case <-idle.C:
+			if turn.hasActiveTools() || (p.Busy != nil && p.Busy()) {
+				// A running tool call or long blocking MCP call (ask_question,
+				// bounded task wait) is in flight: silence is expected.
+				idle.Reset(o.cfg.TurnIdleTimeout)
+				continue
+			}
 			_ = o.sendNotification("session/cancel", map[string]any{"sessionId": sessionID})
+			release()
 			return sessionID, turn.text(), turn.summaries,
 				fmt.Errorf("acp: turn idle for %s with no updates", o.cfg.TurnIdleTimeout)
 		case env := <-updates:
@@ -645,12 +694,17 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 	}
 }
 
-// Cancel sends the session/cancel notification (no response is expected).
+// Cancel sends the session/cancel notification (no response is expected),
+// giving up when ctx ends.
 func (o *ACPProvider) Cancel(ctx context.Context, sessionID string) error {
 	if sessionID == "" {
 		return nil
 	}
-	err := o.sendNotification("session/cancel", map[string]any{"sessionId": sessionID})
+	err := o.writeMessageCtx(ctx, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/cancel",
+		"params":  map[string]any{"sessionId": sessionID},
+	})
 	if errors.Is(err, errNoProcess) {
 		return nil // nothing spawned, nothing to cancel
 	}

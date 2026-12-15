@@ -350,6 +350,10 @@ type SendParams struct {
 	// Attachments are images read from disk only while building the outbound
 	// request.
 	Attachments []ImageAttachment
+	// Busy reports whether the caller has a long blocking tool call of its
+	// own in flight for this turn (for example ask_question). Providers do
+	// not treat silence as an idle turn while it returns true.
+	Busy func() bool
 }
 
 // Capabilities describes optional runtime features a provider supports so the

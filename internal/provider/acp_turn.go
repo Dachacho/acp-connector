@@ -17,6 +17,7 @@ type acpTurn struct {
 	toolNames   map[string]string
 	toolSummary map[string]string
 	toolStarted map[string]bool
+	activeTools map[string]struct{}
 	contextUsed int64
 	contextSize int64
 	// costSeen is the cumulative session cost already accounted for, so a
@@ -64,8 +65,11 @@ func (t *acpTurn) ensureToolMaps() {
 		t.toolNames = make(map[string]string)
 		t.toolSummary = make(map[string]string)
 		t.toolStarted = make(map[string]bool)
+		t.activeTools = make(map[string]struct{})
 	}
 }
+
+func (t *acpTurn) hasActiveTools() bool { return len(t.activeTools) > 0 }
 
 func (t *acpTurn) text() string { return t.builder.String() }
 
@@ -245,6 +249,7 @@ func (t *acpTurn) startTool(u acpUpdatePayload) {
 		t.toolNames[id] = name
 		t.toolSummary[id] = summary
 		t.toolStarted[id] = true
+		t.activeTools[id] = struct{}{}
 	}
 	t.emit(StreamEvent{
 		Type:     EventToolStart,
@@ -257,6 +262,7 @@ func (t *acpTurn) startTool(u acpUpdatePayload) {
 
 func (t *acpTurn) finishTool(u acpUpdatePayload) {
 	id := strings.TrimSpace(u.ToolCallID)
+	delete(t.activeTools, id)
 	name := strings.TrimSpace(u.Name)
 	if name == "" {
 		name = t.toolNames[id]

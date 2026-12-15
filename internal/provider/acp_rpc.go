@@ -406,23 +406,7 @@ func (o *ACPProvider) sendNotification(method string, params any) error {
 }
 
 func (o *ACPProvider) writeMessage(value any) error {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-
-	o.mu.Lock()
-	transport := o.transport
-	o.mu.Unlock()
-	if transport == nil || transport.Stdin == nil {
-		return errNoProcess
-	}
-
-	o.writeMu.Lock()
-	defer o.writeMu.Unlock()
-	_, err = transport.Stdin.Write(data)
-	return err
+	return o.writeMessageCtx(context.Background(), value)
 }
 
 // pendingKey distinguishes a string id ("1") from a numeric id (1). JSON-RPC
