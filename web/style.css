@@ -3215,8 +3215,24 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
 
 @media (hover: hover) and (min-width: 769px) {
   .thread-row:not(:hover):not(:focus-within) .thread-open { padding-right: 10px; }
-  .thread-row:not(:hover):not(:focus-within) .thread-tail { position: static; transform: none; background: none; padding: 0; }
-  .thread-row:not(:hover):not(:focus-within) .thread-worktree { max-width: 72px; }
+  /* Keep the tail in flow on desktop for every row state. Hover/focus swaps
+     in the row actions beside it (padding-right reserves their slot), so the
+     time and worktree pill stay put instead of fading out and flickering. */
+  .thread-row:not(:hover):not(:focus-within) .thread-tail,
+  .thread-row:hover .thread-tail,
+  .thread-row:focus-within .thread-tail {
+    position: static;
+    transform: none;
+    background: none;
+    padding: 0;
+    opacity: 1;
+    visibility: visible;
+  }
+  .thread-row:has(.thread-rename) .thread-tail { opacity: 0; visibility: hidden; }
+  .thread-row:not(:hover):not(:focus-within) .thread-worktree,
+  .thread-row:hover .thread-worktree,
+  .thread-row:focus-within .thread-worktree,
+  .thread-row.is-active .thread-worktree { max-width: 72px; }
 }
 
 @media (hover: none) {
