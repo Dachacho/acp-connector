@@ -11,6 +11,7 @@ test('Git drawer shows totals and only renders patch text while expanded', () =>
     { path: 'new', untracked: true, added: 0, deleted: 0 },
   ] });
   assert.match(textOf(dom.diffTotals), /2 files.*\+2.*−1/);
+  assert.equal(dom.diffBody.querySelector(".diff-tag").textContent, "Untracked");
   const row = dom.diffBody.children[0];
   assert.doesNotMatch(textOf(row), /<img>/);
   row.open = true;

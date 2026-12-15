@@ -642,7 +642,6 @@ kbd {
 .topbar-controls { display: flex; align-items: center; gap: var(--sp-2); flex: none; }
 .topbar-controls .btn { height: 26px; padding: 0 var(--sp-4); font-size: var(--fs-xs); }
 .topbar-controls .icon-btn { width: 28px; height: 28px; }
-#diffBtn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; width: auto; min-width: 28px; padding: 0 5px; }
 #diffBadge { display: inline-flex; gap: 5px; font: 500 var(--fs-xs)/1 var(--mono); }
 /* Expand lives in the topbar only while the sidebar is hidden; connection
    status lives behind the overflow trigger. The compound selectors outrank
@@ -680,23 +679,59 @@ kbd {
   z-index: 60;
   animation: model-pop-in 120ms var(--ease-out);
 }
-.git-wrap:has(#gitMenuBtn[hidden]) { display: none; }
+.git-wrap { position: relative; display: flex; border-radius: 9px; background: var(--surface); box-shadow: inset 0 0 0 1px var(--line-strong); }
+.git-wrap:not(:has(button:not([hidden]))) { display: none; }
+#gitMenuBtn, #diffBtn { display: inline-flex; justify-content: center; align-items: center; gap: 6px; width: auto; padding: 0 10px; color: var(--text); border-radius: inherit; font-size: var(--fs-sm); }
+#diffBtn:not([hidden]) + #gitMenuBtn { border-left: 1px solid var(--line-strong); border-radius: 0 9px 9px 0; }
+#diffBtn:has(+ #gitMenuBtn:not([hidden])) { border-radius: 9px 0 0 9px; }
+#gitMenuBtn[aria-expanded=true], #gitMenuBtn:hover, #diffBtn:hover { background: var(--accent-soft); }
+#gitMenuBtn[aria-expanded=true] svg:last-child { transform: rotate(180deg); }
 #gitMenuPop {
-  right: -48px;
-  gap: 8px;
-  padding: 12px;
-  font-size: var(--fs-xs);
-  max-height: calc(100dvh - 72px);
+  width: min(348px, calc(100vw - 88px));
+  max-height: calc(100dvh - 72px - env(safe-area-inset-top));
   overflow: auto;
+  padding: 8px;
+  gap: 2px;
+  font-size: var(--fs-sm);
+  border-radius: 15px;
 }
-.git-row { display: flex; align-items: center; gap: 8px; }
-.git-row .btn { flex: 1; min-width: 0; }
+.git-row, .git-pill, .git-status, .git-squash, .git-action { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.git-head { justify-content: space-between; padding: 6px 6px 9px; }
+.git-head:has(.ahead), .git-head:has(.clean):has(~ .git-action) { border-bottom: 1px solid var(--line); margin-bottom: 4px; padding-bottom: 12px; }
+.git-pill, .git-status, .diff-tag { border-radius: 7px; background: var(--hover); padding: 4px 8px; font-size: var(--fs-xs); }
 .git-branch, .git-target { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.git-branch { flex: 1; font-family: monospace; }
-.git-status { border-radius: 12px; padding: 3px 7px; background: var(--hover); color: var(--dim); font-size: var(--fs-2xs); }
-.git-message { width: 100%; padding: 7px 9px; background: var(--surface); border: 1px solid var(--line-strong); border-radius: var(--r-sm); color: var(--text); font: inherit; }
-.git-squash { display: flex; gap: 4px; align-items: center; color: var(--dim); }
-#gitMenuPop a { text-decoration: none; }
+.git-branch { font-family: var(--mono); }
+.git-status { flex: none; color: var(--emerald); background: color-mix(in srgb, currentColor 10%, transparent); border-radius: 20px; gap: 6px; }
+.git-status.dirty { color: #edbf77; }
+.git-status.ahead { color: #a7c9fd; }
+.git-status::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.git-composer { padding: 5px 6px 13px; border-bottom: 1px solid var(--line); margin-bottom: 4px; }
+.git-message { width: 100%; margin-bottom: 9px; padding: 10px; background: var(--bg); border: 1px solid var(--line-strong); border-radius: 8px; color: var(--text); font: inherit; }
+.git-message:focus { border-color: var(--faint); outline: none; }
+.git-action { background: transparent; border: none; padding: 0 10px; border-radius: 8px; color: var(--text); height: 36px; font: inherit; font-weight: 500; text-decoration: none; cursor: pointer; }
+.git-action .ic, .git-pill .ic { width: 16px; height: 16px; flex: none; }
+.git-row .git-action { flex: 1; }
+.git-composer .git-action { justify-content: center; background: var(--hover); height: 33px; }
+.git-composer .git-action:first-child { background: var(--accent); color: var(--accent-ink); }
+.git-action:enabled:hover, a.git-action:hover { background-color: var(--line-strong); }
+.git-composer .git-action:first-child:hover { background: white; }
+.git-action:disabled { opacity: .65; cursor: default; }
+.git-action[aria-busy=true] .ic { border: 2px solid; border-right-color: transparent; border-radius: 50%; animation: git-spin .8s linear infinite; }
+.git-action[aria-busy=true] path { display: none; }
+@keyframes git-spin { to { transform: rotate(360deg); } }
+.git-hint, .git-running { color: var(--dim); font-size: var(--fs-xs); padding: 0 8px 6px 34px; margin-top: -5px; }
+.git-running { margin: 0; padding: 6px; color: var(--warn); }
+.git-squash { cursor: pointer; color: var(--dim); font-size: var(--fs-xs); padding: 8px; flex: none; }
+.git-squash input { appearance: none; cursor: pointer; margin: 0; background: var(--line-strong); width: 30px; height: 18px; border-radius: 12px; padding: 3px; }
+.git-squash input::before { content: ''; display: block; width: 12px; height: 12px; background: var(--text); border-radius: 50%; }
+.git-squash input:checked { background: var(--accent); }
+.git-squash input:checked::before { transform: translateX(12px); background: var(--accent-ink); }
+@media (max-width: 480px) {
+  #gitMenuBtn span, #diffBtn:has(#diffBadge:not([hidden])) svg { display: none; }
+  .git-wrap { position: static; }
+  #gitMenuPop { position: fixed; inset: calc(50px + env(safe-area-inset-top)) 10px auto; width: auto; }
+  .git-composer .git-action { padding: 0 4px; gap: 4px; }
+}
 .settings-row { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-6); padding: var(--sp-3) var(--sp-4); }
 .settings-meta { display: flex; flex-direction: column; gap: var(--sp-1); min-width: 0; }
 .settings-label { font-size: var(--fs-sm); font-weight: 500; color: var(--text); }
@@ -3293,8 +3328,12 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
 @keyframes diff-slide { from { transform: translateX(100%); } }
 #diffBody { overflow: auto; overscroll-behavior: contain; flex: 1; }
 #diffTotals, .diff-row { display: flex; align-items: center; gap: 10px; color: var(--dim); font: var(--fs-sm)/1.6 var(--mono); }
-.diff-file { border-bottom: 1px solid var(--line); }
-.diff-row { padding: 13px 20px; }
+#diffBody { padding: 12px; background: var(--bg); }
+#diffTotals { font-family: var(--font); font-size: var(--fs-xs); }
+.diff-file { border: 1px solid var(--line-strong); border-radius: 10px; overflow: hidden; margin-bottom: 8px; background: var(--surface); }
+.diff-tag { font: 500 var(--fs-xs)/1.3 var(--font); }
+.diff-row .diff-add, .diff-row .diff-del { font-size: var(--fs-xs); }
+.diff-row { padding: 11px 12px; gap: 7px; }
 .diff-row::before { content: ''; width: 10px; flex: none; }
 summary.diff-row { cursor: pointer; list-style: none; }
 summary.diff-row::-webkit-details-marker { display: none; }
@@ -3305,10 +3344,11 @@ summary.diff-row:hover, .diff-file[open] summary { background: var(--hover); }
 .diff-add { color: var(--emerald); }
 .diff-del { color: #ff9393; }
 .diff-note { padding: 14px 20px; color: var(--warn); font-size: var(--fs-sm); }
-.diff-patch { margin: 0; overflow: auto; background: var(--code-bg); font: var(--fs-sm)/1.65 var(--mono); tab-size: 4; white-space: pre; }
+.diff-patch { padding: 8px 0; border-top: 1px solid var(--line); margin: 0; overflow: auto; background: var(--code-bg); font: var(--fs-sm)/1.65 var(--mono); tab-size: 4; white-space: pre; }
 .diff-patch span { display: block; padding: 0 16px; min-width: 100%; width: max-content; }
 .diff-patch .diff-add { background: rgb(110 200 155 / 10%); }
 .diff-patch .diff-del { background: var(--danger-soft); }
+.diff-meta { color: var(--faint); font-size: var(--fs-xs); }
 .diff-hunk { color: #a7c9fd; background: rgb(125 170 255 / 9%); }
 
 .checkpoint {

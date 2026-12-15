@@ -111,3 +111,47 @@ test('editing a message does not get stuck when a thread reload finishes after S
   await app.expectSettled();
   errors.expectNone();
 });
+
+test('Git actions support keyboard commit, worktree options and narrow screens', async ({ app, page, daemon }) => {
+  const status = {
+    isGit: true, branch: 'feature/layout', baseBranch: 'main', isWorktree: true,
+    dirty: true, hasRemote: true, hasGH: true,
+  };
+  await page.route('**/git/status', route => route.fulfill({ json: status }));
+  let body;
+  await page.route('**/git/commit', route => {
+    body = route.request().postDataJSON();
+    Object.assign(status, { dirty: false, ahead: 2, prUrl: 'https://example.org/pull/7' });
+    return route.fulfill({ json: { commit: 'abc' } });
+  });
+  await app.open();
+  await app.newThread('Improve workspace layout');
+  await app.expectSettled();
+  appendFileSync(join(daemon.workspace, 'README.md'), 'Workspace layout\n');
+  writeFileSync(join(daemon.workspace, 'notes.txt'), 'Local notes\n');
+  await page.locator('#diffBtn').click();
+  await page.getByText('README.md', { exact: true }).click();
+  await expect(page.locator('.diff-patch')).toBeVisible();
+  await page.locator('#closeDiffBtn').click();
+  const trigger = page.locator('#gitMenuBtn');
+  const pop = page.locator('#gitMenuPop');
+  await trigger.click();
+  await expect(pop.getByRole('button', { name: 'Create PR' })).toBeDisabled();
+  const squash = pop.getByRole('switch', { name: 'Squash' });
+  await expect(squash).toBeChecked();
+  await squash.click();
+  await expect(squash).not.toBeChecked();
+  await pop.getByLabel('Commit message').press('Meta+Enter');
+  await expect(pop.getByText('2 ahead')).toBeVisible();
+  expect(body).toEqual({ message: 'Improve workspace layout', push: false });
+  await expect(pop.getByRole('button', { name: 'Push' })).toBeEnabled();
+  await expect(pop.getByRole('link')).toHaveAttribute('href', status.prUrl);
+  await page.keyboard.press('Escape');
+  await expect(trigger).toBeFocused();
+  await page.setViewportSize({ width: 360, height: 640 });
+  Object.assign(status, { dirty: true, prUrl: '' });
+  await trigger.click();
+  await expect(pop.getByText('Commit & Push')).toBeVisible();
+  expect(await pop.evaluate(node => node.getBoundingClientRect().left >= 0 &&
+    node.getBoundingClientRect().right <= innerWidth && node.scrollWidth <= node.clientWidth)).toBe(true);
+});

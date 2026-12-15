@@ -708,8 +708,8 @@ function diffPatch(patch) {
     }
     const hunk = line.startsWith('@@');
     if (hunk) inHunk = true;
-    const kind = hunk ? 'diff-hunk' : inHunk && line.startsWith('+') ? 'diff-add'
-      : inHunk && line.startsWith('-') ? 'diff-del' : '';
+    const kind = !inHunk ? 'diff-meta' : hunk ? 'diff-hunk' : line.startsWith('+') ? 'diff-add'
+      : line.startsWith('-') ? 'diff-del' : '';
     fragment.appendChild(el('span', kind, line.replace(TRAILING_CR_RE, '')));
   }
   pre.appendChild(fragment);
@@ -734,9 +734,9 @@ export function renderDiff({ files, truncated }) {
     const header = el(expandable ? 'summary' : 'div', 'diff-row');
     const path = file.previous ? file.previous + ' → ' + file.path : file.path;
     header.append(el('span', 'diff-path', path));
-    if (file.untracked) header.append(el('span', '', 'Untracked'));
+    if (file.untracked) header.append(el('span', 'diff-tag', 'Untracked'));
     if (file.binary) {
-      header.append(el('span', '', 'Binary'));
+      header.append(el('span', 'diff-tag', 'Binary'));
     } else if (!file.untracked || file.added) {
       diffCounts(header, file.added, file.deleted);
     }
