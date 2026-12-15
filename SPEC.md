@@ -240,7 +240,7 @@ Exposes 5 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1
 `server.go` registers routes and manages server lifetime. Start with `threads.go` for thread operations, `orchestrator.go` for turn execution, `turn_state.go` for live snapshots and `sse.go` for event delivery. Delegation lives in `delegation.go`. Provider child sessions and native ACP subagents use `mirrors.go` and `native_mirrors.go` respectively.
 
 - `GET /` — serves embedded `web/index.html` (+ `js/*.js` ES modules, `style.css`).
-- `GET /api/health` — `{ ok, rssMB, providers }`.
+- `GET /api/health` — `{ ok, rssMB, providers }`. `rssMB` is the peak resident set size since start (`getrusage` max RSS).
 - `GET /api/models` — unified model list across `opencode`, `acp`, `claude` and `codex`; `fallback` plus `fallbackProviders` name any provider serving a placeholder list.
 - `GET /api/threads` — list top-level threads (with child task counts and any live `pendingQuestion` blocking a thread).
 - `POST /api/threads` — `{ title?, cwd, provider, model, createWorktree?, branch? }` → creates thread (and optional `git worktree add`; a worktree thread records the source repo in `worktreeRepo`).
