@@ -7,7 +7,7 @@ export default defineConfig({
   testDir: './tests',
   globalSetup: './global-setup.mjs',
   fullyParallel: true,
-  workers: 2,
+  workers: process.env.CI ? 4 : 2,
   forbidOnly: Boolean(process.env.CI),
   retries: 0,
   timeout: 30_000,
