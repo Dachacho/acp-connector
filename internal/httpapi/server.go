@@ -15,6 +15,7 @@ import (
 	"io"
 	"log"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -28,6 +29,7 @@ import (
 	"time"
 
 	"github.com/Dachacho/acp-connector/internal/mcp"
+	"github.com/Dachacho/acp-connector/internal/mobile"
 	"github.com/Dachacho/acp-connector/internal/provider"
 	"github.com/Dachacho/acp-connector/internal/store"
 )
@@ -70,7 +72,13 @@ type Config struct {
 	// AttachmentsDir is where uploaded image bytes are stored. Defaults to a
 	// directory under the OS temp dir when empty.
 	AttachmentsDir string
-	Logger         *log.Logger
+	// ListenAddr is the daemon's own listen address, used by the mobile manager
+	// to target `tailscale serve` and LAN listeners.
+	ListenAddr string
+	// Mobile overrides the mobile-access manager. Tests inject one with fake
+	// hooks; when nil New creates a real manager.
+	Mobile *mobile.Manager
+	Logger *log.Logger
 }
 
 // Server implements http.Handler and mcp.Delegator.
@@ -82,6 +90,14 @@ type Server struct {
 	token       string
 	mcpBase     string
 	worktrees   string
+	mobile      *mobile.Manager
+
+	mobileTokenMu sync.Mutex
+	mobileToken   string
+
+	pairingMu    sync.Mutex
+	pairingCodes []pairingCode
+
 	// attachmentsDir roots the per-thread image bytes on disk.
 	attachmentsDir string
 	logger         *log.Logger
@@ -171,6 +187,14 @@ func New(cfg Config) *Server {
 		stop:               make(chan struct{}),
 		closeDone:          make(chan struct{}),
 	}
+	s.mobile = cfg.Mobile
+	if s.mobile == nil {
+		s.mobile = mobile.NewManager(mobile.Config{
+			ListenAddr: cfg.ListenAddr,
+			Handler:    s,
+			Logger:     logger,
+		})
+	}
 	s.projectRoots = projectRoots(cfg.ProjectRoots)
 	switch {
 	case cfg.PickFolder != nil:
@@ -259,6 +283,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/threads/{id}/questions/{qid}", s.handleAnswerQuestion)
 	s.mux.HandleFunc("GET /api/commands", s.handleCommands)
 	s.mux.HandleFunc("GET /api/usage", s.handleUsage)
+	s.mux.HandleFunc("GET /api/mobile/status", s.handleMobileStatus)
+	s.mux.HandleFunc("POST /api/mobile/enable", s.handleMobileEnable)
+	s.mux.HandleFunc("POST /api/mobile/disable", s.handleMobileDisable)
+	s.mux.HandleFunc("POST /api/mobile/pair", s.handleMobilePair)
+	s.mux.HandleFunc("POST /api/mobile/pair/exchange", s.handleMobilePairExchange)
 	s.mux.Handle("POST /mcp", mcp.NewServer(s))
 }
 
@@ -267,7 +296,7 @@ func (s *Server) routes() {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Browsers always send Origin (or Sec-Fetch-Site) on cross-origin writes.
 	// curl and local ACP agents send neither, and pass through.
-	if !sameSiteRequest(r) {
+	if !sameSiteRequest(r) && !s.tailscaleSameSiteAllowed(r) {
 		writeError(w, http.StatusForbidden, "cross-site request rejected")
 		return
 	}
@@ -275,10 +304,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	if s.token != "" && strings.HasPrefix(r.URL.Path, "/api/") && !s.authorized(r) {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="acp-connector"`)
-		writeError(w, http.StatusUnauthorized, "unauthorized")
-		return
+	if strings.HasPrefix(r.URL.Path, "/api/") && !isMobilePairExchange(r) {
+		authorized := true
+		switch {
+		case s.token != "":
+			authorized = s.authorizedWithToken(r, s.token)
+		case s.mobile != nil && s.mobile.Enabled():
+			authorized = s.directLoopbackRequest(r) ||
+				s.authorizedWithToken(r, s.effectiveMobileToken())
+		}
+		if !authorized {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="acp-connector"`)
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		s.startPublisher()
@@ -461,6 +500,90 @@ func sameSiteRequest(r *http.Request) bool {
 	return true
 }
 
+// tailscaleSameSiteAllowed accepts Origin values for the active Tailscale DNS
+// name from loopback requests, because `tailscale serve` rewrites r.Host to the
+// local loopback address before forwarding.
+func (s *Server) tailscaleSameSiteAllowed(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+	default:
+		return false
+	}
+	if s.mobile == nil || !isLoopbackRemote(r.RemoteAddr) {
+		return false
+	}
+	allowedHost := strings.TrimSuffix(s.mobile.ActiveTailscaleHost(), ".")
+	if allowedHost == "" {
+		return false
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return false
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Host == "" || !strings.EqualFold(parsed.Hostname(), allowedHost) {
+		return false
+	}
+	if site := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); site != "" {
+		if !strings.EqualFold(site, "same-origin") && !strings.EqualFold(site, "none") {
+			return false
+		}
+	}
+	return true
+}
+
+func isMobilePairExchange(r *http.Request) bool {
+	return r.Method == http.MethodPost && r.URL.Path == mobilePairExchangePath
+}
+
+func isLoopbackRemote(remoteAddr string) bool {
+	host := hostPart(strings.TrimSpace(remoteAddr))
+	if host == "" {
+		return false
+	}
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i]
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func isLoopbackHost(hostport string) bool {
+	host := strings.TrimSpace(hostPart(hostport))
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func hostPart(addr string) string {
+	if addr == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return host
+	}
+	return strings.Trim(addr, "[]")
+}
+
+// directLoopbackRequest reports whether a request came directly from the
+// local machine and was not proxied by Tailscale or another forwarder.
+func (s *Server) directLoopbackRequest(r *http.Request) bool {
+	if !isLoopbackRemote(r.RemoteAddr) || !isLoopbackHost(r.Host) {
+		return false
+	}
+	for _, header := range []string{"X-Forwarded-For", "X-Forwarded-Host", "Tailscale-User-Login"} {
+		if strings.TrimSpace(r.Header.Get(header)) != "" {
+			return false
+		}
+	}
+	return true
+}
+
 // mcpAuthorized constant-time matches the per-process MCP secret. ACP sessions
 // receive it in the mcpServers URL built by mcpURL.
 func (s *Server) mcpAuthorized(r *http.Request) bool {
@@ -507,6 +630,10 @@ func (s *Server) Close() {
 	}
 	s.nativeMirrors = make(map[string]*nativeMirror)
 	s.mu.Unlock()
+
+	if s.mobile != nil {
+		s.mobile.Close()
+	}
 
 	close(s.stop)
 	for _, turn := range turns {
@@ -630,15 +757,15 @@ func (s *Server) prune(now time.Time) {
 	s.mu.Unlock()
 }
 
-func (s *Server) authorized(r *http.Request) bool {
+func (s *Server) authorizedWithToken(r *http.Request, expected string) bool {
 	token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
 	if token == "" {
 		token = strings.TrimSpace(r.URL.Query().Get("token"))
 	}
-	if token == "" {
+	if token == "" || expected == "" {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(token), []byte(s.token)) == 1
+	return subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1
 }
 
 // --- health & models ----------------------------------------------------

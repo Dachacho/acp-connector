@@ -19,7 +19,7 @@ import vm from 'node:vm';
 const here = dirname(fileURLToPath(import.meta.url));
 /* Topological order: dependencies first. Must stay in lockstep with the real
    /js/main.js import graph. */
-export const MODULE_ORDER = ['state', 'logo', 'notify', 'api', 'normalize', 'usage', 'models', 'live', 'streams', 'markdown', 'timeline', 'tools', 'subagents', 'sidebar', 'model-picker', 'mentions', 'commands', 'questions', 'composer', 'queue', 'draft', 'drawers', 'git-menu', 'main'];
+export const MODULE_ORDER = ['state', 'logo', 'notify', 'api', 'mobile', 'normalize', 'usage', 'models', 'live', 'streams', 'markdown', 'timeline', 'tools', 'subagents', 'sidebar', 'model-picker', 'mentions', 'commands', 'questions', 'composer', 'queue', 'draft', 'drawers', 'git-menu', 'main'];
 
 function readModules() {
   const chunks = MODULE_ORDER.map((name) => (
@@ -259,9 +259,25 @@ export function loadApp() {
     removeItem: (key) => storage.delete(key),
   };
   const timers = [];
-  const window = { addEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) };
   const location = { hash: '', pathname: '/', search: '' };
-  const history = { replaceState() {}, pushState() {} };
+  const history = {
+    replaceState(_state, _title, url) {
+      if (typeof url !== 'string') return;
+      try {
+        const parsed = new URL(url, 'http://localhost');
+        location.pathname = parsed.pathname;
+        location.search = parsed.search;
+        location.hash = parsed.hash;
+      } catch { /* ignore */ }
+    },
+    pushState() {},
+  };
+  const window = {
+    addEventListener() {},
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location,
+    history,
+  };
 
   const sandbox = {
     document,
@@ -328,6 +344,9 @@ export function loadApp() {
     'handleQuestionEvent', 'playChime', 'notifyQuestion', 'shouldNotifyTurn', 'notifyTurnFinished', 'isSubagentThread', 'hasPendingQueuedWork',
     'logoMark', 'renderEmptyState', 'sortProjectsByActivity', 'tildePath', 'projectCard', 'changeModel', 'refreshHandoffPreview', 'renderHandoffPreview', 'toggleHandoffText', 'handoffSummary',
     'sendMessage',
+    'parsePairHash', 'handleInitialPairing', 'registerServiceWorker', 'initMobileViewport',
+    'renderMobileModal', 'refreshMobileStatus', 'openMobileModal', 'closeMobileModal',
+    'enableMobileMode', 'disableMobileMode', 'refreshPairingCode', 'bindMobileModal',
   ];
   const trailer = `\n;globalThis.__testApp = { ${exposure.join(', ')} };\n`;
 
@@ -340,6 +359,8 @@ export function loadApp() {
     document,
     window,
     localStorage,
+    location,
+    history,
     flushTimers: () => {
       while (timers.length) timers.shift()();
     },

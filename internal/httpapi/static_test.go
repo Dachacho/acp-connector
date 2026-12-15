@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -259,6 +260,74 @@ func TestStaticThroughServer304(t *testing.T) {
 	again.Body.Close()
 	if again.StatusCode != http.StatusNotModified || len(body) != 0 {
 		t.Fatalf("revalidate = %d with %d bytes", again.StatusCode, len(body))
+	}
+}
+
+func TestStaticPWAAssets(t *testing.T) {
+	for _, tc := range []struct {
+		path, contentType, cacheControl string
+		compress                        bool
+	}{
+		{"/manifest.webmanifest", "application/manifest+json; charset=utf-8", staticCacheRevalidate, true},
+		{"/sw.js", "text/javascript; charset=utf-8", staticCacheRevalidate, true},
+		{"/icon.svg", "image/svg+xml", staticCacheImmutable, true},
+		{"/icon-192.png", "image/png", staticCacheImmutable, false},
+		{"/icon-512.png", "image/png", staticCacheImmutable, false},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			rec := rawStaticGet(t, http.MethodGet, tc.path, nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s = %d, want 200", tc.path, rec.Code)
+			}
+			h := rec.Header()
+			if h.Get("Content-Type") != tc.contentType {
+				t.Errorf("Content-Type = %q, want %q", h.Get("Content-Type"), tc.contentType)
+			}
+			if h.Get("Cache-Control") != tc.cacheControl {
+				t.Errorf("Cache-Control = %q, want %q", h.Get("Cache-Control"), tc.cacheControl)
+			}
+			if rec.Body.Len() == 0 {
+				t.Fatal("empty body")
+			}
+			if tc.compress {
+				gz := rawStaticGet(t, http.MethodGet, tc.path, map[string]string{"Accept-Encoding": "gzip"})
+				if gz.Code != http.StatusOK || gz.Header().Get("Content-Encoding") != "gzip" {
+					t.Errorf("gzip response = %d encoding %q", gz.Code, gz.Header().Get("Content-Encoding"))
+				}
+			}
+		})
+	}
+
+	manifest := rawStaticGet(t, http.MethodGet, "/manifest.webmanifest", nil)
+	var doc struct {
+		Name       string `json:"name"`
+		ShortName  string `json:"short_name"`
+		StartURL   string `json:"start_url"`
+		Scope      string `json:"scope"`
+		Display    string `json:"display"`
+		ThemeColor string `json:"theme_color"`
+		Icons      []struct {
+			Src   string `json:"src"`
+			Sizes string `json:"sizes"`
+			Type  string `json:"type"`
+		} `json:"icons"`
+	}
+	if err := json.Unmarshal(manifest.Body.Bytes(), &doc); err != nil {
+		t.Fatalf("manifest is not valid JSON: %v", err)
+	}
+	if doc.Name == "" || doc.ShortName == "" || doc.StartURL != "/" || doc.Scope != "/" || doc.Display != "standalone" {
+		t.Errorf("manifest fields = %+v", doc)
+	}
+	if len(doc.Icons) != 3 {
+		t.Errorf("manifest icons = %d, want 3", len(doc.Icons))
+	}
+
+	pngMagic := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+	for _, path := range []string{"/icon-192.png", "/icon-512.png"} {
+		rec := rawStaticGet(t, http.MethodGet, path, nil)
+		if !bytes.HasPrefix(rec.Body.Bytes(), pngMagic) {
+			t.Errorf("%s body is not a PNG", path)
+		}
 	}
 }
 

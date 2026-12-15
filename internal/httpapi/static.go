@@ -69,6 +69,11 @@ func loadStaticAssets() map[string]*staticAsset {
 		}
 		add("index.html", "text/html; charset=utf-8", staticCacheRevalidate, true)
 		add("style.css", "text/css; charset=utf-8", staticCacheRevalidate, true)
+		add("manifest.webmanifest", "application/manifest+json; charset=utf-8", staticCacheRevalidate, true)
+		add("sw.js", "text/javascript; charset=utf-8", staticCacheRevalidate, true)
+		add("icon.svg", "image/svg+xml", staticCacheImmutable, true)
+		add("icon-192.png", "image/png", staticCacheImmutable, false)
+		add("icon-512.png", "image/png", staticCacheImmutable, false)
 		if names, err := fs.Glob(web.Assets, "js/*.js"); err == nil {
 			for _, name := range names {
 				add(name, "text/javascript; charset=utf-8", staticCacheRevalidate, true)
@@ -125,6 +130,16 @@ func staticAssetName(path string) (string, bool) {
 		return strings.TrimPrefix(path, "/"), true
 	case path == "/style.css":
 		return "style.css", true
+	case path == "/manifest.webmanifest":
+		return "manifest.webmanifest", true
+	case path == "/sw.js":
+		return "sw.js", true
+	case path == "/icon.svg":
+		return "icon.svg", true
+	case path == "/icon-192.png":
+		return "icon-192.png", true
+	case path == "/icon-512.png":
+		return "icon-512.png", true
 	}
 	return "", false
 }

@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/Dachacho/acp-connector/internal/httpapi"
+	"github.com/Dachacho/acp-connector/internal/mobile"
 	"github.com/Dachacho/acp-connector/internal/provider"
 	"github.com/Dachacho/acp-connector/internal/store"
 )
@@ -46,6 +47,7 @@ type config struct {
 	ACPIdleTimeout   time.Duration
 	ClaudeBin        string
 	Token            string
+	Mobile           string
 }
 
 func main() {
@@ -156,12 +158,24 @@ func run() error {
 		Providers:  providers,
 		Token:      cfg.Token,
 		MCPBaseURL: mcpBaseURL(cfg.Addr),
+		ListenAddr: cfg.Addr,
 		// Image bytes live next to the SQLite database so a single data
 		// directory backup captures the whole conversation state.
 		AttachmentsDir: filepath.Join(filepath.Dir(cfg.DB), "attachments"),
 		Logger:         logger,
 	})
 	defer api.Close()
+
+	if cfg.Mobile != "" && cfg.Mobile != mobile.ModeOff {
+		st, err := api.EnableMobile(ctx, cfg.Mobile)
+		if err != nil {
+			logger.Printf("mobile: enable %s failed: %v", cfg.Mobile, err)
+		} else if st.URL != "" {
+			logger.Printf("mobile: enabled (%s) at %s", st.Mode, st.URL)
+		} else {
+			logger.Printf("mobile: enabled (%s)", st.Mode)
+		}
+	}
 
 	if acpBinary := cfg.ACPBin; acpBinary != "" {
 		logger.Printf("acp binary: %s", acpBinary)
@@ -216,6 +230,7 @@ func parseConfig() config {
 		ACPIdleTimeout:   10 * time.Minute,
 		ClaudeBin:        os.Getenv("CLAUDE_ACP_BIN"),
 		Token:            os.Getenv("ACP_CONNECTOR_TOKEN"),
+		Mobile:           envOr("ACP_CONNECTOR_MOBILE", mobile.ModeOff),
 	}
 
 	flag.StringVar(&cfg.Addr, "addr", cfg.Addr, "listen address (ACP_CONNECTOR_ADDR)")
@@ -227,11 +242,16 @@ func parseConfig() config {
 	flag.DurationVar(&cfg.ACPIdleTimeout, "acp-idle-timeout", cfg.ACPIdleTimeout, "kill idle ACP child after this long")
 	flag.StringVar(&cfg.ClaudeBin, "claude-bin", cfg.ClaudeBin, "claude-agent-acp binary (CLAUDE_ACP_BIN; auto-detected when empty, \"off\" disables)")
 	flag.StringVar(&cfg.Token, "token", cfg.Token, "optional bearer token for /api/* (ACP_CONNECTOR_TOKEN)")
+	flag.StringVar(&cfg.Mobile, "mobile", cfg.Mobile, "mobile access at startup: off, tailscale, or lan (ACP_CONNECTOR_MOBILE)")
 	flag.Parse()
 
 	cfg.Addr = strings.TrimSpace(cfg.Addr)
 	cfg.DB = expandHome(strings.TrimSpace(cfg.DB))
 	cfg.OpenCodeURL = strings.TrimRight(strings.TrimSpace(cfg.OpenCodeURL), "/")
+	cfg.Mobile = strings.ToLower(strings.TrimSpace(cfg.Mobile))
+	if cfg.Mobile == "" {
+		cfg.Mobile = mobile.ModeOff
+	}
 	cfg.ACPBin = strings.TrimSpace(cfg.ACPBin)
 	if cfg.ACPBin == "" {
 		cfg.ACPBin = provider.DetectACPBinary()

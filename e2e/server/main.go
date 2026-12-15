@@ -321,6 +321,7 @@ func run() error {
 		Store:          st,
 		Providers:      providers,
 		MCPBaseURL:     base,
+		ListenAddr:     ln.Addr().String(),
 		WorktreeRoot:   filepath.Join(dataDir, "worktrees"),
 		ProjectRoots:   []string{*projectRoot},
 		AttachmentsDir: filepath.Join(dataDir, "attachments"),

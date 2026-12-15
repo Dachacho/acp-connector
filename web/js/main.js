@@ -1,7 +1,7 @@
 /* acp-connector web UI — main module. Native ES module, zero build step. */
 import { FALLBACK_MODELS, HEALTH_MS, LAST_MODEL_KEY, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, basename, dom, el, firstSelection, flushDrafts, getDraft, loadingNote, modelLabel, modelPick, providerLabel, providerOk, scrollToBottom, setDraft, slashPick, state, threadIdFromHash, toast, writeStored, runtime, svgIcon } from './state.js';
 import { api } from './api.js';
-import { closeAllStreams, closeEvents, closeThreadStream, connectEvents } from './streams.js';
+import { closeAllStreams, closeEvents, closeThreadStream, connectEvents, reconnectActiveStreams } from './streams.js';
 import { isStaleTurnEvent, liveTurnFromSnapshot, mergeLiveTurn } from './live.js';
 import { normalizeModels, normalizeThreadDetail, resolveModels } from './normalize.js';
 import { copyText, openExternalTarget } from './markdown.js';
@@ -19,6 +19,7 @@ import { loadDiff, refreshDiffBadge, activeCodeTab, closeCodeViewer, closeUsageD
 import { closeSettingsPop, installAudioUnlock, isSubagentThread, notifyTurnFinished, refreshAttention, renderNotifyButton, toggleNotifications, toggleSettingsPop } from './notify.js';
 import { closeGitMenu, handleSettingsGitModelChange, syncGitMenu, syncSettingsGitModel, toggleGitMenu } from './git-menu.js';
 import { logoMark } from './logo.js';
+import { bindMobileModal, closeMobileModal, handleInitialPairing, initMobileViewport, openMobileModal, refreshMobileStatus, registerServiceWorker } from './mobile.js';
 
 export async function loadModels() {
   let fallback = false;
@@ -800,6 +801,9 @@ export function cacheDom() {
     'composerShell', 'attachmentTray', 'attachBtn', 'attachInput',
     'lightbox', 'lightboxImg', 'lightboxClose',
     'settingsBtn', 'settingsPop', 'notifySwitch', 'settingsGitModel', 'settingsConnText', 'drawerBackdrop',
+    'mobileAccessBtn', 'mobileStatusPill', 'mobileModal', 'mobileModalClose',
+    'mobileEnableSwitch', 'mobileModeTailscale', 'mobileModeLan', 'mobileHint',
+    'mobileQrCard', 'mobileQrBox', 'mobileUrlText', 'mobileCopyBtn', 'mobileExpiry', 'mobileRefreshBtn',
     'draftBar', 'draftCwdBtn', 'draftCwdLabel', 'draftWorktreeBadge',
     'draftFolderPop', 'draftProjects', 'draftCwdInput', 'draftBrowseBtn',
     'draftWorktree', 'draftBranchField', 'draftBranch',
@@ -857,6 +861,16 @@ export function wireEvents() {
     toggleGitMenu();
   });
   dom.settingsPop?.addEventListener('click', (event) => event.stopPropagation());
+
+  dom.mobileAccessBtn?.addEventListener('click', (event) => {
+    event.stopPropagation();
+    closeSettingsPop();
+    openMobileModal();
+  });
+  dom.mobileCopyBtn?.addEventListener('click', () => {
+    const url = dom.mobileUrlText?.textContent?.trim() || '';
+    if (url) copyText(url, dom.mobileCopyBtn);
+  });
 
   dom.menuBtn.addEventListener('click', toggleSidebar);
   dom.sidebarToggleBtn?.addEventListener('click', toggleSidebar);
@@ -1125,6 +1139,10 @@ export function wireEvents() {
   });
 
   document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && dom.mobileModal && !dom.mobileModal.hidden) {
+      closeMobileModal();
+      return;
+    }
     if (event.key === 'Escape' && !dom.gitMenuPop.hidden) {
       closeGitMenu();
       dom.gitMenuBtn.focus();
@@ -1233,16 +1251,28 @@ export function wireEvents() {
     });
   });
 
-  /* Coming back to the tab (or the network) can leave stale running state:
-     pull the thread list so the sidebar matches the daemon again. */
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) return;
+  /* Coming back to the tab (or the network) can leave stale running state and
+     a suspended mobile EventSource: reconnect streams and resync everything. */
+  function refreshAfterResume(force = false) {
     const now = Date.now();
-    if (now - lastVisibilityRefreshAt < VISIBILITY_REFRESH_MIN_MS) return;
+    if (!force && now - lastVisibilityRefreshAt < VISIBILITY_REFRESH_MIN_MS) return;
     lastVisibilityRefreshAt = now;
+    reconnectActiveStreams();
     refreshDiffBadge();
     loadHealth();
     loadThreads();
+    if (state.currentThreadId) {
+      loadThreadDetail(state.currentThreadId).catch(() => { /* keep streamed view */ });
+    }
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    refreshAfterResume();
+  });
+  window.addEventListener('pageshow', (event) => {
+    if (!event?.persisted) return;
+    refreshAfterResume(true);
   });
 }
 
@@ -1308,8 +1338,16 @@ export function startHealthTimer() {
 
 export async function boot() {
   cacheDom();
+  /* Consume #pair=<code> before any authenticated API call runs. */
+  const pairing = await handleInitialPairing();
+  if (pairing?.paired) toast('Phone paired with this computer.', 'info');
+  else if (pairing?.error) toast(pairing.error, 'error');
   applySidebarState();
   wireEvents();
+  registerServiceWorker();
+  initMobileViewport();
+  bindMobileModal();
+  refreshMobileStatus().catch(() => {});
   installAudioUnlock();
   renderNotifyButton();
   autosize();

@@ -159,6 +159,27 @@ export function scheduleThreadReconnect(rec) {
   }, delay);
 }
 
+/* Mobile browsers can suspend EventSource while asleep without firing a normal
+   error/retry cycle. Close the stale connection and immediately reattach so the
+   new request carries ?after=<lastSeq> and replays anything missed. */
+export function reconnectActiveStreams() {
+  for (const rec of state.streams.values()) {
+    if (!rec || rec.closed) continue;
+    clearTimeout(rec.retry);
+    rec.retry = 0;
+    const es = rec.es;
+    rec.es = null;
+    if (es) {
+      es.onmessage = null;
+      es.onopen = null;
+      es.onerror = null;
+      try { es.close(); } catch { /* ignore */ }
+    }
+    rec.reconnected = true;
+    attachThreadStream(rec);
+  }
+}
+
 export function connectEvents(threadId) {
   state.activeStreamId = threadId;
   const rec = openThreadStream(threadId);
