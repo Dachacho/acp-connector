@@ -10,12 +10,18 @@ import { createStreamMarkdownCache, renderMarkdownIncremental, renderMessage, fl
 import { appendToolToGroup, renderPersistedToolGroup, shortenToolDetail } from './tools.js';
 
 const SUBAGENT_SUMMARY_LIMIT = 280;
+const SUBAGENT_CRLF_RE = /\r\n?/g;
+const SUBAGENT_FENCE_RE = /^\s{0,3}(```+|~~~+)\s*(.*)$/;
+const STATUS_ERROR_RE = /fail|error/;
+const STATUS_CANCELLED_RE = /cancel|interrupt|abort/;
+const STATUS_DONE_RE = /complete|done|success|finish/;
+const STATUS_DONE_IDLE_RE = /complete|done|success|finish|idle/;
 
 /* Server summaries keep only the newest 280 runes. That slice can begin in
    the middle of a line, table row, or code fence, so repair the leading
    fragment when the summary is shown as a fallback preview. */
 function summaryMarkdown(text) {
-  const source = String(text ?? '').replace(/\r\n?/g, '\n').trim();
+  const source = String(text ?? '').replace(SUBAGENT_CRLF_RE, '\n').trim();
   if (!source) return '';
   if ([...source].length < SUBAGENT_SUMMARY_LIMIT) return source;
   let body = source;
@@ -25,7 +31,7 @@ function summaryMarkdown(text) {
   let open = null;
   let openIndex = -1;
   for (let i = 0; i < lines.length; i += 1) {
-    const match = /^\s{0,3}(```+|~~~+)\s*(.*)$/.exec(lines[i]);
+    const match = SUBAGENT_FENCE_RE.exec(lines[i]);
     if (!match) continue;
     const char = match[1][0];
     const length = match[1].length;
@@ -80,10 +86,11 @@ function renderSubagentSummary(card, text) {
 
 function renderSubagentTranscript(messages, provider) {
   const wrap = el('div', 'subagent-messages');
+  const frag = document.createDocumentFragment();
   let toolBatch = [];
   const flushToolBatch = () => {
     if (!toolBatch.length) return;
-    wrap.appendChild(renderPersistedToolGroup(toolBatch));
+    frag.appendChild(renderPersistedToolGroup(toolBatch));
     toolBatch = [];
   };
   for (const message of messages || []) {
@@ -92,17 +99,18 @@ function renderSubagentTranscript(messages, provider) {
       continue;
     }
     flushToolBatch();
-    wrap.appendChild(renderMessage(message, provider, false));
+    frag.appendChild(renderMessage(message, provider, false));
   }
   flushToolBatch();
+  wrap.appendChild(frag);
   return wrap;
 }
 
 export function subStatusClass(status) {
   const value = String(status || '').toLowerCase();
-  if (/fail|error/.test(value)) return 'error';
-  if (/cancel|interrupt|abort/.test(value)) return 'cancelled';
-  if (/complete|done|success|finish|idle/.test(value)) return 'done';
+  if (STATUS_ERROR_RE.test(value)) return 'error';
+  if (STATUS_CANCELLED_RE.test(value)) return 'cancelled';
+  if (STATUS_DONE_IDLE_RE.test(value)) return 'done';
   return 'running';
 }
 
@@ -209,12 +217,13 @@ export function renderSubagentBar(children) {
   dom.subagentBar.classList.add('is-waiting');
   dom.subagentBar.hidden = false;
 
+  const frag = document.createDocumentFragment();
   const pill = el('span', 'bar-wait-pill');
   const label = parentRunning
     ? `Waiting on ${running.length} subagent${running.length === 1 ? '' : 's'}…`
     : `${running.length} subagent${running.length === 1 ? '' : 's'} running`;
   pill.appendChild(el('span', '', label));
-  dom.subagentBar.appendChild(pill);
+  frag.appendChild(pill);
 
   for (const child of running) {
     const card = el('button', 'bar-card is-running');
@@ -222,8 +231,9 @@ export function renderSubagentBar(children) {
     card.addEventListener('click', () => inspectAgent(child));
     card.appendChild(el('span', 't', child.title || child.id));
     card.title = `${child.title || child.id} (running)`;
-    dom.subagentBar.appendChild(card);
+    frag.appendChild(card);
   }
+  dom.subagentBar.appendChild(frag);
 }
 
 /* Fetch a parent's children once and cache title -> childThreadId lookups. */
@@ -327,9 +337,9 @@ export async function ensureSubagentDetail(card) {
 
 export function subStatusFromEvent(status) {
   const value = String(status || '').toLowerCase();
-  if (/fail|error/.test(value)) return 'error';
-  if (/cancel|interrupt|abort/.test(value)) return 'cancelled';
-  if (/complete|done|success|finish/.test(value)) return 'done';
+  if (STATUS_ERROR_RE.test(value)) return 'error';
+  if (STATUS_CANCELLED_RE.test(value)) return 'cancelled';
+  if (STATUS_DONE_RE.test(value)) return 'done';
   return 'running';
 }
 
@@ -473,12 +483,14 @@ export function renderSubagentToolList(card) {
     return;
   }
   const list = el('div', 'subagent-tools-list');
+  const frag = document.createDocumentFragment();
   for (const tool of tools) {
     const row = el('div', 'subagent-tool');
     row.appendChild(el('span', 'subagent-tool-name', tool.name || 'tool'));
     if (tool.summary) row.appendChild(el('span', 'subagent-tool-summary', tool.summary));
-    list.appendChild(row);
+    frag.appendChild(row);
   }
+  list.appendChild(frag);
   card.toolsWrap.appendChild(list);
 }
 

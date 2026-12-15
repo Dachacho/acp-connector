@@ -212,9 +212,10 @@ export const ICONS = {
   chevron: ['M9 6l6 6-6 6'],
 };
 
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
 export function svgIcon(name, cls = 'ic') {
-  const NS = 'http://www.w3.org/2000/svg';
-  const svg = document.createElementNS(NS, 'svg');
+  const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
   svg.setAttribute('fill', 'none');
   svg.setAttribute('stroke', 'currentColor');
@@ -223,10 +224,13 @@ export function svgIcon(name, cls = 'ic') {
   svg.setAttribute('stroke-linejoin', 'round');
   svg.setAttribute('aria-hidden', 'true');
   if (cls) svg.setAttribute('class', cls);
-  for (const d of ICONS[name] || []) {
-    const path = document.createElementNS(NS, 'path');
-    path.setAttribute('d', d);
-    svg.appendChild(path);
+  const paths = ICONS[name];
+  if (paths) {
+    for (let i = 0; i < paths.length; i += 1) {
+      const path = document.createElementNS(SVG_NS, 'path');
+      path.setAttribute('d', paths[i]);
+      svg.appendChild(path);
+    }
   }
   return svg;
 }
@@ -332,11 +336,27 @@ export function providerLabel(provider) {
 
 export function modelLabel(provider, id) {
   if (!id) return '';
-  const found = state.models.find((model) => model.provider === provider && model.id === id);
+  const idText = String(id);
+  const effortAt = idText.indexOf('#effort=');
+  const hasEffort = effortAt >= 0;
+  const baseId = hasEffort ? idText.slice(0, effortAt) : '';
+  const models = state.models;
+  let found = null;
+  let base = null;
+  if (Array.isArray(models)) {
+    for (let i = 0; i < models.length; i += 1) {
+      const model = models[i];
+      if (!model || model.provider !== provider) continue;
+      if (!found && model.id === id) {
+        found = model;
+        if (model.label) return model.label;
+      }
+      if (hasEffort && !base && model.id === baseId) base = model;
+      if (found && (!hasEffort || base)) break;
+    }
+  }
   if (found?.label) return found.label;
-  if (String(id).includes('#effort=')) {
-    const baseId = String(id).slice(0, String(id).indexOf('#effort='));
-    const base = state.models.find((model) => model.provider === provider && model.id === baseId);
+  if (hasEffort) {
     if (base?.label) return base.label;
     return baseId;
   }
@@ -348,10 +368,15 @@ export function firstSelection() {
   return { provider: first.provider, model: first.id };
 }
 
+let clockFormatter = null;
+
 export function formatClock(ms) {
   if (!ms) return '';
   try {
-    return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    if (!clockFormatter) {
+      clockFormatter = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+    }
+    return clockFormatter.format(new Date(ms));
   } catch { return ''; }
 }
 
@@ -364,8 +389,13 @@ export function relativeTime(ms) {
   return `${Math.floor(delta / 86.4e6)}d`;
 }
 
+const STATE_TRAILING_SLASH_RE = /\/+$/;
+const SAFE_HTTP_URL_RE = /^https?:\/\//i;
+const TRUTHY_STATUS_RE = /^(ok|ready|up|true|connected|available|running)$/i;
+const HASH_THREAD_RE = /^#t=(.+)$/;
+
 export function basename(path) {
-  const clean = String(path || '').replace(/\/+$/, '');
+  const clean = String(path || '').replace(STATE_TRAILING_SLASH_RE, '');
   const idx = clean.lastIndexOf('/');
   return idx >= 0 ? clean.slice(idx + 1) : clean;
 }
@@ -402,7 +432,7 @@ export function clampPercent(value) {
 
 export function safeHttpUrl(value) {
   const raw = String(value || '').trim();
-  return /^https?:\/\//i.test(raw) ? raw : '';
+  return SAFE_HTTP_URL_RE.test(raw) ? raw : '';
 }
 
 export function scrollToBottom() {
@@ -431,11 +461,11 @@ export function loadingNote(text = 'Loading…') {
 
 export function truthyStatus(value) {
   if (typeof value === 'boolean') return value;
-  if (typeof value === 'string') return /^(ok|ready|up|true|connected|available|running)$/i.test(value);
+  if (typeof value === 'string') return TRUTHY_STATUS_RE.test(value);
   if (value && typeof value === 'object') {
     if (typeof value.ok === 'boolean') return value.ok;
     if (typeof value.ready === 'boolean') return value.ready;
-    return /^(ok|ready|up|connected|available|running)$/i.test(String(value.status || ''));
+    return TRUTHY_STATUS_RE.test(String(value.status || ''));
   }
   return false;
 }
@@ -518,7 +548,7 @@ export function toast(message, kind = 'info', duration = 4200) {
 /* ---------------------------------------------------------------- wiring */
 
 export function threadIdFromHash() {
-  const match = /^#t=(.+)$/.exec(location.hash);
+  const match = HASH_THREAD_RE.exec(location.hash);
   if (!match) return '';
   try { return decodeURIComponent(match[1]); } catch { return ''; }
 }

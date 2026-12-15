@@ -40,10 +40,14 @@ export function filterThreads(list, query) {
   const needle = String(query ?? '').trim().toLowerCase();
   if (!needle) return list;
   if (!Array.isArray(list)) return [];
+  const matches = (value) => String(value ?? '').toLowerCase().includes(needle);
   return list.filter((thread) => {
     if (!thread) return false;
-    return [thread.title, thread.cwd, thread.worktreeRepo, thread.worktreeBranch, thread.repo]
-      .some((value) => String(value ?? '').toLowerCase().includes(needle));
+    return matches(thread.title)
+      || matches(thread.cwd)
+      || matches(thread.worktreeRepo)
+      || matches(thread.worktreeBranch)
+      || matches(thread.repo);
   });
 }
 
@@ -72,15 +76,18 @@ export function renderProviderChips(providers) {
     for (const [name, value] of Object.entries(providers)) entries.push([name, truthyStatus(value)]);
   }
 
-  for (const [name, ok] of entries.sort((a, b) => {
-    const ai = PROVIDER_ORDER.indexOf(a[0].toLowerCase());
-    const bi = PROVIDER_ORDER.indexOf(b[0].toLowerCase());
-    return (ai < 0 ? 99 : ai) - (bi < 0 ? 99 : bi);
-  })) {
+  const ranked = entries.map(([name, ok]) => {
+    const idx = PROVIDER_ORDER.indexOf(name.toLowerCase());
+    return [name, ok, idx < 0 ? 99 : idx];
+  });
+  ranked.sort((a, b) => a[2] - b[2]);
+  const chips = document.createDocumentFragment();
+  for (const [name, ok] of ranked) {
     const chip = el('span', `chip ${ok ? 'is-ok' : 'is-bad'}`, providerLabel(name));
     chip.title = ok ? `${name}: ready` : `${name}: unavailable`;
-    dom.providerChips.appendChild(chip);
+    chips.appendChild(chip);
   }
+  dom.providerChips.appendChild(chips);
 }
 
 const CONN_LABELS = {
@@ -333,11 +340,13 @@ export function renderThreads() {
     .filter((thread) => thread.resolved)
     .sort((a, b) => (b.resolvedAt || b.updatedAt) - (a.resolvedAt || a.updatedAt)), threadQuery);
 
+  const activeFragment = document.createDocumentFragment();
   for (const thread of activeThreads) {
     const row = threadRow(thread);
     if (thread.id === state.currentThreadId) activeRow = row;
-    dom.threadList.appendChild(row);
+    activeFragment.appendChild(row);
   }
+  dom.threadList.appendChild(activeFragment);
 
   /* Expanded resolved rows pop up in their own scroll area directly above
      the Resolved toggle, capped at half the sidebar height (see
@@ -347,11 +356,13 @@ export function renderThreads() {
   const expanded = state.showResolved;
   if (expanded) {
     const resolvedTarget = dom.resolvedList || dom.threadList;
+    const resolvedFragment = document.createDocumentFragment();
     for (const thread of resolvedThreads) {
       const row = threadRow(thread);
       if (thread.id === state.currentThreadId) activeRow = row;
-      resolvedTarget.appendChild(row);
+      resolvedFragment.appendChild(row);
     }
+    resolvedTarget.appendChild(resolvedFragment);
   }
 
   const trimmedQuery = threadQuery.trim();

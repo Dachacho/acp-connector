@@ -7,6 +7,10 @@ import { closeSidebar } from './sidebar.js';
 import { closeModelPicker } from './model-picker.js';
 import { closeSlashPop } from './commands.js';
 
+const DIFF_LINE_RE = /[^\n]+/g;
+const TRAILING_CR_RE = /\r$/;
+const NOT_GIT_REPO_RE = /not a git repository/i;
+
 /* ----------------------------------------------------------- code viewer */
 
 export const MAX_CODE_TABS = 12;
@@ -196,6 +200,7 @@ export function renderCodeViewer() {
       frag.appendChild(el('div', 'code-banner', 'Showing first 200 directory entries.'));
     }
     const list = el('ul', 'code-dir-list');
+    const listFragment = document.createDocumentFragment();
     const sorted = [...(tab.entries || [])].sort((a, b) => {
       if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
       return a.name.localeCompare(b.name);
@@ -208,11 +213,12 @@ export function renderCodeViewer() {
       item.appendChild(el('span', 'dir-tag', entry.isDir ? 'dir' : 'file'));
       item.addEventListener('click', () => openCodeTarget(entry.path));
       li.appendChild(item);
-      list.appendChild(li);
+      listFragment.appendChild(li);
     }
     if (!sorted.length) {
-      list.appendChild(el('li', 'diff-empty', 'Directory is empty.'));
+      listFragment.appendChild(el('li', 'diff-empty', 'Directory is empty.'));
     }
+    list.appendChild(listFragment);
     frag.appendChild(list);
     dom.codeBody.replaceChildren(frag);
     return;
@@ -246,6 +252,7 @@ export function renderCodeViewer() {
 
   const table = el('table', 'code-table');
   const tbody = el('tbody');
+  const rowsFragment = document.createDocumentFragment();
   let targetRow = null;
   for (let i = 0; i < lines.length; i++) {
     const ln = i + 1;
@@ -264,8 +271,9 @@ export function renderCodeViewer() {
       tdSrc.textContent = ' ';
     }
     tr.append(tdLn, tdSrc);
-    tbody.appendChild(tr);
+    rowsFragment.appendChild(tr);
   }
+  tbody.appendChild(rowsFragment);
   table.appendChild(tbody);
   frag.appendChild(table);
   dom.codeBody.replaceChildren(frag);
@@ -692,28 +700,30 @@ function diffPatch(patch) {
   pre.tabIndex = 0;
   let inHunk = false;
   let count = 0;
-  for (const [line] of patch.matchAll(/[^\n]+/g)) {
+  const fragment = document.createDocumentFragment();
+  for (const [line] of patch.matchAll(DIFF_LINE_RE)) {
     if (++count > 2000) {
-      pre.append(el('span', 'diff-note', 'Preview limited to 2,000 lines.'));
+      fragment.appendChild(el('span', 'diff-note', 'Preview limited to 2,000 lines.'));
       break;
     }
     const hunk = line.startsWith('@@');
     if (hunk) inHunk = true;
     const kind = hunk ? 'diff-hunk' : inHunk && line.startsWith('+') ? 'diff-add'
       : inHunk && line.startsWith('-') ? 'diff-del' : '';
-    pre.append(el('span', kind, line.replace(/\r$/, '')));
+    fragment.appendChild(el('span', kind, line.replace(TRAILING_CR_RE, '')));
   }
+  pre.appendChild(fragment);
   return pre;
 }
 
 export function renderDiff({ files, truncated }) {
   const body = dom.diffBody;
-  body.replaceChildren();
   let added = 0;
   let deleted = 0;
-  if (truncated) body.append(el('div', 'diff-note', 'Large change set. File list, totals or patches may be incomplete.'));
+  const fragment = document.createDocumentFragment();
+  if (truncated) fragment.appendChild(el('div', 'diff-note', 'Large change set. File list, totals or patches may be incomplete.'));
   if (!files.length && !truncated) {
-    body.append(el('div', 'diff-empty',
+    fragment.appendChild(el('div', 'diff-empty',
       state.currentThread?.worktreeBranch ? 'No changes on this branch yet.' : 'Working tree clean.'));
   }
   for (const file of files) {
@@ -738,8 +748,9 @@ export function renderDiff({ files, truncated }) {
         if (row.open) row.append(diffPatch(file.patch));
       });
     }
-    body.append(row);
+    fragment.appendChild(row);
   }
+  body.replaceChildren(fragment);
   dom.diffTotals.replaceChildren(el('span', '', files.length + (files.length === 1 ? ' file' : ' files')));
   diffCounts(dom.diffTotals, added, deleted);
   if (!truncated) {
@@ -761,7 +772,7 @@ export async function loadDiff() {
     const result = await api('/api/threads/' + encodeURIComponent(id) + '/diff?view=files');
     if (current()) renderDiff(result);
   } catch (err) {
-    if (current()) loading.textContent = /not a git repository/i.test(err.message)
+    if (current()) loading.textContent = NOT_GIT_REPO_RE.test(err.message)
       ? 'This folder is not a Git repository.' : err.message;
   }
 }

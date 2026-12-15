@@ -23,6 +23,25 @@ export const BARE_URL_RE = /^https?:\/\/[^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*/
 const AUTOLINK_STICKY_RE = /<((?:https?:\/\/|mailto:|file:\/\/)[^\s>]+)>/iy;
 const BARE_URL_STICKY_RE = /https?:\/\/[^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*/iy;
 
+const EXTERNAL_SCHEME_RE = /^(https?:|mailto:)/i;
+const FILE_URL_RE = /^file:\/\//i;
+const UNSAFE_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
+const WINDOWS_DRIVE_RE = /^[a-z]:[\\/]/i;
+const LOCAL_PATH_RE = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._@+-]+)*(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)?$/;
+const SAFE_LANG_RE = /[^a-z0-9+#._-]/g;
+const WORD_CHAR_RE = /\w/;
+const WHITESPACE_RE = /\s/;
+const INLINE_CODE_TRIM_RE = /^ | $/g;
+const WORD_CHAR_CLASS_RE = /[A-Za-z0-9_]/;
+const TRAILING_URL_PUNCT_RE = /[.,;:!?]$/;
+const MAILTO_PREFIX_RE = /^mailto:/i;
+const FENCE_CLOSE_RE = /^\s{0,3}(```+|~~~+)\s*$/;
+const CRLF_RE = /\r\n?/g;
+const TAB_RE = /\t/g;
+const FENCE_LANG_SPACE_RE = /\s+/;
+const FENCE_LANG_QUOTES_RE = /^["']+|["']+$/g;
+const FENCE_LANG_BRACE_RE = /^\{\.([\w+#._-]+)/;
+
 export const ESCAPABLE = new Set(['\\', '`', '*', '_', '~', '[', ']', '(', ')', '#', '>', '-', '+', '.', '!', '|', '{', '}']);
 
 export const MAX_MD_DEPTH = 24;
@@ -41,33 +60,39 @@ export function splitTableRow(line) {
   if (trimmed.endsWith('|') && !trimmed.endsWith('\\|')) trimmed = trimmed.slice(0, -1);
   const cells = [];
   let current = '';
+  let start = 0;
   for (let i = 0; i < trimmed.length; i++) {
-    if (trimmed[i] === '\\' && trimmed[i + 1] === '|') {
-      current += '|';
+    const ch = trimmed[i];
+    if (ch === '\\' && trimmed[i + 1] === '|') {
+      current += `${trimmed.slice(start, i)}|`;
       i++;
+      start = i + 1;
       continue;
     }
-    if (trimmed[i] === '`') {
+    if (ch === '`') {
       let run = 1;
       while (trimmed[i + run] === '`') run++;
-      const close = trimmed.indexOf('`'.repeat(run), i + run);
+      const closeStr = run === 1 ? '`' : '`'.repeat(run);
+      const close = trimmed.indexOf(closeStr, i + run);
       if (close > i + run) {
-        current += trimmed.slice(i, close + run);
+        current += trimmed.slice(start, close + run);
         i = close + run - 1;
+        start = i + 1;
         continue;
       }
-      /* Unclosed run: copy it verbatim and skip ahead in one step. */
-      current += trimmed.slice(i, i + run);
+      /* Unclosed run: leave it in the pending slice and skip ahead in one step. */
       i += run - 1;
       continue;
     }
-    if (trimmed[i] === '|') {
+    if (ch === '|') {
+      current += trimmed.slice(start, i);
       cells.push(current.trim());
       current = '';
+      start = i + 1;
       continue;
     }
-    current += trimmed[i];
   }
+  current += trimmed.slice(start);
   cells.push(current.trim());
   return cells;
 }
@@ -93,13 +118,13 @@ export function isBlockStart(lines, index) {
 export function classifyLink(raw) {
   const url = String(raw || '').trim();
   if (!url || url.startsWith('//')) return null;
-  if (/^(https?:|mailto:)/i.test(url)) return { kind: 'external', href: url };
-  if (/^file:\/\//i.test(url)) return { kind: 'local', target: url };
+  if (EXTERNAL_SCHEME_RE.test(url)) return { kind: 'external', href: url };
+  if (FILE_URL_RE.test(url)) return { kind: 'local', target: url };
   if (url.startsWith('#')) return { kind: 'hash', href: url };
   /* Reject unknown/unsafe schemes like javascript:, data:, vbscript:. */
-  if (/^[a-z][a-z0-9+.-]*:/i.test(url) && !/^[a-z]:[\\/]/i.test(url)) return null;
+  if (UNSAFE_SCHEME_RE.test(url) && !WINDOWS_DRIVE_RE.test(url)) return null;
   if (url.startsWith('/') || url.startsWith('./') || url.startsWith('../') || url.startsWith('~/')
-    || /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._@+-]+)*(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)?$/.test(url)) {
+    || LOCAL_PATH_RE.test(url)) {
     return { kind: 'local', target: url };
   }
   return null;
@@ -266,7 +291,7 @@ export function highlightCode(code, lang) {
 export function codeBlock(code, lang) {
   const wrap = el('div', 'code-block');
   const head = el('div', 'code-head');
-  const safeLang = String(lang || 'text').toLowerCase().replace(/[^a-z0-9+#._-]/g, '') || 'text';
+  const safeLang = String(lang || 'text').toLowerCase().replace(SAFE_LANG_RE, '') || 'text';
   const toggle = el('button', 'code-wrap');
   toggle.type = 'button';
   toggle.setAttribute('aria-pressed', 'false');
@@ -345,7 +370,8 @@ export function findInlineClose(text, marker, from) {
     if (c === '`') {
       let run = 1;
       while (text[i + run] === '`') run++;
-      const close = text.indexOf('`'.repeat(run), i + run);
+      const closeStr = run === 1 ? '`' : '`'.repeat(run);
+      const close = text.indexOf(closeStr, i + run);
       if (close > i + run) {
         i = close + run;
         continue;
@@ -358,7 +384,7 @@ export function findInlineClose(text, marker, from) {
       if (ch === '_') {
         const prev = i > 0 ? text[i - 1] : '';
         const next = text[i + marker.length] || '';
-        if (/\w/.test(prev) && /\w/.test(next)) {
+        if (WORD_CHAR_RE.test(prev) && WORD_CHAR_RE.test(next)) {
           i += marker.length;
           continue;
         }
@@ -392,7 +418,7 @@ export function parseLink(text, start) {
   if (text[i] !== '(') return null;
   i++;
 
-  while (i < text.length && /\s/.test(text[i])) i++;
+  while (i < text.length && WHITESPACE_RE.test(text[i])) i++;
   let href = '';
   if (text[i] === '<') {
     let end = i + 1;
@@ -442,9 +468,10 @@ export function parseLink(text, start) {
 export function renderInline(parent, text) {
   let index = 0;
   let buffer = '';
+  const out = document.createDocumentFragment();
   const flush = () => {
     if (buffer) {
-      parent.appendChild(document.createTextNode(buffer));
+      out.appendChild(document.createTextNode(buffer));
       buffer = '';
     }
   };
@@ -461,10 +488,11 @@ export function renderInline(parent, text) {
     if (ch === '`') {
       let run = 1;
       while (text[index + run] === '`') run++;
-      const close = text.indexOf('`'.repeat(run), index + run);
+      const closeStr = run === 1 ? '`' : '`'.repeat(run);
+      const close = text.indexOf(closeStr, index + run);
       if (close > index + run) {
         flush();
-        parent.appendChild(el('code', 'inline-code', text.slice(index + run, close).replace(/^ | $/g, '')));
+        out.appendChild(el('code', 'inline-code', text.slice(index + run, close).replace(INLINE_CODE_TRIM_RE, '')));
         index = close + run;
         continue;
       }
@@ -483,7 +511,7 @@ export function renderInline(parent, text) {
         index++;
         continue;
       }
-      if (ch === '_' && index > 0 && /\w/.test(text[index - 1] || '') && /\w/.test(text[index + 1] || '')) {
+      if (ch === '_' && index > 0 && WORD_CHAR_RE.test(text[index - 1] || '') && WORD_CHAR_RE.test(text[index + 1] || '')) {
         buffer += ch;
         index++;
         continue;
@@ -491,7 +519,7 @@ export function renderInline(parent, text) {
       const markerLength = tripled ? 3 : (doubled ? 2 : 1);
       const innerStart = index + markerLength;
       const afterOpen = text[innerStart] || '';
-      if (!afterOpen || /\s/.test(afterOpen)) {
+      if (!afterOpen || WHITESPACE_RE.test(afterOpen)) {
         buffer += ch;
         index++;
         continue;
@@ -515,11 +543,11 @@ export function renderInline(parent, text) {
         renderInline(em, inner);
         const strong = el('strong');
         strong.appendChild(em);
-        parent.appendChild(strong);
+        out.appendChild(strong);
       } else {
         const node = doubled ? el(ch === '~' ? 'del' : 'strong') : el('em');
         renderInline(node, inner);
-        parent.appendChild(node);
+        out.appendChild(node);
       }
       index = close + markerLength;
       continue;
@@ -531,7 +559,7 @@ export function renderInline(parent, text) {
         const anchor = anchorFor(link.href, link.label, link.title);
         if (anchor) {
           flush();
-          parent.appendChild(anchor);
+          out.appendChild(anchor);
           index += link.length;
           continue;
         }
@@ -545,26 +573,26 @@ export function renderInline(parent, text) {
       AUTOLINK_STICKY_RE.lastIndex = index;
       const match = AUTOLINK_STICKY_RE.exec(text);
       if (match) {
-        const link = anchorFor(match[1], match[1].replace(/^mailto:/i, ''));
+        const link = anchorFor(match[1], match[1].replace(MAILTO_PREFIX_RE, ''));
         if (link) {
           flush();
-          parent.appendChild(link);
+          out.appendChild(link);
           index += match[0].length;
           continue;
         }
       }
     }
 
-    if ((ch === 'h' || ch === 'H') && (index === 0 || !/[A-Za-z0-9_]/.test(text[index - 1]))) {
+    if ((ch === 'h' || ch === 'H') && (index === 0 || !WORD_CHAR_CLASS_RE.test(text[index - 1]))) {
       BARE_URL_STICKY_RE.lastIndex = index;
       const match = BARE_URL_STICKY_RE.exec(text);
       if (match) {
         let url = match[0];
-        while (/[.,;:!?]$/.test(url)) url = url.slice(0, -1);
+        while (TRAILING_URL_PUNCT_RE.test(url)) url = url.slice(0, -1);
         const link = anchorFor(url, url);
         if (link) {
           flush();
-          parent.appendChild(link);
+          out.appendChild(link);
           index += url.length;
           continue;
         }
@@ -575,11 +603,12 @@ export function renderInline(parent, text) {
     index++;
   }
   flush();
+  parent.appendChild(out);
 }
 
 export function renderListBlock(lines, startIndex, depth = 0) {
   const first = LIST_ITEM_RE.exec(lines[startIndex]);
-  const baseIndent = first[1].replace(/\t/g, '  ').length;
+  const baseIndent = first[1].replace(TAB_RE, '  ').length;
   const ordered = Boolean(first[3]);
   const list = el(ordered ? 'ol' : 'ul', 'md-list');
   if (ordered && Number(first[3]) > 1) list.start = Number(first[3]);
@@ -588,7 +617,7 @@ export function renderListBlock(lines, startIndex, depth = 0) {
   while (index < lines.length) {
     const match = LIST_ITEM_RE.exec(lines[index]);
     if (!match) break;
-    const indent = match[1].replace(/\t/g, '  ').length;
+    const indent = match[1].replace(TAB_RE, '  ').length;
     const itemOrdered = Boolean(match[3]);
     if (indent < baseIndent) break;
     if (indent > baseIndent) {
@@ -637,30 +666,36 @@ export function renderTableBlock(lines, startIndex) {
 
   const thead = el('thead');
   const headRow = el('tr');
+  const headCells = document.createDocumentFragment();
   headers.forEach((cell, col) => {
     const th = el('th');
     if (aligns[col] && aligns[col] !== 'left') th.style.textAlign = aligns[col];
     renderInline(th, cell);
-    headRow.appendChild(th);
+    headCells.appendChild(th);
   });
+  headRow.appendChild(headCells);
   thead.appendChild(headRow);
   table.appendChild(thead);
 
   const tbody = el('tbody');
+  const bodyRows = document.createDocumentFragment();
   let index = startIndex + 2;
   while (index < lines.length && lines[index].trim() && lines[index].includes('|')) {
     if (FENCE_RE.test(lines[index])) break;
     const cells = splitTableRow(lines[index]);
     const tr = el('tr');
+    const rowCells = document.createDocumentFragment();
     for (let col = 0; col < headers.length; col++) {
       const td = el('td');
       if (aligns[col] && aligns[col] !== 'left') td.style.textAlign = aligns[col];
       renderInline(td, cells[col] || '');
-      tr.appendChild(td);
+      rowCells.appendChild(td);
     }
-    tbody.appendChild(tr);
+    tr.appendChild(rowCells);
+    bodyRows.appendChild(tr);
     index++;
   }
+  tbody.appendChild(bodyRows);
   if (tbody.children.length) table.appendChild(tbody);
   wrap.appendChild(table);
   return { node: wrap, nextIndex: index };
@@ -670,9 +705,9 @@ export function renderTableBlock(lines, startIndex) {
    arbitrary info string (`ts title="app.ts"`, `{.python}`) and returns the
    first whitespace-delimited token with quotes/braces stripped. */
 export function fenceLang(info) {
-  const token = String(info || '').trim().split(/\s+/)[0] || '';
-  let lang = token.replace(/^["']+|["']+$/g, '');
-  const cls = /^\{\.([\w+#._-]+)/.exec(lang);
+  const token = String(info || '').trim().split(FENCE_LANG_SPACE_RE)[0] || '';
+  let lang = token.replace(FENCE_LANG_QUOTES_RE, '');
+  const cls = FENCE_LANG_BRACE_RE.exec(lang);
   if (cls) lang = cls[1];
   return lang;
 }
@@ -683,13 +718,13 @@ export function fenceLang(info) {
 function markdownListBlockEnd(lines, startIndex, depth = 0) {
   const first = LIST_ITEM_RE.exec(lines[startIndex]);
   if (!first) return startIndex + 1;
-  const baseIndent = first[1].replace(/\t/g, '  ').length;
+  const baseIndent = first[1].replace(TAB_RE, '  ').length;
   const ordered = Boolean(first[3]);
   let index = startIndex;
   while (index < lines.length) {
     const match = LIST_ITEM_RE.exec(lines[index]);
     if (!match) break;
-    const indent = match[1].replace(/\t/g, '  ').length;
+    const indent = match[1].replace(TAB_RE, '  ').length;
     const itemOrdered = Boolean(match[3]);
     if (indent < baseIndent) break;
     if (indent > baseIndent) {
@@ -714,7 +749,7 @@ export function markdownBlockEnd(lines, startIndex) {
     const minLength = fence[1].length;
     let index = startIndex + 1;
     while (index < lines.length) {
-      const close = /^\s{0,3}(```+|~~~+)\s*$/.exec(lines[index]);
+      const close = FENCE_CLOSE_RE.exec(lines[index]);
       if (close && close[1][0] === marker && close[1].length >= minLength) return index + 1;
       index++;
     }
@@ -741,7 +776,7 @@ export function markdownBlockEnd(lines, startIndex) {
 }
 
 export function splitMarkdownText(text) {
-  const source = String(text ?? '').replace(/\r\n?/g, '\n');
+  const source = String(text ?? '').replace(CRLF_RE, '\n');
   const lines = source.split('\n');
   let index = 0;
   let lastStart = -1;
@@ -764,7 +799,7 @@ export function splitMarkdownText(text) {
 
 export function renderMarkdown(text, depth = 0) {
   const fragment = document.createDocumentFragment();
-  const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
+  const lines = String(text ?? '').replace(CRLF_RE, '\n').split('\n');
   let index = 0;
 
   while (index < lines.length) {
@@ -782,7 +817,7 @@ export function renderMarkdown(text, depth = 0) {
       const body = [];
       index++;
       while (index < lines.length) {
-        const close = /^\s{0,3}(```+|~~~+)\s*$/.exec(lines[index]);
+        const close = FENCE_CLOSE_RE.exec(lines[index]);
         if (close && close[1][0] === marker && close[1].length >= minLength) {
           index++;
           break;

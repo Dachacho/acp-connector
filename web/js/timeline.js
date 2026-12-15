@@ -9,6 +9,10 @@ import { fetchThreadDetail, loadThreadDetail } from './main.js';
 import { shortenToolDetail, formatToolLabel, describeTool, toolBucketForName, isFailedTool, summarizeTools, createToolIcon, syncToolRun, appendToolToGroup, renderPersistedToolGroup } from './tools.js';
 import { syncTurnWaitingBanner, createSubagentCard, parseSubagentPayload, registerPersistedSubagent, isPersistedSubagent, handleSubagentUpdate } from './subagents.js';
 
+const TRAILING_BLANK_RE = /(?:\n[ \t]*)+$/;
+const TOOL_FAIL_STATUS_RE = /fail|error|denied|reject/;
+const TOOL_CANCEL_STATUS_RE = /cancel|interrupt|abort/;
+
 export function renderEmptyConversation() {
   const wrap = el('div', 'muted-note');
   wrap.style.textAlign = 'center';
@@ -165,7 +169,9 @@ function historyFragment(messages, hasMore, allowEdit = true) {
 export function renderMessages(messages, hasMore = false) {
   state.messages = messages.slice();
   persistedSubCards.clear();
-  dom.messagesInner.replaceChildren(historyFragment(messages, hasMore));
+  /* historyFragment batches every message into one DocumentFragment. */
+  const fragment = historyFragment(messages, hasMore);
+  dom.messagesInner.replaceChildren(fragment);
   /* Any in-flight streamed turn was just replaced; start fresh on the next delta. */
   disposeTurn(state.turn);
   state.turn = null;
@@ -322,7 +328,7 @@ export function renderMarkdownIncremental(container, text, cache) {
 
   let deltaComplete = complete.slice(memo.completeText.length);
   let promotedTail = false;
-  const oldCore = memo.tailText ? memo.tailText.replace(/(?:\n[ \t]*)+$/, '') : '';
+  const oldCore = memo.tailText ? memo.tailText.replace(TRAILING_BLANK_RE, '') : '';
   const tailOffset = memo.completeText.length + (memo.completeText ? 1 : 0);
   const oldTailNodes = memo.tailNodes || [];
   if (oldCore && oldTailNodes.length
@@ -332,7 +338,7 @@ export function renderMarkdownIncremental(container, text, cache) {
     const suffix = complete.slice(tailOffset);
     const suffixLines = suffix.split('\n');
     const firstEnd = markdownBlockEnd(suffixLines, 0);
-    const firstBlock = suffixLines.slice(0, firstEnd).join('\n').replace(/(?:\n[ \t]*)+$/, '');
+    const firstBlock = suffixLines.slice(0, firstEnd).join('\n').replace(TRAILING_BLANK_RE, '');
     if (firstBlock === oldCore) {
       promotedTail = true;
       deltaComplete = complete.slice(tailOffset + oldCore.length);
@@ -419,13 +425,14 @@ export function flushTurnThought(turn, force = false) {
   turn.thoughtBuffer = '';
   if (!turn.thoughtBody) return;
   const stick = isNearBottom();
-  turn.thoughtBody.textContent += chunk;
+  /* Append a text node instead of re-reading and replacing all of textContent. */
+  turn.thoughtBody.appendChild(document.createTextNode(chunk));
   if (turn.thought?.open && stick) scrollToBottom();
 }
 
 export function appendTurnThought(turn, text) {
   if (!text || !turn) return;
-  turn.thought.hidden = false;
+  if (turn.thought.hidden) turn.thought.hidden = false;
   turn.thoughtBuffer += text;
   if (!turn.thought.open) return;
   scheduleTurnThoughtFrame(turn);
@@ -452,17 +459,24 @@ export function syncToolGroupHeader(wrap) {
   if (!wrap) return;
   const items = Array.isArray(wrap.items) ? wrap.items : [];
   const total = items.length;
-  const running = items.filter((t) => String(t.state || t.status || '').toLowerCase() === 'running');
-  const failed = items.filter(isFailedTool);
+  let runningCount = 0;
+  let currentRunning = null;
+  let failedCount = 0;
+  for (const item of items) {
+    if (String(item.state || item.status || '').toLowerCase() === 'running') {
+      runningCount += 1;
+      currentRunning = item;
+    }
+    if (isFailedTool(item)) failedCount += 1;
+  }
 
-  wrap.group.classList.remove('is-running', 'is-done', 'is-failed');
-  if (running.length) {
-    wrap.group.classList.add('is-running');
-    const current = running[running.length - 1];
-    const desc = describeTool(current.name, current.detail);
+  wrap.group.classList.toggle('is-running', runningCount > 0);
+  wrap.group.classList.toggle('is-failed', runningCount === 0 && failedCount > 0);
+  wrap.group.classList.toggle('is-done', runningCount === 0 && failedCount === 0);
+  if (runningCount) {
+    const desc = describeTool(currentRunning.name, currentRunning.detail);
     wrap.label.textContent = total > 1 ? `${desc}… (${total} steps)` : `${desc}…`;
   } else {
-    wrap.group.classList.add(failed.length ? 'is-failed' : 'is-done');
     wrap.label.textContent = summarizeTools(items);
   }
   if (Array.isArray(wrap.runs)) {
@@ -486,8 +500,8 @@ export function createToolPill(name, detail = '') {
 
 export function toolStateFromStatus(status) {
   const value = String(status || '').toLowerCase();
-  if (/fail|error|denied|reject/.test(value)) return 'failed';
-  if (/cancel|interrupt|abort/.test(value)) return 'cancelled';
+  if (TOOL_FAIL_STATUS_RE.test(value)) return 'failed';
+  if (TOOL_CANCEL_STATUS_RE.test(value)) return 'cancelled';
   return 'done';
 }
 
@@ -506,7 +520,7 @@ export function handleToolStart(turn, event) {
     turn.tools.set(id, tool);
     syncToolGroupHeader(wrap);
     if (stick) scrollToBottom();
-  } else if (event.summary) {
+  } else if (event.summary && event.summary !== tool.detail) {
     tool.detail = event.summary;
     tool.detailEl.textContent = shortenToolDetail(event.summary);
     tool.detailEl.title = event.summary;

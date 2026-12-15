@@ -45,7 +45,12 @@ export function normalizeAttachment(raw) {
 
 export function normalizeAttachments(raw) {
   if (!Array.isArray(raw)) return [];
-  return raw.map(normalizeAttachment).filter(Boolean);
+  const out = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const attachment = normalizeAttachment(raw[i]);
+    if (attachment) out.push(attachment);
+  }
+  return out;
 }
 
 export function normalizeMessage(raw) {
@@ -263,7 +268,12 @@ export function normalizeQueuedItems(raw) {
   const arr = Array.isArray(raw)
     ? raw
     : (Array.isArray(raw.items) ? raw.items : (Array.isArray(raw.queue) ? raw.queue : []));
-  return arr.map(normalizeQueuedPrompt).filter(Boolean);
+  const out = [];
+  for (let i = 0; i < arr.length; i += 1) {
+    const item = normalizeQueuedPrompt(arr[i]);
+    if (item) out.push(item);
+  }
+  return out;
 }
 
 /* Accept the three shapes the API can emit: {items,paused}, a bare array, or
@@ -303,14 +313,25 @@ export function normalizeThreadDetail(raw, fallbackId) {
   };
 }
 
+const TRAILING_SLASH_RE = /\/+$/;
+
+function uppercaseCount(value) {
+  const text = String(value);
+  let count = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 65 && code <= 90) count += 1;
+  }
+  return count;
+}
+
 /* On case-insensitive filesystems (macOS APFS), threads may record the same
    folder with different casing (e.g. /users/... vs /Users/...). Prefer the
    variant with real uppercase path components. */
 export function preferCasedPath(existing, candidate) {
   if (!existing) return candidate;
   if (!candidate) return existing;
-  const upperCount = (value) => (String(value).match(/[A-Z]/g) || []).length;
-  return upperCount(candidate) > upperCount(existing) ? candidate : existing;
+  return uppercaseCount(candidate) > uppercaseCount(existing) ? candidate : existing;
 }
 
 export function normalizeProjects(raw) {
@@ -321,7 +342,7 @@ export function normalizeProjects(raw) {
   const out = [];
   for (const item of arr) {
     if (!item || typeof item !== 'object') continue;
-    const path = String(item.path || '').trim().replace(/\/+$/, '');
+    const path = String(item.path || '').trim().replace(TRAILING_SLASH_RE, '');
     if (!path) continue;
     const key = path.toLowerCase();
     const recent = Boolean(item.recent);
@@ -354,7 +375,7 @@ export function projectsFromThreads() {
   const byKey = new Map();
   const out = [];
   for (const thread of state.threads) {
-    const path = String(thread.worktreeRepo || thread.cwd || '').replace(/\/+$/, '');
+    const path = String(thread.worktreeRepo || thread.cwd || '').replace(TRAILING_SLASH_RE, '');
     if (!path) continue;
     const key = path.toLowerCase();
     const prev = byKey.get(key);
@@ -372,7 +393,7 @@ export function projectsFromThreads() {
     byKey.set(key, project);
     out.push(project);
   }
-  const stored = readStored(LAST_CWD_KEY).replace(/\/+$/, '');
+  const stored = readStored(LAST_CWD_KEY).replace(TRAILING_SLASH_RE, '');
   if (stored) {
     const key = stored.toLowerCase();
     const prev = byKey.get(key);

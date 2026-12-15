@@ -1,6 +1,12 @@
 /* acp-connector web UI — tools module. Native ES module, zero build step. */
 import { el, state, svgIcon } from './state.js';
 
+const LEADING_SLASH_RE = /^\/+/;
+const SUBAGENT_PREFIX_RE = /^subagent\s*·\s*/i;
+const UNDERSCORE_RE = /_/g;
+const FAILED_TOOL_RE = /fail|error/;
+const TOOL_WHITESPACE_RE = /\s/;
+
 export const TOOL_VERBS = {
   read_file: 'Read',
   read: 'Read',
@@ -55,7 +61,7 @@ export function shortenToolDetail(raw) {
   if (!text || text === 'no output') return '';
   const cwd = state.currentThread?.cwd || '';
   if (cwd && text.startsWith(cwd)) {
-    let rel = text.slice(cwd.length).replace(/^\/+/, '');
+    let rel = text.slice(cwd.length).replace(LEADING_SLASH_RE, '');
     if (rel) text = rel;
   }
   return text.length > 90 ? `${text.slice(0, 89)}…` : text;
@@ -63,10 +69,10 @@ export function shortenToolDetail(raw) {
 
 export function formatToolLabel(name) {
   /* Child-thread tools arrive as "Subagent · run_command"; label by the tool. */
-  const raw = String(name || 'tool').trim().replace(/^subagent\s*·\s*/i, '');
+  const raw = String(name || 'tool').trim().replace(SUBAGENT_PREFIX_RE, '');
   const key = raw.toLowerCase();
   if (TOOL_VERBS[key]) return TOOL_VERBS[key];
-  return (raw || 'tool').replace(/_/g, ' ');
+  return (raw || 'tool').replace(UNDERSCORE_RE, ' ');
 }
 
 export function describeTool(name, detail) {
@@ -107,7 +113,7 @@ function bucketVerbLabel(bucket) {
 
 export function isFailedTool(item) {
   const value = String(item?.state || item?.status || '').toLowerCase();
-  return /fail|error/.test(value);
+  return FAILED_TOOL_RE.test(value);
 }
 
 function toolBucketPhrase(bucket, count) {
@@ -299,7 +305,7 @@ export function appendToolToGroup(wrap, tool) {
 export function parseToolSummaryLine(content) {
   const raw = String(content || '').trim();
   const idx = raw.indexOf(':');
-  if (idx > 0 && idx < 40 && !/\s/.test(raw.slice(0, idx))) {
+  if (idx > 0 && idx < 40 && !TOOL_WHITESPACE_RE.test(raw.slice(0, idx))) {
     return { name: raw.slice(0, idx).trim(), detail: raw.slice(idx + 1).trim() };
   }
   return { name: 'tool', detail: raw };
@@ -344,12 +350,13 @@ export function renderPersistedToolGroup(items) {
     svgIcon('chevron', 'ic tool-group-chev'),
   );
   const body = el('div', 'tool-group-body');
+  const bodyFragment = document.createDocumentFragment();
   for (const run of groupConsecutiveTools(parsed)) {
     if (run.items.length === 1) {
       const row = createPersistedToolRow(run.items[0], true);
       row.classList.add('tool-run');
       if (isFailedTool(run.items[0])) row.classList.add('is-failed');
-      body.appendChild(row);
+      bodyFragment.appendChild(row);
     } else {
       const detailsEl = el('details', 'tool-run');
       if (run.items.some(isFailedTool)) detailsEl.classList.add('is-failed');
@@ -360,11 +367,14 @@ export function renderPersistedToolGroup(items) {
         svgIcon('chevron', 'ic tool-run-chev'),
       );
       const runBody = el('div', 'tool-run-body');
-      for (const item of run.items) runBody.appendChild(createPersistedToolRow(item));
+      const runBodyFragment = document.createDocumentFragment();
+      for (const item of run.items) runBodyFragment.appendChild(createPersistedToolRow(item));
+      runBody.appendChild(runBodyFragment);
       detailsEl.append(runHead, runBody);
-      body.appendChild(detailsEl);
+      bodyFragment.appendChild(detailsEl);
     }
   }
+  body.appendChild(bodyFragment);
   group.append(head, body);
   return group;
 }

@@ -41,24 +41,47 @@ export function effortRank(key) {
   return idx < 0 ? 99 : idx;
 }
 
-const MODEL_GROUPS_CACHE = { models: null, signature: '', groups: [] };
+const MODEL_GROUPS_CACHE = { models: null, snapshot: null, groups: [] };
 
-function modelGroupsSignature(models) {
-  let signature = String(models.length);
-  for (const model of models) {
-    signature += `\n${model?.provider ?? ''}\u0000${model?.id ?? ''}\u0000${model?.label ?? ''}`
-      + `\u0000${model?.effort ?? ''}\u0000${model?.baseId ?? ''}\u0000${model?.defaultEffort ?? ''}`;
+const MODEL_FIELD_COUNT = 6;
+
+function modelGroupsSnapshot(models) {
+  const snapshot = new Array(models.length * MODEL_FIELD_COUNT);
+  for (let i = 0; i < models.length; i++) {
+    const model = models[i];
+    const offset = i * MODEL_FIELD_COUNT;
+    snapshot[offset] = model?.provider ?? '';
+    snapshot[offset + 1] = model?.id ?? '';
+    snapshot[offset + 2] = model?.label ?? '';
+    snapshot[offset + 3] = model?.effort ?? '';
+    snapshot[offset + 4] = model?.baseId ?? '';
+    snapshot[offset + 5] = model?.defaultEffort ?? '';
   }
-  return signature;
+  return snapshot;
+}
+
+function modelGroupsCacheHit(models) {
+  const cache = MODEL_GROUPS_CACHE;
+  if (cache.models !== models) return false;
+  const snapshot = cache.snapshot;
+  if (!snapshot || snapshot.length !== models.length * MODEL_FIELD_COUNT) return false;
+  for (let i = 0; i < models.length; i++) {
+    const model = models[i];
+    const offset = i * MODEL_FIELD_COUNT;
+    if ((model?.provider ?? '') !== snapshot[offset]
+      || (model?.id ?? '') !== snapshot[offset + 1]
+      || (model?.label ?? '') !== snapshot[offset + 2]
+      || (model?.effort ?? '') !== snapshot[offset + 3]
+      || (model?.baseId ?? '') !== snapshot[offset + 4]
+      || (model?.defaultEffort ?? '') !== snapshot[offset + 5]) return false;
+  }
+  return true;
 }
 
 /* Collapse `-low|-medium|-high|-xhigh` / `(Low)|(High)` variants into one row. */
 export function modelGroups() {
   const models = Array.isArray(state.models) ? state.models : [];
-  const signature = modelGroupsSignature(models);
-  if (MODEL_GROUPS_CACHE.models === models && MODEL_GROUPS_CACHE.signature === signature) {
-    return MODEL_GROUPS_CACHE.groups;
-  }
+  if (modelGroupsCacheHit(models)) return MODEL_GROUPS_CACHE.groups;
   const groups = new Map();
   for (const model of models) {
     const idEffort = effortFor(model.id);
@@ -108,7 +131,7 @@ export function modelGroups() {
   };
   out.sort((a, b) => providerRank(a.provider) - providerRank(b.provider) || a.name.localeCompare(b.name));
   MODEL_GROUPS_CACHE.models = models;
-  MODEL_GROUPS_CACHE.signature = signature;
+  MODEL_GROUPS_CACHE.snapshot = modelGroupsSnapshot(models);
   MODEL_GROUPS_CACHE.groups = out;
   return out;
 }
