@@ -2,7 +2,12 @@ name: Checks
 
 on:
   push:
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
   pull_request:
+    paths-ignore:
+      - '**/*.md'
 
 permissions:
   contents: read
@@ -12,9 +17,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
-    runs-on: macos-latest
-    timeout-minutes: 20
+  go:
+    name: Go lint, race tests & binary budget
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Check formatting, lint, staticcheck, and dependencies
+        run: make lint
+      - name: Run Go tests with race detector (including architecture rules)
+        run: make race
+      - name: Verify darwin/arm64 build and binary size budget
+        run: GOOS=darwin GOARCH=arm64 make check-binary
+
+  web-e2e:
+    name: Web typecheck, unit & Playwright E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
         with:
@@ -28,20 +52,19 @@ jobs:
           cache: npm
           cache-dependency-path: e2e/package-lock.json
       - name: Install dev-only E2E & typecheck tooling
-        run: |
-          npm --prefix e2e ci
-          npx --prefix e2e playwright install chromium
-      - name: Check formatting, lint, staticcheck, and dependencies
-        run: make lint
+        run: npm --prefix e2e ci
+      - name: Cache Playwright Chromium
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('e2e/package-lock.json') }}
+      - name: Install Playwright Chromium
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npx --prefix e2e playwright install chromium
       - name: Typecheck vanilla web JS (JSDoc)
         run: make typecheck-web
-      - name: Run Go tests (including architecture rules)
-        run: make test-go
       - name: Run web unit tests
         run: make test-web
-      - name: Check for data races
-        run: make race
       - name: Run Playwright E2E tests
         run: make test-e2e
-      - name: Build standalone daemon and verify binary size budget
-        run: make check-binary
