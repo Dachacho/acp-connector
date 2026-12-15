@@ -313,7 +313,7 @@ export function loadApp() {
     'quotaMeterState', 'formatResetCountdown',
     'safeHttpUrl', 'buildUsageQuotaBlock', 'buildUsageOverviewSection',
     'buildUsageQuotasSection', 'usageWarning', 'loadUsage',
-    'normalizeProjects', 'projectsFromThreads', 'threadRow', 'renderThreads', 'syncRunningFromList', 'renderSubagentBar', 'filterThreads', 'setThreadQuery', 'dom',
+    'normalizeProjects', 'projectsFromThreads', 'threadRow', 'renderThreads', 'syncRunningFromList', 'renderSubagentBar', 'filterThreads', 'setThreadQuery', 'toggleResolveThread', 'dom',
     'draftSelection', 'openDraftThread', 'closeDraft', 'discardDraft', 'renderDraftBar', 'renderDraftState',
     'setDraftCwd', 'setDraftWorktree', 'setDraftBranch', 'openDraftFolderPop', 'closeDraftFolderPop', 'draftFolderOpen',
     'recentFolders', 'renderDraftProjects',

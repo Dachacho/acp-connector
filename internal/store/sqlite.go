@@ -131,6 +131,7 @@ type UpdateThreadParams struct {
 	ActiveProvider *string `json:"activeProvider,omitempty"`
 	ActiveModel    *string `json:"activeModel,omitempty"`
 	WorktreeBranch *string `json:"worktreeBranch,omitempty"`
+	WorktreeBase   *string `json:"worktreeBase,omitempty"`
 	Status         *string `json:"status,omitempty"`
 	Resolved       *bool   `json:"resolved,omitempty"`
 }

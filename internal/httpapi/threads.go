@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -334,12 +335,42 @@ func (s *Server) handlePatchThread(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	resolving := !thread.Resolved && req.Resolved != nil && *req.Resolved
+	reopening := thread.Resolved && req.Resolved != nil && !*req.Resolved
+	if reopening && thread.WorktreeBranch != nil {
+		newBase, err := s.recreateThreadWorktree(r.Context(), thread)
+		if err != nil {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		if newBase != "" {
+			params.WorktreeBase = &newBase
+		}
+	}
+
 	thread, err = s.store.UpdateThread(id, params)
 	if err != nil {
 		writeStoreError(w, err, "thread not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"thread": thread})
+	response := map[string]any{"thread": thread}
+	if resolving && thread.WorktreeBranch != nil {
+		worktreeRemoved := false
+		worktreeKept := false
+		if s.turnActive(id) || s.hasActiveDelegations(id) {
+			worktreeKept = true
+		} else if err := s.removeThreadWorktree(*thread); err != nil {
+			// Dirty worktrees are preserved: resolving archives the thread
+			// without discarding local changes.
+			s.logger.Printf("kept worktree %s: %v", thread.CWD, err)
+			worktreeKept = true
+		} else {
+			worktreeRemoved = true
+		}
+		response["worktreeRemoved"] = worktreeRemoved
+		response["worktreeKept"] = worktreeKept
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 // errThreadDeleted rejects work addressed to a thread whose DELETE has already
@@ -463,11 +494,49 @@ func (s *Server) handleDeleteThread(w http.ResponseWriter, r *http.Request) {
 }
 
 func worktreeMissing(thread *store.Thread) bool {
-	if thread.WorktreeBranch == nil {
+	if thread.WorktreeBranch == nil || thread.Resolved {
 		return false
 	}
 	info, err := os.Stat(thread.CWD)
 	return errors.Is(err, os.ErrNotExist) || (err == nil && !info.IsDir())
+}
+
+// recreateThreadWorktree restores the worktree of a resolved thread whose clean
+// worktree was removed on resolve. It is a no-op when the worktree is still on
+// disk or the thread is not a managed worktree thread. A fresh branch (for
+// example a merged auto-named acp/* branch whose tip was deleted) is recreated
+// from HEAD and its new base commit is returned for the caller to store.
+func (s *Server) recreateThreadWorktree(ctx context.Context, thread *store.Thread) (string, error) {
+	if thread.WorktreeBranch == nil || thread.WorktreeRepo == nil {
+		return "", nil
+	}
+	cwd := filepath.Clean(thread.CWD)
+	root := filepath.Clean(s.worktrees)
+	if cwd == root || !pathWithin(root, cwd) {
+		return "", nil
+	}
+	if _, err := os.Stat(cwd); !errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	repo := *thread.WorktreeRepo
+	branch := *thread.WorktreeBranch
+	ref := "refs/heads/" + branch
+	branchExisted := true
+	if _, err := runGit(ctx, repo, "show-ref", "--verify", "--quiet", ref); err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+			return "", err
+		}
+		branchExisted = false
+	}
+	if err := gitWorktreeAdd(ctx, repo, branch, cwd); err != nil {
+		return "", err
+	}
+	if branchExisted {
+		return "", nil
+	}
+	newBase, _ := gitHeadCommit(ctx, cwd)
+	return newBase, nil
 }
 
 // removeThreadWorktree deletes a worktree created by POST /api/threads, but only

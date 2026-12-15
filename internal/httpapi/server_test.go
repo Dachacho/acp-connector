@@ -3005,6 +3005,261 @@ func TestPatchThreadResolvedAndAutoReopen(t *testing.T) {
 	}
 }
 
+type worktreePatchResult struct {
+	Thread          store.Thread `json:"thread"`
+	WorktreeRemoved bool         `json:"worktreeRemoved"`
+	WorktreeKept    bool         `json:"worktreeKept"`
+}
+
+func TestResolveCleanWorktreeRemovesAndHidesMissingBanner(t *testing.T) {
+	repo := newTestGitRepo(t)
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"cwd":            repo,
+		"provider":       store.ProviderOpenCode,
+		"model":          store.DefaultOpenCodeModel,
+		"createWorktree": true,
+		"branch":         "feature/resolve-clean",
+	})
+
+	res := env.do(t, http.MethodPatch, "/api/threads/"+thread.ID, map[string]any{"resolved": true}, "")
+	if res.StatusCode != http.StatusOK {
+		payload, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		t.Fatalf("resolve status = %d: %s", res.StatusCode, payload)
+	}
+	got := decodeResponse[worktreePatchResult](t, res)
+	if !got.Thread.Resolved {
+		t.Fatalf("resolved = false, want true")
+	}
+	if !got.WorktreeRemoved || got.WorktreeKept {
+		t.Fatalf("worktreeRemoved=%t worktreeKept=%t, want true/false", got.WorktreeRemoved, got.WorktreeKept)
+	}
+	if _, err := os.Stat(thread.CWD); !os.IsNotExist(err) {
+		t.Fatalf("worktree dir still exists after resolve: stat err = %v", err)
+	}
+
+	detailResp := env.do(t, http.MethodGet, "/api/threads/"+thread.ID, nil, "")
+	if detailResp.StatusCode != http.StatusOK {
+		payload, _ := io.ReadAll(detailResp.Body)
+		detailResp.Body.Close()
+		t.Fatalf("GET thread status = %d: %s", detailResp.StatusCode, payload)
+	}
+	detail := decodeResponse[struct {
+		Thread          store.Thread `json:"thread"`
+		WorktreeMissing bool         `json:"worktreeMissing"`
+	}](t, detailResp)
+	if !detail.Thread.Resolved {
+		t.Fatalf("detail thread resolved = false, want true")
+	}
+	if detail.WorktreeMissing {
+		t.Fatalf("GET reported worktreeMissing=true for a resolved thread")
+	}
+}
+
+func TestResolveDirtyWorktreeKeepsIt(t *testing.T) {
+	repo := newTestGitRepo(t)
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"cwd":            repo,
+		"provider":       store.ProviderOpenCode,
+		"model":          store.DefaultOpenCodeModel,
+		"createWorktree": true,
+		"branch":         "feature/resolve-dirty",
+	})
+	dirtyPath := filepath.Join(thread.CWD, "draft.txt")
+	if err := os.WriteFile(dirtyPath, []byte("local work\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res := env.do(t, http.MethodPatch, "/api/threads/"+thread.ID, map[string]any{"resolved": true}, "")
+	if res.StatusCode != http.StatusOK {
+		payload, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		t.Fatalf("resolve status = %d: %s", res.StatusCode, payload)
+	}
+	got := decodeResponse[worktreePatchResult](t, res)
+	if !got.Thread.Resolved {
+		t.Fatalf("resolved = false, want true")
+	}
+	if !got.WorktreeKept || got.WorktreeRemoved {
+		t.Fatalf("worktreeRemoved=%t worktreeKept=%t, want false/true", got.WorktreeRemoved, got.WorktreeKept)
+	}
+	if info, err := os.Stat(thread.CWD); err != nil || !info.IsDir() {
+		t.Fatalf("dirty worktree dir missing after resolve: info=%v err=%v", info, err)
+	}
+	if data, err := os.ReadFile(dirtyPath); err != nil || string(data) != "local work\n" {
+		t.Fatalf("dirty file = %q, err = %v", data, err)
+	}
+}
+
+func TestReopenWorktreeRecreatesExistingBranch(t *testing.T) {
+	repo := newTestGitRepo(t)
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"cwd":            repo,
+		"provider":       store.ProviderOpenCode,
+		"model":          store.DefaultOpenCodeModel,
+		"createWorktree": true,
+		"branch":         "feature/reopen",
+	})
+	if err := os.WriteFile(filepath.Join(thread.CWD, "feature.txt"), []byte("feature\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitInDir(t, thread.CWD, "add", "feature.txt")
+	gitInDir(t, thread.CWD, "commit", "-m", "feature commit")
+
+	resolve := env.do(t, http.MethodPatch, "/api/threads/"+thread.ID, map[string]any{"resolved": true}, "")
+	if resolve.StatusCode != http.StatusOK {
+		payload, _ := io.ReadAll(resolve.Body)
+		resolve.Body.Close()
+		t.Fatalf("resolve status = %d: %s", resolve.StatusCode, payload)
+	}
+	resolve.Body.Close()
+	if _, err := os.Stat(thread.CWD); !os.IsNotExist(err) {
+		t.Fatalf("worktree dir still exists after resolve: stat err = %v", err)
+	}
+
+	reopen := env.do(t, http.MethodPatch, "/api/threads/"+thread.ID, map[string]any{"resolved": false}, "")
+	if reopen.StatusCode != http.StatusOK {
+		payload, _ := io.ReadAll(reopen.Body)
+		reopen.Body.Close()
+		t.Fatalf("reopen status = %d: %s", reopen.StatusCode, payload)
+	}
+	got := decodeResponse[worktreePatchResult](t, reopen)
+	if got.Thread.Resolved || got.Thread.ResolvedAt != nil {
+		t.Fatalf("reopened thread = %+v, want unresolved", got.Thread)
+	}
+	if info, err := os.Stat(thread.CWD); err != nil || !info.IsDir() {
+		t.Fatalf("worktree not recreated at original CWD: info=%v err=%v", info, err)
+	}
+	if branch := gitInDir(t, thread.CWD, "rev-parse", "--abbrev-ref", "HEAD"); branch != "feature/reopen" {
+		t.Fatalf("recreated worktree branch = %q, want feature/reopen", branch)
+	}
+	if data, err := os.ReadFile(filepath.Join(thread.CWD, "feature.txt")); err != nil || string(data) != "feature\n" {
+		t.Fatalf("committed feature file = %q, err = %v", data, err)
+	}
+	if thread.WorktreeBase != nil && (got.Thread.WorktreeBase == nil || *got.Thread.WorktreeBase != *thread.WorktreeBase) {
+		t.Fatalf("worktreeBase after reopen = %v, want unchanged %q", got.Thread.WorktreeBase, *thread.WorktreeBase)
+	}
+}
+
+func TestReopenWorktreeRecreatesMergedDeletedBranchAndUpdatesBase(t *testing.T) {
+	repo := newTestGitRepo(t)
+	env := newTestEnv(t, "")
+	oldBase := gitInDir(t, repo, "rev-parse", "HEAD")
+	thread := env.createThread(t, map[string]any{
+		"cwd":            repo,
+		"provider":       store.ProviderOpenCode,
+		"model":          store.DefaultOpenCodeModel,
+		"createWorktree": true,
+	})
+	branch := *thread.WorktreeBranch
+	if err := os.WriteFile(filepath.Join(thread.CWD, "feature.txt"), []byte("feature\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitInDir(t, thread.CWD, "add", "feature.txt")
+	gitInDir(t, thread.CWD, "commit", "-m", "feature commit")
+	gitInDir(t, repo, "merge", "--ff-only", branch)
+	newTip := gitInDir(t, repo, "rev-parse", "HEAD")
+	if newTip == oldBase {
+		t.Fatalf("merge did not advance main")
+	}
+
+	resolve := env.do(t, http.MethodPatch, "/api/threads/"+thread.ID, map[string]any{"resolved": true}, "")
+	if resolve.StatusCode != http.StatusOK {
+		payload, _ := io.ReadAll(resolve.Body)
+		resolve.Body.Close()
+		t.Fatalf("resolve status = %d: %s", resolve.StatusCode, payload)
+	}
+	resolveBody := decodeResponse[worktreePatchResult](t, resolve)
+	if !resolveBody.WorktreeRemoved {
+		t.Fatalf("resolved worktreeRemoved = false, want true")
+	}
+	if err := exec.Command("git", "-C", repo, "show-ref", "--verify", "--quiet", "refs/heads/"+branch).Run(); err == nil {
+		t.Fatalf("merged branch %q still exists after clean resolve", branch)
+	}
+
+	reopen := env.do(t, http.MethodPatch, "/api/threads/"+thread.ID, map[string]any{"resolved": false}, "")
+	if reopen.StatusCode != http.StatusOK {
+		payload, _ := io.ReadAll(reopen.Body)
+		reopen.Body.Close()
+		t.Fatalf("reopen status = %d: %s", reopen.StatusCode, payload)
+	}
+	got := decodeResponse[worktreePatchResult](t, reopen)
+	if got.Thread.WorktreeBase == nil || *got.Thread.WorktreeBase != newTip {
+		t.Fatalf("worktreeBase after reopen = %v, want %s", got.Thread.WorktreeBase, newTip)
+	}
+	if info, err := os.Stat(thread.CWD); err != nil || !info.IsDir() {
+		t.Fatalf("worktree not recreated at original CWD: info=%v err=%v", info, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(thread.CWD, "feature.txt")); err != nil || string(data) != "feature\n" {
+		t.Fatalf("recreated worktree feature file = %q, err = %v", data, err)
+	}
+}
+
+func TestSendMessageToResolvedWorktreeAutoReopensAndRecreates(t *testing.T) {
+	repo := newTestGitRepo(t)
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"cwd":            repo,
+		"provider":       store.ProviderOpenCode,
+		"model":          store.DefaultOpenCodeModel,
+		"createWorktree": true,
+	})
+	branch := *thread.WorktreeBranch
+	if err := os.WriteFile(filepath.Join(thread.CWD, "feature.txt"), []byte("feature\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitInDir(t, thread.CWD, "add", "feature.txt")
+	gitInDir(t, thread.CWD, "commit", "-m", "feature commit")
+	gitInDir(t, repo, "merge", "--ff-only", branch)
+	newTip := gitInDir(t, repo, "rev-parse", "HEAD")
+
+	resolve := env.do(t, http.MethodPatch, "/api/threads/"+thread.ID, map[string]any{"resolved": true}, "")
+	if resolve.StatusCode != http.StatusOK {
+		payload, _ := io.ReadAll(resolve.Body)
+		resolve.Body.Close()
+		t.Fatalf("resolve status = %d: %s", resolve.StatusCode, payload)
+	}
+	resolveBody := decodeResponse[worktreePatchResult](t, resolve)
+	if !resolveBody.WorktreeRemoved {
+		t.Fatalf("resolved worktreeRemoved = false, want true")
+	}
+
+	sse := env.openSSEFrom(t, thread.ID, 0)
+	sendRes := env.do(t, http.MethodPost, "/api/threads/"+thread.ID+"/messages", map[string]any{"content": "follow up"}, "")
+	if sendRes.StatusCode != http.StatusAccepted {
+		payload, _ := io.ReadAll(sendRes.Body)
+		sendRes.Body.Close()
+		t.Fatalf("POST message status = %d: %s", sendRes.StatusCode, payload)
+	}
+	_ = sendRes.Body.Close()
+
+	if info, err := os.Stat(thread.CWD); err != nil || !info.IsDir() {
+		t.Fatalf("worktree not recreated on send: info=%v err=%v", info, err)
+	}
+	for {
+		frame := sse.next()
+		if frame.data.Type == provider.EventDone || frame.data.Type == provider.EventError {
+			break
+		}
+	}
+
+	after := decodeResponse[struct {
+		Thread store.Thread `json:"thread"`
+	}](t, env.do(t, http.MethodGet, "/api/threads/"+thread.ID, nil, ""))
+	if after.Thread.Resolved || after.Thread.ResolvedAt != nil {
+		t.Fatalf("thread after follow-up message = %+v, want unresolved", after.Thread)
+	}
+	if after.Thread.WorktreeBase == nil || *after.Thread.WorktreeBase != newTip {
+		t.Fatalf("worktreeBase after auto-reopen = %v, want %s", after.Thread.WorktreeBase, newTip)
+	}
+	if data, err := os.ReadFile(filepath.Join(thread.CWD, "feature.txt")); err != nil || string(data) != "feature\n" {
+		t.Fatalf("recreated worktree feature file = %q, err = %v", data, err)
+	}
+}
+
 func TestWorktreeBranchDiff(t *testing.T) {
 	repo := newTestGitRepo(t)
 	base := gitInDir(t, repo, "rev-parse", "HEAD")
@@ -3204,4 +3459,45 @@ func TestPruneDeletionAfterPublishersDrain(t *testing.T) {
 	if len(s.deleted) != 0 {
 		t.Fatal("retained deletion after drain")
 	}
+}
+
+func TestResolveWorktreeKeptWhileDelegationRunning(t *testing.T) {
+	repo := newTestGitRepo(t)
+	env := newTestEnv(t, "")
+	t.Cleanup(func() { cancelDelegations(env) })
+	thread := env.createThread(t, map[string]any{
+		"cwd":            repo,
+		"provider":       store.ProviderOpenCode,
+		"model":          store.DefaultOpenCodeModel,
+		"createWorktree": true,
+	})
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	env.opencode.setSend(func(ctx context.Context, p provider.SendParams, _ func(provider.StreamEvent)) (string, string, []string, error) {
+		close(started)
+		select {
+		case <-release:
+			return p.ThreadID + "-session", "done", nil, nil
+		case <-ctx.Done():
+			return p.ThreadID + "-session", "", nil, ctx.Err()
+		}
+	})
+	delegateDirect(t, env, thread.ID, "worker")
+	<-started
+
+	res := env.do(t, http.MethodPatch, "/api/threads/"+thread.ID, map[string]any{"resolved": true}, "")
+	if res.StatusCode != http.StatusOK {
+		payload, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		t.Fatalf("resolve status = %d: %s", res.StatusCode, payload)
+	}
+	got := decodeResponse[worktreePatchResult](t, res)
+	if !got.WorktreeKept || got.WorktreeRemoved {
+		t.Fatalf("worktreeRemoved=%t worktreeKept=%t, want false/true", got.WorktreeRemoved, got.WorktreeKept)
+	}
+	if info, err := os.Stat(thread.CWD); err != nil || !info.IsDir() {
+		t.Fatalf("worktree removed while delegated worker running: info=%v err=%v", info, err)
+	}
+	close(release)
 }

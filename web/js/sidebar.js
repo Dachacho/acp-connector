@@ -492,13 +492,20 @@ export async function toggleResolveThread(id) {
       row.resolvedAt = updated.resolvedAt;
       row.updatedAt = updated.updatedAt || row.updatedAt;
     }
+    if (state.currentThreadId === id) state.worktreeMissing = false;
     if (state.currentThread && state.currentThread.id === id) {
       state.currentThread.resolved = updated.resolved;
       state.currentThread.resolvedAt = updated.resolvedAt;
       renderThreadMeta();
     }
     renderThreads();
-    toast(next ? 'Thread marked resolved' : 'Thread reopened', 'info', 2200);
+    if (next) {
+      if (raw?.worktreeKept) toast('Thread resolved — worktree kept (uncommitted changes)', 'info', 2200);
+      else if (raw?.worktreeRemoved) toast('Thread resolved · worktree cleaned up', 'info', 2200);
+      else toast('Thread marked resolved', 'info', 2200);
+    } else {
+      toast('Thread reopened', 'info', 2200);
+    }
   } catch (err) {
     toast(err.message || 'Could not update thread.', 'error');
   }

@@ -82,6 +82,16 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if thread.Resolved && thread.WorktreeBranch != nil {
+		newBase, err := s.recreateThreadWorktree(r.Context(), thread)
+		if err != nil {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		if newBase != "" {
+			thread.WorktreeBase = &newBase
+		}
+	}
 	if worktreeMissing(thread) {
 		writeError(w, http.StatusConflict, "Worktree directory is missing: "+thread.CWD)
 		return
@@ -264,6 +274,10 @@ func (s *Server) launchReservedPrompt(ctx context.Context, turn *turnState, thre
 	if thread.Resolved {
 		reopen := false
 		updates.Resolved = &reopen
+		if thread.WorktreeBranch != nil && thread.WorktreeBase != nil {
+			base := *thread.WorktreeBase
+			updates.WorktreeBase = &base
+		}
 	}
 	// Mid-thread provider/model switches persist before the handoff is built.
 	if providerName != thread.ActiveProvider || model != thread.ActiveModel {
@@ -271,7 +285,7 @@ func (s *Server) launchReservedPrompt(ctx context.Context, turn *turnState, thre
 		updates.ActiveProvider = &providerName
 		updates.ActiveModel = &model
 	}
-	if updates.Title != nil || updates.Resolved != nil || updates.ActiveProvider != nil {
+	if updates.Title != nil || updates.Resolved != nil || updates.ActiveProvider != nil || updates.WorktreeBase != nil {
 		updated, updateErr := s.store.UpdateThread(threadID, updates)
 		if updateErr != nil {
 			if providerChanged {

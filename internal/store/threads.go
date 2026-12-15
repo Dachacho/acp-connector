@@ -213,6 +213,14 @@ func (s *Store) UpdateThread(id string, p UpdateThreadParams) (*Thread, error) {
 			args = append(args, *p.WorktreeBranch)
 		}
 	}
+	if p.WorktreeBase != nil {
+		if strings.TrimSpace(*p.WorktreeBase) == "" {
+			sets = append(sets, "worktree_base = NULL")
+		} else {
+			sets = append(sets, "worktree_base = ?")
+			args = append(args, *p.WorktreeBase)
+		}
+	}
 	if p.Status != nil {
 		if !validStatus(*p.Status) {
 			return nil, fmt.Errorf("store: unknown status %q", *p.Status)

@@ -172,6 +172,34 @@ func (t *delegateTask) snapshot() mcp.DelegateStatus {
 	}
 }
 
+// hasActiveDelegations reports whether any running delegated task descends
+// from threadID (directly or through nested delegation). Delegated children
+// default to the parent's cwd, so a resolve must not remove that worktree
+// while one is still working in it.
+func (s *Server) hasActiveDelegations(threadID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	parentOf := make(map[string]string, len(s.tasks))
+	for _, task := range s.tasks {
+		if child := task.childID(); child != "" {
+			parentOf[child] = task.parentID
+		}
+	}
+	for _, task := range s.tasks {
+		if !task.active() {
+			continue
+		}
+		cur := task.parentID
+		for depth := 0; cur != "" && depth <= len(s.tasks); depth++ {
+			if cur == threadID {
+				return true
+			}
+			cur = parentOf[cur]
+		}
+	}
+	return false
+}
+
 // reserveDelegation atomically enforces the global and per-parent caps and
 // publishes a running placeholder for the new task. The placeholder is what
 // makes the reservation visible to concurrent delegates; it is removed again by

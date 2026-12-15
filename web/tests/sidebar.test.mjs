@@ -15,6 +15,7 @@ function reset() {
   app.state.runningThreads.clear();
   app.state.currentThreadId = null;
   app.state.currentThread = null;
+  app.state.drafting = false;
   app.dom.threadList = app.document.createElement('ul');
   app.dom.threadEmpty = app.document.createElement('p');
   app.dom.resolvedFoot = app.document.createElement('div');
@@ -22,6 +23,17 @@ function reset() {
   app.dom.resolvedPop = app.document.createElement('div');
   app.dom.resolvedPop.hidden = true;
   app.dom.resolvedList = app.document.createElement('ul');
+  app.dom.toasts = app.document.createElement('div');
+  app.dom.threadTitle = app.document.createElement('h1');
+}
+
+function jsonResponse(body) {
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: () => 'application/json' },
+    text: async () => JSON.stringify(body),
+  };
 }
 
 function thread(overrides = {}) {
@@ -209,4 +221,40 @@ test('sidebar init fills the new-thread shortcut hint', () => {
   app.renderThreads();
   assert.equal(kbd.textContent, 'Ctrl+N');
   delete app.dom.newThreadKbd;
+});
+
+test('resolve toasts distinguish worktree cleanup from kept worktrees', async () => {
+  const cases = [
+    [{ worktreeRemoved: true, worktreeKept: false }, 'Thread resolved · worktree cleaned up'],
+    [{ worktreeRemoved: false, worktreeKept: true }, 'Thread resolved — worktree kept (uncommitted changes)'],
+    [{ worktreeRemoved: false, worktreeKept: false }, 'Thread marked resolved'],
+  ];
+  for (const [flags, expected] of cases) {
+    reset();
+    const row = thread({ id: 't1', worktreeBranch: 'feature/x' });
+    app.state.threads = [row];
+    app.setFetch(async () => jsonResponse({
+      thread: { ...row, resolved: true, resolvedAt: 10 },
+      ...flags,
+    }));
+    await app.toggleResolveThread('t1');
+    assert.equal(app.state.threads[0].resolved, true);
+    assert.equal(app.dom.toasts.querySelector('.toast-msg')?.textContent, expected);
+  }
+});
+
+test('reopening a current resolved thread clears worktreeMissing and toasts reopened', async () => {
+  reset();
+  const row = thread({ id: 't1', worktreeBranch: 'feature/x', resolved: true, resolvedAt: 10 });
+  app.state.threads = [row];
+  app.state.currentThreadId = 't1';
+  app.state.currentThread = { ...row };
+  app.state.worktreeMissing = true;
+  app.setFetch(async () => jsonResponse({
+    thread: { ...row, resolved: false, resolvedAt: 0 },
+  }));
+  await app.toggleResolveThread('t1');
+  assert.equal(app.state.worktreeMissing, false);
+  assert.equal(app.state.threads[0].resolved, false);
+  assert.equal(app.dom.toasts.querySelector('.toast-msg')?.textContent, 'Thread reopened');
 });
