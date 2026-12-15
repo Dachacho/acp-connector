@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -303,6 +304,12 @@ func (s *Server) DelegateTask(ctx context.Context, req mcp.DelegateRequest) (mcp
 	}
 	if cwd == "" {
 		return mcp.DelegateStatus{}, errors.New("cwd is required")
+	}
+	if abs, err := filepath.Abs(cwd); err == nil {
+		cwd = filepath.Clean(abs)
+	}
+	if err := unsafeThreadCWD(cwd); err != nil {
+		return mcp.DelegateStatus{}, err
 	}
 
 	if parentID != "" && s.delegationDepth(parentID) >= maxDelegationDepth {

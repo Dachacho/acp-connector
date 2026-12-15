@@ -378,8 +378,8 @@ func (s *Server) authorizeOpenTarget(path string) (os.FileInfo, error) {
 	return info, nil
 }
 
-// openRoots returns the canonical project roots plus every thread working
-// directory. Roots that no longer exist are skipped.
+// openRoots returns the canonical project roots plus every safe thread
+// working directory. Roots that no longer exist are skipped.
 func (s *Server) openRoots() []string {
 	raw := make([]string, 0, len(s.projectRoots)+4)
 	raw = append(raw, s.projectRoots...)
@@ -388,7 +388,13 @@ func (s *Server) openRoots() []string {
 		if err != nil {
 			s.logger.Printf("httpapi: list thread cwds for file access: %v", err)
 		} else {
-			raw = append(raw, cwds...)
+			// Threads saved before cwd validation may point at / or home;
+			// never let those widen file access.
+			for _, cwd := range cwds {
+				if unsafeThreadCWD(cwd) == nil {
+					raw = append(raw, cwd)
+				}
+			}
 		}
 	}
 

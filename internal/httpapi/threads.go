@@ -118,6 +118,10 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "cwd is not a directory: "+cwd)
 		return
 	}
+	if err := unsafeThreadCWD(cwd); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	providerName := firstNonEmpty(req.Provider, req.ActiveProvider, store.ProviderOpenCode)
 	if !s.knownProvider(providerName) {
