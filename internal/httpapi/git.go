@@ -45,15 +45,64 @@ func gitWorktreeAdd(ctx context.Context, repo, branch, dest string) error {
 			return err
 		}
 		_, err = runGit(ctx, repo, "worktree", "add", "-b", branch, "--", dest)
-		return err
+		if err != nil {
+			return err
+		}
+		copyIgnoredEnvFiles(ctx, repo, dest)
+		return nil
 	}
 	_, err := runGit(ctx, repo, "worktree", "add", "--", dest, branch)
 	if err != nil {
 		if path, _ := runGit(ctx, repo, "for-each-ref", "--format=%(worktreepath)", ref); path != "" {
 			return fmt.Errorf("worktree: branch %q is already checked out at %q: %w", branch, path, err)
 		}
+		return err
 	}
-	return err
+	copyIgnoredEnvFiles(ctx, repo, dest)
+	return nil
+}
+
+// copyIgnoredEnvFiles best-effort copies top-level, regular, gitignored .env*
+// files from repo into a freshly created worktree. Tracked or unignored files
+// are skipped so secrets can never be staged accidentally, and existing
+// destination files are never overwritten.
+func copyIgnoredEnvFiles(ctx context.Context, repo, dest string) {
+	entries, err := os.ReadDir(repo)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, ".env") {
+			continue
+		}
+		src := filepath.Join(repo, name)
+		info, err := os.Lstat(src)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if _, err := runGit(ctx, repo, "check-ignore", "-q", "--", name); err != nil {
+			continue
+		}
+		in, err := os.Open(src)
+		if err != nil {
+			continue
+		}
+		dst := filepath.Join(dest, name)
+		out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, info.Mode().Perm())
+		if err != nil {
+			_ = in.Close()
+			continue
+		}
+		_, err = io.Copy(out, in)
+		_ = in.Close()
+		if closeErr := out.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			_ = os.Remove(dst)
+		}
+	}
 }
 
 func gitHeadCommit(ctx context.Context, cwd string) (string, error) {

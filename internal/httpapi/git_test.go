@@ -106,6 +106,97 @@ func TestGitWorktreeAddCreatesAndReusesBranches(t *testing.T) {
 	})
 }
 
+func TestGitWorktreeAddCopiesIgnoredEnvFiles(t *testing.T) {
+	repo := newTestGitRepo(t)
+	ctx := t.Context()
+	write := func(name, content string, perm os.FileMode) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(content), perm); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	write(".gitignore", ".env\n.env.local\n.env.link\n", 0o644)
+	write(".env.example", "EXAMPLE=1\n", 0o644)
+	gitInDir(t, repo, "add", "-f", ".gitignore", ".env.example")
+	gitInDir(t, repo, "commit", "-m", "track example env")
+
+	write(".env", "SECRET=top\n", 0o600)
+	write(".env.local", "SECRET=local\n", 0o600)
+	write(".env.untracked", "SECRET=untracked\n", 0o600)
+	if err := os.Symlink(".env", filepath.Join(repo, ".env.link")); err != nil {
+		t.Fatalf("symlink .env.link: %v", err)
+	}
+
+	dest := filepath.Join(t.TempDir(), "wt-env")
+	if err := gitWorktreeAdd(ctx, repo, "feature/env", dest); err != nil {
+		t.Fatalf("gitWorktreeAdd: %v", err)
+	}
+
+	for _, name := range []string{".env", ".env.local"} {
+		data, err := os.ReadFile(filepath.Join(dest, name))
+		if err != nil {
+			t.Fatalf("read copied %s: %v", name, err)
+		}
+		if got := string(data); got != map[string]string{".env": "SECRET=top\n", ".env.local": "SECRET=local\n"}[name] {
+			t.Errorf("%s content = %q", name, got)
+		}
+		info, err := os.Lstat(filepath.Join(dest, name))
+		if err != nil {
+			t.Fatalf("stat copied %s: %v", name, err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Errorf("%s permissions = %o, want 600", name, info.Mode().Perm())
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(dest, ".env.untracked")); !os.IsNotExist(err) {
+		t.Errorf("unignored .env.untracked was copied (err=%v)", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dest, ".env.link")); !os.IsNotExist(err) {
+		t.Errorf("symlink .env.link was copied (err=%v)", err)
+	}
+	data, err := os.ReadFile(filepath.Join(dest, ".env.example"))
+	if err != nil || string(data) != "EXAMPLE=1\n" {
+		t.Errorf("tracked .env.example = %q, %v", data, err)
+	}
+	if status := gitInDir(t, dest, "status", "--porcelain"); status != "" {
+		t.Errorf("worktree status after copying ignored env = %q, want clean", status)
+	}
+}
+
+func TestCopyIgnoredEnvFilesDoesNotOverwriteExisting(t *testing.T) {
+	repo := newTestGitRepo(t)
+	ctx := t.Context()
+	write := func(dir, name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s/%s: %v", dir, name, err)
+		}
+	}
+	write(repo, ".gitignore", ".env\n")
+	gitInDir(t, repo, "add", ".gitignore")
+	gitInDir(t, repo, "commit", "-m", "ignore env")
+	write(repo, ".env", "SOURCE=new\n")
+
+	// Existing branch re-attach into a fresh worktree still gets env files.
+	gitInDir(t, repo, "branch", "existing")
+	dest := filepath.Join(t.TempDir(), "wt-existing")
+	if err := gitWorktreeAdd(ctx, repo, "existing", dest); err != nil {
+		t.Fatalf("gitWorktreeAdd(existing): %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dest, ".env")); err != nil || string(data) != "SOURCE=new\n" {
+		t.Fatalf("copied .env = %q, %v", data, err)
+	}
+
+	// A subsequent copy into a dest that already has the file must preserve it.
+	if err := os.WriteFile(filepath.Join(dest, ".env"), []byte("DEST=keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	copyIgnoredEnvFiles(ctx, repo, dest)
+	if data, err := os.ReadFile(filepath.Join(dest, ".env")); err != nil || string(data) != "DEST=keep\n" {
+		t.Fatalf("existing .env overwritten: %q, %v", data, err)
+	}
+}
+
 func TestWorktreeSourceRepo(t *testing.T) {
 	repo := newTestGitRepo(t)
 	dest := filepath.Join(t.TempDir(), "wt-source")
