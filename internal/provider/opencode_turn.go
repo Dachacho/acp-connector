@@ -266,7 +266,7 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 			// Wait for the run's terminal event before releasing the session:
 			// the next turn subscribes to the same session and would otherwise
 			// inherit this run's tail (terminal frame included).
-			o.drainUntilTerminal(events, openCodeCancelDrain)
+			o.drainUntilTerminal(events, o.cancelDrain)
 			return sessionID, st.joinParts(), st.summaries, ctx.Err()
 		case <-o.closedCh:
 			return sessionID, st.joinParts(), st.summaries, errProviderClosed
@@ -292,6 +292,9 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 				continue
 			}
 			o.cancelBounded(sessionID)
+			// As on ctx.Done: the next turn must not inherit this run's
+			// terminal frame.
+			o.drainUntilTerminal(events, o.cancelDrain)
 			return sessionID, st.joinParts(), st.summaries,
 				fmt.Errorf("opencode: turn idle for %s with no events", o.turnIdle)
 		case ev := <-events:

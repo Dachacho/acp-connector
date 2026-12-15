@@ -28,20 +28,19 @@ func (o *OpenCodeProvider) Models(ctx context.Context, cwd string) ([]ModelInfo,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	now := time.Now()
-	if o.now != nil {
-		now = o.now()
-	}
 	o.modelsMu.Lock()
-	if o.modelsCache != nil && now.Sub(o.modelsCachedAt) < openCodeModelsTTL {
+	if o.modelsCache != nil && o.modelsCacheCWD == cwd && o.now().Sub(o.modelsCachedAt) < openCodeModelsTTL {
 		cached := cloneModelInfos(o.modelsCache)
 		o.modelsMu.Unlock()
 		return cached, nil
 	}
-	call := o.modelsFlight
+	call := o.modelsFlights[cwd]
 	if call == nil {
 		call = &modelCall{done: make(chan struct{})}
-		o.modelsFlight = call
+		if o.modelsFlights == nil {
+			o.modelsFlights = make(map[string]*modelCall)
+		}
+		o.modelsFlights[cwd] = call
 		go func() {
 			fetchCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
@@ -49,15 +48,12 @@ func (o *OpenCodeProvider) Models(ctx context.Context, cwd string) ([]ModelInfo,
 			o.modelsMu.Lock()
 			if err == nil {
 				o.modelsCache = cloneModelInfos(models)
-				if o.now != nil {
-					o.modelsCachedAt = o.now()
-				} else {
-					o.modelsCachedAt = time.Now()
-				}
+				o.modelsCacheCWD = cwd
+				o.modelsCachedAt = o.now()
 			}
 			call.models = models
 			call.err = err
-			o.modelsFlight = nil
+			delete(o.modelsFlights, cwd)
 			close(call.done)
 			o.modelsMu.Unlock()
 		}()

@@ -633,6 +633,53 @@ func TestOpenCodeModelsRetriesWithoutLocation(t *testing.T) {
 	}
 }
 
+// The catalog is location-scoped: a cached list for one directory must not be
+// served for another.
+func TestOpenCodeModelsCacheIsPerDirectory(t *testing.T) {
+	const password = "pw"
+	dirA, dirB := t.TempDir(), t.TempDir()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ocRequireAuth(t, w, r, password) {
+			return
+		}
+		switch r.URL.Path {
+		case "/api/provider":
+			ocWriteJSON(w, map[string]any{"data": []map[string]any{{"id": "opencode-go", "name": "OpenCode Go"}}})
+		case "/api/model":
+			id := "model-a"
+			if r.URL.Query().Get("location[directory]") == dirB {
+				id = "model-b"
+			}
+			ocWriteJSON(w, map[string]any{"data": []map[string]any{
+				{"id": id, "modelID": id, "providerID": "opencode-go", "type": "chat", "name": id},
+			}})
+		case "/api/model/default":
+			ocWriteJSON(w, map[string]any{"data": map[string]any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := NewOpenCode(OpenCodeConfig{BaseURL: srv.URL, Password: password})
+	defer p.Close()
+
+	for _, tc := range []struct{ dir, want string }{
+		{dirA, "opencode-go/model-a"},
+		{dirB, "opencode-go/model-b"},
+		{dirA, "opencode-go/model-a"},
+	} {
+		models, err := p.Models(context.Background(), tc.dir)
+		if err != nil {
+			t.Fatalf("Models(%s): %v", tc.dir, err)
+		}
+		if len(models) != 1 || models[0].ID != tc.want {
+			t.Fatalf("Models(%s) = %#v, want only %s", tc.dir, models, tc.want)
+		}
+	}
+}
+
 func TestOpenCodeTurnsStreamConcurrently(t *testing.T) {
 	const (
 		password = "pw"
@@ -1159,6 +1206,8 @@ func TestOpenCodeTurnIdleTimeoutAborts(t *testing.T) {
 		TurnIdleTimeout: 50 * time.Millisecond,
 	})
 	defer p.Close()
+	// This server never reports a terminal event; don't wait the full drain.
+	p.cancelDrain = time.Millisecond
 
 	_, _, _, err := p.Send(context.Background(), SendParams{
 		SessionID: sessionID,
@@ -1174,6 +1223,79 @@ func TestOpenCodeTurnIdleTimeoutAborts(t *testing.T) {
 	case <-interrupted:
 	default:
 		t.Fatal("idle timeout did not interrupt the orphaned run")
+	}
+}
+
+// An idle abort must consume the interrupted run's terminal frame before
+// returning, so the next turn on the session cannot mistake it for its own.
+func TestOpenCodeIdleTimeoutDrainsTerminal(t *testing.T) {
+	const (
+		password  = "pw"
+		sessionID = "ses_idle_drain"
+	)
+	var interruptOnce sync.Once
+	events := make(chan string, 1)
+	terminalSent := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ocRequireAuth(t, w, r, password) {
+			return
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/"+sessionID+"/prompt":
+			ocWriteJSON(w, map[string]any{"data": map[string]any{"id": "msg_user"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/"+sessionID+"/interrupt":
+			ocWriteJSON(w, map[string]any{"interrupted": true})
+			interruptOnce.Do(func() {
+				events <- ocSSE("session.execution.interrupted", sessionID, nil)
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/event":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				t.Error("response writer is not a flusher")
+				return
+			}
+			flusher.Flush()
+			for {
+				select {
+				case ev := <-events:
+					if _, err := fmt.Fprintf(w, "data: %s\n\n", ev); err != nil {
+						return
+					}
+					flusher.Flush()
+					close(terminalSent)
+				case <-r.Context().Done():
+					return
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := NewOpenCode(OpenCodeConfig{
+		BaseURL:         srv.URL,
+		Password:        password,
+		TurnIdleTimeout: 50 * time.Millisecond,
+	})
+	defer p.Close()
+	p.cancelDrain = 10 * time.Second
+
+	_, _, _, err := p.Send(context.Background(), SendParams{
+		SessionID: sessionID,
+		CWD:       t.TempDir(),
+		Prompt:    "hang",
+	}, func(StreamEvent) {})
+	if err == nil || !strings.Contains(err.Error(), "idle") {
+		t.Fatalf("Send error = %v, want an idle timeout", err)
+	}
+	select {
+	case <-terminalSent:
+	default:
+		t.Fatal("Send returned before the interrupted run's terminal event was delivered")
 	}
 }
 
