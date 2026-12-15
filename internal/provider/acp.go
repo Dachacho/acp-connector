@@ -182,8 +182,13 @@ type acpResponse struct {
 	Err    *ACPError
 }
 
+// acpEnvelope is one brokered session/update. payload is the update the
+// reader already decoded (shared read-only by every subscriber); update is the
+// raw object, set only when the single-pass decode failed and the subscriber
+// must fall back to decoding it itself.
 type acpEnvelope struct {
-	update json.RawMessage
+	payload *acpUpdatePayload
+	update  json.RawMessage
 }
 
 type rpcMessage struct {
@@ -620,7 +625,7 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 				fmt.Errorf("acp: turn idle for %s with no updates", o.cfg.TurnIdleTimeout)
 		case env := <-updates:
 			idle.Reset(o.cfg.TurnIdleTimeout)
-			turn.apply(env.update)
+			turn.applyEnvelope(env)
 		case resp := <-responses:
 			err := o.authHint(applyPromptResponse(resp))
 			return sessionID, turn.text(), turn.summaries, err

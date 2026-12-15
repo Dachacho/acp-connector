@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // errProviderClosed is returned when work is attempted on a closed provider.
@@ -113,12 +115,39 @@ type OpenCodeProvider struct {
 	modelsFlights  map[string]*modelCall
 }
 
+// newOpenCodeTransport is the pooled transport for the local OpenCode server.
+// The default transport keeps only 2 idle connections per host; with the SSE
+// stream pinning one, concurrent prompt/message/model calls from parallel
+// turns would keep dialing and tearing down loopback connections.
+func newOpenCodeTransport() *http.Transport {
+	var t *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		t = base.Clone()
+	} else {
+		t = &http.Transport{Proxy: http.ProxyFromEnvironment}
+	}
+	t.MaxIdleConns = 32
+	t.MaxIdleConnsPerHost = 16
+	t.IdleConnTimeout = 90 * time.Second
+	return t
+}
+
+// drainLimit bounds how much of an unread response body is discarded so the
+// keep-alive connection can be reused; anything longer is cheaper to redial.
+const drainLimit = 64 * 1024
+
+// drainBody consumes what is left of a small response body so net/http can
+// return its connection to the idle pool.
+func drainBody(body io.Reader) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, drainLimit))
+}
+
 // NewOpenCode returns an adapter for the OpenCode server at cfg.BaseURL.
 func NewOpenCode(cfg OpenCodeConfig) *OpenCodeProvider {
 	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{}
+		client = &http.Client{Transport: newOpenCodeTransport()}
 	}
 	turnIdle := cfg.TurnIdleTimeout
 	if turnIdle <= 0 {
@@ -268,6 +297,7 @@ func (o *OpenCodeProvider) request(ctx context.Context, method, path string, bod
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		drainBody(resp.Body)
 		return &openCodeHTTPError{
 			Method:     method,
 			Path:       path,
@@ -283,6 +313,9 @@ func (o *OpenCodeProvider) request(ctx context.Context, method, path string, bod
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
+	// The decoder stops at the end of the value; reading the trailing newline
+	// to EOF lets the connection be reused instead of closed.
+	drainBody(resp.Body)
 	return nil
 }
 
@@ -310,7 +343,7 @@ func summarizeToolInput(raw json.RawMessage) string {
 		summary = summarizeToolArgs(args, openCodeToolArgKeys...)
 	}
 	if summary == "" {
-		summary = truncate(oneLine(string(raw)), 160)
+		summary = truncateLine(string(raw), 160)
 	}
 	return summary
 }
@@ -318,16 +351,23 @@ func summarizeToolInput(raw json.RawMessage) string {
 // summarizeToolArgs picks the first non-empty string value among keys.
 func summarizeToolArgs(args map[string]any, keys ...string) string {
 	if value := argString(args, keys...); value != "" {
-		return truncate(oneLine(value), 160)
+		return truncateLine(value, 160)
 	}
 	return ""
 }
 
+// toolCompletionLineRunes is the widest summary any toolCompletionLine
+// caller keeps (they all truncate the "name: line" result to 200 runes).
+const toolCompletionLineRunes = 200
+
 // toolCompletionLine picks the first non-empty one-line summary for a tool
-// completion, falling back to a stable placeholder.
+// completion, falling back to a stable placeholder. A long line is returned
+// as an exact prefix of its oneLine form, long enough that the callers'
+// truncate(…, 200) is unchanged, so a multi-megabyte tool output is never
+// collapsed in full.
 func toolCompletionLine(values ...string) string {
 	for _, value := range values {
-		if line := oneLine(value); line != "" {
+		if line := oneLinePrefix(value, toolCompletionLineRunes); line != "" {
 			return line
 		}
 	}
@@ -416,20 +456,113 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
+// oneLine collapses every whitespace run to one space and trims the ends,
+// exactly like strings.Join(strings.Fields(s), " "). Text that is already a
+// single clean line (most summaries) is returned without allocating.
 func oneLine(s string) string {
+	if isOneLine(s) {
+		return s
+	}
 	return strings.Join(strings.Fields(s), " ")
 }
 
+// isOneLine reports whether oneLine(s) == s.
+func isOneLine(s string) bool {
+	prevSpace := true // a leading space is not clean
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			if prevSpace || r != ' ' {
+				return false
+			}
+			prevSpace = true
+			continue
+		}
+		prevSpace = false
+	}
+	return !prevSpace || s == ""
+}
+
+// oneLinePrefix returns oneLine(s) when it has at most max runes, and
+// otherwise an exact prefix of oneLine(s) with max+1 runes. truncate(x, n) for
+// any n <= max (and any prefix prepended to x) is therefore unchanged, while
+// only the head of a huge s is scanned.
+func oneLinePrefix(s string, max int) string {
+	out := 0
+	pendingSpace := false
+	clean := true // s is already its own oneLine form so far
+	prevSpace := true
+	for i, r := range s {
+		if unicode.IsSpace(r) {
+			if prevSpace || r != ' ' {
+				clean = false
+			}
+			prevSpace = true
+			pendingSpace = out > 0
+			continue
+		}
+		prevSpace = false
+		if pendingSpace {
+			out++
+			pendingSpace = false
+		}
+		out++
+		if out > max {
+			_, size := utf8.DecodeRuneInString(s[i:])
+			if clean {
+				return s[:i+size]
+			}
+			return strings.Join(strings.Fields(s[:i+size]), " ")
+		}
+	}
+	if clean && (!prevSpace || s == "") {
+		return s
+	}
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// truncateLine is truncate(oneLine(s), n) without collapsing all of s.
+func truncateLine(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if len(s) <= 4*n {
+		// Short input: one Fields pass beats the bounded rune scan.
+		return truncate(oneLine(s), n)
+	}
+	return truncate(oneLinePrefix(s, n), n)
+}
+
+// truncate cuts s to n runes, ending in "..." when it was longer. Strings
+// that fit are returned as is without counting into a []rune copy.
 func truncate(s string, n int) string {
 	if n <= 0 {
 		return ""
 	}
-	runes := []rune(s)
-	if len(runes) <= n {
+	if len(s) <= n || utf8.RuneCountInString(s) <= n {
 		return s
 	}
-	if n <= 3 {
-		return string(runes[:n])
+	keep := n
+	if n > 3 {
+		keep = n - 3
 	}
-	return string(runes[:n-3]) + "..."
+	if !utf8.ValidString(s) {
+		// []rune maps every invalid byte to U+FFFD; keep that exact output.
+		runes := []rune(s)
+		if n <= 3 {
+			return string(runes[:n])
+		}
+		return string(runes[:keep]) + "..."
+	}
+	cut := 0
+	for i := range s {
+		if keep == 0 {
+			cut = i
+			break
+		}
+		keep--
+	}
+	if n <= 3 {
+		return s[:cut]
+	}
+	return s[:cut] + "..."
 }

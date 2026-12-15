@@ -1365,7 +1365,7 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 						switch item.Type {
 						case "commandExecution", "fileChange", "mcpToolCall", "webSearch":
 							toolName, summary := codexToolDisplay(item)
-							summary = truncate(oneLine(summary), codexToolSummaryMax)
+							summary = truncateLine(summary, codexToolSummaryMax)
 							status := "running"
 							if f.Method == "item/completed" {
 								status = firstNonEmpty(item.Status, "completed")
@@ -1376,7 +1376,7 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 								ToolID:   u.ThreadID,
 								ToolName: childTitle,
 								Status:   "running",
-								Summary:  truncate(oneLine(toolName+": "+summary), codexSubagentMax),
+								Summary:  truncateLine(toolName+": "+summary, codexSubagentMax),
 								SubagentTool: &SubagentToolUpdate{
 									ID:      item.ID,
 									Name:    toolName,
@@ -1486,7 +1486,7 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 							ToolID:   agentID,
 							ToolName: title,
 							Status:   status,
-							Summary:  truncate(oneLine(summary), codexSubagentMax),
+							Summary:  truncateLine(summary, codexSubagentMax),
 						})
 					}
 				case "subAgentActivity":
@@ -1500,11 +1500,11 @@ func (c *Codex) stream(r *codexRPC, thread, turn string, emit func(StreamEvent))
 						ToolID:   firstNonEmpty(item.AgentThreadID, item.ID),
 						ToolName: title,
 						Status:   codexActivityStatus(item.Kind),
-						Summary:  truncate(oneLine(item.Prompt), codexSubagentMax),
+						Summary:  truncateLine(item.Prompt, codexSubagentMax),
 					})
 				case "commandExecution", "fileChange", "mcpToolCall", "webSearch":
 					toolName, summary := codexToolDisplay(item)
-					summary = truncate(oneLine(summary), codexToolSummaryMax)
+					summary = truncateLine(summary, codexToolSummaryMax)
 					e := StreamEvent{Type: EventToolStart, ToolID: item.ID, ToolName: toolName, Summary: summary, Status: "running"}
 					if f.Method == "item/completed" {
 						e.Type = EventToolEnd

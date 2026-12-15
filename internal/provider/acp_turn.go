@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 )
@@ -45,17 +46,24 @@ type nativeSubagentInvoke struct {
 	prompt   string
 }
 
+// newACPTurn returns an empty turn. Every map is allocated lazily: most turns
+// are text-only and never touch tool or subagent state.
 func newACPTurn(threadID, model string, emit func(StreamEvent)) *acpTurn {
 	return &acpTurn{
-		provider:        "acp",
-		threadID:        threadID,
-		model:           model,
-		emit:            emit,
-		toolNames:       make(map[string]string),
-		toolSummary:     make(map[string]string),
-		toolStarted:     make(map[string]bool),
-		nativeSubagents: make(map[string]*nativeSubagent),
-		invokes:         make(map[string]*nativeSubagentInvoke),
+		provider: "acp",
+		threadID: threadID,
+		model:    model,
+		emit:     emit,
+	}
+}
+
+// ensureToolMaps allocates the tool bookkeeping maps on the first tool
+// update. Reads from the nil maps before then are safe.
+func (t *acpTurn) ensureToolMaps() {
+	if t.toolNames == nil {
+		t.toolNames = make(map[string]string)
+		t.toolSummary = make(map[string]string)
+		t.toolStarted = make(map[string]bool)
 	}
 }
 
@@ -63,7 +71,7 @@ func (t *acpTurn) text() string { return t.builder.String() }
 
 type acpUpdatePayload struct {
 	SessionUpdate string          `json:"sessionUpdate"`
-	Content       json.RawMessage `json:"content"`
+	Content       acpContent      `json:"content"`
 	RawOutput     json.RawMessage `json:"rawOutput"`
 	ToolCallID    string          `json:"toolCallId"`
 	Name          string          `json:"name"`
@@ -81,26 +89,76 @@ type acpUpdatePayload struct {
 	} `json:"cost"`
 }
 
+// acpContent is an update's `content`: a single ContentBlock object on
+// message/thought chunks, an array of tool-call content on tool updates.
+// Decoding it in place avoids copying a chunk's content into a RawMessage and
+// parsing it a second time on the hottest path (one text delta per token).
+type acpContent struct {
+	// text is the `text` of an object content block.
+	text string
+	// raw is any non-object content (tool-call arrays), kept for
+	// acpToolOutputText.
+	raw json.RawMessage
+}
+
+func (c *acpContent) UnmarshalJSON(data []byte) error {
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || string(data) == "null" {
+		return nil
+	}
+	if data[0] == '{' {
+		var block struct {
+			Text string `json:"text"`
+		}
+		// Like the former second-pass decode, a malformed block is just
+		// textless; it never fails the enclosing update.
+		if json.Unmarshal(data, &block) == nil {
+			c.text = block.Text
+		}
+		return nil
+	}
+	c.raw = append(c.raw[:0], data...)
+	return nil
+}
+
+// apply decodes one raw session/update `update` object and folds it in.
 func (t *acpTurn) apply(raw json.RawMessage) {
 	var u acpUpdatePayload
 	if err := json.Unmarshal(raw, &u); err != nil {
 		return
 	}
-	switch u.SessionUpdate {
+	t.applyUpdate(&u)
+}
+
+// applyEnvelope folds in one brokered update, reusing the payload the reader
+// already decoded when there is one.
+func (t *acpTurn) applyEnvelope(env acpEnvelope) {
+	if env.payload != nil {
+		t.applyUpdate(env.payload)
+		return
+	}
+	t.apply(env.update)
+}
+
+// applyUpdate folds in one decoded update. p may be shared with other
+// subscribers and is treated as read-only.
+func (t *acpTurn) applyUpdate(p *acpUpdatePayload) {
+	switch p.SessionUpdate {
 	case "agent_message_chunk":
-		text := acpContentText(u.Content)
+		text := p.Content.text
 		if text == "" {
 			return
 		}
 		t.builder.WriteString(text)
 		t.emit(StreamEvent{Type: EventTextDelta, ThreadID: t.threadID, Text: text})
 	case "agent_thought_chunk":
-		text := acpContentText(u.Content)
+		text := p.Content.text
 		if text == "" {
 			return
 		}
 		t.emit(StreamEvent{Type: EventThought, ThreadID: t.threadID, Text: text})
 	case "usage_update":
+		u := p
 		if u.Used > 0 || u.Size > 0 {
 			t.contextUsed = u.Used
 			t.contextSize = u.Size
@@ -118,9 +176,9 @@ func (t *acpTurn) apply(raw json.RawMessage) {
 			t.emit(StreamEvent{Type: EventUsage, ThreadID: t.threadID, Usage: usage})
 		}
 	case "tool_call":
-		t.handleToolUpdate(u, true)
+		t.handleToolUpdate(*p, true)
 	case "tool_call_update":
-		t.handleToolUpdate(u, false)
+		t.handleToolUpdate(*p, false)
 	}
 }
 
@@ -130,6 +188,7 @@ func (t *acpTurn) apply(raw json.RawMessage) {
 // list. invoke_subagent itself is represented by the subagent card instead of
 // a parent tool row.
 func (t *acpTurn) handleToolUpdate(u acpUpdatePayload, initial bool) {
+	t.ensureToolMaps()
 	u.Name = acpToolName(u.Name)
 	id := strings.TrimSpace(u.ToolCallID)
 	name := strings.TrimSpace(u.Name)
@@ -207,9 +266,9 @@ func (t *acpTurn) finishTool(u acpUpdatePayload) {
 	}
 	// Claude reports results in rawOutput rather than content.
 	output := acpToolOutput(u)
-	emitSummary := truncate(oneLine(output), 200)
+	emitSummary := truncateLine(output, 200)
 	if emitSummary == "" {
-		emitSummary = truncate(oneLine(u.Title), 200)
+		emitSummary = truncateLine(u.Title, 200)
 	}
 	t.emit(StreamEvent{
 		Type:     EventToolEnd,
@@ -222,20 +281,6 @@ func (t *acpTurn) finishTool(u acpUpdatePayload) {
 
 	line := toolCompletionLine(t.toolSummary[id], output)
 	t.summaries = append(t.summaries, truncate(name+": "+line, 200))
-}
-
-func acpContentText(raw json.RawMessage) string {
-	if len(raw) == 0 {
-		return ""
-	}
-	var content struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
-	if err := json.Unmarshal(raw, &content); err != nil {
-		return ""
-	}
-	return content.Text
 }
 
 func acpToolOutputText(raw json.RawMessage) string {
@@ -263,7 +308,7 @@ func acpToolOutputText(raw json.RawMessage) string {
 // acpToolOutput prefers the normalized content block and falls back to
 // rawOutput, which some tools use for their structured result.
 func acpToolOutput(u acpUpdatePayload) string {
-	if text := acpToolOutputText(u.Content); text != "" {
+	if text := acpToolOutputText(u.Content.raw); text != "" {
 		return text
 	}
 	if len(u.RawOutput) == 0 {
@@ -285,7 +330,7 @@ func acpToolLabel(u acpUpdatePayload) string {
 	if summary := summarizeToolArgs(u.RawInput, acpToolArgKeys...); summary != "" {
 		return summary
 	}
-	return truncate(oneLine(u.Title), 160)
+	return truncateLine(u.Title, 160)
 }
 
 // isPlaceholderTitle reports a title Claude shows before arguments stream in.

@@ -330,7 +330,11 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 // threadID the acp-connector thread it feeds.
 func (o *OpenCodeProvider) translate(ev openCodeEvent, st *openCodeStreamState, sessionID, threadID, model string, activeForms map[string]struct{}, emit func(StreamEvent)) (done bool, err error) {
 	var data openCodeEventData
-	if len(ev.Data) > 0 {
+	if ev.decoded != nil {
+		// Shallow copy of the shared decode: nested pointers and raw
+		// messages are only read below.
+		data = *ev.decoded
+	} else if len(ev.Data) > 0 {
 		if decodeErr := json.Unmarshal(ev.Data, &data); decodeErr != nil && !isOpenCodeTerminal(ev.Type) && !strings.HasPrefix(ev.Type, "form.") {
 			// Optional-field decode errors may not drop a terminal or form
 			// event; only skip non-terminal noise.
@@ -416,7 +420,7 @@ func (o *OpenCodeProvider) translate(ev openCodeEvent, st *openCodeStreamState, 
 			ToolID:   data.ID,
 			ToolName: toolName,
 			Status:   status,
-			Summary:  truncate(oneLine(output), 200),
+			Summary:  truncateLine(output, 200),
 		})
 		line := toolCompletionLine(st.startSummaries[data.ID], output)
 		st.summaries = append(st.summaries, truncate(toolName+": "+line, 200))

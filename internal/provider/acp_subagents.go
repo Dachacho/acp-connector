@@ -44,6 +44,9 @@ func (t *acpTurn) handleInvokeSubagent(u acpUpdatePayload) {
 	id := strings.TrimSpace(u.ToolCallID)
 	invoke := t.invokes[id]
 	if invoke == nil {
+		if t.invokes == nil {
+			t.invokes = make(map[string]*nativeSubagentInvoke)
+		}
 		invoke = &nativeSubagentInvoke{}
 		t.invokes[id] = invoke
 	}
@@ -89,7 +92,7 @@ func (t *acpTurn) handleInvokeSubagent(u acpUpdatePayload) {
 		ToolID:   subID,
 		ToolName: sub.title,
 		Status:   sub.status,
-		Summary:  truncate(oneLine(invoke.prompt), 160),
+		Summary:  truncateLine(invoke.prompt, 160),
 		Native:   true,
 	})
 }
@@ -104,14 +107,14 @@ func (t *acpTurn) handleNativeSubagentTool(u acpUpdatePayload, subID, callID, na
 
 	summary := summarizeToolArgs(u.Args, acpToolArgKeys...)
 	if summary == "" {
-		summary = truncate(oneLine(u.Title), 160)
+		summary = truncateLine(u.Title, 160)
 	}
 	output := ""
 	if terminal {
 		// A finished call is described by its output, which is more useful than
 		// the invocation arguments.
 		output = acpToolOutput(u)
-		if finishSummary := truncate(oneLine(output), 200); finishSummary != "" {
+		if finishSummary := truncateLine(output, 200); finishSummary != "" {
 			summary = finishSummary
 		}
 	}

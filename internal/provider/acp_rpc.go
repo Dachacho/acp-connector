@@ -18,8 +18,11 @@ func (o *ACPProvider) readLoop(transport *ACPTransport, exited func()) {
 	defer o.wg.Done()
 
 	reader := bufio.NewReaderSize(transport.Stdout, 64*1024)
+	var scratch []byte
 	for {
-		line, err := readACPLine(reader, acpMaxLineBytes)
+		// line aliases reader/scratch and is only valid for this iteration:
+		// json.Unmarshal copies every RawMessage it keeps out of it.
+		line, err := readACPLineBuf(reader, acpMaxLineBytes, &scratch)
 		if len(line) > 0 {
 			if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
 				var msg rpcMessage
@@ -46,23 +49,55 @@ func (o *ACPProvider) readLoop(transport *ACPTransport, exited func()) {
 	exited()
 }
 
+// acpLineScratchMax bounds the line buffer readLoop keeps between records, so
+// one huge tool output does not pin megabytes for the process lifetime.
+const acpLineScratchMax = 1 << 20
+
 // readACPLine reads one newline-terminated record without a scanner token cap.
 // It returns the bytes read (which may be a partial final line) and the
 // underlying error. A record above limit stops the reader deliberately with
-// errACPLineTooLong instead of growing memory or draining forever.
+// errACPLineTooLong instead of growing memory or draining forever. The result
+// is owned by the caller.
 func readACPLine(reader *bufio.Reader, limit int) ([]byte, error) {
-	line := make([]byte, 0, 256)
+	var scratch []byte
+	line, err := readACPLineBuf(reader, limit, &scratch)
+	if line != nil && len(scratch) == 0 {
+		// line aliases reader's buffer: copy it out.
+		line = bytes.Clone(line)
+	}
+	return line, err
+}
+
+// readACPLineBuf is readACPLine without the copy. A record that fits in
+// reader's buffer is returned in place; a longer one is assembled in *scratch,
+// which is reused across calls up to acpLineScratchMax. The result is valid
+// only until the next read.
+func readACPLineBuf(reader *bufio.Reader, limit int, scratch *[]byte) ([]byte, error) {
+	chunk, err := reader.ReadSlice('\n')
+	if !errors.Is(err, bufio.ErrBufferFull) {
+		if len(chunk) > limit {
+			return nil, errACPLineTooLong
+		}
+		return chunk, err
+	}
+	line := (*scratch)[:0]
 	for {
-		chunk, err := reader.ReadSlice('\n')
 		if len(line)+len(chunk) > limit {
+			*scratch = line[:0]
 			return nil, errACPLineTooLong
 		}
 		line = append(line, chunk...)
-		if errors.Is(err, bufio.ErrBufferFull) {
-			continue
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			break
 		}
-		return line, err
+		chunk, err = reader.ReadSlice('\n')
 	}
+	if cap(line) <= acpLineScratchMax {
+		*scratch = line
+	} else {
+		*scratch = nil
+	}
+	return line, err
 }
 
 func (o *ACPProvider) transportExited(done chan struct{}, gen uint64) {
@@ -186,7 +221,69 @@ func (o *ACPProvider) handleServerRequest(msg rpcMessage) {
 	}
 }
 
+// acpCommandsUpdate is the available_commands_update body.
+type acpCommandsUpdate struct {
+	AvailableCommands []struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+	} `json:"availableCommands"`
+}
+
+// acpSessionUpdateFrame decodes a session/update's `update` in one pass: the
+// turn payload plus the session-level command list.
+type acpSessionUpdateFrame struct {
+	acpUpdatePayload
+	acpCommandsUpdate
+}
+
+// handleSessionUpdate routes one session/update notification. The update is
+// decoded once here and the decoded payload is shared with every subscriber,
+// instead of each layer re-parsing the raw JSON.
 func (o *ACPProvider) handleSessionUpdate(raw json.RawMessage) {
+	var params struct {
+		SessionID string                 `json:"sessionId"`
+		Update    *acpSessionUpdateFrame `json:"update"`
+	}
+	if err := json.Unmarshal(raw, &params); err != nil || params.Update == nil {
+		// Partial or odd input keeps the original layered decoding, so a bad
+		// optional field degrades exactly as before.
+		o.handleSessionUpdateRaw(raw)
+		return
+	}
+	if params.SessionID == "" {
+		return
+	}
+	u := params.Update
+	if u.SessionUpdate == "available_commands_update" {
+		o.setACPCommands(u.acpCommandsUpdate)
+	}
+	keepLatest := u.SessionUpdate == "tool_call" || u.SessionUpdate == "tool_call_update"
+	o.broker.publish([]string{params.SessionID}, acpEnvelope{payload: &u.acpUpdatePayload}, keepLatest)
+}
+
+// setACPCommands stores the agent's advertised slash commands.
+func (o *ACPProvider) setACPCommands(update acpCommandsUpdate) {
+	cmds := make([]CommandInfo, 0, len(update.AvailableCommands))
+	for _, c := range update.AvailableCommands {
+		name := strings.TrimSpace(strings.TrimPrefix(c.Name, "/"))
+		if name == "" {
+			continue
+		}
+		cmds = append(cmds, CommandInfo{
+			Name:        name,
+			Description: strings.TrimSpace(c.Description),
+			Kind:        "acp",
+			Source:      "acp",
+		})
+	}
+	o.mu.Lock()
+	o.commands = cmds
+	o.mu.Unlock()
+}
+
+// handleSessionUpdateRaw is the layered fallback decode: the update is
+// forwarded raw and each subscriber decodes (or drops) it itself.
+func (o *ACPProvider) handleSessionUpdateRaw(raw json.RawMessage) {
 	var params struct {
 		SessionID string          `json:"sessionId"`
 		Update    json.RawMessage `json:"update"`
@@ -201,29 +298,11 @@ func (o *ACPProvider) handleSessionUpdate(raw json.RawMessage) {
 	// Capture session-independent metadata such as available_commands_update
 	// even when no turn is actively subscribed (it fires right after session/new).
 	var meta struct {
-		SessionUpdate     string `json:"sessionUpdate"`
-		AvailableCommands []struct {
-			Name        string `json:"name"`
-			Description string `json:"description"`
-		} `json:"availableCommands"`
+		SessionUpdate string `json:"sessionUpdate"`
+		acpCommandsUpdate
 	}
 	if err := json.Unmarshal(params.Update, &meta); err == nil && meta.SessionUpdate == "available_commands_update" {
-		cmds := make([]CommandInfo, 0, len(meta.AvailableCommands))
-		for _, c := range meta.AvailableCommands {
-			name := strings.TrimSpace(strings.TrimPrefix(c.Name, "/"))
-			if name == "" {
-				continue
-			}
-			cmds = append(cmds, CommandInfo{
-				Name:        name,
-				Description: strings.TrimSpace(c.Description),
-				Kind:        "acp",
-				Source:      "acp",
-			})
-		}
-		o.mu.Lock()
-		o.commands = cmds
-		o.mu.Unlock()
+		o.setACPCommands(meta.acpCommandsUpdate)
 	}
 
 	// Tool state updates are small and loss-prone: if a subscriber is full,
@@ -237,7 +316,7 @@ func drainUpdates(updates <-chan acpEnvelope, turn *acpTurn) {
 	for {
 		select {
 		case env := <-updates:
-			turn.apply(env.update)
+			turn.applyEnvelope(env)
 		default:
 			return
 		}

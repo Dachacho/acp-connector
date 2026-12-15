@@ -2,6 +2,7 @@ package provider
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -14,6 +15,10 @@ import (
 type openCodeEvent struct {
 	Type string          `json:"type"`
 	Data json.RawMessage `json:"data"`
+	// decoded is Data already decoded by dispatch, shared read-only by every
+	// subscriber so translate does not parse the same bytes again. Nil when
+	// the event was not routed through dispatch or decoding was not clean.
+	decoded *openCodeEventData
 }
 
 type openCodeEventData struct {
@@ -110,42 +115,62 @@ func (o *OpenCodeProvider) readStream(ctx context.Context) (bool, error) {
 		o.broadcastReconnect()
 	}
 
-	scanner := bufio.NewScanner(resp.Body)
+	return scanSSE(resp.Body, o.handleSSEPayload)
+}
+
+// sseScratchMax bounds the payload buffer scanSSE keeps between events, so a
+// single huge frame does not stay pinned for the life of the stream.
+const sseScratchMax = 256 * 1024
+
+var sseDataPrefix = []byte("data:")
+
+// scanSSE splits an SSE byte stream into complete event payloads and hands
+// each to handle. The payload slice is reused and only valid during the call.
+// It reports whether handle accepted any event.
+func scanSSE(body io.Reader, handle func([]byte) bool) (bool, error) {
+	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 32*1024), 8*1024*1024)
 	received := false
-	var payload strings.Builder
+	var payload []byte
 	discarding := false
 	for scanner.Scan() {
-		line := scanner.Text()
+		line := scanner.Bytes()
 		switch {
-		case line == "":
+		case len(line) == 0:
 			// A blank line terminates one SSE event. W3C SSE allows the data
 			// payload to span several `data:` lines; joining them with "\n"
 			// keeps a multi-line JSON frame intact.
-			if payload.Len() > 0 && !discarding {
-				if o.handleSSEPayload(payload.String()) {
+			if len(payload) > 0 && !discarding {
+				if handle(payload) {
 					received = true
 				}
 			}
-			payload.Reset()
+			payload = payload[:0]
+			if cap(payload) > sseScratchMax {
+				payload = nil
+			}
 			discarding = false
-		case strings.HasPrefix(line, "data:"):
+		case bytes.HasPrefix(line, sseDataPrefix):
 			if discarding {
 				continue
 			}
-			if payload.Len() > 0 {
-				payload.WriteByte('\n')
+			if len(payload) > 0 {
+				payload = append(payload, '\n')
 			}
-			payload.WriteString(strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
-			if payload.Len() > maxSSEEventBytes {
-				// A hostile or broken server must not grow this builder without
+			line = line[len(sseDataPrefix):]
+			if len(line) > 0 && line[0] == ' ' {
+				line = line[1:]
+			}
+			payload = append(payload, line...)
+			if len(payload) > maxSSEEventBytes {
+				// A hostile or broken server must not grow this buffer without
 				// bound; drop the frame and resume at the next blank line.
-				payload.Reset()
+				payload = nil
 				discarding = true
 			}
 		}
 	}
-	if payload.Len() > 0 && !discarding && o.handleSSEPayload(payload.String()) {
+	if len(payload) > 0 && !discarding && handle(payload) {
 		received = true
 	}
 	if err := scanner.Err(); err != nil {
@@ -155,14 +180,14 @@ func (o *OpenCodeProvider) readStream(ctx context.Context) (bool, error) {
 }
 
 // handleSSEPayload decodes and dispatches one complete event. It reports
-// whether a usable event was seen.
-func (o *OpenCodeProvider) handleSSEPayload(payload string) bool {
-	payload = strings.TrimSpace(payload)
-	if payload == "" {
+// whether a usable event was seen. payload is not retained.
+func (o *OpenCodeProvider) handleSSEPayload(payload []byte) bool {
+	payload = bytes.TrimSpace(payload)
+	if len(payload) == 0 {
 		return false
 	}
 	var ev openCodeEvent
-	if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+	if err := json.Unmarshal(payload, &ev); err != nil {
 		return false
 	}
 	o.dispatch(ev)
@@ -224,6 +249,23 @@ func (o *OpenCodeProvider) broadcastReconnect() {
 }
 
 func (o *OpenCodeProvider) dispatch(ev openCodeEvent) {
+	// Decode the body once for routing and for every subscriber's translate.
+	// Form events are left to translate (it adjusts the form per turn), and a
+	// body that does not decode cleanly takes the original routing-only decode
+	// so translate's lenient handling is unchanged.
+	ev.decoded = nil
+	if len(ev.Data) > 0 && !strings.HasPrefix(ev.Type, "form.") {
+		full := new(openCodeEventData)
+		if json.Unmarshal(ev.Data, full) == nil {
+			ev.decoded = full
+			sessionID := full.SessionID
+			if sessionID == "" && full.Form != nil {
+				sessionID = full.Form.SessionID
+			}
+			o.route(ev, sessionID, full.ParentID)
+			return
+		}
+	}
 	var data struct {
 		SessionID string `json:"sessionID"`
 		ParentID  string `json:"parentID"`
@@ -239,6 +281,12 @@ func (o *OpenCodeProvider) dispatch(ev openCodeEvent) {
 		// form.created nests the session id under data.form.sessionID.
 		sessionID = data.Form.SessionID
 	}
+	o.route(ev, sessionID, data.ParentID)
+}
+
+// route publishes ev to the subscribers of sessionID (and of parentID for a
+// child session.created).
+func (o *OpenCodeProvider) route(ev openCodeEvent, sessionID, parentID string) {
 	if sessionID == "" {
 		return // server.connected / usage events without a session
 	}
@@ -247,8 +295,8 @@ func (o *OpenCodeProvider) dispatch(ev openCodeEvent) {
 	// parent's subscribers so the parent turn can mirror it as a delegated
 	// thread (docs/PROTOCOL.md, SSE stream section).
 	sessionIDs := []string{sessionID}
-	if ev.Type == "session.created" && data.ParentID != "" {
-		sessionIDs = append(sessionIDs, data.ParentID)
+	if ev.Type == "session.created" && parentID != "" {
+		sessionIDs = append(sessionIDs, parentID)
 	}
 
 	// Terminal and form events decide whether a turn can finish: losing one
