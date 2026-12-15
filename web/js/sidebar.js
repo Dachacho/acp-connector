@@ -117,11 +117,11 @@ export function renderHealth(health) {
   const number = Number(pick(health || {}, 'rssMB', 'rss_mb', 'rss'));
   if (Number.isFinite(number) && number > 0) {
     const value = number >= 100 ? Math.round(number) : number.toFixed(1);
-    dom.rssText.textContent = `RSS ${value} MB`;
+    dom.rssText.textContent = `Peak RSS ${value} MB`;
     dom.rssBadge.classList.remove('is-warn', 'is-bad', 'is-muted');
     if (number >= 300) dom.rssBadge.classList.add('is-bad');
     else if (number >= 120) dom.rssBadge.classList.add('is-warn');
-    dom.rssBadge.title = `Server resident memory: ${value} MB`;
+    dom.rssBadge.title = `Peak server resident memory since start: ${value} MB`;
   } else {
     dom.rssText.textContent = 'RSS —';
     dom.rssBadge.classList.remove('is-warn', 'is-bad');

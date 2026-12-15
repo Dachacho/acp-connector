@@ -547,12 +547,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
-		"rssMB":     residentRSSMB(),
+		"rssMB":     peakRSSMB(),
 		"providers": providers,
 	})
 }
 
-func residentRSSMB() float64 {
+// peakRSSMB reports the process's peak resident set size. Current RSS on
+// Darwin needs Mach task_info (CGO), so the badge is labelled as a peak.
+func peakRSSMB() float64 {
 	var usage syscall.Rusage
 	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &usage); err == nil {
 		bytes := float64(usage.Maxrss)
