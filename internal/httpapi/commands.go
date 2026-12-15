@@ -52,7 +52,8 @@ func fallbackACPCommands() []provider.CommandInfo {
 // user commands, and finally project and user skills. Earlier entries win on a
 // case-insensitive name collision.
 func (s *Server) discoverCommands(cwd string) []provider.CommandInfo {
-	groups := [][]provider.CommandInfo{nativeUICommands()}
+	groups := make([][]provider.CommandInfo, 0, 8)
+	groups = append(groups, nativeUICommands())
 	if acp := s.providers[store.ProviderACP]; acp != nil {
 		if lister, ok := acp.(interface{ Commands() []provider.CommandInfo }); ok {
 			groups = append(groups, normalizeACPCommands(lister.Commands()))
@@ -94,8 +95,12 @@ func normalizeACPCommands(commands []provider.CommandInfo) []provider.CommandInf
 // mergeCommands deduplicates by lowercase name. The first source wins, which
 // is how native and project commands override their user-level counterparts.
 func mergeCommands(groups ...[]provider.CommandInfo) []provider.CommandInfo {
-	merged := make([]provider.CommandInfo, 0, 32)
-	seen := make(map[string]bool)
+	total := 0
+	for _, group := range groups {
+		total += len(group)
+	}
+	merged := make([]provider.CommandInfo, 0, total)
+	seen := make(map[string]bool, total)
 	for _, group := range groups {
 		for _, command := range group {
 			name := strings.TrimPrefix(strings.TrimSpace(command.Name), "/")
@@ -136,7 +141,7 @@ func projectSkills(cwd string) []provider.CommandInfo {
 		return nil
 	}
 	var out []provider.CommandInfo
-	for _, root := range []string{
+	for _, root := range [...]string{
 		filepath.Join(cwd, ".opencode", "skills"),
 		filepath.Join(cwd, ".agents", "skills"),
 	} {
@@ -151,7 +156,7 @@ func userSkills() []provider.CommandInfo {
 		return nil
 	}
 	var out []provider.CommandInfo
-	for _, root := range []string{
+	for _, root := range [...]string{
 		filepath.Join(home, ".opencode", "skills"),
 		filepath.Join(home, ".gemini", ".acp-appdata", "builtin", "skills"),
 	} {
@@ -171,10 +176,11 @@ func scanCommandDir(dir, source string) []provider.CommandInfo {
 			continue
 		}
 		filename := entry.Name()
-		if !strings.EqualFold(filepath.Ext(filename), ".md") {
+		ext := filepath.Ext(filename)
+		if !strings.EqualFold(ext, ".md") {
 			continue
 		}
-		name := strings.TrimSuffix(filename, filepath.Ext(filename))
+		name := strings.TrimSuffix(filename, ext)
 		if name == "" {
 			continue
 		}
@@ -253,7 +259,33 @@ func readRegularFileLimited(path string, limit int64) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("read %s: not a regular file", path)
 	}
-	return io.ReadAll(io.LimitReader(file, limit))
+	// Pre-size from the stat size (plus one byte to observe EOF) instead of
+	// letting io.ReadAll grow from 512 bytes.
+	hint := min(info.Size()+1, limit)
+	if hint < 0 {
+		hint = 0
+	}
+	buf := make([]byte, 0, int(hint))
+	for int64(len(buf)) < limit {
+		if len(buf) == cap(buf) {
+			newCap := max(cap(buf)*2, 512)
+			if int64(newCap) > limit {
+				newCap = int(limit)
+			}
+			grown := make([]byte, len(buf), newCap)
+			copy(grown, buf)
+			buf = grown
+		}
+		n, readErr := file.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if readErr != nil {
+			if readErr == io.EOF {
+				break
+			}
+			return nil, readErr
+		}
+	}
+	return buf, nil
 }
 
 // --- markdown frontmatter ------------------------------------------------
@@ -268,28 +300,56 @@ type slashDoc struct {
 // understands flat `key: value` frontmatter, which is all commands and skills
 // use. Files without frontmatter keep their full content as the body.
 func parseSlashDoc(content string) slashDoc {
-	doc := slashDoc{fields: make(map[string]string), body: content}
+	doc := slashDoc{body: content}
 	text := strings.TrimPrefix(content, "\ufeff")
-	lines := strings.Split(text, "\n")
-	if len(lines) == 0 || frontmatterDelimiter(lines[0]) != "---" {
+	firstEnd := strings.IndexByte(text, '\n')
+	firstLine := text
+	if firstEnd >= 0 {
+		firstLine = text[:firstEnd]
+	}
+	if frontmatterDelimiter(firstLine) != "---" || firstEnd < 0 {
 		return doc
 	}
 
-	end := -1
-	for i := 1; i < len(lines); i++ {
-		switch frontmatterDelimiter(lines[i]) {
-		case "---", "...":
-			end = i
+	endStart, afterEnd := -1, -1
+	for pos := firstEnd + 1; pos <= len(text); {
+		next := strings.IndexByte(text[pos:], '\n')
+		lineEnd := len(text)
+		if next >= 0 {
+			lineEnd = pos + next
 		}
-		if end >= 0 {
+		switch frontmatterDelimiter(text[pos:lineEnd]) {
+		case "---", "...":
+			endStart = pos
+			afterEnd = lineEnd
+			if next >= 0 {
+				afterEnd++
+			}
+		}
+		if endStart >= 0 {
 			break
 		}
+		if next < 0 {
+			break
+		}
+		pos = lineEnd + 1
 	}
-	if end < 0 {
+	if endStart < 0 {
 		return doc
 	}
 
-	for _, line := range lines[1:end] {
+	for pos := firstEnd + 1; pos < endStart; {
+		next := strings.IndexByte(text[pos:endStart], '\n')
+		lineEnd := endStart
+		if next >= 0 {
+			lineEnd = pos + next
+		}
+		line := text[pos:lineEnd]
+		if next >= 0 {
+			pos = lineEnd + 1
+		} else {
+			pos = endStart
+		}
 		line = strings.TrimRight(line, "\r")
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
@@ -307,9 +367,12 @@ func parseSlashDoc(content string) slashDoc {
 		if key == "" {
 			continue
 		}
+		if doc.fields == nil {
+			doc.fields = make(map[string]string, 4)
+		}
 		doc.fields[key] = yamlScalar(value)
 	}
-	doc.body = strings.TrimLeft(strings.Join(lines[end+1:], "\n"), "\r\n")
+	doc.body = strings.TrimLeft(text[afterEnd:], "\r\n")
 	return doc
 }
 
@@ -376,6 +439,7 @@ func expandSlashPrompt(cwd, content string) string {
 	}
 
 	var builder strings.Builder
+	builder.Grow(len(body) + len(userText) + len(command.Name) + 64)
 	builder.WriteString(`<skill_instructions name="`)
 	builder.WriteString(escapeAttr(command.Name))
 	builder.WriteString("\">\n")
@@ -402,13 +466,14 @@ func findExpandableSlashFile(cwd, name string) (provider.CommandInfo, string, bo
 			return command, body, true
 		}
 	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
+	home, homeErr := os.UserHomeDir()
+	if homeErr == nil && home != "" {
 		if command, body, ok := findSlashCommandInDir(filepath.Join(home, ".opencode", "commands"), "user", name); ok {
 			return command, body, true
 		}
 	}
 	if strings.TrimSpace(cwd) != "" {
-		for _, root := range []string{
+		for _, root := range [...]string{
 			filepath.Join(cwd, ".opencode", "skills"),
 			filepath.Join(cwd, ".agents", "skills"),
 		} {
@@ -417,8 +482,8 @@ func findExpandableSlashFile(cwd, name string) (provider.CommandInfo, string, bo
 			}
 		}
 	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		for _, root := range []string{
+	if homeErr == nil && home != "" {
+		for _, root := range [...]string{
 			filepath.Join(home, ".opencode", "skills"),
 			filepath.Join(home, ".gemini", ".acp-appdata", "builtin", "skills"),
 		} {
@@ -440,10 +505,11 @@ func findSlashCommandInDir(dir, source, name string) (provider.CommandInfo, stri
 			continue
 		}
 		filename := entry.Name()
-		if !strings.EqualFold(filepath.Ext(filename), ".md") {
+		ext := filepath.Ext(filename)
+		if !strings.EqualFold(ext, ".md") {
 			continue
 		}
-		commandName := strings.TrimSuffix(filename, filepath.Ext(filename))
+		commandName := strings.TrimSuffix(filename, ext)
 		if commandName == "" || !strings.EqualFold(commandName, name) {
 			continue
 		}
@@ -469,7 +535,11 @@ func slashExpansionBody(data []byte, doc slashDoc) string {
 	if len(data) <= slashInstructionsMaxBytes {
 		return doc.body
 	}
-	return parseSlashDoc(capBytes(string(data), slashInstructionsMaxBytes)).body
+	cut := slashInstructionsMaxBytes
+	for cut > 0 && !utf8.RuneStart(data[cut]) {
+		cut--
+	}
+	return parseSlashDoc(string(data[:cut])).body
 }
 
 func findSlashSkillInRoot(root, source, name string) (provider.CommandInfo, string, bool) {

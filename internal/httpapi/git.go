@@ -230,7 +230,9 @@ func runGit(ctx context.Context, cwd string, args ...string) (string, error) {
 // are discarded instead of failing the command; the boolean reports whether
 // that happened. stderr is capped separately for error messages.
 func runGitBounded(ctx context.Context, cwd string, maxBytes int, args ...string) (string, bool, error) {
-	full := append([]string{"-C", cwd}, args...)
+	full := make([]string, len(args)+2)
+	full[0], full[1] = "-C", cwd
+	copy(full[2:], args)
 	cmd := exec.CommandContext(ctx, "git", full...)
 	stdout := &boundedBuffer{max: maxBytes}
 	stderr := &boundedBuffer{max: maxGitAuxBytes}
@@ -250,7 +252,7 @@ func runGitBounded(ctx context.Context, cwd string, maxBytes int, args ...string
 // it had to drop the rest. It always reports a full write so the child process
 // is never blocked or failed by the limit.
 type boundedBuffer struct {
-	buf       bytes.Buffer
+	buf       []byte
 	max       int
 	truncated bool
 }
@@ -259,28 +261,29 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	remaining := b.max - b.buf.Len()
+	remaining := b.max - len(b.buf)
 	if remaining <= 0 {
 		b.truncated = true
 		return len(p), nil
 	}
 	if len(p) > remaining {
-		_, _ = b.buf.Write(p[:remaining])
+		b.buf = append(b.buf, p[:remaining]...)
 		b.truncated = true
 		return len(p), nil
 	}
-	_, _ = b.buf.Write(p)
+	b.buf = append(b.buf, p...)
 	return len(p), nil
 }
 
 func (b *boundedBuffer) String() string {
-	return b.buf.String()
+	return string(b.buf)
 }
+
+var branchSanitizer = strings.NewReplacer("/", "-", "\\", "-", " ", "-", ":", "-", "..", ".")
 
 // sanitizeBranch makes a branch name safe to use as one path component.
 func sanitizeBranch(branch string) string {
-	replacer := strings.NewReplacer("/", "-", "\\", "-", " ", "-", ":", "-", "..", ".")
-	branch = replacer.Replace(strings.TrimSpace(branch))
+	branch = branchSanitizer.Replace(strings.TrimSpace(branch))
 	branch = strings.Trim(branch, "-.")
 	if branch == "" {
 		return "worktree"
@@ -426,20 +429,27 @@ func gitTrackedChanges(ctx context.Context, cwd, baseRef string, patches bool) (
 				return nil, false, err
 			}
 		}
-	} else if _, err := gitHeadCommit(ctx, cwd); err != nil {
-		// Before the first commit compare against the empty tree in this repo's hash format.
-		base, err = runGit(ctx, cwd, "hash-object", "-t", "tree", "--stdin")
-		if err != nil {
-			return nil, false, err
-		}
 	}
-	args := []string{"diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--submodule=short", "--find-renames", "--numstat", "-z"}
+	args := make([]string, 0, 14)
+	args = append(args, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--submodule=short", "--find-renames", "--numstat", "-z")
 	limit := maxGitStatusBytes
 	if patches {
 		args = append(args, "--patch")
 		limit = maxGitDiffBytes
 	}
 	out, truncated, err := runGitBounded(ctx, cwd, limit, append(args, base, "--")...)
+	if err != nil && baseRef == "" {
+		// Before the first commit HEAD is unborn; compare against the empty
+		// tree in this repo's hash format instead. Avoids a rev-parse spawn on
+		// the common path where HEAD exists.
+		if _, headErr := gitHeadCommit(ctx, cwd); headErr != nil {
+			tree, treeErr := runGit(ctx, cwd, "hash-object", "-t", "tree", "--stdin")
+			if treeErr != nil {
+				return nil, false, treeErr
+			}
+			out, truncated, err = runGitBounded(ctx, cwd, limit, append(args, tree, "--")...)
+		}
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -447,33 +457,50 @@ func gitTrackedChanges(ctx context.Context, cwd, baseRef string, patches bool) (
 	return files[:min(len(files), maxDiffFiles)], truncated || len(files) > maxDiffFiles, nil
 }
 
+// cutNULField cuts a NUL-terminated field. When complete is true, git's final
+// "\x00\x00" delimiter was consumed by strings.Cut, so a non-empty tail is
+// treated as terminated without copying the stats buffer to append a NUL.
+func cutNULField(s string, complete bool) (field, rest string, ok bool) {
+	if i := strings.IndexByte(s, 0); i >= 0 {
+		return s[:i], s[i+1:], true
+	}
+	if complete && s != "" {
+		return s, "", true
+	}
+	return "", "", false
+}
+
 // Git emits NUL-terminated stats in patch order, with an extra NUL before
 // the first patch. Renames have an empty name followed by two path fields.
 func parseDiffFiles(out string) []diffFile {
-	files := make([]diffFile, 0)
+	files := make([]diffFile, 0, 16)
 	stats, patches, complete := strings.Cut(out, "\x00\x00")
-	if complete {
-		stats += "\x00"
-	}
 	for stats != "" && len(files) <= maxDiffFiles {
-		record, rest, ok := strings.Cut(stats, "\x00")
+		record, rest, ok := cutNULField(stats, complete)
 		if !ok {
 			return files
 		}
 		stats = rest
-		fields := strings.SplitN(record, "\t", 3)
-		if len(fields) != 3 {
+		tab1 := strings.IndexByte(record, '\t')
+		if tab1 < 0 {
 			return files
 		}
-		f := diffFile{Path: fields[2], Binary: fields[0] == "-"}
-		f.Added, _ = strconv.Atoi(fields[0])
-		f.Deleted, _ = strconv.Atoi(fields[1])
+		tab2 := strings.IndexByte(record[tab1+1:], '\t')
+		if tab2 < 0 {
+			return files
+		}
+		tab2 += tab1 + 1
+		added := record[:tab1]
+		deleted := record[tab1+1 : tab2]
+		f := diffFile{Path: record[tab2+1:], Binary: added == "-"}
+		f.Added, _ = strconv.Atoi(added)
+		f.Deleted, _ = strconv.Atoi(deleted)
 		if f.Path == "" {
-			f.Previous, stats, ok = strings.Cut(stats, "\x00")
+			f.Previous, stats, ok = cutNULField(stats, complete)
 			if !ok {
 				return files
 			}
-			f.Path, stats, ok = strings.Cut(stats, "\x00")
+			f.Path, stats, ok = cutNULField(stats, complete)
 			if !ok {
 				return files
 			}

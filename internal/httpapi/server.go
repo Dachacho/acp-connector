@@ -4,6 +4,7 @@ package httpapi
 
 import (
 	"bufio"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -29,7 +30,6 @@ import (
 	"github.com/Dachacho/acp-connector/internal/mcp"
 	"github.com/Dachacho/acp-connector/internal/provider"
 	"github.com/Dachacho/acp-connector/internal/store"
-	"github.com/Dachacho/acp-connector/web"
 )
 
 const (
@@ -279,7 +279,158 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.startPublisher()
 		defer s.finishPublisher()
 	}
+	if gzipEligible(r) {
+		gw := newGzipResponseWriter(w)
+		defer gw.finish()
+		w = gw
+	}
 	s.mux.ServeHTTP(w, r)
+}
+
+// --- API response compression -------------------------------------------
+
+// gzipMinBytes is the smallest JSON body worth compressing; below it the gzip
+// header/trailer overhead and CPU cost outweigh the savings.
+const gzipMinBytes = 1024
+
+var gzipWriterPool = sync.Pool{New: func() any {
+	zw, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+	return zw
+}}
+
+// gzipEligible selects /api/ requests whose JSON responses may be compressed.
+// SSE streams and attachment downloads are excluded: the former must flush
+// frame-by-frame, the latter are binary and often already compressed.
+func gzipEligible(r *http.Request) bool {
+	path := r.URL.Path
+	return r.Method != http.MethodHead &&
+		strings.HasPrefix(path, "/api/") &&
+		!strings.HasSuffix(path, "/events") &&
+		!strings.Contains(path, "/attachments/") &&
+		acceptsGzip(r)
+}
+
+// gzipResponseWriter buffers the first gzipMinBytes of a response to decide
+// whether to compress it. Only application/json bodies at or above the
+// threshold are gzipped, using a pooled *gzip.Writer; everything else passes
+// through unchanged.
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	status    int
+	buf       []byte
+	zw        *gzip.Writer
+	committed bool
+}
+
+func newGzipResponseWriter(w http.ResponseWriter) *gzipResponseWriter {
+	return &gzipResponseWriter{ResponseWriter: w}
+}
+
+func (g *gzipResponseWriter) Unwrap() http.ResponseWriter { return g.ResponseWriter }
+
+func (g *gzipResponseWriter) WriteHeader(status int) {
+	if g.committed || g.status != 0 {
+		return
+	}
+	if status < 200 || status == http.StatusNoContent || status == http.StatusNotModified {
+		// Informational and bodiless responses go straight through.
+		if status >= 200 {
+			g.committed = true
+		}
+		g.ResponseWriter.WriteHeader(status)
+		return
+	}
+	g.status = status
+}
+
+func (g *gzipResponseWriter) Write(p []byte) (int, error) {
+	if g.committed {
+		if g.zw != nil {
+			return g.zw.Write(p)
+		}
+		return g.ResponseWriter.Write(p)
+	}
+	if g.status == 0 {
+		g.status = http.StatusOK
+	}
+	if !g.compressible() {
+		g.commit(false)
+		return g.ResponseWriter.Write(p)
+	}
+	if len(g.buf) == 0 && len(p) >= gzipMinBytes {
+		// Common case: writeJSON hands over the whole body in one call.
+		g.commit(true)
+		return g.zw.Write(p)
+	}
+	g.buf = append(g.buf, p...)
+	if len(g.buf) >= gzipMinBytes {
+		g.commit(true)
+		if _, err := g.zw.Write(g.buf); err != nil {
+			return 0, err
+		}
+		g.buf = nil
+	}
+	return len(p), nil
+}
+
+func (g *gzipResponseWriter) compressible() bool {
+	header := g.Header()
+	if header.Get("Content-Encoding") != "" {
+		return false
+	}
+	mediaType, _, _ := strings.Cut(header.Get("Content-Type"), ";")
+	return strings.EqualFold(strings.TrimSpace(mediaType), "application/json")
+}
+
+// commit sends the headers, switching to gzip when compress is true.
+func (g *gzipResponseWriter) commit(compress bool) {
+	g.committed = true
+	header := g.Header()
+	if g.compressible() {
+		header.Add("Vary", "Accept-Encoding")
+	}
+	if compress {
+		header.Set("Content-Encoding", "gzip")
+		header.Del("Content-Length")
+		g.zw = gzipWriterPool.Get().(*gzip.Writer)
+		g.zw.Reset(g.ResponseWriter)
+	}
+	g.ResponseWriter.WriteHeader(g.status)
+}
+
+// Flush commits whatever is buffered and pushes it to the client.
+func (g *gzipResponseWriter) Flush() {
+	if !g.committed && g.status != 0 {
+		g.flushBuffered()
+	}
+	if g.zw != nil {
+		_ = g.zw.Flush()
+	}
+	if flusher, ok := g.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (g *gzipResponseWriter) flushBuffered() {
+	g.commit(false)
+	if len(g.buf) > 0 {
+		_, _ = g.ResponseWriter.Write(g.buf)
+		g.buf = nil
+	}
+}
+
+// finish writes any small buffered body uncompressed and returns the gzip
+// writer to the pool.
+func (g *gzipResponseWriter) finish() {
+	if !g.committed && g.status != 0 {
+		g.flushBuffered()
+	}
+	if g.zw != nil {
+		_ = g.zw.Close()
+		g.zw.Reset(io.Discard)
+		gzipWriterPool.Put(g.zw)
+		g.zw = nil
+	}
 }
 
 // sameSiteRequest rejects state-changing requests that a browser marks as
@@ -483,53 +634,6 @@ func (s *Server) authorized(r *http.Request) bool {
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(token), []byte(s.token)) == 1
-}
-
-// --- static assets ------------------------------------------------------
-
-func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
-	name := ""
-	contentType := ""
-	switch {
-	case r.URL.Path == "/" || r.URL.Path == "/index.html":
-		name = "index.html"
-		contentType = "text/html; charset=utf-8"
-	case strings.HasPrefix(r.URL.Path, "/js/"):
-		// Native ES modules are served as flat, single-segment files only:
-		// no subdirectories, no dot-segments, so the embed FS cannot be walked.
-		asset := strings.TrimPrefix(r.URL.Path, "/js/")
-		if asset == "" || asset == "." || asset == ".." ||
-			strings.ContainsAny(asset, `/\`) || !strings.HasSuffix(asset, ".js") {
-			http.NotFound(w, r)
-			return
-		}
-		name = "js/" + asset
-		contentType = "text/javascript; charset=utf-8"
-	case r.URL.Path == "/fonts/geist.woff2" || r.URL.Path == "/fonts/geist-mono.woff2":
-		name = strings.TrimPrefix(r.URL.Path, "/")
-		contentType = "font/woff2"
-	case r.URL.Path == "/fonts/geist-LICENSE.txt" || r.URL.Path == "/fonts/geist-mono-LICENSE.txt":
-		name = strings.TrimPrefix(r.URL.Path, "/")
-		contentType = "text/plain; charset=utf-8"
-	case r.URL.Path == "/style.css":
-		name = "style.css"
-		contentType = "text/css; charset=utf-8"
-	case r.URL.Path == "/favicon.ico":
-		w.WriteHeader(http.StatusNoContent)
-		return
-	default:
-		http.NotFound(w, r)
-		return
-	}
-
-	data, err := web.Assets.ReadFile(name)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "asset unavailable: "+name)
-		return
-	}
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", "no-cache")
-	_, _ = w.Write(data)
 }
 
 // --- health & models ----------------------------------------------------

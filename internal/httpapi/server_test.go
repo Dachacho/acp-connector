@@ -3501,3 +3501,202 @@ func TestResolveWorktreeKeptWhileDelegationRunning(t *testing.T) {
 	}
 	close(release)
 }
+
+// --- API gzip compression ------------------------------------------------
+
+// rawServe runs a request through the full Server (middleware + mux) with a
+// recorder, so the wire Content-Encoding is visible.
+func (e *testEnv) rawServe(t *testing.T, method, path string, headers map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, "http://example.test"+path, nil)
+	for name, value := range headers {
+		req.Header.Set(name, value)
+	}
+	rec := httptest.NewRecorder()
+	e.server.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestAPIGzipCompression(t *testing.T) {
+	env := newTestEnv(t, "")
+	cwd := t.TempDir()
+	for i := 0; i < 12; i++ {
+		env.createThread(t, map[string]any{
+			"title":    fmt.Sprintf("Compressible thread %02d with a reasonably long title", i),
+			"cwd":      cwd,
+			"provider": store.ProviderOpenCode,
+			"model":    store.DefaultOpenCodeModel,
+		})
+	}
+
+	plain := env.rawServe(t, http.MethodGet, "/api/threads", nil)
+	if plain.Code != http.StatusOK || plain.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("no Accept-Encoding: status %d encoding %q", plain.Code, plain.Header().Get("Content-Encoding"))
+	}
+	if plain.Body.Len() < gzipMinBytes {
+		t.Fatalf("fixture body %d bytes is below the %d-byte threshold", plain.Body.Len(), gzipMinBytes)
+	}
+
+	gz := env.rawServe(t, http.MethodGet, "/api/threads", map[string]string{"Accept-Encoding": "gzip"})
+	if gz.Code != http.StatusOK {
+		t.Fatalf("gzip status = %d", gz.Code)
+	}
+	if gz.Header().Get("Content-Encoding") != "gzip" || gz.Header().Get("Vary") != "Accept-Encoding" {
+		t.Fatalf("gzip headers = encoding %q vary %q", gz.Header().Get("Content-Encoding"), gz.Header().Get("Vary"))
+	}
+	if gz.Header().Get("Content-Type") != "application/json" {
+		t.Errorf("Content-Type = %q", gz.Header().Get("Content-Type"))
+	}
+	if !bytes.Equal(gunzip(t, gz.Body.Bytes()), plain.Body.Bytes()) {
+		t.Fatal("decompressed /api/threads differs from identity response")
+	}
+	if gz.Body.Len() >= plain.Body.Len() {
+		t.Errorf("gzip body %d not smaller than %d", gz.Body.Len(), plain.Body.Len())
+	}
+
+	// Small JSON stays identity but still advertises Vary.
+	small := env.rawServe(t, http.MethodGet, "/api/threads/does-not-exist", map[string]string{"Accept-Encoding": "gzip"})
+	if small.Code != http.StatusNotFound || small.Header().Get("Content-Encoding") != "" {
+		t.Errorf("small error: status %d encoding %q", small.Code, small.Header().Get("Content-Encoding"))
+	}
+	if small.Header().Get("Vary") != "Accept-Encoding" {
+		t.Errorf("small Vary = %q", small.Header().Get("Vary"))
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(small.Body.Bytes(), &payload); err != nil || payload["error"] == nil {
+		t.Errorf("small body = %q (%v)", small.Body.String(), err)
+	}
+
+	// The real client negotiates and transparently decodes.
+	resp := env.do(t, http.MethodGet, "/api/threads", nil, "")
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !resp.Uncompressed || !bytes.Equal(body, plain.Body.Bytes()) {
+		t.Errorf("client round-trip: uncompressed=%v equal=%v", resp.Uncompressed, bytes.Equal(body, plain.Body.Bytes()))
+	}
+}
+
+func TestAPIGzipSkipsSSE(t *testing.T) {
+	env := newTestEnv(t, "")
+	thread := env.createThread(t, map[string]any{
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, env.ts.URL+"/api/threads/"+thread.ID+"/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Accept-Encoding", "gzip")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.Header.Get("Content-Encoding") != "" || resp.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("SSE headers = encoding %q type %q", resp.Header.Get("Content-Encoding"), resp.Header.Get("Content-Type"))
+	}
+	line, err := bufio.NewReader(resp.Body).ReadString('\n')
+	if err != nil || line != ": connected\n" {
+		t.Fatalf("first SSE line = %q (%v)", line, err)
+	}
+}
+
+func TestGzipResponseWriter(t *testing.T) {
+	big := strings.Repeat(`{"k":"value"},`, 200)
+	for _, tc := range []struct {
+		name     string
+		handler  http.HandlerFunc
+		wantGzip bool
+		status   int
+		body     string
+	}{
+		{"single large write", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, big)
+		}, true, 200, big},
+		{"many small writes cross threshold", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusCreated)
+			for i := 0; i < 200; i++ {
+				_, _ = io.WriteString(w, `{"k":"value"},`)
+			}
+		}, true, 201, big},
+		{"small json", func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, http.StatusAccepted, map[string]any{"ok": true})
+		}, false, 202, "{\"ok\":true}\n"},
+		{"non-json", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = io.WriteString(w, big)
+		}, false, 200, big},
+		{"pre-encoded", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "br")
+			_, _ = io.WriteString(w, big)
+		}, false, 200, big},
+		{"no content", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}, false, 204, ""},
+		{"status only", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+		}, false, 409, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			gw := newGzipResponseWriter(rec)
+			tc.handler(gw, httptest.NewRequest(http.MethodGet, "/api/x", nil))
+			gw.finish()
+			if rec.Code != tc.status {
+				t.Errorf("status = %d, want %d", rec.Code, tc.status)
+			}
+			gotGzip := rec.Header().Get("Content-Encoding") == "gzip"
+			if gotGzip != tc.wantGzip {
+				t.Fatalf("gzip = %v, want %v", gotGzip, tc.wantGzip)
+			}
+			body := rec.Body.Bytes()
+			if gotGzip {
+				body = gunzip(t, body)
+			}
+			if string(body) != tc.body {
+				t.Errorf("body = %d bytes, want %d", len(body), len(tc.body))
+			}
+		})
+	}
+}
+
+// Pooled gzip writers are shared across goroutines; run under -race.
+func TestGzipResponseWriterConcurrent(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"id": r.URL.Query().Get("id"), "pad": strings.Repeat("x", 2048)})
+	})
+	var wg sync.WaitGroup
+	errs := make(chan error, 64)
+	for i := 0; i < 64; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			id := strconv.Itoa(i)
+			rec := httptest.NewRecorder()
+			gw := newGzipResponseWriter(rec)
+			handler(gw, httptest.NewRequest(http.MethodGet, "/api/x?id="+id, nil))
+			gw.finish()
+			zr, err := gzipNewReader(rec.Body.Bytes())
+			if err != nil {
+				errs <- err
+				return
+			}
+			var out map[string]string
+			if err := json.NewDecoder(zr).Decode(&out); err != nil || out["id"] != id {
+				errs <- fmt.Errorf("goroutine %d decoded %q (%v)", i, out["id"], err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+}

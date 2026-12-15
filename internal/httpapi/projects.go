@@ -42,8 +42,14 @@ type projectEntry struct {
 }
 
 func (s *Server) handleListProjects(w http.ResponseWriter, _ *http.Request) {
-	projects := make([]projectEntry, 0, 16)
-	seen := make(map[string]bool)
+	threads, err := s.listThreads()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	capacity := min(len(threads)+16, maxProjectEntries)
+	projects := make([]projectEntry, 0, capacity)
+	seen := make(map[string]bool, capacity)
 
 	add := func(path string, recent bool) bool {
 		clean := cleanProjectPath(path)
@@ -67,11 +73,6 @@ func (s *Server) handleListProjects(w http.ResponseWriter, _ *http.Request) {
 		return true
 	}
 
-	threads, err := s.listThreads()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
 	for _, thread := range threads {
 		path := thread.CWD
 		if thread.WorktreeRepo != nil && strings.TrimSpace(*thread.WorktreeRepo) != "" {
@@ -118,39 +119,37 @@ func discoverRepos(root string, depth, limit int) []string {
 		return nil
 	}
 	repos := make([]string, 0, limit)
+	return walkRepos(root, 1, depth, limit, repos)
+}
 
-	var walk func(dir string, level int)
-	walk = func(dir string, level int) {
+func walkRepos(dir string, level, depth, limit int, repos []string) []string {
+	if len(repos) >= limit {
+		return repos
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return repos
+	}
+	for _, entry := range entries {
 		if len(repos) >= limit {
-			return
+			return repos
 		}
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			return
+		if !entry.IsDir() {
+			continue
 		}
-		for _, entry := range entries {
-			if len(repos) >= limit {
-				return
-			}
-			if !entry.IsDir() {
-				continue
-			}
-			name := entry.Name()
-			if strings.HasPrefix(name, ".") || name == "node_modules" {
-				continue
-			}
-			child := filepath.Join(dir, name)
-			if isGitRepo(child) {
-				repos = append(repos, child)
-				continue
-			}
-			if level < depth {
-				walk(child, level+1)
-			}
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") || name == "node_modules" {
+			continue
+		}
+		child := filepath.Join(dir, name)
+		if isGitRepo(child) {
+			repos = append(repos, child)
+			continue
+		}
+		if level < depth {
+			repos = walkRepos(child, level+1, depth, limit, repos)
 		}
 	}
-	walk(root, 1)
-
 	return repos
 }
 
