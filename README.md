@@ -6,7 +6,7 @@
 
 one go binary that runs claude code, codex, gemini and opencode side by side in your browser, on the subscriptions you already pay for. no electron, no account, no telemetry.
 
-[![watch the 58s demo](site/ramen-thumb.jpg)](https://dachacho.github.io/ramen/#demo)
+[![watch the 38s demo](site/ramen-thumb.jpg)](https://dachacho.github.io/ramen/#demo)
 
 | | |
 | --- | --- |
