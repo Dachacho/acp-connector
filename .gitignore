@@ -47,3 +47,6 @@ go.work.sum
 *.log
 tmp/
 .tmp/
+
+# Local private security audit
+/acp-connector-security-audit/
