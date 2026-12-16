@@ -432,3 +432,13 @@ func TestDefaultDBPathKeepsAnExistingLegacyInstall(t *testing.T) {
 		t.Fatalf("both exist: %q, want %q", got, current)
 	}
 }
+
+func TestVersionFlag(t *testing.T) {
+	oldFlags, oldArgs := flag.CommandLine, os.Args
+	t.Cleanup(func() { flag.CommandLine, os.Args = oldFlags, oldArgs })
+	flag.CommandLine = flag.NewFlagSet("test", flag.ContinueOnError)
+	os.Args = []string{"ramen", "--version"}
+	if cfg := parseConfig(); !cfg.ShowVersion {
+		t.Fatal("--version did not set ShowVersion")
+	}
+}

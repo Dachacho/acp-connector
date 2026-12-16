@@ -1,11 +1,15 @@
-.PHONY: build check check-fast lint typecheck-web test-go test-web test-e2e race check-binary bench bench-history
+.PHONY: build dist check check-fast lint typecheck-web test-go test-web test-e2e race check-binary bench bench-history
 
 STATICCHECK := go run honnef.co/go/tools/cmd/staticcheck@v0.8.2
-LDFLAGS := -s -w
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+LDFLAGS := -s -w -X main.version=$(VERSION)
 MAX_BINARY_BYTES := 26214400
 
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o ramen ./cmd/ramen
+
+dist:
+	scripts/dist.sh $(VERSION)
 
 check-fast: lint typecheck-web test-go test-web
 
@@ -14,6 +18,8 @@ check: check-fast race test-e2e check-binary
 lint:
 	@files=$$(gofmt -l .) || exit 1; \
 	if [ -n "$$files" ]; then echo "Run gofmt on these files"; echo "$$files"; exit 1; fi
+	sh -n install.sh
+	sh -n scripts/dist.sh
 	go mod tidy -diff
 	go vet ./...
 	$(STATICCHECK) ./...

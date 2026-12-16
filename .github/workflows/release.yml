@@ -1,0 +1,45 @@
+name: Release
+
+# Push a v* tag to publish a GitHub release with binaries for macOS and Linux.
+# Run it by hand (workflow_dispatch) to build the archives without publishing.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Build and publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Run Go tests
+        run: go test ./...
+      - name: Build archives and checksums
+        run: scripts/dist.sh "${{ github.ref_type == 'tag' && github.ref_name || '' }}"
+      - name: Keep the archives (manual runs)
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ramen-dist
+          path: dist/
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --title "ramen $TAG" --generate-notes --verify-tag

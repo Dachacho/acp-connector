@@ -58,7 +58,12 @@ type config struct {
 	// SecretFlags lists secret-bearing flags given on argv, which leak to
 	// every local user through `ps` and to shell history.
 	SecretFlags []string
+	ShowVersion bool
 }
+
+// version is stamped at build time (-ldflags "-X main.version=v0.1.0");
+// source builds report "dev".
+var version = "dev"
 
 func main() {
 	if err := run(); err != nil {
@@ -84,6 +89,10 @@ func lockDatabase(path string) (*os.File, error) {
 
 func run() error {
 	cfg := parseConfig()
+	if cfg.ShowVersion {
+		fmt.Println("ramen", version)
+		return nil
+	}
 	logger := log.New(os.Stderr, "ramen: ", log.LstdFlags)
 
 	for _, name := range cfg.SecretFlags {
@@ -275,6 +284,7 @@ func parseConfig() config {
 	flag.StringVar(&cfg.Token, "token", cfg.Token, "bearer token for /api/* (RAMEN_TOKEN; auto-generated on loopback when empty)")
 	flag.BoolVar(&cfg.NoAuth, "no-auth", cfg.NoAuth, "disable the auto-generated API token; loopback --addr only (RAMEN_NO_AUTH)")
 	flag.StringVar(&cfg.Mobile, "mobile", cfg.Mobile, "mobile access at startup: off, tailscale, or lan (RAMEN_MOBILE)")
+	flag.BoolVar(&cfg.ShowVersion, "version", false, "print the version and exit")
 	flag.Parse()
 
 	flag.Visit(func(f *flag.Flag) {
