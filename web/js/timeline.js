@@ -272,7 +272,7 @@ export function seedLiveTurn(live, stickThread = true) {
   for (const tool of live.tools) {
     handleToolStart(turn, { toolId: tool.id, toolName: tool.name, summary: tool.summary });
     if (isFinalToolStatus(tool.status)) {
-      handleToolEnd(turn, { toolId: tool.id, toolName: tool.name, status: tool.status, summary: tool.summary });
+      handleToolEnd(turn, { toolId: tool.id, toolName: tool.name, status: tool.status, summary: tool.output || '' });
     }
   }
 
@@ -323,7 +323,7 @@ export function patchLiveTurn(turn, live, stick = true) {
   for (const tool of live.tools || []) {
     handleToolStart(turn, { toolId: tool.id, toolName: tool.name, summary: tool.summary });
     if (isFinalToolStatus(tool.status)) {
-      handleToolEnd(turn, { toolId: tool.id, toolName: tool.name, status: tool.status, summary: tool.summary });
+      handleToolEnd(turn, { toolId: tool.id, toolName: tool.name, status: tool.status, summary: tool.output || '' });
     }
   }
 

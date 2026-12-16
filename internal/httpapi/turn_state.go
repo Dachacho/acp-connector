@@ -22,6 +22,7 @@ type ActiveTool struct {
 	Name    string `json:"name"`
 	Status  string `json:"status"`
 	Summary string `json:"summary,omitempty"`
+	Output  string `json:"output,omitempty"`
 }
 
 // ActiveSubagent is one delegated child task visible in an in-flight turn.
@@ -172,12 +173,18 @@ func (t *turnState) observe(event *provider.StreamEvent) {
 				status = "done"
 			}
 		}
-		updateActiveTool(&t.snap.Tools, ActiveTool{
-			ID:      event.ToolID,
-			Name:    event.ToolName,
-			Status:  status,
-			Summary: firstNonEmpty(event.Summary, event.Error, event.Text),
-		})
+		tool := ActiveTool{
+			ID:     event.ToolID,
+			Name:   event.ToolName,
+			Status: status,
+		}
+		detail := firstNonEmpty(event.Summary, event.Error, event.Text)
+		if event.Type == provider.EventToolStart {
+			tool.Summary = detail
+		} else {
+			tool.Output = detail
+		}
+		updateActiveTool(&t.snap.Tools, tool)
 		if len(t.snap.Tools) > maxActiveTools {
 			t.snap.Tools = append([]ActiveTool(nil), t.snap.Tools[len(t.snap.Tools)-maxActiveTools:]...)
 		}
@@ -248,6 +255,9 @@ func updateActiveTool(tools *[]ActiveTool, next ActiveTool) {
 		if next.Summary != "" {
 			current.Summary = truncateText(next.Summary, summaryLimit)
 		}
+		if next.Output != "" {
+			current.Output = truncateText(next.Output, summaryLimit)
+		}
 		return
 	}
 	if next.ID == "" && next.Status != "running" {
@@ -256,6 +266,9 @@ func updateActiveTool(tools *[]ActiveTool, next ActiveTool) {
 	}
 	if next.Summary != "" {
 		next.Summary = truncateText(next.Summary, summaryLimit)
+	}
+	if next.Output != "" {
+		next.Output = truncateText(next.Output, summaryLimit)
 	}
 	*tools = append(*tools, next)
 }
