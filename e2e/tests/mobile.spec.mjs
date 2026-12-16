@@ -169,12 +169,17 @@ test('mobile modal enables LAN, rotates QR pairing, pairs a fresh context, and d
   await expect(page.locator('#mobileModal')).toBeVisible();
   await expect(page.locator('#mobileModal')).toHaveAttribute('aria-hidden', 'false');
   await expect(page.locator('#mobileHint')).toHaveText('Mobile access is off.');
+  const lanWarning = page.locator('#mobileLanWarning');
+  await expect(lanWarning).toBeHidden();
 
   // Mode buttons enable the selected transport directly (there is no separate
   // armed state); LAN selection turns the switch on and rotates a code.
   await page.locator('#mobileModeLan').click();
   await expect(page.locator('#mobileEnableSwitch')).toHaveAttribute('aria-checked', 'true');
   await expect(page.locator('#mobileStatusPill')).toHaveText('LAN');
+  await expect(lanWarning).toBeVisible();
+  await expect(lanWarning).toHaveAttribute('role', 'note');
+  await expect(lanWarning).toHaveText('LAN mode is unencrypted: use it only on a network you trust. Tailscale mode is encrypted.');
   const qrCard = page.locator('#mobileQrCard');
   await expect(qrCard).toBeVisible();
   await expect(page.locator('#mobileQrBox svg')).toBeVisible();
@@ -249,6 +254,7 @@ test('mobile modal enables LAN, rotates QR pairing, pairs a fresh context, and d
   await expect(qrCard).toBeHidden();
   await expect(page.locator('#mobileStatusPill')).toHaveText('Off');
   await expect(page.locator('#mobileHint')).toHaveText('Mobile access is off.');
+  await expect(page.locator('#mobileLanWarning')).toBeHidden();
   errors.expectNone();
 });
 
@@ -260,11 +266,14 @@ test('LAN mode shows a browser tip and pair code, and a stranded client pairs fr
   await page.locator('#mobileAccessBtn').click();
   await expect(page.locator('#mobileModal')).toBeVisible();
   await expect(page.locator('#mobileInstallTip')).toHaveText('Enable mobile access to pair your phone.');
+  await expect(page.locator('#mobileLanWarning')).toBeHidden();
 
   await page.locator('#mobileModeLan').click();
   await expect(page.locator('#mobileStatusPill')).toHaveText('LAN');
   await expect(page.locator('#mobileQrCard')).toBeVisible();
   await expect(page.locator('#mobileInstallTip')).toHaveText('Scan with your phone camera to open in the browser. For an installable app, use Tailscale mode.');
+  await expect(page.locator('#mobileLanWarning')).toBeVisible();
+  await expect(page.locator('#mobileLanWarning')).toHaveText('LAN mode is unencrypted: use it only on a network you trust. Tailscale mode is encrypted.');
   const firstCode = mock.status().pairing?.code;
   expect(firstCode).toBeTruthy();
   await expect(page.locator('#mobilePairCode')).toHaveText(firstCode);

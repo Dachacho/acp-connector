@@ -18,8 +18,11 @@ import { dom, toast } from './state.js';
  * }} MobileStatus
  */
 
+const LAN_WARNING_TEXT = 'LAN mode is unencrypted: use it only on a network you trust. Tailscale mode is encrypted.';
+
 let lastMobileStatus = /** @type {MobileStatus | null} */ (null);
 let mobileBusy = false;
+let mobileLanWarningNode = /** @type {any} */ (null);
 
 function setMobileBusy(busy) {
   mobileBusy = Boolean(busy);
@@ -211,6 +214,34 @@ function mobileFormatExpiry(value) {
   }
 }
 
+function ensureMobileLanWarning() {
+  let note = mobileById('mobileLanWarning') || mobileLanWarningNode;
+  if (note) {
+    mobileLanWarningNode = note;
+    return note;
+  }
+  if (typeof document === 'undefined' || !document?.createElement) return null;
+  const hint = mobileById('mobileHint');
+  note = document.createElement('p');
+  note.id = 'mobileLanWarning';
+  note.className = 'mobile-install-tip';
+  note.setAttribute('role', 'note');
+  note.hidden = true;
+  note.textContent = LAN_WARNING_TEXT;
+  const parent = hint?.parentNode || hint?.parentElement;
+  if (parent) {
+    if (typeof hint.insertAdjacentElement === 'function') {
+      hint.insertAdjacentElement('afterend', note);
+    } else if (typeof parent.insertBefore === 'function') {
+      parent.insertBefore(note, hint.nextSibling || null);
+    } else if (typeof parent.appendChild === 'function') {
+      parent.appendChild(note);
+    }
+  }
+  mobileLanWarningNode = note;
+  return note;
+}
+
 function mobileSetModeControl(node, selected, available) {
   if (!node) return;
   if ('checked' in node) node.checked = selected;
@@ -302,6 +333,12 @@ export function renderMobileModal(status) {
     }
     hint.textContent = text;
     hint.classList?.toggle('is-error', isError);
+  }
+
+  const lanWarning = ensureMobileLanWarning();
+  if (lanWarning) {
+    lanWarning.hidden = mode !== 'lan';
+    lanWarning.textContent = LAN_WARNING_TEXT;
   }
 
   const pairing = s.pairing && typeof s.pairing === 'object' ? s.pairing : null;
