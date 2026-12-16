@@ -11,12 +11,15 @@ All wire-protocol details are defined in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 Flags / environment variables (with sensible defaults):
 - `--addr` / `ACP_CONNECTOR_ADDR` (default `127.0.0.1:7337`)
 - `--db` / `ACP_CONNECTOR_DB` (default `~/.local/share/acp-connector/state.db`)
-- `--opencode-url` / `OPENCODE_URL` (default `http://127.0.0.1:4096`; if unreachable and `--auto-opencode` is true, spawn `opencode serve --hostname 127.0.0.1 --port 4096` with generated `OPENCODE_PASSWORD`)
+- `--opencode-url` / `OPENCODE_URL` (default `http://127.0.0.1:4096`)
 - `--opencode-password` / `OPENCODE_PASSWORD`
+- `--auto-opencode` / `ACP_CONNECTOR_AUTO_OPENCODE` (default `true`; if OpenCode is unreachable, spawn `opencode serve --hostname 127.0.0.1 --port <URL port>` with a generated `OPENCODE_PASSWORD`)
 - `--acp-bin` / `ACP_BIN` (auto-detect `agy` on PATH, else newest `~/.t3/tools/antigravity-acp/darwin-arm64/versions/*/antigravity`)
 - `--acp-idle-timeout` (default `10m`, kills idle ACP child process to reclaim RAM; also applies to the Claude adapter)
 - `--claude-bin` / `CLAUDE_ACP_BIN` (auto-detect `claude-agent-acp`, then `claude-code-acp`, on PATH and in nvm/Homebrew/`~/.npm-global` bin dirs; `off` disables the Claude provider)
-- `--token` / `ACP_CONNECTOR_TOKEN` (optional bearer token for LAN / Tailscale mobile access)
+- `--token` / `ACP_CONNECTOR_TOKEN` (bearer token for `/api/*`; an unset loopback token is auto-generated as 256 bits and stored `0600` beside the DB as `token`; non-loopback `--addr` requires an explicit token of at least 16 characters)
+- `--no-auth` / `ACP_CONNECTOR_NO_AUTH` (default `false`; disables API authentication on loopback only)
+- `--mobile` / `ACP_CONNECTOR_MOBILE` (default `off`; `off`, `tailscale` or `lan`; when neither flag nor env is set, a saved mode from the store is restored)
 
 The daemon holds an exclusive advisory lock on `<db>.lock` before opening SQLite and recovering interrupted turns. The lock file remains after exit.
 
@@ -42,6 +45,7 @@ CREATE TABLE IF NOT EXISTS threads (
   cwd                 TEXT NOT NULL,
   worktree_branch     TEXT,                      -- nullable
   worktree_repo       TEXT,                      -- nullable; source repo of a worktree thread
+  worktree_base       TEXT,                      -- nullable; base commit of a worktree thread
   parent_thread_id    TEXT,                      -- non-null for delegated subagent threads
   active_provider     TEXT NOT NULL,             -- 'opencode' | 'acp' | 'claude' | 'codex'
   active_model        TEXT NOT NULL,
@@ -52,6 +56,7 @@ CREATE TABLE IF NOT EXISTS threads (
   opencode_synced_seq INTEGER NOT NULL DEFAULT 0,
   acp_synced_seq      INTEGER NOT NULL DEFAULT 0,
   status              TEXT NOT NULL DEFAULT 'idle', -- 'idle' | 'running' | 'error'
+  resolved_at         INTEGER,                   -- nullable
   created_at          INTEGER NOT NULL,
   updated_at          INTEGER NOT NULL
 );
@@ -72,6 +77,8 @@ CREATE TABLE IF NOT EXISTS messages (
 ### Prompt queues
 
 Migration 9 adds `queued_prompts` keyed by `(thread_id, id)` with a cascading thread foreign key, position, content, provider, model, creation time and JSON attachment metadata. Image bytes stay on disk. Dispatch deletes the pending row in the same transaction that inserts its user message. Only pending prompts are restored, always paused. Steer requests do not replay after restart.
+
+Migration 10 adds `thread_sessions(thread_id, provider, session_id, synced_seq, updated_at)` keyed by `(thread_id, provider)` and backfills the legacy per-provider columns; providers without legacy columns such as `claude` use only this table.
 
 Migration 13 adds JSON model mappings to queued prompts and an `app_prefs` table keyed by preference name with a text value and millisecond update timestamp.
 
@@ -100,30 +107,65 @@ When sending a user message to `targetProvider` (`opencode`, `acp`, `claude` or 
 type EventType string
 
 const (
-	EventTextDelta   EventType = "text_delta"
-	EventThought     EventType = "thought_delta"
-	EventToolStart   EventType = "tool_start"
-	EventToolEnd     EventType = "tool_end"
-	EventSubagent    EventType = "subagent_update"
-	EventDone        EventType = "done"
-	EventError       EventType = "error"
+	EventTextDelta        EventType = "text_delta"
+	EventThought          EventType = "thought_delta"
+	EventToolStart        EventType = "tool_start"
+	EventToolEnd          EventType = "tool_end"
+	EventSubagent         EventType = "subagent_update"
+	EventChildSession     EventType = "child_session"
+	EventDone             EventType = "done"
+	EventError            EventType = "error"
+	EventSnapshotRequired EventType = "snapshot_required"
+	EventThreadUpdated    EventType = "thread_updated"
+	EventUsage            EventType = "usage_update"
+	EventQuestion         EventType = "question"
+	EventQuestionResolved EventType = "question_resolved"
+	EventQueueUpdated     EventType = "queue_updated"
+	EventUserMessage      EventType = "user_message"
 )
 
+type SubagentTiming struct {
+	StartedAt  int64 `json:"startedAt,omitempty"`
+	FinishedAt int64 `json:"finishedAt,omitempty"`
+}
+
 type StreamEvent struct {
-	Type     EventType `json:"type"`
-	ThreadID string    `json:"threadId"`
-	Text     string    `json:"text,omitempty"`
-	ToolID   string    `json:"toolId,omitempty"`
-	ToolName string    `json:"toolName,omitempty"`
-	Status   string    `json:"status,omitempty"`
-	Summary  string    `json:"summary,omitempty"`
-	Error    string    `json:"error,omitempty"`
+	SubagentTiming
+	Type           EventType `json:"type"`
+	ThreadID       string    `json:"threadId"`
+	Seq            int64     `json:"seq,omitempty"`
+	TurnID         string    `json:"turnId,omitempty"`
+	Text           string    `json:"text,omitempty"`
+	Offset         int       `json:"offset,omitempty"`
+	ToolID         string    `json:"toolId,omitempty"`
+	ToolName       string    `json:"toolName,omitempty"`
+	Status         string    `json:"status,omitempty"`
+	Summary        string    `json:"summary,omitempty"`
+	Error          string    `json:"error,omitempty"`
+	ChildThreadID  string    `json:"childThreadId,omitempty"`
+	ChildSessionID string    `json:"childSessionId,omitempty"`
+	Provider       string    `json:"provider,omitempty"` // subagent_update target
+	Model          string    `json:"model,omitempty"`
+	Native         bool      `json:"native,omitempty"`
+	SubagentTool   *SubagentToolUpdate `json:"subagentTool,omitempty"`
+	Usage          *UsageInfo          `json:"usage,omitempty"`
+	Question       *PendingQuestion    `json:"question,omitempty"`
+	Queue          *QueueState         `json:"queue,omitempty"`
+	Attachments    []AttachmentMeta    `json:"attachments,omitempty"`
 }
 
 type ModelInfo struct {
-	Provider string `json:"provider"` // "opencode" | "acp"
-	ID       string `json:"id"`
-	Label    string `json:"label"`
+	ReasoningEfforts []string `json:"reasoningEfforts,omitempty"`
+	DefaultEffort    string   `json:"defaultEffort,omitempty"`
+	Provider         string   `json:"provider"` // opencode | acp | claude | codex
+	ID               string   `json:"id"`
+	Label            string   `json:"label"`
+}
+
+type ImageAttachment struct {
+	Name     string
+	MimeType string
+	Path     string
 }
 
 type SendParams struct {
@@ -136,6 +178,8 @@ type SendParams struct {
 	// RecoverContext lazily rebuilds a bounded history prefix after a verified
 	// missing-session error; normal turns never call it.
 	RecoverContext func() (string, error)
+	Attachments    []ImageAttachment // images read from disk while building the request
+	Busy           func() bool       // long blocking tool call in flight; silence is not idle
 }
 
 type Provider interface {
@@ -162,7 +206,7 @@ The `opencode_*.go` files separate stream handling, turns, reconciliation, forms
 - `Send` waits (bounded to 5s) for the SSE stream to be connected before prompting, and fails the turn with a clear error instead of prompting blind if it never connects. Provider shutdown interrupts a running turn on the server.
 - `Send`: if `SessionID == ""`, `POST /api/session` with `{"title":..., "location":{"directory": p.CWD}}`. Then `POST /api/session/{id}/model` (split `providerID/modelID` on first `/`), then `POST /api/session/{id}/prompt` with `{"text": p.Prompt}`. Wait for `session.execution.succeeded|failed|interrupted`.
 - `Cancel`: `POST /api/session/{id}/interrupt`.
-- `Models`: try `GET /api/provider` + `GET /api/model/default` with fallback list (`opencode-go/deepseek-v4.1-flash`, `opencode-go/deepseek-v4-pro`).
+- `Models`: combines `GET /api/provider` (display names and legacy model maps), the authoritative `GET /api/model` chat list (retrying without the location filter when a directory returns empty), and `GET /api/model/default`. Returns `ErrNoModels` when nothing is available; the HTTP layer substitutes placeholder models and flags `fallbackProviders`.
 
 ### Provider 2: `internal/provider/acp.go`
 
@@ -177,7 +221,7 @@ The `acp_*.go` files separate process lifecycle, RPC handling, turn updates, nat
 - Streams `session/update` (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`) until `session/prompt` returns.
 - **Native subagents:** `invoke_subagent` children have no separate ACP conversation; their tools arrive on the parent session with `<subagent-uuid>:<call-id>` ids. Each is mirrored as a synthetic read-only child thread fed from those updates, so its card opens like a delegated child instead of staying a chip.
 - `Cancel`: sends `session/cancel` notification.
-- **Idle reaper:** background timer kills the ACP process if no turns have been active for `idleTimeout`, clearing cached session IDs cleanly so the next turn re-initializes and triggers delta handoff.
+- **Idle reaper:** background timer kills the ACP process after `IdleTimeout` with no active turns. Reaping (and unexpected child death) invokes `OnReap(sessionIDs)` with only the session ids that dead process served; `cmd/server` passes them to `Store.ClearProviderSessionIDs(store.ProviderACP, sessionIDs)`, so ids from a newer replacement process are never wiped. The next turn re-initializes and triggers delta handoff.
 
 ---
 
@@ -217,26 +261,24 @@ the turn starts a new session with the normal bounded history handoff. Wire deta
 ## 4. Built-in Delegation MCP (`internal/mcp/server.go`)
 
 Served directly at `POST /mcp` (Streamable HTTP JSON-RPC 2.0) inside the same Go binary.
-Every request must carry the per-process secret in `?key=...` (the URL placed in `session/new` `mcpServers`) or an `X-MCP-Key` header; otherwise the endpoint returns `401`. Browser cross-site writes are rejected before dispatch.
+Every request is scoped to a calling thread and must carry that thread's key, `HMAC-SHA256(per-process secret, thread_id)` in hex, passed as `?thread_id=...&key=...` (the URL placed in `session/new` `mcpServers`) or via `X-Thread-ID` / `X-MCP-Key` headers; otherwise the endpoint returns `401`. The bare process secret is not accepted. Browser cross-site writes are rejected before dispatch.
+Task-scoped tools (`cancel_task`, `task_result`, `wait_tasks`) only see tasks delegated by the calling MCP thread; any other task id reads as `unknown task`.
 Exposes 6 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1 Flash workers):
-1. `delegate_task({ title, task, provider?, model?, cwd?, wait? })`:
+1. `delegate_task({ title?, task, provider?, model?, cwd?, wait? })`:
    - Creates a child thread (`parent_thread_id` set), uses the configured worker when both provider and model are omitted, falling back to `opencode` + `opencode-go/deepseek-v4.1-flash`. Explicit model queries resolve against the live catalog. Unknown and ambiguous choices return suggestions.
-   - Runs the child turn asynchronously in a goroutine, emits `subagent_update` events to the parent thread's SSE stream, and returns `{ taskId, childThreadId, status: "running", provider, model, next }` immediately. `wait: true` blocks at most 45 s; a timeout returns `waitTimedOut: true` and never cancels the child.
+   - Runs the child turn asynchronously in a goroutine, emits `subagent_update` events to the parent thread's SSE stream, and returns `{ taskId, childThreadId, status: "running", provider, model, next }` immediately. `wait: true` blocks at most 45 s; a timeout returns `waitTimedOut: true` and never cancels the child. The persisted `subagentCard` and `subagent_update` events carry the child's `provider` and `model`.
    - **Completion wakes the parent** (`wake.go`). A finished task is owed to its parent until a tool call returns its terminal status (`wait_tasks`, `task_result`, `cancel_task`, `delegate_task` with `wait`). Otherwise the server sends the parent a user-role message starting with `[subagent results]` that carries each task's status and summary: immediately when the parent is idle, or when its current turn ends (siblings that finish meanwhile are batched into one message). Stop on the parent drops its pending wakes. `next` tells agents to end their turn instead of waiting or polling; the UI renders wake messages as a collapsed notice.
    - At most 4 active tasks per parent thread and 8 globally; extra calls return a tool error instead of forking more provider turns.
-2. `cancel_task({ taskId })`:
-   - Cancels the running child turn via `provider.Cancel` and returns the task's actual status; the first terminal transition (done/error/cancelled) wins.
-3. `task_result({ taskId, wait? })`:
-   - Returns `{ status, summary }` for a delegated child task immediately, or blocks at most 45 s for it when `wait` is true.
+2. `cancel_task({ taskId })` — cancels the running child turn via `provider.Cancel` and returns the task's actual `DelegateStatus`; the first terminal transition (done/error/cancelled) wins.
+3. `task_result({ taskId, wait? })` — returns a delegated task's `DelegateStatus` (`taskId`, `childThreadId`, `status`, `summary`, `provider`, `model`, and wait fields) immediately, or blocks at most 45 s for it when `wait` is true.
 4. `wait_tasks({ taskIds })`:
    - Blocks until every listed delegated task finishes, the request is cancelled, or 45 s pass, then returns `{"results": [...]}` in the requested order. Still-running tasks carry `waitTimedOut` and `next`, keep running, and wake the parent when they finish. The cap stays under Node MCP clients' ~5 min header timeout and the providers' turn idle timers.
-   - Bounded to 16 task ids; every id must be known and non-empty.
+   - Bounded to 16 task ids; every id must be owned and non-empty.
 5. `ask_question({ questions: [{ question, options, is_multi_select? }] })`:
    - Publishes `question` on the parent SSE stream and blocks until the UI answers, the turn is cancelled, or the thread is deleted.
    - Bounded to 8 questions, 12 options each, 2000-byte question text, and 500-byte options.
    - JSON-RPC envelopes, ids, and tool arguments are validated strictly (`additionalProperties: false`).
-
-6. `list_models({ provider?, query? })` lists matching live model IDs and labels. The delegation tool descriptions include the default worker and pinned IDs.
+6. `list_models({ provider?, query? })` — lists matching live model IDs and labels. The delegation tool descriptions include the default worker and pinned IDs.
 
 ---
 
@@ -244,13 +286,15 @@ Exposes 6 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1
 
 `server.go` registers routes and manages server lifetime. Start with `threads.go` for thread operations, `orchestrator.go` for turn execution, `turn_state.go` for live snapshots and `sse.go` for event delivery. Delegation lives in `delegation.go`. Provider child sessions and native ACP subagents use `mirrors.go` and `native_mirrors.go` respectively.
 
+Both the main `cmd/server` HTTP server and the mobile LAN listener (`newLANHTTPServer`) set `ReadHeaderTimeout` 10s, `ReadTimeout` 60s, `IdleTimeout` 120s, `MaxHeaderBytes` 1 MiB, and no `WriteTimeout` so SSE streams stay open.
+
 - `GET /` — serves embedded `web/index.html` (+ `js/*.js` ES modules, `style.css`).
 - `GET /api/health` — `{ ok, rssMB, providers }`. `rssMB` is the peak resident set size since start (`getrusage` max RSS).
 - `GET /api/prefs` and `PATCH /api/prefs` read and partially update `pinnedModels` (up to 12 `provider::baseId` strings), `defaultDelegateProvider` and `defaultDelegateModel`.
 - `GET /api/models` — unified model list across `opencode`, `acp`, `claude` and `codex`; `fallback` plus `fallbackProviders` name any provider serving a placeholder list.
 - `GET /api/threads` — list top-level threads (with child task counts and any live `pendingQuestion` blocking a thread).
 - `POST /api/threads` — `{ title?, cwd, provider, model, createWorktree?, branch? }` → creates thread (and optional `git worktree add`; a worktree thread records the source repo in `worktreeRepo`).
-- `GET /api/threads/{id}` — thread details + newest 75 messages in ascending sequence order + `hasMore` + child subagent summaries; includes the live `activeTurn` snapshot while a turn runs, the checked-out `gitBranch` (transient, empty for detached HEAD/non-git; taken from the worktree branch when set), and, when non-empty or paused, the persisted `queue` + `queuePaused`.
+- `GET /api/threads/{id}` — thread details + newest 75 messages in ascending sequence order + `hasMore` + `children` child summaries (persisted `subagentCard` messages and `subagent_update` events carry `provider` and `model`); includes the live `activeTurn` snapshot while a turn runs, the checked-out `gitBranch` (transient, empty for detached HEAD/non-git; taken from the worktree branch when set), and, when non-empty or paused, the persisted `queue` + `queuePaused`.
 - `GET /api/threads/{id}?before=<seq>` — returns only `messages` and `hasMore` for the preceding 75 messages, excluding the cursor.
 - `PATCH /api/threads/{id}` — update `title`, `active_provider`, `active_model`, `resolved`; rejects blank/invalid values, client-forced `status: "running"`, and provider switches while a turn runs (`409`).
 - `DELETE /api/threads/{id}` — deletes the thread tree recursively, cancels its turns, pending questions, delegated tasks, and queued prompts. Removes clean managed worktrees only. Returns 204 when cleanup succeeds or 200 with `keptWorktrees` paths when local changes, untracked or ignored files, or Git errors prevent removal.
@@ -265,12 +309,13 @@ Exposes 6 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1
 - `DELETE /api/threads/{id}/queue` — clears every prompt and `paused`.
 - `POST /api/threads/{id}/queue/{qid}/send-now` — arms the chosen prompt for the next turn, cancels an active turn if needed, and dispatches immediately when idle.
 - `POST /api/threads/{id}/queue/resume` — clears `paused` and dispatches the head when idle.
-- `GET /api/threads/{id}/events` — SSE stream (`text_delta`, `thought_delta`, `tool_start`, `tool_end`, `subagent_update`, `queue_updated`, `user_message`, `done`, `error`). Each thread keeps a bounded replay ring; a slow client is disconnected and resumes from its `Last-Event-ID` (or `?after=`) cursor, receiving `snapshot_required` when the gap is no longer retained.
+- `GET /api/threads/{id}/events` — SSE stream (`text_delta`, `thought_delta`, `tool_start`, `tool_end`, `subagent_update`, `queue_updated`, `user_message`, `done`, `error`). Each thread keeps a bounded replay ring; a slow client is disconnected and resumes from its `Last-Event-ID` (or `?after=`) cursor, receiving `snapshot_required` when the gap is no longer retained. The server-wide subscriber cap is 64; when full, the endpoint returns `503` with `Retry-After: 5`.
 - `GET /api/threads/{id}/handoff?provider=<p>` — read-only preview of the `<context_handoff>` block `p` (default: the active provider) would receive on the next send: `{ provider, activeProvider, handoff: { text, mode: "fresh"|"delta", total, included, dropped, anchorPinned, chars, approxTokens } }`. `400` for an unknown provider, `404` for a missing thread. The composer shows it as a pill whenever `total > 0`.
 - `GET /api/threads/{id}/checkpoint` returns `{checkpoint}`, also included in idle thread detail when available. A checkpoint lists its version ID, prompt sequence, changed file count, the first 100 paths, undo and pending flags, exclusions and any unavailability notice.
 - `POST /api/threads/{id}/revert` accepts `{id}` with the displayed checkpoint version. Success rotates the ID, reverses the direction for Undo Revert and appends a system message for provider handoff. Stale versions, newer edits on affected paths, active turns, changed Git state or damaged backups return 409. A journaled restore interrupted between files can resume with the same version.
 - `GET /api/threads/{id}/diff` — runs `git status --short` + `git diff` in thread `cwd`. With `?view=files`, returns `{files, truncated}` for up to 1,000 files. Tracked files include net line counts and unified patches against HEAD (empty tree before the first commit). Non-ignored untracked text files count as additions and include previews. Untracked reads are limited to 1 MiB per file and 4 MiB total. Tracked and untracked patches share a 1 MiB budget. Binary files, symlinks and nested repositories contribute no untracked lines. The top bar uses `?view=summary` for `{added, deleted, truncated}` without generating patches.
-- `POST /mcp` — MCP JSON-RPC endpoint for delegation (requires the per-process key).
+- `GET /api/mobile/status`, `POST /api/mobile/enable` (`{mode}`: `tailscale` or `lan`), `POST /api/mobile/disable`, `POST /api/mobile/pair`, `POST /api/mobile/pair/exchange` (`{code}` → `{token}`), `POST /api/mobile/token/rotate` — manage mobile access and pairing; token rotation is direct-loopback only and unavailable with a fixed `--token`.
+- `POST /mcp` — MCP JSON-RPC endpoint for delegation (requires the calling thread's HMAC-derived key).
 
 Turn lifecycle invariants:
 - A turn publishes exactly one terminal `done`/`error` event, before its slot is released, so a follow-up turn can never receive the previous turn's terminal event.
@@ -282,7 +327,7 @@ Security invariants:
 - `GET /api/file` and `POST /api/open` resolve symlinks and confine the result to canonical project roots plus registered thread working directories; devices, FIFOs, sockets, non-local `file://` hosts, and escapes return `403`/`400`.
 - Every route rejects a `Host` that is not `localhost`, an IP literal, the configured base URL host, or the active Tailscale name (`421`), blocking DNS rebinding.
 - State-changing methods (`POST`/`PUT`/`PATCH`/`DELETE`) reject cross-site `Origin`/`Sec-Fetch-Site` values (`403`) and require `Content-Type: application/json`; JSON bodies may not be `null` or carry trailing data.
-- `POST /api/threads` (and `delegate_task`) requires an absolute existing cwd that is not `/`, the home directory or its ancestors, a hidden folder directly under home, or a credentials folder (`~/.ssh`, `~/.aws`, …); `/api/file` and `/api/open` ignore stored thread cwds that fail this check. It also requires a real parent thread, and rolls back a created worktree if the insert fails.
+- `POST /api/threads` (and `delegate_task`) requires an absolute existing cwd that is not `/`, the home directory or its ancestors, a hidden folder directly under home, or a credentials folder (`~/.ssh`, `~/.aws`, …); `/api/file` and `/api/open` ignore stored thread cwds that fail this check. An optional `parentThreadId` must name an existing thread, and a created worktree is rolled back if the insert fails.
 - `GET /api/threads/{id}/diff` bounds status (256 KiB) and diff (1 MiB) output and reports `truncated`.
 
 ---
@@ -290,7 +335,7 @@ Security invariants:
 ## 6. Web UI (`web/`)
 
 Vanilla HTML + CSS + native ES modules (`web/index.html`, `web/style.css`, `web/js/*.js`), organized by feature as described in [DESIGN.md](DESIGN.md). Zero build step, zero frameworks.
-- Dark, minimal, fast, mobile-responsive (collapsing sidebar for Android over Tailscale).
+- Dark, minimal, fast, mobile-responsive (collapsing sidebar; mobile access modal for Tailscale or LAN pairing; LAN is unencrypted).
 - Features:
   - Thread sidebar + draft-first creation: "New" (or ⌘N) opens an unsaved thread in the composer with inline folder, model, and worktree chips; the thread is only created on the first send, so abandoned drafts leave nothing behind. Threads group by project, and worktree threads stay under the repo they branched from with a branch badge instead of becoming a project of their own.
   - Unified model dropdown (`Gemini 4 Neon` / `DeepSeek V4.1 Flash` / `DeepSeek V4 Pro`) that switches provider mid-thread seamlessly

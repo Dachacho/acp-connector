@@ -25,8 +25,10 @@ node --test web/tests/*.test.mjs         # web UI smoke tests (zero deps)
 - `cmd/server/` — CLI flags, config/env loading, graceful shutdown, signal handling.
 - `internal/store/` — SQLite schema, migrations, threads/messages CRUD, `synced_seq` delta handoff queries.
 - `internal/provider/` — `Provider` interface, normalized `StreamEvent`, `opencode` HTTP/SSE client, generic `acp` stdio JSON-RPC client + idle reaper.
-- `internal/mcp/` — Minimal HTTP MCP server (`/mcp`) exposing `delegate_task` and `cancel_task` so ACP agents (Gemini) can fan out async OpenCode (DeepSeek) workers.
+- `internal/mcp/` — Minimal HTTP MCP server (`/mcp`) exposing `delegate_task`, `cancel_task`, `task_result`, `wait_tasks`, `ask_question`, and `list_models` so ACP agents (Gemini) can fan out async OpenCode (DeepSeek) workers.
 - `internal/httpapi/` — REST API, SSE multiplexer, `git worktree` helper, embedded `web/` static handler.
+- `internal/mobile/` — Tailscale/LAN mobile-access manager, LAN listener, and pairing QR codes (pairing codes and tokens live in `internal/httpapi/mobile.go`).
+- `internal/checkpoint/` — per-worktree file snapshots, revert and undo storage.
 - `web/` — Vanilla HTML/CSS/JS embedded via `//go:embed`. Zero Node, zero Vite, zero bundlers.
 - `web/tests/` — Node smoke tests only; `harness.mjs` loads `web/js/*.js` in topological order in a VM with a DOM shim, no build step.
 - `e2e/` — Dev-only Playwright real-browser E2E harness + scripted mock Go server (`e2e/server/`) + JSDoc `jsconfig.json`. Never imported by `cmd/server` or embedded into the binary.
