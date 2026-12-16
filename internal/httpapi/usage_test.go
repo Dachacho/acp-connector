@@ -1,9 +1,11 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Dachacho/acp-connector/internal/provider"
@@ -393,5 +395,83 @@ func TestUsageUsesPersistedQuotaBeforeAnyLiveAnswer(t *testing.T) {
 	got := usage.Providers[store.ProviderOpenCode].Quota
 	if got == nil || got.Plan != "OpenCode Go" || len(got.Windows) != 1 || got.Windows[0].UsedPercent != 40 {
 		t.Fatalf("opencode quota = %+v, want persisted snapshot", got)
+	}
+}
+
+type passiveFakeProvider struct {
+	*fakeProvider
+	passive   *provider.QuotaInfo
+	liveCalls atomic.Int32
+}
+
+func (p *passiveFakeProvider) PassiveQuota() *provider.QuotaInfo {
+	return p.passive
+}
+
+func (p *passiveFakeProvider) Quota(ctx context.Context) (*provider.QuotaInfo, error) {
+	p.liveCalls.Add(1)
+	return p.fakeProvider.Quota(ctx)
+}
+
+func TestUsagePassiveDoesNotProbeIdleProvider(t *testing.T) {
+	p := &passiveFakeProvider{fakeProvider: newFakeProvider(store.ProviderCodex, nil)}
+	p.setQuota(&provider.QuotaInfo{
+		Provider: store.ProviderCodex,
+		Plan:     "Pro",
+		Source:   "live",
+		Windows:  []provider.QuotaWindow{{Label: "5-hour", UsedPercent: 70, RemainingPercent: 30}},
+	}, nil)
+
+	env := newTestEnvWith(t, "", func(cfg *Config) {
+		cfg.Providers[store.ProviderCodex] = p
+	})
+
+	// Seed SQLite with a persisted snapshot so Codex is idle with no in-memory cache.
+	saved := &provider.QuotaInfo{
+		Provider: store.ProviderCodex,
+		Plan:     "Pro",
+		Source:   "live",
+		Windows:  []provider.QuotaWindow{{Label: "5-hour", UsedPercent: 20, RemainingPercent: 80}},
+	}
+	raw, err := json.Marshal(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.SaveProviderQuota(store.ProviderCodex, string(raw)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Passive GET /api/usage must serve the persisted snapshot without probing.
+	usage := decodeResponse[usagePayload](t, env.do(t, http.MethodGet, "/api/usage", nil, ""))
+	if got := usage.Providers[store.ProviderCodex].Quota; got == nil || len(got.Windows) != 1 || got.Windows[0].UsedPercent != 20 {
+		t.Fatalf("passive usage codex quota = %+v, want persisted 20%%", got)
+	}
+	if calls := p.liveCalls.Load(); calls != 0 {
+		t.Fatalf("passive /api/usage called live Quota %d times, want 0", calls)
+	}
+
+	// In-memory passive quota (e.g. streamed by a turn) wins over stale SQLite
+	// and persists itself without calling live Quota.
+	p.passive = &provider.QuotaInfo{
+		Provider: store.ProviderCodex,
+		Plan:     "Pro",
+		Source:   "live",
+		Windows:  []provider.QuotaWindow{{Label: "5-hour", UsedPercent: 45, RemainingPercent: 55}},
+	}
+	usage = decodeResponse[usagePayload](t, env.do(t, http.MethodGet, "/api/usage", nil, ""))
+	if got := usage.Providers[store.ProviderCodex].Quota; got == nil || len(got.Windows) != 1 || got.Windows[0].UsedPercent != 45 {
+		t.Fatalf("passive in-memory codex quota = %+v, want 45%%", got)
+	}
+	if calls := p.liveCalls.Load(); calls != 0 {
+		t.Fatalf("passive /api/usage with in-memory quota called live Quota %d times, want 0", calls)
+	}
+
+	// Explicit ?refresh=1 runs the live probe and updates the persisted snapshot.
+	usage = decodeResponse[usagePayload](t, env.do(t, http.MethodGet, "/api/usage?refresh=1", nil, ""))
+	if got := usage.Providers[store.ProviderCodex].Quota; got == nil || len(got.Windows) != 1 || got.Windows[0].UsedPercent != 70 {
+		t.Fatalf("refresh codex quota = %+v, want live 70%%", got)
+	}
+	if calls := p.liveCalls.Load(); calls != 1 {
+		t.Fatalf("refresh /api/usage?refresh=1 called live Quota %d times, want 1", calls)
 	}
 }

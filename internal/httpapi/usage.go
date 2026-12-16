@@ -144,23 +144,80 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 
 	// Quota is a best-effort enrichment: a provider that cannot answer (signed
 	// out, upstream down, or no session observed yet) must not fail the whole
-	// usage response. Each provider is probed independently with its own
-	// timeout, matching handleModels, so one slow provider cannot delay another.
+	// usage response.
+	//
+	// Passive requests (GET /api/usage without ?refresh=1, used on initial load
+	// and post-turn refreshes) never wake idle-reaped harnesses once a snapshot
+	// is already known in memory or SQLite. Explicit refreshes (?refresh=1, used
+	// when opening a stale Usage drawer or clicking Refresh) run live probes in
+	// parallel and persist the fresh answers.
+	refresh := r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true"
+
+	persisted, loadErr := s.store.LoadProviderQuotas()
+	if loadErr != nil {
+		s.logger.Printf("usage: load persisted quotas: %v", loadErr)
+		persisted = map[string]string{}
+	}
+	decodePersisted := func(name string) *provider.QuotaInfo {
+		raw := persisted[name]
+		if raw == "" {
+			return nil
+		}
+		var q provider.QuotaInfo
+		if err := json.Unmarshal([]byte(raw), &q); err != nil {
+			s.logger.Printf("usage: decode persisted %s quota: %v", name, err)
+			return nil
+		}
+		return &q
+	}
+	persistQuota := func(name string, q *provider.QuotaInfo) {
+		raw, err := json.Marshal(q)
+		if err != nil {
+			s.logger.Printf("usage: encode %s quota: %v", name, err)
+			return
+		}
+		encoded := string(raw)
+		if encoded == persisted[name] {
+			return
+		}
+		if err := s.store.SaveProviderQuota(name, encoded); err != nil {
+			s.logger.Printf("usage: persist %s quota: %v", name, err)
+		}
+	}
+
 	type quotaTarget struct {
 		name string
 		p    provider.QuotaProvider
 	}
-	targets := make([]quotaTarget, 0, len(providers))
+	liveTargets := make([]quotaTarget, 0, len(providers))
 	for name := range providers {
 		quotaProvider, ok := s.providers[name].(provider.QuotaProvider)
 		if !ok || quotaProvider == nil {
 			continue
 		}
-		targets = append(targets, quotaTarget{name: name, p: quotaProvider})
+		if !refresh {
+			if passive, ok := quotaProvider.(provider.PassiveQuotaProvider); ok {
+				if q := passive.PassiveQuota(); q != nil {
+					persistQuota(name, q)
+					entry := providers[name]
+					entry.Quota = q
+					providers[name] = entry
+					continue
+				}
+				if fb := decodePersisted(name); fb != nil {
+					entry := providers[name]
+					entry.Quota = fb
+					providers[name] = entry
+					continue
+				}
+			}
+		}
+		liveTargets = append(liveTargets, quotaTarget{name: name, p: quotaProvider})
 	}
-	quotas := make([]*provider.QuotaInfo, len(targets))
+
+	quotas := make([]*provider.QuotaInfo, len(liveTargets))
 	var wg sync.WaitGroup
-	for i, target := range targets {
+	for i, target := range liveTargets {
 		wg.Add(1)
 		go func(i int, name string, quotaProvider provider.QuotaProvider) {
 			defer wg.Done()
@@ -176,49 +233,21 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			quotas[i] = quota
-			if raw, marshalErr := json.Marshal(quota); marshalErr != nil {
-				s.logger.Printf("usage: encode %s quota: %v", name, marshalErr)
-			} else if saveErr := s.store.SaveProviderQuota(name, string(raw)); saveErr != nil {
-				s.logger.Printf("usage: persist %s quota: %v", name, saveErr)
-			}
+			persistQuota(name, quota)
 		}(i, target.name, target.p)
 	}
 	wg.Wait()
 
-	// When a live probe cannot answer (cold probe still warming after an idle
-	// reap or daemon restart, signed out, upstream down), serve the last-known
-	// quota persisted in SQLite instead of blanking the drawer.
-	var persisted map[string]string
-	for i, target := range targets {
-		if quotas[i] != nil {
-			continue
+	for i, target := range liveTargets {
+		q := quotas[i]
+		if q == nil {
+			q = decodePersisted(target.name)
 		}
-		if persisted == nil {
-			loaded, err := s.store.LoadProviderQuotas()
-			if err != nil {
-				s.logger.Printf("usage: load persisted quotas: %v", err)
-				persisted = map[string]string{}
-			} else {
-				persisted = loaded
-			}
-		}
-		raw := persisted[target.name]
-		if raw == "" {
-			continue
-		}
-		var fallback provider.QuotaInfo
-		if err := json.Unmarshal([]byte(raw), &fallback); err != nil {
-			s.logger.Printf("usage: decode persisted %s quota: %v", target.name, err)
-			continue
-		}
-		quotas[i] = &fallback
-	}
-	for i, target := range targets {
-		if quotas[i] == nil {
+		if q == nil {
 			continue
 		}
 		entry := providers[target.name]
-		entry.Quota = quotas[i]
+		entry.Quota = q
 		providers[target.name] = entry
 	}
 

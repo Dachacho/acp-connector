@@ -180,6 +180,13 @@ type QuotaProvider interface {
 	Quota(ctx context.Context) (*QuotaInfo, error)
 }
 
+// PassiveQuotaProvider is an optional Provider capability: it returns the
+// latest already-known in-memory quota snapshot without spawning an idle
+// subprocess or issuing a network probe.
+type PassiveQuotaProvider interface {
+	PassiveQuota() *QuotaInfo
+}
+
 // quotaWindowFromPercent normalizes a wire percentage into a QuotaWindow.
 func quotaWindowFromPercent(label string, percent float64, limited bool, resetsAt int64) QuotaWindow {
 	used := clampPercent(percent)

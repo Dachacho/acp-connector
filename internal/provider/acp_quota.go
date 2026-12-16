@@ -113,6 +113,67 @@ func (o *ACPProvider) Quota(ctx context.Context) (*QuotaInfo, error) {
 	return info, nil
 }
 
+// PassiveQuota implements PassiveQuotaProvider. It returns whatever tier,
+// wire-reported windows, or cached out-of-band snapshot is already in memory
+// without spawning an idle CLI or making a network call.
+func (o *ACPProvider) PassiveQuota() *QuotaInfo {
+	o.mu.Lock()
+	var tier *TierInfo
+	if o.tier != nil {
+		cp := *o.tier
+		tier = &cp
+	}
+	windows := append([]QuotaWindow(nil), o.quotaWindows...)
+	quotaWindowsAt := o.quotaWindowsAt
+	o.mu.Unlock()
+
+	live := o.cachedLiveQuota()
+	if live != nil {
+		// Prefer the cached live probe windows unless wire windows are newer.
+		if len(live.Windows) > 0 && (len(windows) == 0 || quotaWindowsAt.UnixMilli() <= live.FetchedAt) {
+			windows = append([]QuotaWindow(nil), live.Windows...)
+		}
+		if strings.TrimSpace(live.Plan) != "" {
+			if tier == nil {
+				tier = &TierInfo{Name: live.Plan, UpgradeURI: live.UsageURL}
+			} else if tier.UpgradeURI == "" && live.UsageURL != "" {
+				cp := *tier
+				cp.UpgradeURI = live.UsageURL
+				tier = &cp
+			}
+		}
+	}
+
+	if tier == nil && len(windows) == 0 {
+		return nil
+	}
+	info := &QuotaInfo{
+		Provider:  o.cfg.Name,
+		Source:    "tier",
+		FetchedAt: quotaWindowsAt.UnixMilli(),
+	}
+	if tier != nil {
+		info.Plan = tier.Name
+		info.UsageURL = tier.UpgradeURI
+	}
+	if live != nil {
+		if live.UsageURL != "" {
+			info.UsageURL = live.UsageURL
+		}
+		if live.FetchedAt > info.FetchedAt {
+			info.FetchedAt = live.FetchedAt
+		}
+		if len(live.Budgets) > 0 {
+			info.Budgets = append([]QuotaBudget(nil), live.Budgets...)
+		}
+	}
+	if len(windows) > 0 {
+		info.Source = "live"
+		info.Windows = windows
+	}
+	return info
+}
+
 // cachedLiveQuota returns the last out-of-band quota snapshot, fresh or stale.
 func (o *ACPProvider) cachedLiveQuota() *QuotaInfo {
 	o.usageMu.Lock()

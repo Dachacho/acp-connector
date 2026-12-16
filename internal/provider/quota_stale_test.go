@@ -263,4 +263,47 @@ func TestOpenCodeQuotaDetachedProbeWarmsStaleFallback(t *testing.T) {
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("quota requests = %d, want 2", got)
 	}
+	if passive := prov.PassiveQuota(); passive == nil || len(passive.Windows) != 1 || passive.Windows[0].UsedPercent != 60 {
+		t.Fatalf("PassiveQuota = %+v, want 60%% window without HTTP request", passive)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("PassiveQuota triggered HTTP request: calls = %d, want 2", got)
+	}
+}
+
+func TestCodexColdQuotaProbeDiscardsProcess(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "codex")
+	script := `#!/bin/sh
+read_request() { IFS= read -r request || exit 0; }
+read_request
+echo '{"id":1,"result":{}}'
+read_request
+read_request
+echo '{"id":2,"result":{"account":{"type":"chatgpt"}}}'
+read_request
+echo '{"id":3,"result":{"rateLimits":{"planType":"pro","primary":{"usedPercent":15,"windowDurationMins":300,"resetsAt":1800000000}}}}'
+while read_request; do :; done
+`
+	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	c := &Codex{binary: binary, TurnIdleTimeout: defaultTurnIdleTimeout, IdleTimeout: time.Hour}
+	defer c.Close()
+
+	// No warm process exists before the probe.
+	q, err := c.Quota(context.Background())
+	if err != nil || q == nil || len(q.Windows) != 1 || q.Windows[0].UsedPercent != 15 {
+		t.Fatalf("cold Codex.Quota = %+v, %v; want 15%% quota", q, err)
+	}
+	c.mu.Lock()
+	warm := c.warm
+	c.mu.Unlock()
+	if warm != nil {
+		t.Fatal("cold Codex.Quota left a warm app-server resident in RAM; want discarded")
+	}
+	if passive := c.PassiveQuota(); passive == nil || len(passive.Windows) != 1 || passive.Windows[0].UsedPercent != 15 {
+		t.Fatalf("Codex.PassiveQuota = %+v, want cached 15%% snapshot", passive)
+	}
 }

@@ -36,6 +36,14 @@ type openCodeUsageLimits struct {
 	} `json:"budgets"`
 }
 
+// PassiveQuota implements PassiveQuotaProvider. It returns the last cached
+// quota snapshot in memory without issuing an HTTP request.
+func (o *OpenCodeProvider) PassiveQuota() *QuotaInfo {
+	o.quotaMu.Lock()
+	defer o.quotaMu.Unlock()
+	return cloneQuotaInfo(o.quotaCache)
+}
+
 // Quota implements QuotaProvider. It reads the OpenCode Go subscription limits
 // from the local server, caching a successful snapshot for QuotaTTL and a
 // negative result for QuotaErrorTTL. Concurrent callers share one detached probe

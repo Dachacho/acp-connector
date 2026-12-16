@@ -1811,6 +1811,12 @@ func (c *Codex) markQuotaNegative(err error) {
 	c.mu.Unlock()
 }
 
+// PassiveQuota implements PassiveQuotaProvider. It returns the last known
+// in-memory rate-limit snapshot without spawning a Codex app-server.
+func (c *Codex) PassiveQuota() *QuotaInfo {
+	return c.staleQuota()
+}
+
 // staleQuota returns the last good snapshot even after its cache TTL expired.
 func (c *Codex) staleQuota() *QuotaInfo {
 	c.mu.Lock()
@@ -1867,7 +1873,10 @@ func (c *Codex) fetchQuota(ctx context.Context) {
 			c.discard(r)
 			continue
 		}
-		if err == nil && ctx.Err() == nil && !r.isClosed() {
+		// Only return an already-warm process to the pool. A process cold-spawned
+		// solely for a quota probe is discarded immediately so checking limits
+		// never leaves an idle app-server resident in RAM.
+		if r.reused && err == nil && ctx.Err() == nil && !r.isClosed() {
 			c.checkin(r)
 		} else {
 			c.discard(r)

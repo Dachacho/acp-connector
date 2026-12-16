@@ -1115,7 +1115,7 @@ export function wireEvents() {
   dom.ctxMeter?.addEventListener('click', openUsageDrawer);
   dom.handoffPill?.addEventListener('click', toggleHandoffText);
   dom.usageBtn?.addEventListener('click', openUsageDrawer);
-  dom.refreshUsageBtn?.addEventListener('click', loadUsage);
+  dom.refreshUsageBtn?.addEventListener('click', () => loadUsage({ refresh: true }));
   dom.closeUsageBtn?.addEventListener('click', () => closeUsageDrawer());
   dom.closeCodeBtn.addEventListener('click', () => closeCodeViewer());
   dom.wrapCodeBtn?.addEventListener('click', () => toggleCodeWrap());

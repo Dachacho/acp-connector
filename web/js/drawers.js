@@ -574,11 +574,11 @@ function updateUsageClock() {
   }
 }
 
-export function loadUsage() {
+export function loadUsage({ refresh = false } = {}) {
   if (usageRequest) return usageRequest;
   dom.refreshUsageBtn.disabled = true;
   dom.usageUpdated.textContent = 'Refreshing…';
-  usageRequest = api('/api/usage').then(raw => {
+  usageRequest = api(refresh ? '/api/usage?refresh=1' : '/api/usage').then(raw => {
     state.usageSummary = normalizeUsageSummary(raw);
     lastUpdated = Date.now();
     renderUsageWarning();
@@ -631,7 +631,7 @@ export function openUsageDrawer() {
   updateUsageClock();
   clearInterval(usageClock);
   usageClock = setInterval(updateUsageClock, 30000);
-  if (Date.now() - lastUpdated > 30000) loadUsage();
+  if (Date.now() - lastUpdated > 30000) loadUsage({ refresh: true });
 }
 
 export function closeUsageDrawer(keepBackdrop = false) {
