@@ -1261,11 +1261,14 @@ func TestOpenCodeIdleTimeoutDrainsTerminal(t *testing.T) {
 			for {
 				select {
 				case ev := <-events:
+					// Signal before writing: once the bytes are flushed the
+					// client may drain them and return from Send before this
+					// goroutine runs again, so closing afterwards races.
+					close(terminalSent)
 					if _, err := fmt.Fprintf(w, "data: %s\n\n", ev); err != nil {
 						return
 					}
 					flusher.Flush()
-					close(terminalSent)
 				case <-r.Context().Done():
 					return
 				}

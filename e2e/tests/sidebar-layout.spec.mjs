@@ -33,6 +33,12 @@ test.describe('touch sidebar', () => {
     await toggle.tap();
     const row = page.locator('#resolvedList .thread-row');
     await expect(row).toBeVisible();
-    expect((await row.boundingBox()).y).toBeGreaterThan((await toggle.boundingBox()).y);
+    // Measure both rects in one page call and retry: a list refresh after
+    // the resolve PATCH rebuilds the rows, detaching a handle mid-measure.
+    await expect.poll(() => page.evaluate(() => {
+      const rowEl = document.querySelector('#resolvedList .thread-row');
+      const toggleEl = document.querySelector('.resolved-toggle');
+      return rowEl && toggleEl ? rowEl.getBoundingClientRect().top - toggleEl.getBoundingClientRect().top : null;
+    })).toBeGreaterThan(0);
   });
 });
