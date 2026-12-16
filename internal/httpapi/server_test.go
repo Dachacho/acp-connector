@@ -476,7 +476,7 @@ func TestStaticAssets(t *testing.T) {
 		{path: "/js/main.js", contentType: "text/javascript", want: "boot"},
 		{path: "/style.css", contentType: "text/css", want: ":root"},
 		{path: "/fonts/geist.woff2", contentType: "font/woff2", want: "wOF2"},
-		{path: "/fonts/geist-mono.woff2", contentType: "font/woff2", want: "wOF2"},
+		{path: "/fonts/jetbrains-mono.woff2", contentType: "font/woff2", want: "wOF2"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.path, func(t *testing.T) {

@@ -125,8 +125,8 @@ func staticAssetName(path string) (string, bool) {
 			return "", false
 		}
 		return "js/" + asset, true
-	case path == "/fonts/geist.woff2" || path == "/fonts/geist-mono.woff2",
-		path == "/fonts/geist-LICENSE.txt" || path == "/fonts/geist-mono-LICENSE.txt":
+	case path == "/fonts/geist.woff2" || path == "/fonts/jetbrains-mono.woff2",
+		path == "/fonts/geist-LICENSE.txt" || path == "/fonts/jetbrains-mono-LICENSE.txt":
 		return strings.TrimPrefix(path, "/"), true
 	case path == "/style.css":
 		return "style.css", true
