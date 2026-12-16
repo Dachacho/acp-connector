@@ -1239,6 +1239,7 @@ func TestACPIdleReaperKillsAndRestarts(t *testing.T) {
 		return conn.transport(), nil
 	}
 	reaped := make(chan struct{}, 4)
+	probeCalls := 0
 	prov := NewACP(ACPConfig{
 		CommandFactory: factory,
 		IdleTimeout:    30 * time.Millisecond,
@@ -1248,8 +1249,18 @@ func TestACPIdleReaperKillsAndRestarts(t *testing.T) {
 			default:
 			}
 		},
+		UsageProbe: func(context.Context) ([]QuotaWindow, error) {
+			probeCalls++
+			return []QuotaWindow{{Label: "Rolling", UsedPercent: 12, RemainingPercent: 88}}, nil
+		},
 	})
 	defer prov.Close()
+
+	// Warm the live quota cache before the reaper fires.
+	quota, err := prov.Quota(context.Background())
+	if err != nil || quota == nil || len(quota.Windows) != 1 || quota.Windows[0].UsedPercent != 12 {
+		t.Fatalf("initial Quota = %+v, %v; want 12%% live window", quota, err)
+	}
 
 	recvConn := func() *fakeACPConn {
 		t.Helper()
@@ -1289,6 +1300,16 @@ func TestACPIdleReaperKillsAndRestarts(t *testing.T) {
 	case <-conn1.killed:
 	default:
 		t.Fatal("idle reaper did not kill the child process")
+	}
+
+	// The idle reap must not wipe the cached quota snapshot or respawn the
+	// usage probe.
+	quota, err = prov.Quota(context.Background())
+	if err != nil || quota == nil || len(quota.Windows) != 1 || quota.Windows[0].UsedPercent != 12 {
+		t.Fatalf("Quota after idle reap = %+v, %v; want cached 12%% window", quota, err)
+	}
+	if probeCalls != 1 {
+		t.Fatalf("usage probe calls after idle reap = %d, want 1 (cache preserved)", probeCalls)
 	}
 
 	// Second turn with a stale session id: the provider must re-spawn and

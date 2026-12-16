@@ -38,8 +38,10 @@ type openCodeUsageLimits struct {
 
 // Quota implements QuotaProvider. It reads the OpenCode Go subscription limits
 // from the local server, caching a successful snapshot for QuotaTTL and a
-// negative result for QuotaErrorTTL. A signed-out server (data: null) or an
-// unavailable endpoint degrades to nil without failing the usage API.
+// negative result for QuotaErrorTTL. Concurrent callers share one detached probe
+// so a slow response outlives a caller deadline and warms the cache. A
+// signed-out server (data: null) or an unavailable endpoint degrades to the last
+// good snapshot (or nil) without failing the usage API.
 func (o *OpenCodeProvider) Quota(ctx context.Context) (*QuotaInfo, error) {
 	now := o.now()
 
@@ -57,33 +59,48 @@ func (o *OpenCodeProvider) Quota(ctx context.Context) (*QuotaInfo, error) {
 	}
 	o.quotaMu.Unlock()
 
-	info, err := o.fetchQuota(ctx, now)
-	if err != nil {
-		if ctx.Err() != nil {
-			// A caller-cancelled request must not poison the cache.
-			return nil, nil
-		}
+	if err := ctx.Err(); err != nil {
 		o.quotaMu.Lock()
-		o.quotaNegUntil = o.now().Add(o.quotaErrorTTL)
 		cached := cloneQuotaInfo(o.quotaCache)
 		o.quotaMu.Unlock()
-		return cached, nil
-	}
-	if info == nil {
-		// Signed out or no data: cache the absence so repeated polls are cheap.
-		o.quotaMu.Lock()
-		o.quotaNegUntil = o.now().Add(o.quotaErrorTTL)
-		o.quotaMu.Unlock()
+		if cached != nil {
+			return cached, nil
+		}
 		return nil, nil
 	}
 
+	o.quotaFlight.run(ctx, o.closedCh, o.quotaTimeout+time.Second, func(probeCtx context.Context) {
+		fetchNow := o.now()
+		info, err := o.fetchQuota(probeCtx, fetchNow)
+		if err != nil {
+			if probeCtx.Err() != nil {
+				return
+			}
+			o.quotaMu.Lock()
+			o.quotaNegUntil = o.now().Add(o.quotaErrorTTL)
+			o.quotaMu.Unlock()
+			return
+		}
+		if info == nil {
+			// Signed out or no data: cache the absence so repeated polls are cheap.
+			o.quotaMu.Lock()
+			o.quotaNegUntil = o.now().Add(o.quotaErrorTTL)
+			o.quotaMu.Unlock()
+			return
+		}
+		o.quotaMu.Lock()
+		o.quotaCache = info
+		o.quotaCachedAt = o.now()
+		o.quotaNegUntil = time.Time{}
+		o.quotaMu.Unlock()
+	})
+
 	o.quotaMu.Lock()
-	o.quotaCache = info
-	o.quotaCachedAt = now
-	o.quotaNegUntil = time.Time{}
-	copied := cloneQuotaInfo(info)
-	o.quotaMu.Unlock()
-	return copied, nil
+	defer o.quotaMu.Unlock()
+	if o.quotaCache != nil {
+		return cloneQuotaInfo(o.quotaCache), nil
+	}
+	return nil, nil
 }
 
 // fetchQuota performs one bounded request and maps the wire payload.

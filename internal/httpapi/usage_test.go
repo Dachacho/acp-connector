@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"testing"
@@ -238,12 +239,14 @@ func TestUsageSurfacesProviderQuota(t *testing.T) {
 		t.Errorf("opencode local stats = %+v, want the recorded 15-token turn", opencode.Today)
 	}
 
-	// A provider that simply has no quota yet keeps its local stats.
+	// Clearing the live quota falls back to the last-known persisted snapshot;
+	// local stats stay attached either way.
 	env.opencode.setQuota(nil, nil)
 	usage = decodeResponse[usagePayload](t, env.do(t, http.MethodGet, "/api/usage", nil, ""))
 	opencode = usage.Providers[store.ProviderOpenCode]
-	if opencode.Quota != nil {
-		t.Errorf("opencode quota = %+v after clearing, want nil", opencode.Quota)
+	if opencode.Quota == nil || opencode.Quota.Plan != "OpenCode Go" ||
+		len(opencode.Quota.Windows) != 2 || opencode.Quota.Windows[0].RemainingPercent != 75 {
+		t.Errorf("opencode quota = %+v after clearing live, want persisted last-known quota", opencode.Quota)
 	}
 	if opencode.Today.TotalTokens != 15 {
 		t.Errorf("opencode local stats = %+v after clearing quota, want preserved", opencode.Today)
@@ -306,9 +309,89 @@ func TestUsageQuotaErrorsDegradeCleanly(t *testing.T) {
 		t.Errorf("acp quota = %+v, want attached despite opencode failure", acp.Quota)
 	}
 	if opencode := usage.Providers[store.ProviderOpenCode]; opencode.Quota != nil {
-		t.Errorf("opencode quota = %+v, want nil after quota error", opencode.Quota)
+		t.Errorf("opencode quota = %+v, want nil after quota error with no saved snapshot", opencode.Quota)
 	}
 	if opencode := usage.Providers[store.ProviderOpenCode]; opencode.Today.Turns != 0 {
 		t.Errorf("opencode local stats = %+v, want the zero-value bucket", opencode.Today)
+	}
+}
+
+func TestUsagePersistsLiveQuotaAndFallsBackOnError(t *testing.T) {
+	env := newTestEnv(t, "")
+	live := &provider.QuotaInfo{
+		Provider: store.ProviderACP,
+		Plan:     "Google AI Pro",
+		Source:   "live",
+		UsageURL: "https://antigravity.test/usage",
+		Windows: []provider.QuotaWindow{
+			{Label: "Gemini · 5-hour", UsedPercent: 25, RemainingPercent: 75, ResetsAt: 1797085000000},
+			{Label: "Gemini · Weekly", UsedPercent: 12, RemainingPercent: 88},
+		},
+		FetchedAt: 1234,
+	}
+	env.acp.setQuota(live, nil)
+
+	usage := decodeResponse[usagePayload](t, env.do(t, http.MethodGet, "/api/usage", nil, ""))
+	if got := usage.Providers[store.ProviderACP].Quota; got == nil || got.Source != "live" ||
+		len(got.Windows) != 2 || got.Windows[0].RemainingPercent != 75 {
+		t.Fatalf("live acp quota = %+v, want live snapshot", got)
+	}
+
+	persisted, err := env.store.LoadProviderQuotas()
+	if err != nil {
+		t.Fatalf("LoadProviderQuotas: %v", err)
+	}
+	raw := persisted[store.ProviderACP]
+	if raw == "" {
+		t.Fatal("live acp quota was not persisted")
+	}
+	var saved provider.QuotaInfo
+	if err := json.Unmarshal([]byte(raw), &saved); err != nil {
+		t.Fatalf("decode persisted quota: %v", err)
+	}
+	if saved.Plan != "Google AI Pro" || saved.Source != "live" ||
+		len(saved.Windows) != 2 || saved.Windows[0].RemainingPercent != 75 {
+		t.Fatalf("persisted acp quota = %+v", saved)
+	}
+
+	// A timed-out or errored live probe must still serve the last-known quota.
+	env.acp.setQuota(nil, errors.New("quota probe timed out"))
+	usage = decodeResponse[usagePayload](t, env.do(t, http.MethodGet, "/api/usage", nil, ""))
+	got := usage.Providers[store.ProviderACP].Quota
+	if got == nil || got.Plan != "Google AI Pro" || len(got.Windows) != 2 ||
+		got.Windows[1].RemainingPercent != 88 {
+		t.Fatalf("acp quota after live error = %+v, want persisted fallback", got)
+	}
+
+	// A nil live result (signed out / cold probe without a snapshot) also
+	// falls back rather than blanking the drawer.
+	env.acp.setQuota(nil, nil)
+	usage = decodeResponse[usagePayload](t, env.do(t, http.MethodGet, "/api/usage", nil, ""))
+	if got := usage.Providers[store.ProviderACP].Quota; got == nil || got.Plan != "Google AI Pro" {
+		t.Fatalf("acp quota after live nil = %+v, want persisted fallback", got)
+	}
+}
+
+func TestUsageUsesPersistedQuotaBeforeAnyLiveAnswer(t *testing.T) {
+	env := newTestEnv(t, "")
+	saved := &provider.QuotaInfo{
+		Provider: store.ProviderOpenCode,
+		Plan:     "OpenCode Go",
+		Source:   "live",
+		Windows:  []provider.QuotaWindow{{Label: "Rolling", UsedPercent: 40, RemainingPercent: 60}},
+	}
+	raw, err := json.Marshal(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.SaveProviderQuota(store.ProviderOpenCode, string(raw)); err != nil {
+		t.Fatalf("SaveProviderQuota: %v", err)
+	}
+	env.opencode.setQuota(nil, errors.New("cold probe still warming"))
+
+	usage := decodeResponse[usagePayload](t, env.do(t, http.MethodGet, "/api/usage", nil, ""))
+	got := usage.Providers[store.ProviderOpenCode].Quota
+	if got == nil || got.Plan != "OpenCode Go" || len(got.Windows) != 1 || got.Windows[0].UsedPercent != 40 {
+		t.Fatalf("opencode quota = %+v, want persisted snapshot", got)
 	}
 }

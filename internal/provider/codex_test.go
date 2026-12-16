@@ -1710,6 +1710,17 @@ printf 'exited\n' > "$MARKER"
 			if _, text, _, err := c.Send(t.Context(), SendParams{CWD: dir, Prompt: "hi"}, func(StreamEvent) {}); err != nil || text != "ok" {
 				t.Fatalf("send text %q error %v", text, err)
 			}
+			c.cacheQuota(&QuotaInfo{
+				Provider: "codex", Plan: "plus", Source: "live", FetchedAt: 1,
+				Windows: []QuotaWindow{{Label: "5h", UsedPercent: 42, RemainingPercent: 58}},
+			})
+			checkQuotaCache := func() {
+				t.Helper()
+				quota, err, ok := c.cachedQuota(time.Now())
+				if !ok || err != nil || quota == nil || len(quota.Windows) != 1 || quota.Windows[0].UsedPercent != 42 {
+					t.Fatalf("cached quota after process close = %+v, %v, ok=%v", quota, err, ok)
+				}
+			}
 			if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("warm process exited early: %v", err)
 			}
@@ -1732,6 +1743,7 @@ printf 'exited\n' > "$MARKER"
 				if stillWarm != nil {
 					t.Fatal("warm process still cached after Close")
 				}
+				checkQuotaCache()
 				return
 			}
 			waitCodexMarker(t, marker)
@@ -1741,6 +1753,7 @@ printf 'exited\n' > "$MARKER"
 			if stillWarm != nil {
 				t.Fatal("idle warm process still cached after reap")
 			}
+			checkQuotaCache()
 			if err := c.Close(); err != nil {
 				t.Fatal(err)
 			}

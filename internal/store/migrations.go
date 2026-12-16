@@ -198,6 +198,19 @@ var migrations = []migration{
 			`ALTER TABLE queued_prompts ADD COLUMN model_mentions TEXT NOT NULL DEFAULT ''`,
 		},
 	},
+	{
+		// Last-known subscription quota snapshot per provider, so the usage
+		// drawer still shows limits while a cold probe runs or after a daemon
+		// restart before any live probe has answered.
+		version: 14,
+		statements: []string{
+			`CREATE TABLE IF NOT EXISTS provider_quotas (
+				provider   TEXT PRIMARY KEY,
+				quota_json TEXT NOT NULL,
+				updated_at INTEGER NOT NULL
+			)`,
+		},
+	},
 }
 
 func migrate(db *sql.DB) error {

@@ -171,11 +171,12 @@ type ACPProvider struct {
 	tier           *TierInfo
 	quotaWindows   []QuotaWindow
 	quotaWindowsAt time.Time
-	// usageMu serializes the out-of-band quota probe and guards its cache.
+	// usageMu guards the cached out-of-band quota snapshot.
 	usageMu        sync.Mutex
 	usageQuota     *QuotaInfo
 	usageCheckedAt time.Time
 	usageProbed    bool
+	usageFlight    quotaFlight
 	commands       []CommandInfo
 	// modelConfigID is the config option id that selects the model when the
 	// agent exposes models through configOptions instead of `models`.

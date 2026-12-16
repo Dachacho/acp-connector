@@ -49,7 +49,7 @@ func (o *ACPProvider) rememberTier(tier *TierInfo) {
 // band. When the probe cannot answer (signed out, too old, offline) whatever
 // the wire already reported is still returned.
 func (o *ACPProvider) Quota(ctx context.Context) (*QuotaInfo, error) {
-	if err := ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil && o.cachedLiveQuota() == nil {
 		return nil, err
 	}
 	o.mu.Lock()
@@ -113,39 +113,68 @@ func (o *ACPProvider) Quota(ctx context.Context) (*QuotaInfo, error) {
 	return info, nil
 }
 
+// cachedLiveQuota returns the last out-of-band quota snapshot, fresh or stale.
+func (o *ACPProvider) cachedLiveQuota() *QuotaInfo {
+	o.usageMu.Lock()
+	defer o.usageMu.Unlock()
+	return cloneQuotaInfo(o.usageQuota)
+}
+
 // liveQuota returns the out-of-band quota snapshot, cached for
-// acpUsageCacheTTL. Failures are cached too: a signed-out account must not
-// spawn a probe on every /api/usage poll.
+// acpUsageCacheTTL. A cold probe runs detached from the caller's deadline so an
+// idle-reaped CLI (or a slow `agy usage`) still finishes and warms the cache.
+// Failures are cached too: a signed-out account must not spawn a probe on every
+// /api/usage poll, and the last good snapshot is kept as a fallback.
 func (o *ACPProvider) liveQuota(ctx context.Context) *QuotaInfo {
 	if err := ctx.Err(); err != nil {
-		return nil
+		return o.cachedLiveQuota()
 	}
 
 	o.usageMu.Lock()
-	defer o.usageMu.Unlock()
+	if o.usageProbed && time.Since(o.usageCheckedAt) < acpUsageCacheTTL {
+		cached := cloneQuotaInfo(o.usageQuota)
+		o.usageMu.Unlock()
+		return cached
+	}
+	stale := cloneQuotaInfo(o.usageQuota)
+	o.usageMu.Unlock()
 
+	o.usageFlight.run(ctx, o.closedCh, acpUsageProbeTimeout+time.Second, func(probeCtx context.Context) {
+		var probed *QuotaInfo
+		if o.cfg.QuotaProbe != nil {
+			info, _ := o.cfg.QuotaProbe(probeCtx)
+			probed = cloneQuotaInfo(info)
+		} else {
+			windows, _ := o.cfg.UsageProbe(probeCtx)
+			if len(windows) > 0 {
+				probed = &QuotaInfo{Windows: windows}
+			}
+		}
+		// A timed-out or shut-down probe says nothing about the account; retry
+		// later and leave the cached snapshot intact.
+		if probeCtx.Err() != nil {
+			return
+		}
+		o.usageMu.Lock()
+		if probed != nil {
+			o.usageQuota = cloneQuotaInfo(probed)
+		}
+		o.usageCheckedAt = time.Now()
+		o.usageProbed = true
+		o.usageMu.Unlock()
+	})
+
+	o.usageMu.Lock()
+	defer o.usageMu.Unlock()
 	if o.usageProbed && time.Since(o.usageCheckedAt) < acpUsageCacheTTL {
 		return cloneQuotaInfo(o.usageQuota)
 	}
-
-	var probed *QuotaInfo
-	if o.cfg.QuotaProbe != nil {
-		info, _ := o.cfg.QuotaProbe(ctx)
-		probed = cloneQuotaInfo(info)
-	} else {
-		windows, _ := o.cfg.UsageProbe(ctx)
-		if len(windows) > 0 {
-			probed = &QuotaInfo{Windows: windows}
-		}
+	// The caller gave up while the detached probe is still running (or the
+	// cache expired and the probe failed): fall back to the last good snapshot.
+	if o.usageQuota != nil {
+		return cloneQuotaInfo(o.usageQuota)
 	}
-	// A caller-cancelled request says nothing about the account; retry later.
-	if err := ctx.Err(); err != nil {
-		return nil
-	}
-	o.usageQuota = cloneQuotaInfo(probed)
-	o.usageCheckedAt = time.Now()
-	o.usageProbed = true
-	return cloneQuotaInfo(probed)
+	return stale
 }
 
 // defaultACPUsageProbe shells out to the vendor CLI instead of guessing a

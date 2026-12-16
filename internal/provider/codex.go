@@ -45,7 +45,7 @@ type Codex struct {
 	quotaAt       time.Time
 	quotaNegUntil time.Time
 	quotaNegErr   error
-	quotaFetchMu  sync.Mutex
+	quotaFlight   quotaFlight
 
 	// modelsMu guards the short-lived model catalog cache and the in-flight
 	// probe shared so /api/models bursts spawn one process.
@@ -63,6 +63,7 @@ const (
 	// kills the process group. A wedged stdin writer must not deadlock Cancel.
 	codexInterruptWriteTimeout = 250 * time.Millisecond
 	codexQuotaTTL              = 30 * time.Second
+	codexQuotaProbeTimeout     = 15 * time.Second
 	codexModelsTTL             = 60 * time.Second
 	// Bound on how long an idle thread may wait for its terminal frame.
 	codexIdleSettle     = 3 * time.Second
@@ -1810,37 +1811,57 @@ func (c *Codex) markQuotaNegative(err error) {
 	c.mu.Unlock()
 }
 
+// staleQuota returns the last good snapshot even after its cache TTL expired.
+func (c *Codex) staleQuota() *QuotaInfo {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return cloneQuotaInfo(c.quota)
+}
+
 // Quota reports the ChatGPT rate-limit windows. A turn already streams this
 // snapshot, so the drawer usually answers from cache instead of spawning a
-// process. Concurrent callers share one probe, and failures are negative-cached
-// for codexQuotaTTL so a broken CLI is not respawned on every poll.
+// process. Concurrent callers share one detached probe: a cold app-server spawn
+// after the idle reaper closed the warm process outlives the usage request's
+// deadline, finishes in the background, and warms the cache for the next poll.
+// Failures are negative-cached for codexQuotaTTL and fall back to the last good
+// snapshot, so a broken or idle-reaped CLI degrades cleanly instead of blanking.
 func (c *Codex) Quota(ctx context.Context) (*QuotaInfo, error) {
 	if err := ctx.Err(); err != nil {
+		if stale := c.staleQuota(); stale != nil {
+			return stale, nil
+		}
 		return nil, err
 	}
 	if quota, err, ok := c.cachedQuota(time.Now()); ok {
 		return quota, err
 	}
-	c.quotaFetchMu.Lock()
-	defer c.quotaFetchMu.Unlock()
+	c.quotaFlight.run(ctx, c.life().Done(), codexQuotaProbeTimeout, func(probeCtx context.Context) {
+		c.fetchQuota(probeCtx)
+	})
+	if quota, err, ok := c.cachedQuota(time.Now()); ok {
+		return quota, err
+	}
+	if stale := c.staleQuota(); stale != nil {
+		return stale, nil
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if quota, err, ok := c.cachedQuota(time.Now()); ok {
-		return quota, err
-	}
+	return nil, nil
+}
 
+// fetchQuota performs one detached rate-limit probe, caching success or failure.
+func (c *Codex) fetchQuota(ctx context.Context) {
 	retried := false
 	for {
 		r, err := c.checkout(ctx)
 		if err != nil {
-			if ctx.Err() != nil {
-				return nil, err
+			if ctx.Err() == nil {
+				c.markQuotaNegative(err)
 			}
-			c.markQuotaNegative(err)
-			return nil, err
+			return
 		}
-		quota, err := c.quotaOn(ctx, r)
+		_, err = c.quotaOn(ctx, r)
 		if r.reused && !retried && ctx.Err() == nil && codexTransportDead(err) {
 			retried = true
 			c.discard(r)
@@ -1851,7 +1872,7 @@ func (c *Codex) Quota(ctx context.Context) (*QuotaInfo, error) {
 		} else {
 			c.discard(r)
 		}
-		return quota, err
+		return
 	}
 }
 

@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"sync"
 	"time"
@@ -175,9 +176,43 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			quotas[i] = quota
+			if raw, marshalErr := json.Marshal(quota); marshalErr != nil {
+				s.logger.Printf("usage: encode %s quota: %v", name, marshalErr)
+			} else if saveErr := s.store.SaveProviderQuota(name, string(raw)); saveErr != nil {
+				s.logger.Printf("usage: persist %s quota: %v", name, saveErr)
+			}
 		}(i, target.name, target.p)
 	}
 	wg.Wait()
+
+	// When a live probe cannot answer (cold probe still warming after an idle
+	// reap or daemon restart, signed out, upstream down), serve the last-known
+	// quota persisted in SQLite instead of blanking the drawer.
+	var persisted map[string]string
+	for i, target := range targets {
+		if quotas[i] != nil {
+			continue
+		}
+		if persisted == nil {
+			loaded, err := s.store.LoadProviderQuotas()
+			if err != nil {
+				s.logger.Printf("usage: load persisted quotas: %v", err)
+				persisted = map[string]string{}
+			} else {
+				persisted = loaded
+			}
+		}
+		raw := persisted[target.name]
+		if raw == "" {
+			continue
+		}
+		var fallback provider.QuotaInfo
+		if err := json.Unmarshal([]byte(raw), &fallback); err != nil {
+			s.logger.Printf("usage: decode persisted %s quota: %v", target.name, err)
+			continue
+		}
+		quotas[i] = &fallback
+	}
 	for i, target := range targets {
 		if quotas[i] == nil {
 			continue

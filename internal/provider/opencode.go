@@ -111,6 +111,7 @@ type OpenCodeProvider struct {
 	quotaCache    *QuotaInfo
 	quotaCachedAt time.Time
 	quotaNegUntil time.Time
+	quotaFlight   quotaFlight
 
 	// modelsMu guards the short-lived model catalog cache and the in-flight
 	// probes shared so /api/models bursts hit the server once. The catalog is
