@@ -136,6 +136,13 @@ func newOpenCodeTransport() *http.Transport {
 // keep-alive connection can be reused; anything longer is cheaper to redial.
 const drainLimit = 64 * 1024
 
+// maxOpenCodeResponseBytes caps a non-streaming JSON reply from the OpenCode
+// server. A rogue local listener on the configured port must not be able to
+// make the daemon buffer an unbounded body. SSE streams are not affected.
+const maxOpenCodeResponseBytes = 16 << 20
+
+var errOpenCodeResponseTooLarge = errors.New("response body exceeds limit")
+
 // drainBody consumes what is left of a small response body so net/http can
 // return its connection to the idle pool.
 func drainBody(body io.Reader) {
@@ -307,15 +314,21 @@ func (o *OpenCodeProvider) request(ctx context.Context, method, path string, bod
 		}
 	}
 	if out == nil {
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxOpenCodeResponseBytes))
 		return nil
 	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil && !errors.Is(err, io.EOF) {
+	// Buffer the capped body so an oversized reply is rejected as a whole
+	// instead of failing mid-decode with a truncated-JSON error.
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxOpenCodeResponseBytes+1))
+	if err != nil {
 		return err
 	}
-	// The decoder stops at the end of the value; reading the trailing newline
-	// to EOF lets the connection be reused instead of closed.
-	drainBody(resp.Body)
+	if len(data) > maxOpenCodeResponseBytes {
+		return fmt.Errorf("opencode: %s %s: %w (limit %d bytes)", method, path, errOpenCodeResponseTooLarge, maxOpenCodeResponseBytes)
+	}
+	if err := json.NewDecoder(bytes.NewReader(data)).Decode(out); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
 	return nil
 }
 

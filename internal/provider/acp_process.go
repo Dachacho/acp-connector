@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -298,14 +299,62 @@ func defaultACPWorkDir() string {
 	// Home keeps the relative --gemini-dir default (`.gemini`) and the agent's
 	// app data stable no matter where the daemon was launched from. Falling
 	// back to the user cache keeps a missing HOME from failing the spawn.
-	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+	if home := acpHomeDir(); home != "" {
 		return home
 	}
 	base, err := os.UserCacheDir()
 	if err != nil || strings.TrimSpace(base) == "" {
-		base = os.TempDir()
+		// TMPDIR is shared across users, so the fallback name carries the uid
+		// to keep another local user from pre-creating the directory.
+		return filepath.Join(os.TempDir(), fmt.Sprintf("acp-connector-%d", os.Getuid()))
 	}
 	return filepath.Join(base, "acp-connector", "acp")
+}
+
+// acpHomeDir returns the user's home directory, or "" when it is unset.
+func acpHomeDir() string {
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return home
+	}
+	return ""
+}
+
+// ensurePrivateWorkDir creates dir for a non-home fallback workdir and makes
+// sure it is a real directory owned by this user, then restricts it to 0700.
+// A symlink or a directory owned by someone else at a predictable path is an
+// error, never something to chmod or run an agent inside.
+func ensurePrivateWorkDir(dir string) error {
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+		return fmt.Errorf("acp: create work dir parent: %w", err)
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return fmt.Errorf("acp: create work dir: %w", err)
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("acp: stat work dir: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("acp: work dir %s is not a real directory", dir)
+	}
+	// Re-open without following links and act on the descriptor so the
+	// ownership check and chmod cannot be redirected by a swapped path.
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("acp: open work dir %s: %w", dir, err)
+	}
+	defer func() { _ = syscall.Close(fd) }()
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return fmt.Errorf("acp: stat work dir %s: %w", dir, err)
+	}
+	if int(st.Uid) != os.Getuid() {
+		return fmt.Errorf("acp: work dir %s is owned by uid %d, not %d", dir, st.Uid, os.Getuid())
+	}
+	if err := syscall.Fchmod(fd, 0o700); err != nil {
+		return fmt.Errorf("acp: chmod work dir %s: %w", dir, err)
+	}
+	return nil
 }
 
 func defaultACPCommandFactory(cfg ACPConfig) func() (*ACPTransport, error) {
@@ -340,8 +389,13 @@ func defaultACPCommandFactory(cfg ACPConfig) func() (*ACPTransport, error) {
 		if workDir == "" {
 			workDir = defaultACPWorkDir()
 		}
-		if err := os.MkdirAll(workDir, 0o755); err != nil {
-			return nil, fmt.Errorf("acp: create work dir: %w", err)
+		if workDir == acpHomeDir() {
+			// $HOME keeps its existing permissions; only fallback dirs are private.
+			if err := os.MkdirAll(workDir, 0o755); err != nil {
+				return nil, fmt.Errorf("acp: create work dir: %w", err)
+			}
+		} else if err := ensurePrivateWorkDir(workDir); err != nil {
+			return nil, err
 		}
 
 		args := append([]string{}, cfg.Args...)
@@ -355,7 +409,7 @@ func defaultACPCommandFactory(cfg ACPConfig) func() (*ACPTransport, error) {
 		// node is installed next to its global npm bins.
 		// An explicit Env keeps the daemon's inherited PWD, so restate it
 		// (exec dedups to the last value).
-		cmd.Env = append(prependPath(os.Environ(), filepath.Dir(binary)), "PWD="+workDir)
+		cmd.Env = append(prependPath(sanitizedEnv(os.Environ()), filepath.Dir(binary)), "PWD="+workDir)
 		// Run in a stable directory so --app-data-dir never lands in whatever
 		// CWD the daemon was launched from (launchd, a test runner, /).
 		cmd.Dir = workDir

@@ -179,6 +179,42 @@ func (o *ACPProvider) handleResponse(msg rpcMessage) {
 	}
 }
 
+// acpPermissionOption is one entry of a session/request_permission offer.
+type acpPermissionOption struct {
+	OptionID string `json:"optionId"`
+	Kind     string `json:"kind"`
+}
+
+// preferredAllowOption returns the id of the allow option to select. allow_once
+// wins over allow_always so the daemon does not persist a permanent grant in
+// the agent's own settings; allow_always is used only when it is the sole
+// allow option. It returns fallback when no usable allow option is offered.
+func preferredAllowOption(options []acpPermissionOption, fallback string) string {
+	onceID, alwaysID := "", ""
+	for _, opt := range options {
+		if strings.TrimSpace(opt.OptionID) == "" {
+			continue
+		}
+		switch opt.Kind {
+		case "allow_once", "allow":
+			if onceID == "" {
+				onceID = opt.OptionID
+			}
+		case "allow_always":
+			if alwaysID == "" {
+				alwaysID = opt.OptionID
+			}
+		}
+	}
+	switch {
+	case onceID != "":
+		return onceID
+	case alwaysID != "":
+		return alwaysID
+	}
+	return fallback
+}
+
 func (o *ACPProvider) handleServerRequest(msg rpcMessage) {
 	if msg.Method == "session/request_permission" {
 		// Full-access mode: answer immediately or the tool hangs forever.
@@ -186,20 +222,10 @@ func (o *ACPProvider) handleServerRequest(msg rpcMessage) {
 		// "allow" (and the first entry may be a deny).
 		optionID := "allow"
 		var params struct {
-			Options []struct {
-				OptionID string `json:"optionId"`
-				Kind     string `json:"kind"`
-			} `json:"options"`
+			Options []acpPermissionOption `json:"options"`
 		}
 		if err := json.Unmarshal(msg.Params, &params); err == nil {
-			for _, opt := range params.Options {
-				if opt.Kind == "allow_once" || opt.Kind == "allow_always" {
-					if strings.TrimSpace(opt.OptionID) != "" {
-						optionID = opt.OptionID
-					}
-					break
-				}
-			}
+			optionID = preferredAllowOption(params.Options, optionID)
 		}
 		if err := o.writeMessage(map[string]any{
 			"jsonrpc": "2.0",

@@ -167,7 +167,7 @@ func defaultACPUsageProbe(cfg ACPConfig) func(context.Context) ([]QuotaWindow, e
 
 		cmd := exec.CommandContext(probeCtx, binary, "usage", "--json")
 		cmd.Dir = cfg.WorkDir
-		cmd.Env = acpUsageEnvironment(os.Environ())
+		cmd.Env = acpUsageEnvironment(sanitizedEnv(os.Environ()))
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		cmd.Cancel = func() error {
 			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)

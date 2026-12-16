@@ -225,6 +225,8 @@ func (c *Codex) open(ctx context.Context) (*codexRPC, error) {
 	}
 	// Do not use CommandContext: the warm process outlives the first turn's ctx.
 	cmd := exec.Command(c.binary, "app-server", "-c", `model_provider="openai"`)
+	// The agent never needs the connector's own credentials.
+	cmd.Env = sanitizedEnv(os.Environ())
 	// The npm launcher may spawn a native child.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// Abandoned pipes must not wedge Wait once the child is signalled.
