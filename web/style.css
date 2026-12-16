@@ -2798,6 +2798,7 @@ input::placeholder, textarea::placeholder { color: var(--placeholder); opacity: 
 .usage-goal-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
 .usage-goal-label { color: var(--dim); overflow-wrap: anywhere; }
 .usage-quota-reset { color: var(--faint); font-size: var(--fs-xs); }
+.usage-quota-age { color: var(--faint); font-size: var(--fs-xs); }
 .usage-goal-head .usage-goal-label { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; }
 .usage-goal-value { font-weight: 500; white-space: nowrap; }
 .usage-quota-budget .usage-goal-value { margin-left: auto; }

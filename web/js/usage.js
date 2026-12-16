@@ -103,6 +103,29 @@ export function quotaMeterState(window) {
   return '';
 }
 
+// A window whose reset time has passed has rolled over since the snapshot was
+// taken: show it as fresh rather than repeating stale usage. Usage elsewhere
+// (another device, the vendor's web app) is unknown until the next fetch.
+export function effectiveQuotaWindow(window, nowMs = Date.now()) {
+  if (!window || !window.resetsAt || window.resetsAt > nowMs) return window;
+  return { ...window, usedPercent: 0, remainingPercent: 100, limited: false, resetsAt: 0, rolledOver: true };
+}
+
+// Snapshots older than this get an "as of" label so saved numbers never read as live.
+export const QUOTA_STALE_MS = 10 * 60 * 1000;
+
+export function formatQuotaAge(fetchedAt, nowMs = Date.now()) {
+  const at = Number(fetchedAt) || 0;
+  if (at <= 0) return '';
+  const diff = Number(nowMs) - at;
+  if (!Number.isFinite(diff) || diff < QUOTA_STALE_MS) return '';
+  const minutes = Math.floor(diff / 60000);
+  if (minutes < 60) return `as of ${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `as of ${hours}h ago`;
+  return `as of ${Math.floor(hours / 24)}d ago`;
+}
+
 export function formatResetCountdown(resetsAt, nowMs = Date.now()) {
   const target = Number(resetsAt) || 0;
   if (target <= 0) return '';

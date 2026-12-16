@@ -358,7 +358,7 @@ export function loadApp() {
     'formatToolLabel', 'extractChoiceOptions',
     'openThreadMenu', 'closeThreadMenu',
     'normalizeUsageSummary', 'normalizeQuotaWindow', 'normalizeQuotaBudget', 'normalizeQuotaInfo',
-    'quotaMeterState', 'formatResetCountdown',
+    'quotaMeterState', 'formatResetCountdown', 'effectiveQuotaWindow', 'formatQuotaAge',
     'safeHttpUrl', 'buildUsageQuotaBlock', 'buildUsageOverviewSection',
     'buildUsageQuotasSection', 'usageWarning', 'loadUsage',
     'normalizeProjects', 'projectsFromThreads', 'threadRow', 'renderThreads', 'syncRunningFromList', 'renderSubagentBar', 'toggleAgentDrawer', 'filterThreads', 'setThreadQuery', 'toggleResolveThread', 'dom',
