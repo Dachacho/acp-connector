@@ -266,6 +266,7 @@ func (s *Server) handleToolCall(ctx context.Context, raw json.RawMessage, parent
 		return nil, invalidParams("tool name is required")
 	}
 
+	ctx = withCallerThread(ctx, parentThreadID)
 	switch params.Name {
 	case "list_models":
 		catalog, ok := s.delegator.(ModelCatalog)
@@ -674,6 +675,29 @@ func buildToolDefinitions(summary string) []map[string]any {
 }
 
 // --- helpers ------------------------------------------------------------
+
+type callerThreadKey struct{}
+
+func withCallerThread(ctx context.Context, threadID string) context.Context {
+	if threadID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, callerThreadKey{}, threadID)
+}
+
+// CallerThread returns the thread whose agent made the current tool call, or
+// "" outside an MCP request. Delegators use it to scope task ids to their
+// owner.
+func CallerThread(ctx context.Context) string {
+	id, _ := ctx.Value(callerThreadKey{}).(string)
+	return id
+}
+
+// RequestThreadID is the calling thread named by an MCP HTTP request, the
+// same value the tool handlers see.
+func RequestThreadID(r *http.Request) string {
+	return parentThreadID(r)
+}
 
 func parentThreadID(r *http.Request) string {
 	if id := strings.TrimSpace(r.URL.Query().Get("thread_id")); id != "" {

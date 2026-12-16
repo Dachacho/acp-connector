@@ -655,9 +655,9 @@ func (s *Server) publishSubagent(task *delegateTask, status, text string) {
 
 // CancelTask implements mcp.Delegator. The first terminal transition wins: a
 // cancellation that loses the race returns the status that already won.
-func (s *Server) CancelTask(_ context.Context, taskID string) (mcp.DelegateStatus, error) {
+func (s *Server) CancelTask(ctx context.Context, taskID string) (mcp.DelegateStatus, error) {
 	s.mu.Lock()
-	task := s.tasks[strings.TrimSpace(taskID)]
+	task := s.ownedTaskLocked(ctx, taskID)
 	s.mu.Unlock()
 	if task == nil {
 		return mcp.DelegateStatus{}, fmt.Errorf("unknown task: %s", taskID)
@@ -692,10 +692,25 @@ func (s *Server) CancelTask(_ context.Context, taskID string) (mcp.DelegateStatu
 	return task.snapshot(), nil
 }
 
-// TaskResult implements mcp.Delegator.
-func (s *Server) TaskResult(_ context.Context, taskID string) (mcp.DelegateStatus, error) {
-	s.mu.Lock()
+// ownedTaskLocked looks up taskID for the calling agent. An MCP caller only
+// sees tasks its own thread delegated; anything else reads as unknown so task
+// ids of other threads are neither usable nor confirmable. Callers outside an
+// MCP request (no caller thread) see every task. s.mu must be held.
+func (s *Server) ownedTaskLocked(ctx context.Context, taskID string) *delegateTask {
 	task := s.tasks[strings.TrimSpace(taskID)]
+	if task == nil {
+		return nil
+	}
+	if caller := mcp.CallerThread(ctx); caller != "" && caller != task.parentID {
+		return nil
+	}
+	return task
+}
+
+// TaskResult implements mcp.Delegator.
+func (s *Server) TaskResult(ctx context.Context, taskID string) (mcp.DelegateStatus, error) {
+	s.mu.Lock()
+	task := s.ownedTaskLocked(ctx, taskID)
 	s.mu.Unlock()
 	if task == nil {
 		return mcp.DelegateStatus{}, fmt.Errorf("unknown task: %s", taskID)
@@ -720,7 +735,7 @@ func (s *Server) WaitTasks(ctx context.Context, taskIDs []string) ([]mcp.Delegat
 	tasks := make([]*delegateTask, len(taskIDs))
 	s.mu.Lock()
 	for i, id := range taskIDs {
-		task := s.tasks[strings.TrimSpace(id)]
+		task := s.ownedTaskLocked(ctx, id)
 		if task == nil {
 			s.mu.Unlock()
 			return nil, fmt.Errorf("unknown task: %s", id)

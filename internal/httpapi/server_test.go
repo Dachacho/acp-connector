@@ -704,8 +704,8 @@ func TestMidThreadProviderSwitchAndHandoff(t *testing.T) {
 	if !strings.Contains(call.MCPURL, "/mcp?thread_id="+thread.ID) {
 		t.Errorf("acp MCPURL = %q, want thread scoped /mcp", call.MCPURL)
 	}
-	if !strings.Contains(call.MCPURL, "key="+env.server.mcpKey) {
-		t.Errorf("acp MCPURL = %q, want the per-process mcp key", call.MCPURL)
+	if !strings.Contains(call.MCPURL, "key="+env.server.threadMCPKey(thread.ID)) {
+		t.Errorf("acp MCPURL = %q, want the thread's mcp key", call.MCPURL)
 	}
 
 	stored, err := env.store.GetThread(thread.ID)
@@ -1048,6 +1048,20 @@ func TestAuthMiddleware(t *testing.T) {
 	resp = env.do(t, http.MethodPost, env.mcpPath("thr_auth"), initialize, "")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("authenticated mcp initialize = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// A thread's key does not authorize another thread, and the process
+	// secret itself is never a valid key.
+	other := strings.Replace(env.mcpPath("thr_auth"), "thread_id=thr_auth", "thread_id=thr_other", 1)
+	resp = env.do(t, http.MethodPost, other, initialize, "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("cross-thread mcp initialize = %d, want 401", resp.StatusCode)
+	}
+	resp.Body.Close()
+	resp = env.do(t, http.MethodPost, "/mcp?thread_id=thr_auth&key="+env.server.mcpKey, initialize, "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("process-secret mcp initialize = %d, want 401", resp.StatusCode)
 	}
 	resp.Body.Close()
 

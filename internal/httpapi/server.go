@@ -6,10 +6,12 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -701,17 +703,26 @@ func (s *Server) tailscaleUserRequest(r *http.Request) bool {
 	return login != "" && strings.EqualFold(login, owner)
 }
 
-// mcpAuthorized constant-time matches the per-process MCP secret. ACP sessions
-// receive it in the mcpServers URL built by mcpURL.
+// mcpAuthorized constant-time matches the key for the calling thread. Each
+// agent session receives only its own thread's key in the mcpServers URL built
+// by mcpURL, so it cannot act as another thread by editing thread_id.
 func (s *Server) mcpAuthorized(r *http.Request) bool {
 	key := strings.TrimSpace(r.URL.Query().Get("key"))
 	if key == "" {
 		key = strings.TrimSpace(r.Header.Get("X-MCP-Key"))
 	}
-	if key == "" || s.mcpKey == "" {
+	threadID := mcp.RequestThreadID(r)
+	if key == "" || threadID == "" || s.mcpKey == "" {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(key), []byte(s.mcpKey)) == 1
+	return subtle.ConstantTimeCompare([]byte(key), []byte(s.threadMCPKey(threadID))) == 1
+}
+
+// threadMCPKey derives threadID's MCP key from the per-process secret.
+func (s *Server) threadMCPKey(threadID string) string {
+	mac := hmac.New(sha256.New, []byte(s.mcpKey))
+	mac.Write([]byte(threadID))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 // Close shuts the API down: it rejects new work, cancels active turns, tasks,
@@ -1265,7 +1276,7 @@ func (s *Server) mcpURL(threadID string) string {
 	if s.mcpBase == "" {
 		return ""
 	}
-	return s.mcpBase + "/mcp?thread_id=" + url.QueryEscape(threadID) + "&key=" + url.QueryEscape(s.mcpKey)
+	return s.mcpBase + "/mcp?thread_id=" + url.QueryEscape(threadID) + "&key=" + url.QueryEscape(s.threadMCPKey(threadID))
 }
 
 func (s *Server) knownProvider(name string) bool {

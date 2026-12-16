@@ -1156,7 +1156,7 @@ func TestCodexParentReceivesMCPURLAndDelegatesToAllProviders(t *testing.T) {
 		t.Fatalf("parent codex MCPURL = %q, want %q", parentCall.MCPURL, wantParentURL)
 	}
 	if !strings.Contains(parentCall.MCPURL, "/mcp?thread_id="+parent.ID) ||
-		!strings.Contains(parentCall.MCPURL, "key="+env.server.mcpKey) {
+		!strings.Contains(parentCall.MCPURL, "key="+env.server.threadMCPKey(parent.ID)) {
 		t.Errorf("parent codex MCPURL = %q, want thread-scoped /mcp with key", parentCall.MCPURL)
 	}
 
@@ -1269,5 +1269,52 @@ func TestPersistSubagentCardAfterCancelRecordsTerminal(t *testing.T) {
 	}
 	if card.Status != "cancelled" {
 		t.Fatalf("card status = %q, want cancelled", card.Status)
+	}
+}
+
+// An agent may only read, wait on or cancel tasks its own thread delegated,
+// even when it knows another thread's task id.
+func TestMCPTaskToolsAreScopedToTheParentThread(t *testing.T) {
+	env := newTestEnv(t, "")
+	owner := env.createThread(t, map[string]any{"cwd": t.TempDir(), "provider": store.ProviderOpenCode, "model": store.DefaultOpenCodeModel})
+	other := env.createThread(t, map[string]any{"cwd": t.TempDir(), "provider": store.ProviderOpenCode, "model": store.DefaultOpenCodeModel})
+
+	task := newDelegateTask(owner.ID, store.ProviderOpenCode, "", "reserved")
+	env.server.mu.Lock()
+	env.server.tasks[task.id] = task
+	env.server.mu.Unlock()
+	t.Cleanup(func() { env.server.releaseDelegation(task) })
+
+	call := func(threadID, tool string, args map[string]any) string {
+		t.Helper()
+		resp := env.do(t, http.MethodPost, env.mcpPath(threadID), map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{"name": tool, "arguments": args},
+		}, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s as %s: HTTP %d", tool, threadID, resp.StatusCode)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return string(body)
+	}
+
+	for _, c := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"task_result", map[string]any{"taskId": task.id}},
+		{"wait_tasks", map[string]any{"taskIds": []string{task.id}}},
+		{"cancel_task", map[string]any{"taskId": task.id}},
+	} {
+		if got := call(other.ID, c.tool, c.args); !strings.Contains(got, "unknown task") {
+			t.Errorf("%s from another thread = %s, want unknown task", c.tool, got)
+		}
+	}
+	if snap := task.snapshot(); snap.Status != "running" {
+		t.Fatalf("task status after foreign cancel = %q, want running", snap.Status)
+	}
+	if got := call(owner.ID, "cancel_task", map[string]any{"taskId": task.id}); !strings.Contains(got, `cancelled`) {
+		t.Errorf("cancel_task from owner = %s, want cancelled", got)
 	}
 }
