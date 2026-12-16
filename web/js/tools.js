@@ -71,7 +71,9 @@ export function formatToolLabel(name) {
   /* Child-thread tools arrive as "Subagent · run_command"; label by the tool. */
   const raw = String(name || 'tool').trim().replace(SUBAGENT_PREFIX_RE, '');
   const key = raw.toLowerCase();
-  if (TOOL_VERBS[key]) return TOOL_VERBS[key];
+  /* Own-property check only: a plain-object lookup would resolve "constructor",
+     "__proto__", "toString" etc. through Object.prototype and return non-strings. */
+  if (Object.hasOwn(TOOL_VERBS, key)) return TOOL_VERBS[key];
   return (raw || 'tool').replace(UNDERSCORE_RE, ' ');
 }
 
@@ -139,7 +141,7 @@ export function summarizeTools(items) {
     return failedCount ? `${base} · ${failedCount} failed` : base;
   }
   const order = ['read', 'edited', 'touched', 'ran', 'searched', 'listed', 'web', 'delegated', 'other'];
-  const counts = {};
+  const counts = Object.create(null);
   for (const bucket of order) counts[bucket] = 0;
   for (const item of list) counts[toolBucketForName(item.name)] += 1;
   const present = order.filter((bucket) => counts[bucket] > 0);

@@ -325,6 +325,7 @@ export function loadApp() {
     'mergeActiveTools', 'mergedSubagentsFor', 'runningSubagentsFor', 'createSubagentCard',
     'applySubagentCardState', 'renderSubagentToolList', 'finishAgentPane', 'refreshOpenSubagentLive',
     'handleSubagentUpdate', 'handleBackgroundStreamEvent', 'routeStreamEvent',
+    'formatToolLabel', 'extractChoiceOptions',
     'openThreadMenu', 'closeThreadMenu',
     'normalizeUsageSummary', 'normalizeQuotaWindow', 'normalizeQuotaBudget', 'normalizeQuotaInfo',
     'quotaMeterState', 'formatResetCountdown',

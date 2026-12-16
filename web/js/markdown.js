@@ -4,7 +4,9 @@ import { api } from './api.js';
 
 export const FENCE_RE = /^\s{0,3}(```+|~~~+)\s*(.*)$/;
 
-export const HEADING_RE = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
+/* Only the opening sequence is matched by regex; the optional closing `#` run
+   is stripped by stripClosingHashes() so no pattern backtracks over spaces. */
+export const HEADING_RE = /^\s{0,3}(#{1,6})\s+(.*)$/;
 
 export const HR_RE = /^\s{0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/;
 
@@ -14,7 +16,7 @@ export const TASK_RE = /^\[([ xX])\]\s+(.*)$/;
 
 export const QUOTE_RE = /^\s{0,3}>\s?(.*)$/;
 
-export const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
+const TABLE_SEP_CELL_RE = /^:?-{3,}:?$/;
 
 export const BARE_URL_RE = /^https?:\/\/[^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*/i;
 
@@ -46,11 +48,43 @@ export const ESCAPABLE = new Set(['\\', '`', '*', '_', '~', '[', ']', '(', ')', 
 
 export const MAX_MD_DEPTH = 24;
 
+/* Linear-time check for a GFM table delimiter row such as `| :--- | ---: |`.
+   Split on `|` and validate each cell instead of using a regex, whose nested
+   whitespace/alternation groups backtrack quadratically on long lines. */
+export function isTableSeparator(line) {
+  let text = String(line ?? '').trim();
+  if (text.startsWith('|')) text = text.slice(1);
+  if (text.endsWith('|')) text = text.slice(0, -1);
+  const cells = text.split('|');
+  if (cells.length < 2) return false;
+  for (const cell of cells) {
+    if (!TABLE_SEP_CELL_RE.test(cell.trim())) return false;
+  }
+  return true;
+}
+
+/* Strip an optional closing `#` sequence and surrounding whitespace from ATX
+   heading text, without regex backtracking. Same result as the former
+   `(.*?)\s*#*\s*$` pattern. */
+export function stripClosingHashes(text) {
+  const body = text.trimEnd();
+  let end = body.length;
+  while (end > 0 && body.charCodeAt(end - 1) === 35 /* '#' */) end -= 1;
+  return body.slice(0, end).trimEnd();
+}
+
+/* Returns { level, text } for an ATX heading line, or null. */
+export function parseHeading(line) {
+  const match = HEADING_RE.exec(line);
+  if (!match) return null;
+  return { level: match[1].length, text: stripClosingHashes(match[2]) };
+}
+
 export function isTableStart(lines, index) {
   if (index + 1 >= lines.length) return false;
   const head = lines[index];
   const sep = lines[index + 1];
-  if (!head || !head.includes('|') || !TABLE_SEP_RE.test(sep)) return false;
+  if (!head || !head.includes('|') || !isTableSeparator(sep)) return false;
   return splitTableRow(head).length >= 2;
 }
 
@@ -829,11 +863,11 @@ export function renderMarkdown(text, depth = 0) {
       continue;
     }
 
-    const heading = HEADING_RE.exec(line);
+    const heading = parseHeading(line);
     if (heading) {
-      const level = Math.min(heading[1].length, 4);
+      const level = Math.min(heading.level, 4);
       const node = el(`h${level}`);
-      renderInline(node, heading[2]);
+      renderInline(node, heading.text);
       fragment.appendChild(node);
       index++;
       continue;

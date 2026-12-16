@@ -187,10 +187,17 @@ export function handleQuestionEvent(threadId, type, event) {
 
 export const CHOICE_PHRASE_RE = /\b(choose|select|which|options?|prefer|would you like)\b/i;
 
+/* Exclude `[` inside link/image text so unmatched `[` runs fail in O(1) per
+   character instead of O(n^2), and bound the scanned prefix since labels are
+   truncated to 90 chars anyway. */
+const CHOICE_LABEL_SCAN_LIMIT = 2048;
+
 export function cleanChoiceLabel(text) {
   let label = String(text || '')
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/\s+/g, ' ')
+    .slice(0, CHOICE_LABEL_SCAN_LIMIT)
+    .replace(/!\[[^\[\]]*\]\([^)]*\)/g, '')
+    .replace(/\[([^\[\]]+)\]\([^)]*\)/g, '$1')
     .replace(/[*_~`]+/g, '')
     .replace(/\s+/g, ' ')
     .trim()
@@ -217,7 +224,9 @@ export function extractChoiceOptions(text) {
     }
     if (fence) continue;
 
-    const match = /^\s{0,3}(?:\*\*)?(\d{1,2})[.)](?:\*\*)?\s+(.+?)\s*$/.exec(line);
+    /* `(.*)` instead of `(.+?)\s*$`: the lazy form re-scans the whole
+       whitespace tail at every position (quadratic). cleanChoiceLabel trims. */
+    const match = /^\s{0,3}(?:\*\*)?(\d{1,2})[.)](?:\*\*)?\s+(.*)$/.exec(line);
     if (!match) continue;
     const label = cleanChoiceLabel(match[2]);
     if (!label) continue;
