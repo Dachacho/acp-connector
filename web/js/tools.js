@@ -342,10 +342,10 @@ export function renderPersistedToolGroup(items) {
     return parseToolSummaryLine(m?.content || '');
   });
   const labelText = summarizeTools(parsed);
-  if (parsed.some(isFailedTool)) {
-    group.classList.remove('is-done');
-    group.classList.add('is-failed');
-  }
+  /* Persisted groups are completed history; failed calls stay subtle inside
+     the expanded list instead of turning the group summary red. */
+  group.classList.remove('is-failed');
+  group.classList.add('is-done');
   head.append(
     svgIcon('pulse', 'ic activity-icon'),
     el('span', 'tool-group-label', labelText),

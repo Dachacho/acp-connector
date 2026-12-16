@@ -111,6 +111,25 @@ test('summarizeTools appends a failed count suffix', () => {
   );
 });
 
+test('failed tool calls keep the group calm and done while the pill stays subtly failed', () => {
+  const group = toolApp.renderPersistedToolGroup([
+    { content: 'bash: npm test', state: 'failed' },
+  ]);
+  assert.equal(group.className, 'tool-group is-done');
+  assert.equal(group.classList.contains('is-failed'), false);
+  assert.equal(group.querySelector('.tool-group-label').textContent, 'Ran npm test · 1 failed');
+  const row = group.querySelector('.tool-row-static');
+  assert.ok(row.classList.contains('is-failed'));
+
+  const mixed = toolApp.renderPersistedToolGroup([
+    { content: 'bash: one', state: 'failed' },
+    { content: 'bash: two', state: 'done' },
+  ]);
+  assert.equal(mixed.className, 'tool-group is-done');
+  assert.equal(mixed.classList.contains('is-failed'), false);
+  assert.ok(mixed.querySelector('.tool-run').classList.contains('is-failed'));
+});
+
 test('summarizeTools buckets unknown tool names as other', () => {
   assert.equal(
     summarizeTools([
@@ -137,7 +156,8 @@ test('live tool group merges consecutive runs and keeps pill references', () => 
   const group = turn.flow.querySelector('.tool-group');
   assert.ok(group, 'live tool group is rendered');
   assert.equal(group.querySelector('.tool-group-label').textContent, 'Read 3 files · ran 1 command · 1 failed');
-  assert.ok(group.classList.contains('is-failed'));
+  assert.ok(group.classList.contains('is-done'));
+  assert.equal(group.classList.contains('is-failed'), false);
 
   const body = group.querySelector('.tool-group-body');
   assert.equal(body.children.length, 3);
@@ -154,6 +174,8 @@ test('live tool group merges consecutive runs and keeps pill references', () => 
 
   assert.equal(second.querySelector('.tool-name').textContent, 'Ran');
   assert.equal(third.querySelector('.tool-name').textContent, 'Read');
+  assert.ok(third.classList.contains('is-failed'));
+  assert.equal(third.querySelector('.tool-status').textContent, 'failed');
 });
 
 test('renderPersistedToolGroup merges consecutive runs in order', () => {

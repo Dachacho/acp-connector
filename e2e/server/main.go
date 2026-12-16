@@ -12,6 +12,7 @@
 //	ASK:<question>   calls Server.AskQuestion with two options ("Alpha", "Beta"),
 //	                 then streams the selected answer.
 //	ERROR:<message>  streams a token then returns an error.
+//	TOOLFAIL:<text>  emits one failed bash tool call, then streams a recovery reply.
 //	DELEGATE:<task>  delegates <task> to a child thread via Server.DelegateTask
 //	                 (wait=true), then reports the child's summary.
 //	ASYNC:<task>     delegates <task> without waiting and ends the turn; the
@@ -211,6 +212,18 @@ func (p *scriptedProvider) Send(ctx context.Context, sp provider.SendParams, emi
 			return sessionID, out.String(), nil, err
 		}
 		return sessionID, out.String(), nil, errors.New(msg)
+
+	case strings.HasPrefix(prompt, "TOOLFAIL:"):
+		detail := strings.TrimSpace(strings.TrimPrefix(prompt, "TOOLFAIL:"))
+		if detail == "" {
+			detail = "rg missing"
+		}
+		emit(provider.StreamEvent{Type: provider.EventToolStart, ThreadID: sp.ThreadID, ToolID: "call-fail", ToolName: "bash", Status: "running", Summary: detail})
+		emit(provider.StreamEvent{Type: provider.EventToolEnd, ThreadID: sp.ThreadID, ToolID: "call-fail", ToolName: "bash", Status: "failed", Summary: "exit status 1"})
+		if err := stream("Recovered ", "after ", "the tool error."); err != nil {
+			return sessionID, out.String(), nil, err
+		}
+		return sessionID, out.String(), []string{"bash: " + detail}, nil
 
 	case strings.HasPrefix(prompt, "DELEGATE:"):
 		task := strings.TrimSpace(strings.TrimPrefix(prompt, "DELEGATE:"))

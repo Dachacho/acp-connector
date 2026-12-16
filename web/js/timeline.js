@@ -6,7 +6,7 @@ import { isFinalToolStatus } from './live.js';
 import { copyText, markdownBlockEnd, renderMarkdown, renderMarkdownInto, splitMarkdownText } from './markdown.js';
 import { renderQuickReplies } from './questions.js';
 import { fetchThreadDetail, loadThreadDetail } from './main.js';
-import { parseToolSummaryLine, shortenToolDetail, formatToolLabel, describeTool, toolBucketForName, isFailedTool, summarizeTools, createToolIcon, syncToolRun, appendToolToGroup, renderPersistedToolGroup } from './tools.js';
+import { parseToolSummaryLine, shortenToolDetail, formatToolLabel, describeTool, toolBucketForName, summarizeTools, createToolIcon, syncToolRun, appendToolToGroup, renderPersistedToolGroup } from './tools.js';
 import { renderSubagentBar, createSubagentCard, parseSubagentPayload, registerPersistedSubagent, handleSubagentUpdate } from './subagents.js';
 
 const TRAILING_BLANK_RE = /(?:\n[ \t]*)+$/;
@@ -634,18 +634,20 @@ export function syncToolGroupHeader(wrap) {
   const total = items.length;
   let runningCount = 0;
   let currentRunning = null;
-  let failedCount = 0;
   for (const item of items) {
     if (String(item.state || item.status || '').toLowerCase() === 'running') {
       runningCount += 1;
       currentRunning = item;
     }
-    if (isFailedTool(item)) failedCount += 1;
   }
 
-  wrap.group.classList.toggle('is-running', runningCount > 0);
-  wrap.group.classList.toggle('is-failed', runningCount === 0 && failedCount > 0);
-  wrap.group.classList.toggle('is-done', runningCount === 0 && failedCount === 0);
+  /* A failed tool call is routine work, not a failed turn: keep the group
+     calm and completed once nothing is running so its header never turns
+     into a lingering red alarm. */
+  const running = runningCount > 0;
+  wrap.group.classList.toggle('is-running', running);
+  wrap.group.classList.remove('is-failed');
+  wrap.group.classList.toggle('is-done', !running);
   if (runningCount) {
     const desc = describeTool(currentRunning.name, currentRunning.detail);
     wrap.label.textContent = total > 1 ? `${desc}… (${total} steps)` : `${desc}…`;

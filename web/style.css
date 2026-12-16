@@ -1402,7 +1402,6 @@ kbd {
 .tool-group-chev { width: 13px; height: 13px; font-size: var(--fs-2xs); color: var(--faint); flex: none; transition: transform 120ms var(--ease-out); }
 .tool-group[open] > .tool-group-head .tool-group-chev { transform: rotate(90deg); }
 .tool-group.is-running > .tool-group-head { color: var(--dim); }
-.tool-group.is-failed > .tool-group-head { color: var(--danger); }
 
 .tool-group-body { display: flex; flex-direction: column; gap: 0; margin: 4px 0 0 19px; padding-left: 10px; border-left: 1px solid var(--line-strong); }
 .tool-group-body .tool-run-head, .tool-group-body .tool-row-static { min-height: 32px; }
@@ -1444,8 +1443,9 @@ kbd {
 .tool-status { font-family: var(--font); font-size: var(--fs-xs); font-weight: 500; line-height: var(--lh-none); color: var(--faint); margin-left: auto; flex: none; }
 .tool-pill.is-running { border-color: var(--line-strong); }
 .tool-pill.is-running .tool-status { color: var(--dim); }
-.tool-pill.is-failed { border-color: rgba(212, 106, 106, 0.3); }
-.tool-pill.is-failed .tool-status { color: var(--danger); }
+/* Failed calls are routine inside an agent turn; show a quiet amber status on
+   the individual pill only when the group is opened, never a red alarm. */
+.tool-pill.is-failed .tool-status { color: var(--warn); }
 
 .tool-row-static { display: flex; align-items: center; gap: var(--sp-4); padding: var(--sp-2) var(--sp-4); border-radius: var(--r-sm); min-height: 26px; }
 .tool-row-static:hover { background: rgba(255, 255, 255, 0.025); }
@@ -1478,12 +1478,10 @@ kbd {
 }
 .tool-run[open] { border-color: var(--line-strong); }
 .tool-run.is-running { border-color: var(--line-strong); }
-.tool-run.is-failed { border-color: rgba(212, 106, 106, 0.3); }
 .tool-row-static.tool-run { border: 1px solid transparent; background: transparent; }
-/* Rows read as a quiet list: no box until a row is opened or needs
-   attention (running/failed). */
-.tool-group-body > .tool-run:not([open]):not(.is-running):not(.is-failed),
-.tool-group-body > .tool-pill:not([open]):not(.is-running):not(.is-failed) {
+/* Rows read as a quiet list: no box until a row is opened or is running. */
+.tool-group-body > .tool-run:not([open]):not(.is-running),
+.tool-group-body > .tool-pill:not([open]):not(.is-running) {
   border-color: transparent;
   background: transparent;
 }
@@ -1509,8 +1507,7 @@ kbd {
 .tool-run-head:hover { background: var(--hover); }
 .tool-run-icon { width: 16px; height: 16px; flex: none; color: var(--faint); transition: color 120ms var(--ease-out); }
 .tool-run-head:hover .tool-run-icon { color: var(--dim); }
-.tool-run.is-failed .tool-run-icon { color: var(--danger); }
-.tool-run.is-failed .tool-run-label { color: var(--danger); }
+.tool-run.is-failed .tool-run-label { color: var(--warn); }
 .tool-run-label { font-family: var(--font); font-size: var(--fs-sm); line-height: var(--lh-none); color: var(--dim); font-weight: 500; }
 .tool-run-chev { width: 13px; height: 13px; font-size: var(--fs-2xs); color: var(--faint); flex: none; transition: transform 120ms var(--ease-out); }
 .tool-run[open] > .tool-run-head .tool-run-chev { transform: rotate(90deg); }
@@ -3219,7 +3216,7 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
 
 .activity-icon { color: var(--dim); width: 17px; height: 17px; }
 .tool-group.is-running .activity-icon, .subagent-card.is-running .agent-icon { color: var(--emerald); }
-.tool-group.is-failed .activity-icon, .subagent-card.is-error .agent-icon { color: var(--danger); }
+.subagent-card.is-error .agent-icon { color: var(--danger); }
 .activity-group { align-self: stretch; width: 100%; border: 1px solid var(--line); border-radius: var(--r-sm); background: rgba(255, 255, 255, 0.018); overflow: hidden; }
 .activity-line {
   display: flex;
