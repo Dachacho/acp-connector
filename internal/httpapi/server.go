@@ -148,6 +148,10 @@ type Server struct {
 	// Count writes, stream setup and background jobs that can still publish
 	// after a delete. Long-lived SSE readers only hold their original hub.
 	publishers int
+	// sseClients counts live SSE subscribers (server-wide) against
+	// sseMaxClients, which defaults to maxSSEClients and is tunable in tests.
+	sseClients    int
+	sseMaxClients int
 
 	// closed rejects new turns, streams, questions, and delegations while the
 	// daemon drains. wg tracks the turn goroutines that must exit before the
@@ -205,6 +209,7 @@ func New(cfg Config) *Server {
 		nativeMirrors:      make(map[string]*nativeMirror),
 		worktreeRepoMisses: make(map[string]struct{}),
 		deleted:            make(map[string]struct{}),
+		sseMaxClients:      maxSSEClients,
 		stop:               make(chan struct{}),
 		closeDone:          make(chan struct{}),
 	}

@@ -323,7 +323,7 @@ func (m *Manager) enableLAN() (Status, error) {
 	}
 	url := "http://" + net.JoinHostPort(ip, boundPort)
 	ls := &lanServer{
-		srv:  &http.Server{Handler: m.handler},
+		srv:  newLANHTTPServer(m.handler),
 		ln:   ln,
 		done: make(chan struct{}),
 	}
@@ -466,5 +466,19 @@ func (m *Manager) handleLANExit(s *lanServer, err error) {
 		if m.onServeExit != nil {
 			m.onServeExit(err)
 		}
+	}
+}
+
+// newLANHTTPServer serves the LAN listener with the same request limits as
+// the main loopback server: this port is reachable from the whole network,
+// so a slow or idle client must not hold a connection forever. There is no
+// write timeout because SSE streams stay open.
+func newLANHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 }

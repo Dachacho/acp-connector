@@ -16,6 +16,8 @@ const (
 	sseHeartbeat       = 15 * time.Second
 	sseReplayBytes     = 1 << 20 // replay ring budget per thread
 	sseSubscriberQueue = 256
+	// maxSSEClients caps concurrent SSE subscribers across the whole server.
+	maxSSEClients = 64
 	// sseRingCompactMin is the minimum number of evicted head slots before the
 	// replay ring's backing array is compacted (amortized O(1) per publish).
 	sseRingCompactMin = 256
@@ -288,6 +290,30 @@ func (h *hub) close() {
 
 // --- SSE ----------------------------------------------------------------
 
+// acquireSSEClient reserves one subscriber slot, reporting false when the
+// server-wide cap is reached.
+func (s *Server) acquireSSEClient() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	limit := s.sseMaxClients
+	if limit <= 0 {
+		limit = maxSSEClients
+	}
+	if s.sseClients >= limit {
+		return false
+	}
+	s.sseClients++
+	return true
+}
+
+func (s *Server) releaseSSEClient() {
+	s.mu.Lock()
+	if s.sseClients > 0 {
+		s.sseClients--
+	}
+	s.mu.Unlock()
+}
+
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if s.isClosed() {
 		writeError(w, http.StatusServiceUnavailable, errServerClosed.Error())
@@ -308,6 +334,12 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "streaming unsupported")
 		return
 	}
+	if !s.acquireSSEClient() {
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusServiceUnavailable, "too many SSE subscribers")
+		return
+	}
+	defer s.releaseSSEClient()
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")

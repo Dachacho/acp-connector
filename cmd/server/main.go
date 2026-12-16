@@ -213,6 +213,7 @@ func run() error {
 		Addr:              cfg.Addr,
 		Handler:           api,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    1 << 20, // cap request headers at 1 MiB
 		WriteTimeout:      0,       // SSE streams stay open indefinitely

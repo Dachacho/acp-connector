@@ -3,6 +3,7 @@ package mobile
 import (
 	"errors"
 	"net"
+	"net/http"
 	"testing"
 )
 
@@ -136,5 +137,16 @@ func TestDetectLANIPSelection(t *testing.T) {
 				t.Fatalf("detectLANIP = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestLANHTTPServerBoundsSlowClients(t *testing.T) {
+	srv := newLANHTTPServer(http.NotFoundHandler())
+	if srv.ReadHeaderTimeout <= 0 || srv.ReadTimeout <= 0 || srv.IdleTimeout <= 0 || srv.MaxHeaderBytes <= 0 {
+		t.Fatalf("LAN server limits = header %v read %v idle %v maxHeader %d, want all set",
+			srv.ReadHeaderTimeout, srv.ReadTimeout, srv.IdleTimeout, srv.MaxHeaderBytes)
+	}
+	if srv.WriteTimeout != 0 {
+		t.Fatalf("LAN WriteTimeout = %v, want 0 so SSE streams stay open", srv.WriteTimeout)
 	}
 }
