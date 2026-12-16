@@ -1780,3 +1780,72 @@ func TestCodexStderrBoundedAndReportedOnEOF(t *testing.T) {
 		t.Fatalf("read error = %v, want unexpected close with trimmed stderr tail", err)
 	}
 }
+
+// Close must reach a turn that is still running, not just the warm process,
+// and must stop later calls from spawning a fresh app-server.
+func TestCodexCloseKillsActiveTurnAndRefusesNewWork(t *testing.T) {
+	script := `#!/bin/sh
+read_request() { IFS= read -r request; }
+read_request
+echo '{"id":1,"result":{}}'
+read_request
+read_request
+echo '{"id":2,"result":{"account":{"type":"chatgpt"}}}'
+read_request
+echo '{"id":3,"result":{"thread":{"id":"s"}}}'
+read_request
+echo '{"id":4,"result":{"turn":{"id":"t"}}}'
+while read_request; do :; done
+`
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "codex")
+	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	c := NewCodex(binary)
+	c.IdleTimeout = time.Hour
+	done := make(chan error, 1)
+	go func() {
+		_, _, _, err := c.Send(context.Background(), SendParams{CWD: dir, Prompt: "hang"}, func(StreamEvent) {})
+		done <- err
+	}()
+	deadline := time.After(10 * time.Second)
+	for {
+		c.poolMu.Lock()
+		running := len(c.active)
+		c.poolMu.Unlock()
+		if running == 1 {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("Send returned before Close: %v", err)
+		case <-deadline:
+			t.Fatal("turn never checked out a process")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("in-flight turn succeeded after Close")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close did not stop the in-flight turn")
+	}
+	c.poolMu.Lock()
+	left := len(c.active)
+	c.poolMu.Unlock()
+	if left != 0 {
+		t.Fatalf("%d processes still tracked after Close", left)
+	}
+	if _, _, _, err := c.Send(context.Background(), SendParams{CWD: dir, Prompt: "again"}, func(StreamEvent) {}); !errors.Is(err, errProviderClosed) {
+		t.Fatalf("Send after Close = %v, want errProviderClosed", err)
+	}
+	if _, err := c.Models(context.Background(), dir); !errors.Is(err, errProviderClosed) {
+		t.Fatalf("Models after Close = %v, want errProviderClosed", err)
+	}
+}

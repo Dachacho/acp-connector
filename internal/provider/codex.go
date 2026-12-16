@@ -32,6 +32,11 @@ type Codex struct {
 	warm      *codexRPC
 	warmTimer *time.Timer
 	closed    bool
+	// active holds checked-out processes so Close can kill their groups, and
+	// lifeCtx (cancelled by Close) parents background work like model probes.
+	active     map[*codexRPC]struct{}
+	lifeCtx    context.Context
+	lifeCancel context.CancelFunc
 
 	// quota caches the rate-limit snapshot reported during a turn, so the
 	// usage drawer does not spawn a process for numbers we already saw.
@@ -110,21 +115,66 @@ func (*Codex) Capabilities() Capabilities {
 	return Capabilities{SupportsMCP: true, PersistentSessions: true, SupportsImages: true}
 }
 
-// Close shuts down any warm app-server process immediately.
+// Close shuts down the warm app-server, kills the process groups of every
+// checked-out one (their owners then unwind on a dead transport), cancels
+// background probes, and makes later checkouts fail.
 func (c *Codex) Close() error {
 	c.poolMu.Lock()
 	c.closed = true
+	if c.lifeCancel != nil {
+		c.lifeCancel()
+	}
 	if c.warmTimer != nil {
 		c.warmTimer.Stop()
 		c.warmTimer = nil
 	}
 	w := c.warm
 	c.warm = nil
+	active := make([]*codexRPC, 0, len(c.active))
+	for r := range c.active {
+		active = append(active, r)
+	}
 	c.poolMu.Unlock()
+	for _, r := range active {
+		_ = r.killGroup()
+	}
 	if w != nil {
 		w.close()
 	}
 	return nil
+}
+
+// life returns a context that Close cancels.
+func (c *Codex) life() context.Context {
+	c.poolMu.Lock()
+	defer c.poolMu.Unlock()
+	if c.lifeCtx == nil {
+		c.lifeCtx, c.lifeCancel = context.WithCancel(context.Background())
+		if c.closed {
+			c.lifeCancel()
+		}
+	}
+	return c.lifeCtx
+}
+
+// trackLocked records a checked-out process; poolMu must be held.
+func (c *Codex) trackLocked(r *codexRPC) {
+	if c.active == nil {
+		c.active = make(map[*codexRPC]struct{})
+	}
+	c.active[r] = struct{}{}
+}
+
+func (c *Codex) untrack(r *codexRPC) {
+	c.poolMu.Lock()
+	delete(c.active, r)
+	c.poolMu.Unlock()
+}
+
+// discard closes a checked-out process that will not return to the pool.
+func (c *Codex) discard(r *codexRPC) {
+	c.untrack(r)
+	r.close()
 }
 
 // Cancel is intentionally empty: the orchestrator cancels the Send context
@@ -765,7 +815,11 @@ func (r *codexRPC) nextStoppable(stop <-chan struct{}) (codexFrame, error) {
 // checkout returns the warm process when available, otherwise spawns one.
 func (c *Codex) checkout(ctx context.Context) (*codexRPC, error) {
 	c.poolMu.Lock()
-	if c.warm != nil && !c.closed {
+	if c.closed {
+		c.poolMu.Unlock()
+		return nil, errProviderClosed
+	}
+	if c.warm != nil {
 		r := c.warm
 		if c.warmTimer != nil {
 			c.warmTimer.Stop()
@@ -773,11 +827,25 @@ func (c *Codex) checkout(ctx context.Context) (*codexRPC, error) {
 		}
 		c.warm = nil
 		r.reused = true
+		c.trackLocked(r)
 		c.poolMu.Unlock()
 		return r, nil
 	}
 	c.poolMu.Unlock()
-	return c.open(ctx)
+	r, err := c.open(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c.poolMu.Lock()
+	if c.closed {
+		// Close ran while this process was spawning.
+		c.poolMu.Unlock()
+		r.close()
+		return nil, errProviderClosed
+	}
+	c.trackLocked(r)
+	c.poolMu.Unlock()
+	return r, nil
 }
 
 // codexTransportDead reports a broken pipe or closed stdout, as opposed to a
@@ -799,6 +867,7 @@ func (c *Codex) checkin(r *codexRPC) {
 	if r == nil {
 		return
 	}
+	c.untrack(r)
 	if r.isClosed() {
 		r.close()
 		return
@@ -871,7 +940,7 @@ func (c *Codex) Models(ctx context.Context, _ string) ([]ModelInfo, error) {
 		call = &modelCall{done: make(chan struct{})}
 		c.modelsFlight = call
 		go func() {
-			fetchCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			fetchCtx, cancel := context.WithTimeout(c.life(), 15*time.Second)
 			defer cancel()
 			models, err := c.fetchModels(fetchCtx)
 			c.modelsMu.Lock()
@@ -906,13 +975,13 @@ func (c *Codex) fetchModels(ctx context.Context) ([]ModelInfo, error) {
 		models, err := c.fetchModelsOn(ctx, r)
 		if r.reused && !retried && ctx.Err() == nil && codexTransportDead(err) {
 			retried = true
-			r.close()
+			c.discard(r)
 			continue
 		}
 		if err == nil && ctx.Err() == nil && !r.isClosed() {
 			c.checkin(r)
 		} else {
-			r.close()
+			c.discard(r)
 		}
 		return models, err
 	}
@@ -986,13 +1055,13 @@ func (c *Codex) Send(ctx context.Context, p SendParams, emit func(StreamEvent)) 
 		})
 		if r.reused && !retried && !emitted && ctx.Err() == nil && codexTransportDead(err) {
 			retried = true
-			r.close()
+			c.discard(r)
 			continue
 		}
 		if err == nil && ctx.Err() == nil && !r.isClosed() {
 			c.checkin(r)
 		} else {
-			r.close()
+			c.discard(r)
 		}
 		return id, text, tools, err
 	}
@@ -1774,13 +1843,13 @@ func (c *Codex) Quota(ctx context.Context) (*QuotaInfo, error) {
 		quota, err := c.quotaOn(ctx, r)
 		if r.reused && !retried && ctx.Err() == nil && codexTransportDead(err) {
 			retried = true
-			r.close()
+			c.discard(r)
 			continue
 		}
 		if err == nil && ctx.Err() == nil && !r.isClosed() {
 			c.checkin(r)
 		} else {
-			r.close()
+			c.discard(r)
 		}
 		return quota, err
 	}
