@@ -16,6 +16,7 @@ export const PINNED_KEY = 'acp-connector.pinnedModels';
 export const RESOLVED_OPEN_KEY = 'acp-connector.showResolved';
 export const SIDEBAR_KEY = 'acp-connector.sidebarCollapsed';
 export const NOTIFY_KEY = 'acp-connector.notifications';
+export const REPLY_FONT_KEY = 'acp-connector.replyFont';
 
 export const DRAFT_PREFIX = 'acp-connector.draft.';
 

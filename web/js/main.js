@@ -16,7 +16,7 @@ import { updateMentions, handleMentionKey, closeMentions } from './mentions.js';
 import { cycleEffort, loadPrefs, closeModelPicker, handleModelSearchKey, renderModelList, renderModelPill, toggleModelPicker } from './model-picker.js';
 import { closeSlashPop, currentCommandCwd, handleSlashKey, loadCommands, syncCommandsForThread, updateSlashPop } from './commands.js';
 import { loadDiff, refreshDiffBadge, activeCodeTab, closeCodeViewer, closeUsageDrawer, loadUsage, openCodeTarget, openUsageDrawer, resetCodeViewer, scheduleUsageRefresh, toggleCodeWrap } from './drawers.js';
-import { closeSettingsPop, installAudioUnlock, isSubagentThread, notifyTurnFinished, refreshAttention, renderNotifyButton, toggleNotifications, toggleSettingsPop } from './notify.js';
+import { applyReplyFont, closeSettingsPop, installAudioUnlock, isSubagentThread, notifyTurnFinished, refreshAttention, renderNotifyButton, toggleNotifications, toggleReplyFont, toggleSettingsPop } from './notify.js';
 import { closeGitMenu, handleSettingsGitModelChange, syncGitMenu, syncSettingsGitModel, toggleGitMenu } from './git-menu.js';
 import { logoMark } from './logo.js';
 import { bindMobileModal, closeMobileModal, getMobileCopyUrl, handleInitialPairing, initMobileViewport, openMobileModal, refreshMobileStatus, registerServiceWorker } from './mobile.js';
@@ -118,8 +118,8 @@ export function renderTopbarMeta() {
 
   if (dom.brandName) {
     const project = state.drafting ? state.draft?.cwd : repoPath;
-    dom.brandName.textContent = project ? basename(project) : 'ACP Connector';
-    dom.brandName.title = project || 'ACP Connector';
+    dom.brandName.textContent = project ? basename(project) : 'ramen';
+    dom.brandName.title = project || 'ramen';
     dom.brandMark.replaceChildren(project ? svgIcon('folder') : logoMark(21));
   }
   syncGitMenu();
@@ -808,7 +808,7 @@ export function cacheDom() {
     'messages', 'messagesInner', 'subagentBar', 'childBanner', 'worktreeMissingBanner', 'composer', 'queueBar', 'promptInput', 'sendBtn',
     'composerShell', 'attachmentTray', 'attachBtn', 'attachInput',
     'lightbox', 'lightboxImg', 'lightboxClose',
-    'settingsBtn', 'settingsPop', 'notifySwitch', 'settingsGitModel', 'settingsConnText', 'drawerBackdrop',
+    'settingsBtn', 'settingsPop', 'notifySwitch', 'replyFontSwitch', 'settingsGitModel', 'settingsConnText', 'drawerBackdrop',
     'mobileAccessBtn', 'mobileStatusPill', 'mobileModal', 'mobileModalClose',
     'mobileEnableSwitch', 'mobileModeTailscale', 'mobileModeLan', 'mobileHint',
     'mobileQrCard', 'mobileQrBox', 'mobileUrlText', 'mobileCopyBtn', 'mobileExpiry', 'mobileRefreshBtn',
@@ -885,6 +885,7 @@ export function wireEvents() {
     dom.threadSearch?.blur?.();
   });
   dom.notifySwitch?.addEventListener('click', toggleNotifications);
+  dom.replyFontSwitch?.addEventListener('click', toggleReplyFont);
   dom.settingsGitModel?.addEventListener('change', handleSettingsGitModelChange);
   dom.settingsBtn?.addEventListener('click', (event) => { event.stopPropagation(); closeGitMenu(); syncSettingsGitModel(); toggleSettingsPop(); });
   dom.gitMenuBtn.addEventListener('click', (event) => {
@@ -1419,6 +1420,7 @@ export async function boot() {
   refreshMobileStatus().catch(() => {});
   installAudioUnlock();
   renderNotifyButton();
+  applyReplyFont();
   autosize();
   setRunningUI();
 

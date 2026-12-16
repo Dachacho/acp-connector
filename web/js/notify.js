@@ -2,7 +2,7 @@
    zero build step. Sounds are synthesized with Web Audio (no assets) and
    desktop notifications are optional, guarded, and only fire while the tab is
    hidden. */
-import { NOTIFY_KEY, dom, readStored, state, writeStored } from './state.js';
+import { NOTIFY_KEY, REPLY_FONT_KEY, dom, readStored, state, writeStored } from './state.js';
 
 let audioCtx = null;
 
@@ -164,7 +164,7 @@ export function attentionTitle(base) {
 /* Single source of truth for document.title: keeps the pending-question count
    in front of whatever base the current view would show. */
 export function refreshAttention() {
-  const base = state.currentThread?.title ? `${state.currentThread.title} · acp-connector` : 'acp-connector';
+  const base = state.currentThread?.title ? `${state.currentThread.title} · ramen` : 'ramen';
   document.title = attentionTitle(base);
 }
 
@@ -184,6 +184,30 @@ export function renderNotifyButton() {
   const on = notificationsEnabled();
   sw.setAttribute('aria-checked', String(on));
   sw.classList.toggle('is-on', on);
+}
+
+/* Replies and prompts use the sans prose font by default; this preference
+   switches them to the mono UI font (style.css: :root[data-reply-font]). */
+export function monoReplies() {
+  return readStored(REPLY_FONT_KEY) === 'mono';
+}
+
+export function applyReplyFont() {
+  const root = typeof document !== 'undefined' ? document.documentElement : null;
+  if (root) {
+    if (monoReplies()) root.setAttribute('data-reply-font', 'mono');
+    else root.removeAttribute('data-reply-font');
+  }
+  const sw = dom.replyFontSwitch;
+  if (!sw) return;
+  const on = monoReplies();
+  sw.setAttribute('aria-checked', String(on));
+  sw.classList.toggle('is-on', on);
+}
+
+export function toggleReplyFont() {
+  writeStored(REPLY_FONT_KEY, monoReplies() ? '' : 'mono');
+  applyReplyFont();
 }
 
 export function closeSettingsPop() {

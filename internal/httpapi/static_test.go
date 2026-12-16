@@ -51,7 +51,7 @@ func TestStaticGzipNegotiation(t *testing.T) {
 		{"/js/main.js", "js/main.js", "text/javascript"},
 		{"/js/state.js", "js/state.js", "text/javascript"},
 		{"/fonts/geist-LICENSE.txt", "fonts/geist-LICENSE.txt", "text/plain"},
-		{"/fonts/geist-mono-LICENSE.txt", "fonts/geist-mono-LICENSE.txt", "text/plain"},
+		{"/fonts/jetbrains-mono-LICENSE.txt", "fonts/jetbrains-mono-LICENSE.txt", "text/plain"},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			want, err := web.Assets.ReadFile(tc.asset)
@@ -147,7 +147,7 @@ func TestStaticETagNotModified(t *testing.T) {
 }
 
 func TestStaticFontsImmutable(t *testing.T) {
-	for _, path := range []string{"/fonts/geist.woff2", "/fonts/geist-mono.woff2"} {
+	for _, path := range []string{"/fonts/geist.woff2", "/fonts/jetbrains-mono.woff2"} {
 		rec := rawStaticGet(t, http.MethodGet, path, map[string]string{"Accept-Encoding": "gzip"})
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s status = %d", path, rec.Code)

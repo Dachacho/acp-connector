@@ -1,6 +1,6 @@
 // Minimal service worker for installable standalone PWA behavior.
 // API and MCP traffic is never intercepted or cached.
-const CACHE = "acp-static-v1";
+const CACHE = "acp-static-v2";
 const ASSETS = [
   "/",
   "/index.html",

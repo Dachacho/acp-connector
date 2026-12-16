@@ -1,4 +1,4 @@
-# acp-connector — UI Design
+# ramen — UI Design
 
 **Status:** locked. This document is the single source of truth for the embedded web UI (`web/`). It describes the intended design, not the current implementation state. Keep it in sync when a deliberate visual decision changes.
 
@@ -8,37 +8,42 @@ Studio keeps the current project, branch and active model in view. Collapsing na
 
 ## 1. Palette
 
-Use layered graphite surfaces with soft white highlights.
+ramen: warm broth surfaces, cream text, one chili brand colour. Surfaces step up in warmth and lightness; nothing is neutral grey.
 
 | Token | Value | Role |
 | --- | --- | --- |
-| `--bg` / `--canvas` | `#1a1a1a` | App background, timeline canvas |
-| `--sidebar` | `#121212` | Sidebar, drawer chrome |
-| `--surface` (alias `--raise`) | `#252525` | Cards, composer dock, popovers |
-| `--surface-2` (alias `--raise-2`) | `#292929` | Raised rows, hover wells, inputs |
-| `--code-bg` | `#141414` | Code blocks and mono wells |
-| `--text` | `#efefed` | Primary text |
-| `--dim` | `#ababab` | Secondary text, metadata |
-| `--faint` | `#949494` | Timestamps, placeholders, disabled |
-| `--accent` | `#efefed` | Monochrome primary action, active/focus emphasis |
-| `--sage` / `--emerald` | `#6ec89b` | Success, connected, running |
+| `--bg` / `--canvas` | `#16130f` | App background, timeline canvas (broth) |
+| `--sidebar` | `#110f0c` | Sidebar, drawer chrome |
+| `--surface` (alias `--raise`) | `#201c17` | Cards, composer dock, popovers |
+| `--surface-2` (alias `--raise-2`) | `#27221c` | Raised rows, hover wells, user bubbles, inputs |
+| `--code-bg` | `#0f0d0a` | Code blocks and mono wells |
+| `--text` | `#f3ebdd` | Primary text (cream) |
+| `--dim` | `#b5ab9b` | Secondary text, metadata |
+| `--faint` | `#a2988a` | Timestamps, placeholders, disabled |
+| `--accent` | `#f3ebdd` | Monochrome emphasis: focus, active states, switches, primary buttons |
+| `--chili` | `#e2502f` | Brand only: the bowl logo |
+| `--send` / `--send-ink` | `#d4452a` / `#fff5ea` | The send button |
+| `--sage` / `--emerald` | `#7cc79a` | Success, connected, running |
 | `--warn` | `#d9a959` | Warning, queued, waiting, quota attention |
-| `--danger` | `#df6b6b` | Errors, destructive, failed, stopped |
+| `--danger` | `#e86a8a` | Errors, destructive, failed, stopped (rose, never chili) |
 
 Supporting rules:
 
-- Borders are subtle translucent white (`--line: rgba(255, 255, 255, 0.07)`, `--line-strong: rgba(255, 255, 255, 0.13)`).
-- Text on accent fills is `--accent-ink` (`#1a1a1a`), not white.
-- Use `--highlight` (#efefed) for project and model icons, focus and the send action. Reserve status colors for state.
+- Borders and overlays are translucent cream, not white (`--line: rgba(255, 240, 220, 0.07)`, `--line-strong: rgba(255, 240, 220, 0.13)`).
+- Chili is brand, never status. It appears on the logo and the send button and nowhere else in the app. Errors are rose (`--danger`) and keep their icon or square dot, so they never read as chili.
+- Amber (`#f0b24a`) belongs to the website and launch art. In the app, yellow means waiting.
+- Text on accent fills is `--accent-ink` (`#16130f`), not white.
 - Status dots use sage = running/connected, amber = queued/waiting, danger = failed/stopped, faint = idle.
 
 ---
 
 ## 2. Typography
 
-- Geist and Geist Mono Latin variable fonts ship in `web/fonts/` with their SIL Open Font licenses. System fonts cover other scripts.
-- UI labels use sentence case in sans-serif (no forced uppercase), with one exception: `10px` uppercase micro labels with wide tracking are allowed for the sidebar's section label only.
-- Monospace (`--mono`) is reserved for code, file paths, model IDs, and tabular numbers (`tabular-nums`).
+- JetBrains Mono and Geist Latin variable fonts ship in `web/fonts/` with their SIL Open Font licenses. System fonts cover other scripts.
+- The app chrome is mono (`--font: var(--mono)`): sidebar, topbar, buttons, pickers, tool rows, metadata and code.
+- Prose is sans (`--prose`, Geist): assistant replies (`.md`), user bubbles and the composer input. Inline code and code blocks inside prose stay mono, so paths and identifiers stand out.
+- The **Mono replies** setting (`localStorage acp-connector.replyFont = "mono"`, applied as `:root[data-reply-font="mono"]`) switches `--prose` to mono for people who want mono everywhere.
+- UI labels use sentence case (no forced uppercase), with one exception: `10px` uppercase micro labels with wide tracking are allowed for the sidebar's section label only.
 - Baseline UI text `12–13px`; timeline prose `15px / 1.65`; code `12.5px / 1.55`. Compact, not cramped.
 - Titles are single-line with ellipsis; never wrap sidebar or topbar titles.
 - Weight carries hierarchy more than size: `500` for titles and actions, `400` for body, `600` only for the active thread or a primary button.
@@ -71,7 +76,7 @@ Supporting rules:
 
 ### Sidebar — `260px`
 
-- The header shows the current folder, with a code mark and ACP Connector as the fallback.
+- The header shows the current folder, with the ramen bowl and "ramen" as the fallback.
 - New thread and search use quiet 36px rows with right-aligned keyboard hints. Search matches titles, folders, repositories and branches. Use ⌘K or Ctrl+K to focus search and Escape to clear it.
 - The sidebar shrinks from 260px to 246px at 980px. The sidebar becomes a drawer at 768px.
 - Collapsible via header toggle and `⌘B` / `Ctrl+B`; collapsed state persists.
@@ -123,7 +128,7 @@ Supporting rules:
 - **Zero bundler, zero framework.** Native ES modules served directly and embedded with `//go:embed`. No Vite, no npm runtime deps, no CDN.
 - Module split in `web/js/`:
   - `state.js` — app/store state, thread + turn snapshots, persistence.
-  - `logo.js` — geometric brand mark SVG built with `createElementNS`.
+  - `logo.js` — the ramen bowl mark (chili bowl, noodle wave, chopsticks) built with `createElementNS`.
   - `notify.js` — notifications, attention state, settings popover.
   - `api.js` handles REST requests. `normalize.js` converts API responses into UI data.
   - `streams.js` manages SSE connections, retries and resume. `live.js` merges live updates with snapshots.
