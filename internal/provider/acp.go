@@ -1035,15 +1035,18 @@ func (o *ACPProvider) Commands() []CommandInfo {
 	return out
 }
 
+// initializeParams advertises only what handleServerRequest serves: the
+// client fs/* and terminal/* methods are not implemented (they get -32601), so
+// they are declared false and the agent uses its own built-in tools.
 func initializeParams() map[string]any {
 	return map[string]any{
 		"protocolVersion": 1,
 		"clientCapabilities": map[string]any{
 			"fs": map[string]any{
-				"readTextFile":  true,
-				"writeTextFile": true,
+				"readTextFile":  false,
+				"writeTextFile": false,
 			},
-			"terminal": true,
+			"terminal": false,
 		},
 		"clientInfo": map[string]any{"name": "acp-connector", "version": "0.1.0"},
 	}

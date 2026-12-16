@@ -216,6 +216,7 @@ The `acp_*.go` files separate process lifecycle, RPC handling, turn updates, nat
 - NDJSON records are read with `bufio.Reader` under a generous 16 MiB safety cap (never `bufio.Scanner`), and `cmd.Wait` runs in a process watcher for the child's lifetime. Leaving the reader kills the child's process group, so a failed read or a crash cannot orphan `antigravity acp` or its workers.
 - Single persistent NDJSON JSON-RPC 2.0 connection over stdin/stdout with request ID demuxing and mutex-guarded stdin writes.
 - Auto-replies asynchronously (never from the read loop) to server→client `session/request_permission` requests, selecting the first `allow_once`/`allow_always` option with `"allow"` as fallback.
+- `initialize` sends `clientCapabilities: {fs: {readTextFile: false, writeTextFile: false}, terminal: false}`: the client `fs/*` and `terminal/*` methods are not implemented, so every server→client request other than `session/request_permission` is answered with `-32601` and agents use their own built-in file and shell tools.
 - `session/new` passes `cwd` and, when `MCPURL != ""`, `mcpServers: [{"type":"http","name":"acp-connector","url": p.MCPURL, "headers":[]}]`.
 - Sets model via `session/set_model` when `Model != ""` and different from current session model.
 - Streams `session/update` (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`) until `session/prompt` returns.

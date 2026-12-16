@@ -153,10 +153,12 @@ func (f *fakeACPConn) handleInitialize(t *testing.T) {
 			Name    string `json:"name"`
 			Version string `json:"version"`
 		} `json:"clientInfo"`
+		ClientCapabilities json.RawMessage `json:"clientCapabilities"`
 	}
 	if err := json.Unmarshal(msg.Params, &params); err != nil {
 		t.Fatalf("decode initialize params: %v", err)
 	}
+	assertNoClientFSOrTerminal(t, params.ClientCapabilities)
 	if params.ProtocolVersion != 1 {
 		t.Errorf("protocolVersion = %d, want 1", params.ProtocolVersion)
 	}

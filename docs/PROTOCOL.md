@@ -535,8 +535,8 @@ Request:
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{
   "protocolVersion":1,
   "clientCapabilities":{
-    "fs":{"readTextFile":true,"writeTextFile":true},
-    "terminal":true
+    "fs":{"readTextFile":false,"writeTextFile":false},
+    "terminal":false
   },
   "clientInfo":{"name":"acp-connector","version":"0.1.0"}
 }}
@@ -570,6 +570,17 @@ Exact response (v1.5.27, this machine):
 
 Notes:
 
+- `clientCapabilities` must only claim client methods the connector serves. It
+  serves just `session/request_permission` and answers every other
+  server→client request (`fs/*`, `terminal/*`, anything unknown) with
+  `-32601 method not found`, so `fs` and `terminal` are sent as `false`.
+  Verified live 2026-12-16 (Antigravity 1.5.30, `claude-agent-acp` 0.117.1)
+  with `false`, `{}` and `true` alike: `initialize` and `session/new` succeed,
+  and a turn that reads a file and runs a shell command completes through the
+  agent's own tools (`tool_call` kinds `read` / `execute`, both `completed`).
+  Neither agent sent an `fs/*` or `terminal/*` request in any variant; the only
+  server→client request was `session/request_permission` (Antigravity only).
+  The response below does not depend on `clientCapabilities`.
 - Note the duplicated snake_case aliases (`loadSession`/`load_session`, etc.).
   Accept either; emit camelCase.
 - `protocolVersion` is `1`.
@@ -923,6 +934,9 @@ model + thinking level separately, use `set_config_option` on `model` and
 - NDJSON only; stdout must be read line-by-line with a large buffer.
 - Handle server-initiated `session/request_permission` requests and reply, or
   tool calls hang forever in default/plan mode.
+- Reply `-32601` to every other server-initiated request at once, and keep
+  `clientCapabilities.fs`/`terminal` false until those methods are served
+  (§2.3).
 - `session/cancel` is a notification; completion is the pending prompt's
   `result.stopReason` (`"cancelled"`), not an error.
 - `session/new` emits `available_commands_update` and `usage_update` before the
@@ -1095,7 +1109,9 @@ updates, usage, cost and quota.
 
 `agentCapabilities`: `loadSession: true`, `promptCapabilities.image: true`,
 `mcpCapabilities.http: true` (also `sse`). The generic capability negotiation in
-§2.3 applies unchanged.
+§2.3 applies unchanged: with `fs`/`terminal` false (or `{}`) the adapter reads
+files and runs commands with Claude Code's own tools and sends no `fs/*` or
+`terminal/*` requests (verified 2026-12-16, 0.117.1).
 
 ### 4.3 `session/new` and model selection
 

@@ -140,3 +140,83 @@ func TestACPServerRequestReplyDroppedForStaleProcess(t *testing.T) {
 		t.Fatalf("new process received %+v before sentinel; stale reply leaked", got)
 	}
 }
+
+// assertNoClientFSOrTerminal checks that initialize does not claim the client
+// fs/* or terminal/* methods, which handleServerRequest answers with -32601.
+func assertNoClientFSOrTerminal(t *testing.T, raw json.RawMessage) {
+	t.Helper()
+	var caps struct {
+		FS *struct {
+			ReadTextFile  *bool `json:"readTextFile"`
+			WriteTextFile *bool `json:"writeTextFile"`
+		} `json:"fs"`
+		Terminal *bool `json:"terminal"`
+	}
+	if err := json.Unmarshal(raw, &caps); err != nil {
+		t.Fatalf("decode clientCapabilities %s: %v", raw, err)
+	}
+	if caps.FS == nil || caps.FS.ReadTextFile == nil || caps.FS.WriteTextFile == nil || caps.Terminal == nil {
+		t.Fatalf("clientCapabilities = %s, want explicit fs.readTextFile, fs.writeTextFile and terminal", raw)
+	}
+	if *caps.FS.ReadTextFile || *caps.FS.WriteTextFile || *caps.Terminal {
+		t.Fatalf("clientCapabilities = %s, want fs and terminal false (not implemented)", raw)
+	}
+}
+
+func TestACPInitializeDoesNotAdvertiseUnimplementedClientMethods(t *testing.T) {
+	raw, err := json.Marshal(initializeParams())
+	if err != nil {
+		t.Fatalf("marshal initialize params: %v", err)
+	}
+	var params struct {
+		ClientCapabilities json.RawMessage `json:"clientCapabilities"`
+	}
+	if err := json.Unmarshal(raw, &params); err != nil {
+		t.Fatalf("decode initialize params: %v", err)
+	}
+	assertNoClientFSOrTerminal(t, params.ClientCapabilities)
+}
+
+// Every server->client request other than session/request_permission,
+// including the fs/* and terminal/* methods we do not advertise, gets an
+// immediate -32601 so the agent never waits on a reply.
+func TestACPUnknownServerRequestsGetMethodNotFound(t *testing.T) {
+	methods := []string{
+		"fs/read_text_file",
+		"fs/write_text_file",
+		"terminal/create",
+		"terminal/output",
+		"terminal/kill",
+		"some/unknown_method",
+	}
+	for _, method := range methods {
+		t.Run(method, func(t *testing.T) {
+			conn := newFakeACPConn(t)
+			prov := NewACP(ACPConfig{
+				CommandFactory: func() (*ACPTransport, error) { return conn.transport(), nil },
+				IdleTimeout:    time.Hour,
+			})
+			defer prov.Close()
+			prov.mu.Lock()
+			prov.transport = conn.transport()
+			prov.mu.Unlock()
+
+			prov.handleServerRequest(nil, rpcMessage{
+				ID:     json.RawMessage(`7`),
+				Method: method,
+				Params: json.RawMessage(`{"sessionId":"sess-1"}`),
+			})
+
+			reply := conn.next(t)
+			if string(reply.ID) != "7" {
+				t.Errorf("reply id = %s, want 7", reply.ID)
+			}
+			if reply.Error == nil || reply.Error.Code != -32601 {
+				t.Fatalf("reply = %+v, want error -32601", reply)
+			}
+			if len(reply.Result) != 0 {
+				t.Errorf("reply result = %s, want none", reply.Result)
+			}
+		})
+	}
+}
