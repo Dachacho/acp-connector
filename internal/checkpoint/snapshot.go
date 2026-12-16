@@ -59,7 +59,10 @@ type Change struct {
 type Workspace struct{ Root, Dir string }
 
 func git(ctx context.Context, cwd string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", cwd}, args...)...)
+	// Repository config is agent-writable, so neutralize every config key that
+	// makes read-only plumbing execute a program from the worktree.
+	base := []string{"-C", cwd, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "safe.bareRepository=explicit"}
+	cmd := exec.CommandContext(ctx, "git", append(base, args...)...)
 	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
 	var out limitedOutput
 	cmd.Stdout = &out
