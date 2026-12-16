@@ -82,6 +82,9 @@ test('journey 2: delegation stays in the drawer without shifting chat', async ({
   await app.open();
   await app.newThread('DELEGATE: count files');
 
+  // Wait for the final reply line first: expectSettled alone can pass before
+  // the turn starts streaming, and a late line would read as a layout shift.
+  await expect(page.locator('.msg-assistant').last()).toContainText('Delegation finished: done');
   await app.expectSettled();
   const chat = page.locator('#messagesInner');
   await expect(chat.locator('.subagent-card, .turn-wait-banner')).toHaveCount(0);

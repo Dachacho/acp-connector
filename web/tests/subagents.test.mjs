@@ -321,7 +321,8 @@ test('repeated running subagent updates do not rebuild the sidebar or close an o
   const nextRow = sidebarRow(app, 'parent');
   assert.notEqual(nextRow, row);
   assert.equal(nextRow.classList.contains('is-running'), false);
-  assert.equal(app.document.body.querySelector('.thread-menu'), null);
+  // The row was rebuilt, but the thread is unchanged: the open menu stays.
+  assert.equal(app.document.body.querySelector('.thread-menu'), menu);
 });
 
 test('background subagent progress updates only re-render the sidebar when running state flips', () => {
@@ -359,7 +360,41 @@ test('background subagent progress updates only re-render the sidebar when runni
 
   send('done', 'finished');
   assert.notEqual(sidebarRow(app, 'bg'), row);
-  assert.equal(app.document.body.querySelector('.thread-menu'), null);
+  assert.equal(app.document.body.querySelector('.thread-menu'), menu);
+});
+
+test('a sidebar refresh keeps an open row menu unless its thread is gone or flipped resolved', () => {
+  const app = loadApp();
+  setupSubagentSidebar(app, [
+    { id: 'a', title: 'Alpha', cwd: '/tmp', status: 'idle', resolved: false, updatedAt: 2 },
+    { id: 'b', title: 'Beta', cwd: '/tmp', status: 'idle', resolved: false, updatedAt: 1 },
+  ]);
+  const menuFor = (id) => {
+    app.openThreadMenu(id, sidebarRow(app, id).querySelector('.thread-menu-btn'));
+    return app.document.body.querySelector('.thread-menu');
+  };
+  const open = () => app.document.body.querySelector('.thread-menu');
+
+  // Unrelated updates (a title, another thread) keep the menu.
+  const menu = menuFor('a');
+  app.state.threads = app.state.threads.map((t) => (t.id === 'a' ? { ...t, title: 'Alpha 2' } : t));
+  app.renderThreads();
+  assert.equal(open(), menu);
+  app.state.threads = app.state.threads.map((t) => (t.id === 'b' ? { ...t, resolved: true } : t));
+  app.renderThreads();
+  assert.equal(open(), menu);
+
+  // Its own resolved state flipping makes Resolve/Reopen stale: close.
+  app.state.threads = app.state.threads.map((t) => (t.id === 'a' ? { ...t, resolved: true } : t));
+  app.renderThreads();
+  assert.equal(open(), null);
+
+  // The thread disappearing closes it too.
+  app.openThreadMenu('a', null);
+  assert.ok(open());
+  app.state.threads = app.state.threads.filter((t) => t.id !== 'a');
+  app.renderThreads();
+  assert.equal(open(), null);
 });
 
 test('renderLiveInline keeps completed markdown blocks and thought state across streaming updates', () => {
