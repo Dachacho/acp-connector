@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"regexp"
 	"strings"
 	"unicode"
 )
@@ -29,12 +30,22 @@ func isPlaceholderTitle(title string) bool {
 	return false
 }
 
-// deriveTitle turns the first user message into a short sidebar title:
+var titleListMarker = regexp.MustCompile(`^(?:[0-9]+[.)]|[+])(?:\s+|$)`)
+
+// deriveTitle uses the first meaningful line of the first user message:
 // whitespace collapses to single spaces, leading markdown/punctuation is
 // dropped, and long text is cut at a word boundary with an ellipsis.
 func deriveTitle(message string) string {
-	title := strings.Join(strings.Fields(message), " ")
-	title = strings.TrimSpace(strings.TrimLeft(title, leadingTitleTrim))
+	var title string
+	for line := range strings.Lines(message) {
+		line = strings.TrimLeft(strings.TrimSpace(line), leadingTitleTrim)
+		line = titleListMarker.ReplaceAllString(line, "")
+		line = strings.ReplaceAll(strings.ReplaceAll(line, "**", ""), "`", "")
+		title = strings.Join(strings.Fields(line), " ")
+		if title != "" {
+			break
+		}
+	}
 	if title == "" {
 		return ""
 	}

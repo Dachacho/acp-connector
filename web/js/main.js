@@ -3,7 +3,7 @@ import { FALLBACK_MODELS, HEALTH_MS, IS_MAC, LAST_MODEL_KEY, MODELS_RETRY_MAX, M
 import { api } from './api.js';
 import { closeAllStreams, closeEvents, closeThreadStream, connectEvents, reconnectActiveStreams } from './streams.js';
 import { isStaleTurnEvent, liveTurnFromSnapshot, mergeLiveTurn } from './live.js';
-import { normalizeModels, normalizeThreadDetail, resolveModels } from './normalize.js';
+import { displayThreadTitle, normalizeModels, normalizeThreadDetail, resolveModels } from './normalize.js';
 import { copyText, openExternalTarget } from './markdown.js';
 import { appendTurnText, appendTurnThought, closeLightbox, disposeTurn, ensureTurn, finishTurn, handleToolEnd, handleToolStart, renderMessages, seedLiveTurn, syncMessageEditState, updateJumpButton } from './timeline.js';
 import { toggleAgentDrawer, closeAgentPane, closeSubagentStreams, handleSubagentUpdate, registerChildren, renderSubagentBar } from './subagents.js';
@@ -96,7 +96,7 @@ export function renderThreadMeta() {
   }
 
   if (!dom.threadTitle.querySelector('input')) {
-    dom.threadTitle.textContent = thread.title;
+    dom.threadTitle.textContent = displayThreadTitle(thread.title);
     dom.threadTitle.classList.add('is-renamable');
     dom.threadTitle.title = 'Double-click to rename';
   }
@@ -278,7 +278,6 @@ export function renderEmptyState() {
 
   const hints = el('div', 'empty-hints');
   const hintItems = [
-    [NEW_THREAD_HINT, 'new thread'],
     [IS_MAC ? '⌘B' : 'Ctrl+B', 'sidebar'],
     ['/', 'commands'],
   ];
@@ -493,7 +492,7 @@ export async function selectThread(id) {
   try { history.replaceState(null, '', `#t=${encodeURIComponent(id)}`); } catch { /* ignore */ }
   closeSidebar();
 
-  dom.threadTitle.textContent = listThread?.title || 'Loading…';
+  dom.threadTitle.textContent = listThread ? displayThreadTitle(listThread.title) : 'Loading…';
   renderTopbarMeta();
   renderModelPill();
   dom.prompt.disabled = false;
@@ -796,7 +795,7 @@ export function cacheDom() {
     'app', 'sidebar', 'scrim', 'menuBtn', 'newThreadBtn', 'newThreadKbd', 'brandMark', 'brandName',
     'sidebarToggleBtn', 'sidebarCollapseBtn', 'jumpBtn',
     'threadList', 'threadEmpty', 'resolvedFoot', 'resolvedPop', 'resolvedList', 'rssBadge', 'rssText', 'providerChips',
-    'threadSearch', 'threadSearchKbd', 'usageBtn', 'usageWarning', 'usageUpdated',
+    'recentsLabel', 'threadSearch', 'threadSearchKbd', 'usageBtn', 'usageWarning', 'usageUpdated',
     'threadTitle', 'crumbRepo', 'crumbRepoSep', 'crumbBranch', 'crumbBranchName', 'crumbBranchSep',
     'cancelBtn',
     'modelPicker', 'modelPillBtn', 'modelPillLabel', 'modelPillEffort',
