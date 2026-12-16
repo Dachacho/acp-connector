@@ -1,6 +1,6 @@
 /* acp-connector web UI — streams module. Native ES module, zero build step. */
-import { OFFSET_GAP_RESYNCS, RESYNC_MIN_MS, STREAM_RETRY_MAX_MS, STREAM_RETRY_MS, STREAM_TYPES, isNearBottom, state, friendlyError } from './state.js';
-import { disposeTurn, finishTurn, seedLiveTurn } from './timeline.js';
+import { OFFSET_GAP_RESYNCS, RESYNC_MIN_MS, STREAM_RESUME_STALE_MS, STREAM_RETRY_MAX_MS, STREAM_RETRY_MS, STREAM_STALE_MS, STREAM_TYPES, isNearBottom, state, friendlyError } from './state.js';
+import { disposeTurn, finishTurn, patchLiveTurn, seedLiveTurn } from './timeline.js';
 import { finishAgentPane, refreshOpenSubagentLive, runningSubagentsFor } from './subagents.js';
 import { renderThreads, setConn } from './sidebar.js';
 import { handleQuestionEvent, renderQuestionModal } from './questions.js';
@@ -23,6 +23,10 @@ export function closeThreadStream(threadId) {
   rec.closed = true;
   clearTimeout(rec.retry);
   rec.retry = 0;
+  if (rec.watchdog) {
+    clearInterval(rec.watchdog);
+    rec.watchdog = 0;
+  }
   const es = rec.es;
   rec.es = null;
   if (es) {
@@ -75,6 +79,8 @@ export function openThreadStream(threadId) {
     dropped: 0,
     retry: 0,
     attempt: 0,
+    lastActivity: Date.now(),
+    watchdog: 0,
   };
   state.streams.set(threadId, rec);
   attachThreadStream(rec);
@@ -97,7 +103,15 @@ export function attachThreadStream(rec) {
   }
   rec.es = source;
 
+  const stopWatchdog = () => {
+    if (rec.watchdog) {
+      clearInterval(rec.watchdog);
+      rec.watchdog = 0;
+    }
+  };
+
   const onEvent = (message) => {
+    rec.lastActivity = Date.now();
     if (!message || !message.data) return;
     let parsed;
     try { parsed = JSON.parse(message.data); } catch { return; }
@@ -106,8 +120,15 @@ export function attachThreadStream(rec) {
     routeStreamEvent(threadId, parsed);
   };
 
+  /* SSE comment heartbeats (`: ping`) may surface as a ping event in some
+     browsers/test doubles; either way they refresh the watchdog. */
+  if (typeof source.addEventListener === 'function') {
+    source.addEventListener('ping', () => { rec.lastActivity = Date.now(); });
+  }
+
   source.onopen = () => {
     rec.open = true;
+    rec.lastActivity = Date.now();
     rec.attempt = 0;
     rec.dropped = 0;
     const reconnected = rec.reconnected;
@@ -131,8 +152,31 @@ export function attachThreadStream(rec) {
     }
   };
 
+  if (typeof setInterval === 'function') {
+    stopWatchdog();
+    rec.watchdog = setInterval(() => {
+      if (!rec.open || rec.closed) return;
+      if (Date.now() - rec.lastActivity <= STREAM_STALE_MS) return;
+      /* Half-open connection with no heartbeat: cut it and resume by hand so
+         the fresh request carries ?after=<lastSeq>. */
+      stopWatchdog();
+      rec.open = false;
+      if (rec.es === source) rec.es = null;
+      source.onmessage = null;
+      source.onopen = null;
+      source.onerror = null;
+      try { source.close(); } catch { /* ignore */ }
+      if (threadId === state.currentThreadId) {
+        state.esOpen = false;
+        setConn('reconnecting', 'reconnecting');
+      }
+      scheduleThreadReconnect(rec);
+    }, 15000);
+  }
+
   source.onerror = () => {
     rec.open = false;
+    stopWatchdog();
     if (threadId === state.currentThreadId) {
       state.esOpen = false;
       setConn('reconnecting', 'reconnecting');
@@ -162,13 +206,23 @@ export function scheduleThreadReconnect(rec) {
 /* Mobile browsers can suspend EventSource while asleep without firing a normal
    error/retry cycle. Close the stale connection and immediately reattach so the
    new request carries ?after=<lastSeq> and replays anything missed. */
-export function reconnectActiveStreams() {
+export function reconnectActiveStreams(force = false) {
   for (const rec of state.streams.values()) {
     if (!rec || rec.closed) continue;
+    const healthy = !force
+      && rec.open
+      && (!rec.es || rec.es.readyState === undefined || rec.es.readyState === 1)
+      && Date.now() - (rec.lastActivity || 0) < STREAM_RESUME_STALE_MS;
+    if (healthy) continue;
     clearTimeout(rec.retry);
     rec.retry = 0;
+    if (rec.watchdog) {
+      clearInterval(rec.watchdog);
+      rec.watchdog = 0;
+    }
     const es = rec.es;
     rec.es = null;
+    rec.open = false;
     if (es) {
       es.onmessage = null;
       es.onopen = null;
@@ -385,16 +439,21 @@ export function reconcileLiveTurn(threadId) {
       state.liveTurns.get(threadId),
     );
     state.liveTurns.set(threadId, live);
+    if (live.seq > (state.lastSeq.get(threadId) || 0)) state.lastSeq.set(threadId, live.seq);
     if (!isThreadRunning(threadId)) markThreadRunning(threadId);
 
     const stick = isNearBottom();
     const existing = state.turn && !state.turn.finished ? state.turn : null;
-    if (existing) {
-      disposeTurn(existing);
-      existing.root.remove();
-      state.turn = null;
+    if (existing && (!live.turnId || !existing.turnId || existing.turnId === live.turnId)) {
+      patchLiveTurn(existing, live, stick);
+    } else {
+      if (existing) {
+        disposeTurn(existing);
+        existing.root.remove();
+        state.turn = null;
+      }
+      seedLiveTurn(live, stick);
     }
-    seedLiveTurn(live, stick);
   }).catch(() => { /* keep whatever already streamed */ });
 }
 

@@ -262,6 +262,7 @@ export function seedLiveTurn(live, stickThread = true) {
     provider: live.provider || state.currentThread?.provider || '',
     model: live.model || state.currentThread?.model || '',
     startedAt: live.startedAt,
+    turnId: live.turnId || '',
   });
   dom.messagesInner.appendChild(turn.root);
   state.turn = turn;
@@ -289,9 +290,78 @@ export function seedLiveTurn(live, stickThread = true) {
     });
   }
 
-  if (live.text) appendTurnText(turn, live.text);
+  if (live.text) {
+    /* Hydration/reconnect must paint the snapshot text on this frame: waiting
+       for a scheduled frame leaves a visibly blank bubble. */
+    turn.textEl = el('div', 'md');
+    turn.flow.appendChild(turn.textEl);
+    turn.textRaw = live.text;
+    turn.fullText = live.text;
+    turn.mdCache = createStreamMarkdownCache();
+    turn.toolsWrap = null;
+    renderMarkdownIncremental(turn.textEl, turn.textRaw, turn.mdCache);
+  }
 
   if (stickThread) scrollToBottom();
+  return turn;
+}
+
+/* Fold a fresher live snapshot into an already-rendered streaming turn without
+   replacing its DOM (keeps open <details>, selection, and scroll position). */
+export function patchLiveTurn(turn, live, stick = true) {
+  if (!turn || !live || turn.finished) return turn;
+  if (live.turnId) turn.turnId = live.turnId;
+
+  const liveThought = String(live.thought || '');
+  if (liveThought) {
+    const known = String(turn.thoughtBody?.textContent || '') + String(turn.thoughtBuffer || '');
+    if (liveThought.length > known.length && liveThought.startsWith(known)) {
+      appendTurnThought(turn, liveThought.slice(known.length));
+    }
+  }
+
+  for (const tool of live.tools || []) {
+    handleToolStart(turn, { toolId: tool.id, toolName: tool.name, summary: tool.summary });
+    if (isFinalToolStatus(tool.status)) {
+      handleToolEnd(turn, { toolId: tool.id, toolName: tool.name, status: tool.status, summary: tool.summary });
+    }
+  }
+
+  for (const sub of live.subs || []) {
+    handleSubagentUpdate({
+      startedAt: sub.startedAt,
+      finishedAt: sub.finishedAt,
+      toolId: sub.taskId,
+      toolName: sub.title,
+      status: sub.status,
+      summary: sub.summary,
+      childThreadId: sub.childThreadId,
+      native: sub.native,
+      tools: sub.tools,
+    });
+  }
+
+  const liveText = String(live.text || '');
+  if (liveText && liveText !== turn.fullText) {
+    if (liveText.length > turn.fullText.length && liveText.startsWith(turn.fullText)) {
+      appendTurnText(turn, liveText.slice(turn.fullText.length));
+    } else if (!turn.fullText.startsWith(liveText)) {
+      turn.fullText = liveText;
+      if (!turn.textEl) {
+        turn.textEl = el('div', 'md');
+        turn.flow.appendChild(turn.textEl);
+        turn.textRaw = '';
+        turn.mdCache = createStreamMarkdownCache();
+        turn.toolsWrap = null;
+      }
+      turn.textRaw = liveText;
+      if (!turn.mdCache) turn.mdCache = createStreamMarkdownCache();
+      cancelTurnRender(turn);
+      renderMarkdownIncremental(turn.textEl, turn.textRaw, turn.mdCache);
+    }
+  }
+
+  if (stick) scrollToBottom();
   return turn;
 }
 
@@ -339,7 +409,9 @@ export function createAssistantTurn(selection) {
     tools: new Map(),
     agentTools: new Set(),
     toolGroups: [],
+    turnId: selection?.turnId || '',
     renderTimer: 0,
+    renderUseRaf: false,
     mdCache: null,
     thoughtBuffer: '',
     thoughtFrame: 0,
@@ -359,7 +431,7 @@ export function beginTurn(selection) {
   state.lastAssistantText = '';
   state.turn = turn;
   dom.messagesInner.appendChild(turn.root);
-  scrollToBottom();
+  if (isNearBottom()) scrollToBottom();
   return turn;
 }
 
@@ -373,8 +445,19 @@ export function removeEmptyNote() {
 }
 
 export function ensureTurn() {
-  if (state.turn && !state.turn.finished) return state.turn;
-  return beginTurn({ ...state.selection, startedAt: state.liveTurns.get(state.currentThreadId)?.startedAt });
+  if (state.turn && !state.turn.finished) {
+    if (!state.turn.turnId) {
+      const live = state.liveTurns.get(state.currentThreadId);
+      if (live?.turnId) state.turn.turnId = live.turnId;
+    }
+    return state.turn;
+  }
+  const live = state.liveTurns.get(state.currentThreadId);
+  return beginTurn({
+    ...state.selection,
+    startedAt: live?.startedAt,
+    turnId: live?.turnId || '',
+  });
 }
 
 export const RENDER_THROTTLE_MS = 75;
@@ -437,17 +520,38 @@ export function renderMarkdownIncremental(container, text, cache) {
   return memo;
 }
 
+function cancelTurnRender(turn) {
+  if (!turn) return;
+  const timer = turn.renderTimer;
+  if (timer) {
+    if (turn.renderUseRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(timer);
+    else clearTimeout(timer);
+  }
+  turn.renderTimer = 0;
+  turn.renderUseRaf = false;
+}
+
 export function scheduleTurnRender(turn) {
-  if (turn.renderTimer) return;
-  turn.renderTimer = setTimeout(() => {
+  if (!turn || turn.renderTimer) return;
+  const run = () => {
     turn.renderTimer = 0;
+    turn.renderUseRaf = false;
     if (!turn.textEl) return;
     const stick = isNearBottom();
     if (!turn.mdCache) turn.mdCache = createStreamMarkdownCache();
     renderMarkdownIncremental(turn.textEl, turn.textRaw, turn.mdCache);
     if (stick) scrollToBottom();
     updateJumpButton();
-  }, RENDER_THROTTLE_MS);
+  };
+  if (typeof requestAnimationFrame === 'function') {
+    turn.renderUseRaf = true;
+    turn.renderTimer = requestAnimationFrame(run);
+  } else if (typeof setTimeout === 'function') {
+    turn.renderUseRaf = false;
+    turn.renderTimer = setTimeout(run, 16);
+  } else {
+    run();
+  }
 }
 
 export function appendTurnText(turn, text) {
@@ -467,11 +571,9 @@ export function appendTurnText(turn, text) {
 /* Finalize the current text block so later tool cards / text keep true order. */
 export function flushTextBoundary(turn) {
   if (!turn.textEl) return;
-  if (turn.renderTimer) {
-    clearTimeout(turn.renderTimer);
-    turn.renderTimer = 0;
-  }
-  renderMarkdownInto(turn.textEl, turn.textRaw);
+  cancelTurnRender(turn);
+  if (turn.mdCache) renderMarkdownIncremental(turn.textEl, turn.textRaw, turn.mdCache);
+  else renderMarkdownInto(turn.textEl, turn.textRaw);
   turn.mdCache = null;
   if (!turn.textRaw.trim()) turn.textEl.remove();
   turn.textEl = null;
@@ -704,10 +806,8 @@ export function updateJumpButton() {
 
 export function disposeTurn(turn) {
   if (!turn) return;
-  if (turn.renderTimer) {
-    clearTimeout(turn.renderTimer);
-    turn.renderTimer = 0;
-  }
+  if (turn.renderTimer) cancelTurnRender(turn);
+  else turn.renderTimer = 0;
   if (turn.thoughtFrame) {
     if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(turn.thoughtFrame);
     else clearTimeout(turn.thoughtFrame);
@@ -727,7 +827,8 @@ export function finishTurn(turn, at = Date.now()) {
   syncRunDuration(turn, turn.finishedAt);
 
   if (turn.textEl) {
-    renderMarkdownInto(turn.textEl, turn.textRaw);
+    if (turn.mdCache) renderMarkdownIncremental(turn.textEl, turn.textRaw, turn.mdCache);
+    else renderMarkdownInto(turn.textEl, turn.textRaw);
     turn.mdCache = null;
     if (!turn.textRaw.trim()) {
       turn.textEl.remove();
@@ -783,6 +884,7 @@ export function finishTurn(turn, at = Date.now()) {
 }
 
 export function appendUserMessage(content, optimistic = false, attachments = [], beforeNode = null) {
+  const wasNearBottom = isNearBottom();
   const article = el('article', 'msg msg-user');
   fillUserBody(article, content);
   renderUserAttachments(article, attachments);
@@ -797,7 +899,8 @@ export function appendUserMessage(content, optimistic = false, attachments = [],
       state.pendingUserEchoes.push({ threadId: state.currentThreadId, text: content, node: article });
     }
   }
-  scrollToBottom();
+  /* Wake notices arrive while reading history: never yank the scroll position. */
+  if (!isWakeMessage(content) || wasNearBottom) scrollToBottom();
   return article;
 }
 

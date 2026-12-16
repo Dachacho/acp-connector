@@ -746,8 +746,10 @@ export function handleStreamEvent(event) {
     case 'done': {
       if (isStaleTurnEvent(state.currentThreadId, event)) return;
       const turn = state.turn && !state.turn.finished ? state.turn : null;
-      const empty = !turn || (!turn.fullText.trim() && turn.tools.size === 0);
       const threadId = state.currentThreadId;
+      const hadThought = Boolean(turn?.thoughtBody?.textContent?.trim() || turn?.thoughtBuffer?.trim());
+      const hadSubs = (state.liveTurns.get(threadId)?.subs?.length || 0) > 0;
+      const empty = !turn || (!turn.fullText.trim() && turn.tools.size === 0 && !hadThought && !hadSubs);
       const isSubagent = isSubagentThread(threadId);
       const wasActive = isThreadRunning(threadId) || Boolean(state.liveTurns.get(threadId)) || Boolean(turn);
       if (turn) finishTurn(turn);
@@ -1260,7 +1262,7 @@ export function wireEvents() {
     if (!force && now - lastVisibilityRefreshAt < VISIBILITY_REFRESH_MIN_MS) return;
     lastVisibilityRefreshAt = now;
     const hasCurrentStream = Boolean(state.currentThreadId && state.streams.has(state.currentThreadId));
-    reconnectActiveStreams();
+    reconnectActiveStreams(force);
     refreshDiffBadge();
     loadHealth();
     loadThreads();

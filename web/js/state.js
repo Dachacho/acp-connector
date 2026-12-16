@@ -35,6 +35,12 @@ export const STREAM_RETRY_MS = 1200;
 
 export const STREAM_RETRY_MAX_MS = 8000;
 
+/* A silently dead SSE connection is detected when no ping/event arrives for
+   >2x the server's 15s heartbeat; resume reconnects anything inactive longer. */
+export const STREAM_STALE_MS = 40000;
+
+export const STREAM_RESUME_STALE_MS = 25000;
+
 /* A sequence gap triggers a snapshot; throttle so a bad cursor cannot loop. */
 export const RESYNC_MIN_MS = 800;
 

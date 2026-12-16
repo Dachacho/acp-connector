@@ -2,7 +2,7 @@
 import { dom, el, svgIcon, state, toast, runtime } from './state.js';
 import { api } from './api.js';
 import { normalizeAttachments, normalizeQueueState, normalizeQueuedItems } from './normalize.js';
-import { appendUserMessage, attachEditButton, renderUserAttachments } from './timeline.js';
+import { appendUserMessage, attachEditButton, isWakeMessage, renderUserAttachments } from './timeline.js';
 import { markThreadRunning, setRunningUI } from './main.js';
 
 /* ---------------------------------------------------------------- queue */
@@ -30,12 +30,13 @@ export function applyUserMessageEvent(threadId, event) {
   const attachments = normalizeAttachments(event.attachments);
   if (!text && !attachments.length) return;
   const messageId = String(event.toolId || '');
+  const wake = isWakeMessage(text);
   if (messageId) {
     for (const child of dom.messagesInner.children) {
       if (child.classList?.contains('msg-user') && child.dataset?.messageId === messageId) return;
     }
   }
-  if (messageId && threadId === state.currentThreadId) {
+  if (messageId && threadId === state.currentThreadId && !wake) {
     const previous = dom.messagesInner.querySelector('.msg-edit-btn');
     const article = previous?.parentNode;
     if (article?.classList.contains('is-editing')) {
@@ -57,7 +58,7 @@ export function applyUserMessageEvent(threadId, event) {
       const existing = entry.node.querySelector?.('.msg-attachments');
       if (!existing) renderUserAttachments(entry.node, attachments);
     }
-    if (messageId && entry.node) {
+    if (messageId && entry.node && !wake) {
       attachEditButton(entry.node, { id: messageId, content: text, attachments });
     }
     return;
@@ -76,12 +77,12 @@ export function applyUserMessageEvent(threadId, event) {
       const existing = prevNode.querySelector?.('.msg-attachments');
       if (!existing) renderUserAttachments(prevNode, attachments);
     }
-    if (messageId) attachEditButton(prevNode, { id: messageId, content: text, attachments });
+    if (messageId && !wake) attachEditButton(prevNode, { id: messageId, content: text, attachments });
     return;
   }
   const node = appendUserMessage(text, false, attachments, activeTurnRoot);
   if (messageId && node?.dataset) node.dataset.messageId = messageId;
-  if (messageId && node) {
+  if (messageId && node && !wake) {
     attachEditButton(node, { id: messageId, content: text, attachments });
   }
 }
