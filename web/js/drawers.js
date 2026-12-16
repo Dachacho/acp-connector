@@ -341,26 +341,20 @@ export async function openCodeTarget(target) {
 
 function bucketTooltip(bucket) {
   const data = bucket || normalizeUsageBucket({});
-  const parts = [
+  return [
     `${data.turns} turn${data.turns === 1 ? '' : 's'}`,
     `in ${formatCompact(data.inputTokens)}`,
     `out ${formatCompact(data.outputTokens)}`,
-  ];
-  if (data.costUsd > 0) parts.push(formatCost(data.costUsd));
-  return parts.join(' · ');
+  ].join(' · ');
 }
 
 const expandedProviders = new Set();
-
-function usageCost(bucket) {
-  return bucket.costUsd > 0 ? formatCost(bucket.costUsd) : '—';
-}
 
 function buildUsageToday(summary) {
   const total = sumUsageBuckets(PROVIDER_ORDER.map(name => summary?.providers?.[name]?.today));
   const strip = el('section', 'usage-today');
   strip.appendChild(el('h3', '', 'Today'));
-  for (const [label, value] of [['Tokens', formatCompact(total.totalTokens)], ['Turns', formatCompact(total.turns)], ['Cost', usageCost(total)]]) {
+  for (const [label, value] of [['Tokens', formatCompact(total.totalTokens)], ['Turns', formatCompact(total.turns)]]) {
     const metric = el('div');
     metric.append(el('strong', '', value), el('span', '', label));
     strip.appendChild(metric);
@@ -406,10 +400,10 @@ export function buildUsageOverviewSection(summary) {
     const rows = [];
     for (const [label, key] of [
       ['Input', 'inputTokens'], ['Output', 'outputTokens'], ['Cache read', 'cachedReadTokens'],
-      ['Cache write', 'cachedWriteTokens'], ['Reasoning', 'thoughtTokens'], ['Turns', 'turns'], ['Cost', 'costUsd'],
+      ['Cache write', 'cachedWriteTokens'], ['Reasoning', 'thoughtTokens'], ['Turns', 'turns'],
     ]) {
       if (!buckets.some(bucket => bucket[key]) && !['inputTokens', 'outputTokens', 'turns'].includes(key)) continue;
-      const row = addRow(body, label, buckets, key === 'costUsd' ? usageCost : bucket => formatCompact(bucket[key]));
+      const row = addRow(body, label, buckets, bucket => formatCompact(bucket[key]));
       row.className = 'usage-detail';
       rows.push(row);
     }
@@ -430,9 +424,6 @@ export function buildUsageOverviewSection(summary) {
   const foot = el('tfoot');
   addRow(foot, 'Total tokens', totals, tokens);
   addRow(foot, 'Turns', totals, (bucket) => formatCompact(bucket.turns));
-  if (totals.some((bucket) => bucket.costUsd > 0)) {
-    addRow(foot, 'Cost', totals, usageCost);
-  }
   table.append(body, foot);
   return table;
 }

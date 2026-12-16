@@ -152,7 +152,29 @@ test('usage table compares the supplied provider totals across periods', () => {
   const table = app.buildUsageOverviewSection(summary);
   const values = (part) => Array.from(table.querySelector(part).querySelectorAll('td')).filter(cell => !cell.parentNode.hidden).map(cell => cell.textContent);
   assert.deepEqual(values('tbody'), ['12', '50', '0', '8', '0', '990', '7', '0', '0']);
-  assert.deepEqual(values('tfoot'), ['27', '50', '990', '4', '0', '0', '—', '—', '$2.50']);
+  assert.deepEqual(values('tfoot'), ['27', '50', '990', '4', '0', '0']);
+  assert.doesNotMatch(table.textContent, /Cost|\$/);
+});
+
+test('usage overview omits per-turn cost while quota budgets keep provider-reported dollars', () => {
+  const app = loadApp();
+  const summary = app.normalizeUsageSummary({ providers: {
+    acp: { today: { totalTokens: 1200, turns: 3, inputTokens: 900, outputTokens: 300, costUsd: 9.99 } },
+    opencode: {
+      quota: { plan: 'OpenCode Go', budgets: [{ id: 'bud_1', limitUsd: 50, spentUsd: 12.5 }] },
+    },
+  } });
+  const table = app.buildUsageOverviewSection(summary);
+  table.querySelector('button').dispatch('click');
+  const expanded = Array.from(table.querySelectorAll('.usage-detail')).filter(row => !row.hidden);
+  assert.ok(expanded.length > 0);
+  assert.doesNotMatch(table.textContent, /Cost|\$/);
+  for (const cell of table.querySelectorAll('td')) {
+    assert.doesNotMatch(cell.title || '', /\$/);
+  }
+
+  const quotas = app.buildUsageQuotasSection(summary);
+  assert.match(quotas.textContent, /\$12\.50 \/ \$50\.00/);
 });
 
 test('claude plan and limits render once in the Limits section', () => {
@@ -255,7 +277,8 @@ test('usage requests share work and update only the sidebar while closed', async
   dom.usageDrawer.hidden = false;
   dom.usageDrawer.setAttribute('aria-hidden', 'false');
   await app.loadUsage();
-  assert.equal(dom.usageBody.querySelector('.usage-today').textContent, 'Today128kTokens24Turns$1.82Cost');
+  assert.equal(dom.usageBody.querySelector('.usage-today').textContent, 'Today128kTokens24Turns');
+  assert.doesNotMatch(dom.usageBody.textContent, /Cost|\$/);
   app.setFetch(async () => { throw new Error('offline'); });
   await app.loadUsage();
   assert.match(dom.usageUpdated.textContent, /Refresh failed/);
