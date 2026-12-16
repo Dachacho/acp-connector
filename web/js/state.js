@@ -354,6 +354,19 @@ export function providerLabel(provider) {
   return key.charAt(0).toUpperCase() + key.slice(1);
 }
 
+/* Search aliases so `@claude`, `@codex`, `@opencode`, `@acp` and `@gemini`
+   all find the right provider groups from the mention picker. */
+export const PROVIDER_ALIASES = {
+  acp: 'antigravity acp agy gemini',
+  claude: 'claude anthropic',
+  opencode: 'opencode go',
+  codex: 'codex openai',
+};
+
+export function providerAliases(provider) {
+  return PROVIDER_ALIASES[String(provider || '').toLowerCase()] || '';
+}
+
 export function modelLabel(provider, id) {
   if (!id) return '';
   const idText = String(id);

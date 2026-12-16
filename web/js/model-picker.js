@@ -85,11 +85,106 @@ export function togglePin(group) {
   toast(pinned ? `Unpinned ${group.name}` : `Pinned ${group.name}`, 'info', 1600);
 }
 
-export function modelRow(group, index, onMention = null, mentionEffort = null) {
+function highlightRanges(text, parts) {
+  const value = String(text ?? '');
+  const lower = value.toLowerCase();
+  const ranges = [];
+  const add = (start, end) => {
+    if (end > start) ranges.push([start, end]);
+  };
+  const alnum = [];
+  for (let i = 0; i < lower.length; i += 1) {
+    if (/[a-z0-9]/.test(lower[i])) alnum.push({ ch: lower[i], i });
+  }
+  const compact = alnum.map(item => item.ch).join('');
+  for (const part of parts) {
+    if (!part) continue;
+    let from = 0;
+    let found = false;
+    while (true) {
+      const idx = lower.indexOf(part, from);
+      if (idx < 0) break;
+      add(idx, idx + part.length);
+      found = true;
+      from = idx + part.length;
+    }
+    if (found) continue;
+    const needle = part.replace(/[^a-z0-9]/g, '');
+    if (!needle) continue;
+    let fromCompact = 0;
+    while (true) {
+      const idx = compact.indexOf(needle, fromCompact);
+      if (idx < 0) break;
+      add(alnum[idx].i, alnum[idx + needle.length - 1].i + 1);
+      found = true;
+      fromCompact = idx + needle.length;
+    }
+    if (found) continue;
+    let j = 0;
+    const sub = [];
+    for (const item of alnum) {
+      if (j >= needle.length) break;
+      if (item.ch === needle[j]) {
+        sub.push([item.i, item.i + 1]);
+        j += 1;
+      }
+    }
+    if (j === needle.length) ranges.push(...sub);
+  }
+  if (!ranges.length) return [];
+  ranges.sort((a, b) => a[0] - b[0]);
+  const merged = [];
+  for (const [start, end] of ranges) {
+    const last = merged[merged.length - 1];
+    if (last && start <= last[1]) last[1] = Math.max(last[1], end);
+    else merged.push([start, end]);
+  }
+  return merged;
+}
+
+function renderHighlighted(container, text, parts) {
+  const value = String(text ?? '');
+  const ranges = highlightRanges(value, parts);
+  container.textContent = '';
+  if (!ranges.length) {
+    container.textContent = value;
+    return false;
+  }
+  const doc = container.ownerDocument || document;
+  let pos = 0;
+  for (const [start, end] of ranges) {
+    if (start > pos) container.appendChild(doc.createTextNode(value.slice(pos, start)));
+    container.appendChild(el('mark', 'mention-hit', value.slice(start, end)));
+    pos = end;
+  }
+  if (pos < value.length) container.appendChild(doc.createTextNode(value.slice(pos)));
+  return true;
+}
+
+function providerAliasMatches(group, parts) {
+  const hay = [
+    group.provider,
+    group.aliases || '',
+    providerLabel(group.provider),
+    PROVIDER_SECTIONS[group.provider] || '',
+  ].join(' ').toLowerCase();
+  return parts.some(part => hay.includes(part));
+}
+
+export function modelRow(group, index, onMention = null, mentionEffort = null, mentionQuery = '') {
   const select = onMention || chooseModel;
   const selectedGroup = !onMention && Boolean(groupForSelection(state.selection, [group]));
   const currentEffort = selectedGroup ? activeGroupEffort(group) : '';
+  const highlightParts = onMention
+    ? String(mentionQuery || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)
+    : [];
+  const pinned = onMention && state.pinnedModels.includes(group.key);
+  const recent = onMention && !pinned && state.recentModels.includes(group.key);
   const row = el('div', `model-row${selectedGroup ? ' is-selected' : ''}`);
+  if (onMention) {
+    row.classList.toggle('is-pinned', pinned);
+    row.classList.toggle('is-recent', recent);
+  }
   if (group.efforts.length > 4) row.classList.add('many-efforts');
   row.dataset.index = String(index);
   row.setAttribute('role', 'option');
@@ -99,7 +194,11 @@ export function modelRow(group, index, onMention = null, mentionEffort = null) {
   const glyph = svgIcon(group.provider, 'ic model-glyph');
   row.appendChild(glyph);
   const main = el('span', 'model-row-main');
-  main.appendChild(el('span', 'model-row-name', group.name));
+  const name = el('span', 'model-row-name');
+  let nameHighlighted = false;
+  if (onMention && highlightParts.length) nameHighlighted = renderHighlighted(name, group.name, highlightParts);
+  else name.textContent = group.name;
+  main.appendChild(name);
   main.title = group.baseId;
   row.appendChild(main);
   if (selectedGroup) row.appendChild(svgIcon('check', 'ic model-check'));
@@ -117,8 +216,15 @@ export function modelRow(group, index, onMention = null, mentionEffort = null) {
       pill.dataset.effort = key;
       pill.setAttribute('aria-pressed', String(currentEffort === key));
       pill.title = `${group.name} · ${EFFORT_LABELS[key] || key}`;
+      if (onMention) {
+        pill.addEventListener('mousedown', (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+        });
+      }
       pill.addEventListener('click', (event) => {
         event.stopPropagation();
+        if (onMention) event.preventDefault();
         select(model, group);
       });
       strip.appendChild(pill);
@@ -130,7 +236,34 @@ export function modelRow(group, index, onMention = null, mentionEffort = null) {
   }
 
   if (onMention) {
-    main.appendChild(el('small', 'mention-provider', providerLabel(group.provider)));
+    const meta = el('span', 'mention-meta');
+    const providerText = group.provider === 'acp'
+      ? (PROVIDER_SECTIONS[group.provider] || providerLabel(group.provider))
+      : providerLabel(group.provider);
+    const provider = el('small', 'mention-provider');
+    let highlighted = false;
+    if (highlightParts.length) highlighted = renderHighlighted(provider, providerText, highlightParts);
+    if (!highlighted) {
+      provider.textContent = providerText;
+      if (highlightParts.length && !nameHighlighted && providerAliasMatches(group, highlightParts)) {
+        provider.textContent = '';
+        provider.appendChild(el('mark', 'mention-hit', providerText));
+      }
+    }
+    meta.appendChild(provider);
+    if (pinned || recent) {
+      const cue = el('span', `mention-cue ${pinned ? 'is-pin' : 'is-recent'}`);
+      cue.title = pinned ? 'Pinned model' : 'Recently used';
+      cue.setAttribute('aria-label', cue.title);
+      if (pinned) {
+        cue.appendChild(svgIcon('star', 'ic mention-cue-ic'));
+      } else {
+        cue.appendChild(el('span', 'mention-cue-dot'));
+      }
+      cue.appendChild(el('span', 'mention-cue-text', pinned ? 'Pinned' : 'Recent'));
+      meta.appendChild(cue);
+    }
+    main.appendChild(meta);
   } else {
     const saved = [...group.variants.values()].find(model =>
       model.provider === state.defaultDelegateProvider && model.id === state.defaultDelegateModel);

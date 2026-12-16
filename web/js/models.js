@@ -1,5 +1,5 @@
 /* acp-connector web UI — models module. Native ES module, zero build step. */
-import { EFFORTS, EFFORT_LABELS, EFFORT_ORDER, PROVIDER_ORDER, PROVIDER_SECTIONS, providerLabel, state } from './state.js';
+import { EFFORTS, EFFORT_LABELS, EFFORT_ORDER, PROVIDER_ORDER, PROVIDER_SECTIONS, providerAliases, providerLabel, state } from './state.js';
 
 export function prettifyModelId(id) {
   const tail = String(id || '').split('/').filter(Boolean).pop() || '';
@@ -96,6 +96,7 @@ export function modelGroups() {
         provider: model.provider,
         baseId,
         name: '',
+        aliases: providerAliases(model.provider),
         variants: new Map(),
       };
       groups.set(key, group);
@@ -120,6 +121,7 @@ export function modelGroups() {
       group.provider,
       PROVIDER_SECTIONS[group.provider] || '',
       providerLabel(group.provider),
+      group.aliases || '',
       ...[...group.variants.values()].flatMap((model) => [model.id, model.label]),
     ].join(' ').toLowerCase();
     out.push(group);

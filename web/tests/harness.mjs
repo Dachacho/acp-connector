@@ -204,6 +204,28 @@ class FakeNode {
 
   select() {}
 
+  setRangeText(replacement, start, end, selectionMode = 'preserve') {
+    const value = String(this.value ?? '');
+    const from = start === undefined ? (this.selectionStart ?? 0) : start;
+    const to = end === undefined ? (this.selectionEnd ?? from) : end;
+    this.value = value.slice(0, from) + String(replacement ?? '') + value.slice(to);
+    const caret = from + String(replacement ?? '').length;
+    if (selectionMode === 'end' || selectionMode === 'select' || this.selectionStart !== undefined) {
+      this.selectionStart = caret;
+      this.selectionEnd = caret;
+    }
+  }
+
+  setSelectionRange(start, end) {
+    this.selectionStart = start;
+    this.selectionEnd = end;
+  }
+
+  dispatchEvent(event) {
+    this.dispatch(event?.type || '', event || {});
+    return true;
+  }
+
   cloneNode() {
     throw new Error('cloneNode is not implemented by the test shim');
   }
@@ -293,6 +315,12 @@ export function loadApp() {
     TextEncoder,
     TextDecoder,
     EventSource: class {},
+    Event: class {
+      constructor(type, init) {
+        this.type = type;
+        Object.assign(this, init || {});
+      }
+    },
     requestAnimationFrame: (fn) => { timers.push(fn); return timers.length; },
     cancelAnimationFrame: () => {},
     setTimeout: (fn) => { timers.push(fn); return timers.length; },
@@ -307,7 +335,7 @@ export function loadApp() {
   sandbox.window.document = document;
 
   const exposure = [
-    'submittedMentions', 'storeMentions', 'mentionGroups', 'cycleEffort', 'loadPrefs', 'handlePromptKey', 'isNewThreadShortcut', 'isEditableTarget', 'NEW_THREAD_HINT', 'renderMarkdown', 'renderMarkdownInto', 'renderInline', 'renderListBlock',
+    'submittedMentions', 'storeMentions', 'mentionGroups', 'resolveMentionQuery', 'parseMentionQuery', 'updateMentions', 'handleMentionKey', 'closeMentions', 'cycleEffort', 'loadPrefs', 'handlePromptKey', 'isNewThreadShortcut', 'isEditableTarget', 'NEW_THREAD_HINT', 'renderMarkdown', 'renderMarkdownInto', 'renderInline', 'renderListBlock',
     'splitTableRow', 'highlightCode', 'codeBlock', 'shouldHighlightLine',
     'splitMarkdownText', 'renderMarkdownIncremental', 'createStreamMarkdownCache',
     'appendTurnText', 'scheduleTurnRender', 'finishTurn', 'disposeTurn', 'flushTurnThought',

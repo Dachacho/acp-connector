@@ -158,7 +158,10 @@
       <form class="composer" id="composer" autocomplete="off">
         <div class="composer-shell" id="composerShell">
           <div class="queue-bar" id="queueBar" role="region" aria-label="Queued prompts" hidden></div>
-          <div class="slash-pop" id="mentionPop" role="listbox" aria-label="Model references" hidden></div>
+          <div class="slash-pop mention-pop" id="mentionPop" role="listbox" aria-label="Model references" hidden>
+            <div class="mention-list" id="mentionList"></div>
+            <div class="mention-foot" id="mentionFoot" hidden></div>
+          </div>
           <div class="slash-pop" id="slashPop" role="listbox" aria-label="Slash commands and skills" hidden></div>
           <div class="handoff-bar" id="handoffBar" hidden>
             <button class="handoff-pill" id="handoffPill" type="button" aria-expanded="false" aria-controls="handoffText" title="Show exactly what the next model will receive"></button>

@@ -815,7 +815,7 @@ export function cacheDom() {
     'wrapCodeBtn', 'copyCodeBtn', 'openExternalBtn', 'closeCodeBtn', 'toasts',
     'questionOverlay', 'questionModal', 'questionTitle',
     'questionBody', 'submitQuestionBtn', 'cancelQuestionBtn', 'closeQuestionBtn',
-    'mentionPop', 'slashPop', 'ctxMeter', 'ctxFill', 'ctxText', 'handoffBar', 'handoffPill', 'handoffText',
+    'mentionPop', 'mentionList', 'mentionFoot', 'slashPop', 'ctxMeter', 'ctxFill', 'ctxText', 'handoffBar', 'handoffPill', 'handoffText',
     'gitMenuBtn', 'gitMenuPop', 'diffBtn', 'diffBadge', 'diffDrawer', 'diffBody', 'diffTotals', 'closeDiffBtn', 'refreshDiffBtn',
     'usageDrawer', 'usageBody',
     'refreshUsageBtn', 'closeUsageBtn',
