@@ -262,8 +262,11 @@ export function threadRow(thread) {
 
 let threadMenuEl = null;
 let threadMenuDismiss = null;
+/* What the open menu was built for; its items (Resolve vs Reopen) depend on it. */
+let threadMenuFor = null;
 
 export function closeThreadMenu() {
+  threadMenuFor = null;
   if (threadMenuEl) {
     threadMenuEl.remove();
     threadMenuEl = null;
@@ -271,6 +274,17 @@ export function closeThreadMenu() {
   if (threadMenuDismiss) {
     document.removeEventListener('click', threadMenuDismiss);
     threadMenuDismiss = null;
+  }
+}
+
+/* A background list refresh keeps an open menu: closing it there made the
+   menu vanish under the user's tap whenever an SSE update landed. Close it
+   only when its thread is gone or changed in a way its items depend on. */
+function closeStaleThreadMenu() {
+  if (!threadMenuEl || !threadMenuFor) return;
+  const thread = state.threads.find((item) => item.id === threadMenuFor.id);
+  if (!thread || !!thread.resolved !== threadMenuFor.resolved || (thread.parentId || '') !== threadMenuFor.parentId) {
+    closeThreadMenu();
   }
 }
 
@@ -313,6 +327,7 @@ export function openThreadMenu(id, anchor) {
   } catch { /* fixed fallback position */ }
 
   threadMenuEl = menu;
+  threadMenuFor = { id, resolved: !!thread.resolved, parentId: thread.parentId || '' };
   menu.querySelector('.thread-menu-item')?.focus();
   threadMenuDismiss = () => closeThreadMenu();
   setTimeout(() => {
@@ -326,7 +341,7 @@ export function renderThreads() {
   if (!sidebarHintsInitialized && (dom.newThreadKbd || dom.threadSearchKbd)) initSidebarHints();
   /* A background refresh (SSE, poll) must not clobber an in-progress inline
      rename; the rename's own finish path removes the input and re-renders. */
-  closeThreadMenu();
+  closeStaleThreadMenu();
   if (dom.threadList?.querySelector('.thread-rename') || dom.resolvedList?.querySelector('.thread-rename')) return;
   dom.threadList.replaceChildren();
   dom.resolvedList?.replaceChildren();

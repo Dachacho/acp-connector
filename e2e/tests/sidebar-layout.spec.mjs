@@ -41,4 +41,31 @@ test.describe('touch sidebar', () => {
       return rowEl && toggleEl ? rowEl.getBoundingClientRect().top - toggleEl.getBoundingClientRect().top : null;
     })).toBeGreaterThan(0);
   });
+
+  test('an open row menu survives a background sidebar refresh', async ({ page, app }) => {
+    await app.open();
+    await app.newThread('menu refresh');
+    await app.expectSettled();
+    const id = await page.locator('.thread-open').first().getAttribute('data-id');
+    await page.locator('.thread-menu-btn').tap();
+    const resolve = page.getByRole('menuitem', { name: 'Resolve' });
+    await expect(resolve).toBeVisible();
+
+    // Rename through the API, then make the app reload and redraw the list.
+    await page.evaluate(async (threadId) => {
+      await fetch(`/api/threads/${threadId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'Renamed elsewhere' }),
+      });
+      window.dispatchEvent(new Event('online'));
+    }, id);
+    await expect(page.locator('.thread-title')).toHaveText('Renamed elsewhere');
+
+    await expect(page.locator('.thread-menu')).toBeVisible();
+    await resolve.tap();
+    await expect(page.locator('.thread-menu')).toHaveCount(0);
+    await page.locator('.resolved-toggle').tap();
+    await expect(page.locator('#resolvedList .thread-row')).toContainText('Renamed elsewhere');
+  });
 });
