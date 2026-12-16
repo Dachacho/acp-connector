@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Dachacho/acp-connector/internal/mcp"
+	"github.com/Dachacho/acp-connector/internal/store"
 )
 
 // Delegated tasks are asynchronous: the parent is told to end its turn, and
@@ -112,54 +113,88 @@ func (s *Server) maybeWake(task *delegateTask) {
 	s.deliverWakes(task.parentID)
 }
 
+// wakeLaunchHook, when non-nil, overrides wake turn launching so tests can
+// deterministically interleave a racing turn finishing with wake delivery.
+var wakeLaunchHook func(s *Server, thread *store.Thread, providerName, model, content string) error
+
+func wakeLaunchPrompt(s *Server, thread *store.Thread, providerName, model, content string) error {
+	if wakeLaunchHook != nil {
+		return wakeLaunchHook(s, thread, providerName, model, content)
+	}
+	_, _, err := s.launchPrompt(context.Background(), thread, providerName, model, content, nil, "", nil)
+	return err
+}
+
 // deliverWakes starts a parent turn carrying every owed result. A busy parent
 // keeps them pending; its turn end calls this again.
 func (s *Server) deliverWakes(parentID string) {
-	s.mu.Lock()
-	pending := s.wakes[parentID]
-	_, gone := s.deleted[parentID]
-	if len(pending) == 0 || s.closed || gone || s.turns[parentID] != nil {
-		if gone {
-			delete(s.wakes, parentID)
-		}
-		s.mu.Unlock()
-		return
-	}
-	delete(s.wakes, parentID)
-	s.mu.Unlock()
-
-	owed := pending[:0]
-	for _, task := range pending {
-		if task.owed() {
-			owed = append(owed, task)
-		}
-	}
-	if len(owed) == 0 {
-		return
-	}
-	thread, err := s.store.GetThread(parentID)
-	if err != nil {
-		return
-	}
-	name, model := s.resolveThreadProviderModel(thread, "", "")
-	if s.providers[name] == nil {
-		s.logger.Printf("wake %s: provider %q unavailable", parentID, name)
-		return
-	}
-	_, _, err = s.launchPrompt(context.Background(), thread, name, model, wakeMessage(owed), nil, "", nil)
-	if errors.Is(err, errTurnRunning) {
-		// Another turn won the slot; its end delivers these.
+	for {
 		s.mu.Lock()
-		s.wakes[parentID] = append(owed, s.wakes[parentID]...)
+		pending := s.wakes[parentID]
+		_, gone := s.deleted[parentID]
+		if len(pending) == 0 || s.closed || gone || s.turns[parentID] != nil {
+			if gone {
+				delete(s.wakes, parentID)
+			}
+			s.mu.Unlock()
+			return
+		}
+		delete(s.wakes, parentID)
 		s.mu.Unlock()
+
+		owed := pending[:0]
+		for _, task := range pending {
+			if task.owed() {
+				owed = append(owed, task)
+			}
+		}
+		if len(owed) == 0 {
+			return
+		}
+		thread, err := s.store.GetThread(parentID)
+		if err != nil {
+			return
+		}
+		name, model := s.resolveThreadProviderModel(thread, "", "")
+		if s.providers[name] == nil {
+			s.logger.Printf("wake %s: provider %q unavailable", parentID, name)
+			return
+		}
+		if err := s.prepareThreadWorktree(context.Background(), thread); err != nil {
+			s.logger.Printf("wake %s: %v", parentID, err)
+			return
+		}
+		err = wakeLaunchPrompt(s, thread, name, model, wakeMessage(owed))
+		if errors.Is(err, errTurnRunning) {
+			// Another turn won the slot. Requeue these results; if that turn
+			// already finished (and its own end-of-turn pass ran before the
+			// requeue) retry immediately so they are never stranded.
+			s.mu.Lock()
+			if s.closed {
+				s.mu.Unlock()
+				return
+			}
+			if _, gone := s.deleted[parentID]; gone {
+				delete(s.wakes, parentID)
+				s.mu.Unlock()
+				return
+			}
+			s.wakes[parentID] = append(owed, s.wakes[parentID]...)
+			if s.turns[parentID] != nil {
+				s.mu.Unlock()
+				return
+			}
+			s.mu.Unlock()
+			continue
+		}
+		if err != nil {
+			s.logger.Printf("wake %s: %v", parentID, err)
+			return
+		}
+		for _, task := range owed {
+			task.markDelivered()
+		}
 		return
-	}
-	if err != nil {
-		s.logger.Printf("wake %s: %v", parentID, err)
-		return
-	}
-	for _, task := range owed {
-		task.markDelivered()
 	}
 }
 

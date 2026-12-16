@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -254,6 +255,67 @@ func TestStopOnParentSuppressesWake(t *testing.T) {
 	resp.Body.Close()
 	close(h.release["child-e"])
 	h.expectNoWake(t)
+}
+
+func TestDeliverWakesRetriesWhenRacingTurnFinishes(t *testing.T) {
+	env := newTestEnv(t, "")
+	parent := env.createThread(t, map[string]any{
+		"title":    "Parent",
+		"cwd":      t.TempDir(),
+		"provider": store.ProviderOpenCode,
+		"model":    store.DefaultOpenCodeModel,
+	})
+	task := newDelegateTask(parent.ID, store.ProviderOpenCode, store.DefaultOpenCodeModel, "child-race")
+	task.mu.Lock()
+	task.status = "done"
+	task.summary = "finished while racing"
+	task.mu.Unlock()
+
+	env.server.mu.Lock()
+	env.server.wakes[parent.ID] = []*delegateTask{task}
+	env.server.mu.Unlock()
+
+	previous := wakeLaunchHook
+	t.Cleanup(func() { wakeLaunchHook = previous })
+	var mu sync.Mutex
+	attempts := 0
+	wakeLaunchHook = func(s *Server, thread *store.Thread, providerName, model, content string) error {
+		mu.Lock()
+		attempts++
+		attempt := attempts
+		mu.Unlock()
+		if attempt == 1 {
+			// The competing turn won the slot, then finished and ran its own
+			// end-of-turn deliverWakes after this attempt had dequeued the
+			// result but before it requeued it.
+			return errTurnRunning
+		}
+		if !strings.Contains(content, wakePrefix) || !strings.Contains(content, "finished while racing") {
+			t.Errorf("retry wake content = %q, want prefix and task summary", content)
+		}
+		return nil
+	}
+
+	env.server.deliverWakes(parent.ID)
+
+	mu.Lock()
+	gotAttempts := attempts
+	mu.Unlock()
+	if gotAttempts != 2 {
+		t.Fatalf("wake launch attempts = %d, want 2 (retry after racing turn finished)", gotAttempts)
+	}
+	task.mu.Lock()
+	delivered := task.delivered
+	task.mu.Unlock()
+	if !delivered {
+		t.Fatal("task was not marked delivered after retry")
+	}
+	env.server.mu.Lock()
+	pending := len(env.server.wakes[parent.ID])
+	env.server.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("pending wakes = %d, want 0", pending)
+	}
 }
 
 func TestWakeBatchesSiblingsForBusyParent(t *testing.T) {

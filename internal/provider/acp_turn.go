@@ -71,6 +71,15 @@ func (t *acpTurn) ensureToolMaps() {
 
 func (t *acpTurn) hasActiveTools() bool { return len(t.activeTools) > 0 }
 
+// isACPToolTerminal reports whether an ACP tool-call status ends the call.
+func isACPToolTerminal(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "completed", "failed", "cancelled", "canceled", "error":
+		return true
+	}
+	return false
+}
+
 func (t *acpTurn) text() string { return t.builder.String() }
 
 type acpUpdatePayload struct {
@@ -215,7 +224,7 @@ func (t *acpTurn) handleToolUpdate(u acpUpdatePayload, initial bool) {
 		return
 	}
 
-	terminal := u.Status == "completed" || u.Status == "failed"
+	terminal := isACPToolTerminal(u.Status)
 	if initial || (!terminal && !t.toolStarted[id]) {
 		t.startTool(u)
 	} else if !terminal && id != "" {

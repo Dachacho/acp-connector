@@ -1498,6 +1498,86 @@ func TestACPTransportExitClearsSessions(t *testing.T) {
 	}
 }
 
+func TestACPToolTerminalStatusClearsActiveTools(t *testing.T) {
+	for _, status := range []string{"cancelled", "error"} {
+		t.Run(status, func(t *testing.T) {
+			conn := newFakeACPConn(t)
+			prov := NewACP(ACPConfig{
+				CommandFactory:  func() (*ACPTransport, error) { return conn.transport(), nil },
+				IdleTimeout:     time.Hour,
+				TurnIdleTimeout: 100 * time.Millisecond,
+				TurnSilentCap:   time.Hour,
+			})
+			defer prov.Close()
+
+			_, resultCh := startACPSend(prov, SendParams{CWD: "/tmp/tool-terminal", Prompt: "run"})
+			conn.handleInitialize(t)
+			conn.handleSessionNew(t, "/tmp/tool-terminal", "")
+			prompt := conn.next(t)
+			if prompt.Method != "session/prompt" {
+				t.Fatalf("request method = %q, want session/prompt", prompt.Method)
+			}
+			conn.notify("session/update", acpUpdate("tool_call", map[string]any{
+				"toolCallId": "tool-1",
+				"name":       "run_command",
+				"status":     "in_progress",
+				"args":       map[string]any{"CommandLine": "echo hi"},
+			}))
+			conn.notify("session/update", acpUpdate("tool_call_update", map[string]any{
+				"toolCallId": "tool-1",
+				"name":       "run_command",
+				"status":     status,
+			}))
+
+			res := waitACPResult(t, resultCh)
+			if res.err == nil || !strings.Contains(res.err.Error(), "idle") {
+				t.Fatalf("Send error = %v, want an idle timeout after terminal tool status %q", res.err, status)
+			}
+			if msg := conn.next(t); msg.Method != "session/cancel" {
+				t.Fatalf("request method = %q, want session/cancel", msg.Method)
+			}
+		})
+	}
+}
+
+func TestACPTurnStuckToolReleasedAfterSilentCap(t *testing.T) {
+	conn := newFakeACPConn(t)
+	const silentCap = 150 * time.Millisecond
+	prov := NewACP(ACPConfig{
+		CommandFactory:  func() (*ACPTransport, error) { return conn.transport(), nil },
+		IdleTimeout:     time.Hour,
+		TurnIdleTimeout: 20 * time.Millisecond,
+		TurnSilentCap:   silentCap,
+	})
+	defer prov.Close()
+
+	startedAt := time.Now()
+	_, resultCh := startACPSend(prov, SendParams{CWD: "/tmp/stuck-tool", Prompt: "run"})
+	conn.handleInitialize(t)
+	conn.handleSessionNew(t, "/tmp/stuck-tool", "")
+	prompt := conn.next(t)
+	if prompt.Method != "session/prompt" {
+		t.Fatalf("request method = %q, want session/prompt", prompt.Method)
+	}
+	conn.notify("session/update", acpUpdate("tool_call", map[string]any{
+		"toolCallId": "tool-stuck",
+		"name":       "run_command",
+		"status":     "in_progress",
+		"args":       map[string]any{"CommandLine": "sleep infinity"},
+	}))
+
+	res := waitACPResult(t, resultCh)
+	if res.err == nil || !strings.Contains(res.err.Error(), "idle") {
+		t.Fatalf("Send error = %v, want an idle timeout after the silent cap", res.err)
+	}
+	if elapsed := time.Since(startedAt); elapsed < silentCap {
+		t.Fatalf("Send returned after %s, before silent cap %s", elapsed, silentCap)
+	}
+	if msg := conn.next(t); msg.Method != "session/cancel" {
+		t.Fatalf("request method = %q, want session/cancel", msg.Method)
+	}
+}
+
 func TestACPTurnIdleTimeoutAborts(t *testing.T) {
 	conn := newFakeACPConn(t)
 	prov := NewACP(ACPConfig{

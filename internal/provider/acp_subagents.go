@@ -60,7 +60,7 @@ func (t *acpTurn) handleInvokeSubagent(u acpUpdatePayload) {
 		invoke.prompt = prompt
 	}
 
-	terminal := u.Status == "completed" || u.Status == "failed"
+	terminal := isACPToolTerminal(u.Status)
 	if !terminal {
 		// The invocation itself is represented by the subagent card once it
 		// completes; never emit a flat parent tool row for it.
@@ -103,7 +103,7 @@ func (t *acpTurn) handleInvokeSubagent(u acpUpdatePayload) {
 func (t *acpTurn) handleNativeSubagentTool(u acpUpdatePayload, subID, callID, name string) {
 	sub := t.ensureNativeSubagent(subID)
 	fullID := strings.TrimSpace(u.ToolCallID)
-	terminal := u.Status == "completed" || u.Status == "failed"
+	terminal := isACPToolTerminal(u.Status)
 
 	summary := summarizeToolArgs(u.Args, acpToolArgKeys...)
 	if summary == "" {

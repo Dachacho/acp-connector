@@ -17,7 +17,10 @@ import (
 
 const (
 	defaultACPIdleTimeout = 10 * time.Minute
-	defaultACPAppDataDir  = ".acp-appdata"
+	// defaultACPTurnSilentCap bounds how long a turn may stay silent with an
+	// active tool call before it is treated as wedged and released.
+	defaultACPTurnSilentCap = 30 * time.Minute
+	defaultACPAppDataDir    = ".acp-appdata"
 	// acpMaxLineBytes is a safety cap, not a protocol limit: tool outputs can
 	// be several megabytes and must not stop the reader (or orphan the child).
 	acpMaxLineBytes = 16 * 1024 * 1024
@@ -85,6 +88,9 @@ type ACPConfig struct {
 	// TurnIdleTimeout aborts one turn after this long with no session updates.
 	// Defaults to 4m; tests inject short values. SendParams.Busy suspends it.
 	TurnIdleTimeout time.Duration
+	// TurnSilentCap bounds how long a turn with active tool calls may stay
+	// silent before it is treated as wedged and released. Defaults to 30m.
+	TurnSilentCap time.Duration
 	// WriteTimeout bounds one stdin write (default 10s); DrainWait bounds the
 	// wait for a released turn's prompt to finish (default 60s). Tests inject
 	// short values.
@@ -279,6 +285,13 @@ func NewACP(cfg ACPConfig) *ACPProvider {
 
 // Name implements Provider.
 func (o *ACPProvider) Name() string { return o.cfg.Name }
+
+func (o *ACPProvider) turnSilentCap() time.Duration {
+	if o.cfg.TurnSilentCap > 0 {
+		return o.cfg.TurnSilentCap
+	}
+	return defaultACPTurnSilentCap
+}
 
 // Capabilities implements CapableProvider.
 func (o *ACPProvider) Capabilities() Capabilities {
@@ -602,6 +615,7 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 
 	idle := time.NewTimer(o.cfg.TurnIdleTimeout)
 	defer idle.Stop()
+	lastUpdateAt := time.Now()
 	var cancelWait <-chan time.Time
 	var cancelTimer *time.Timer
 	defer func() {
@@ -674,9 +688,16 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 			release()
 			return sessionID, turn.text(), turn.summaries, ctx.Err()
 		case <-idle.C:
-			if turn.hasActiveTools() || (p.Busy != nil && p.Busy()) {
-				// A running tool call or long blocking MCP call (ask_question,
-				// bounded task wait) is in flight: silence is expected.
+			if p.Busy != nil && p.Busy() {
+				// A long blocking MCP call (ask_question, bounded task wait)
+				// is in flight: silence is expected for as long as it runs.
+				lastUpdateAt = time.Now()
+				idle.Reset(o.cfg.TurnIdleTimeout)
+				continue
+			}
+			if turn.hasActiveTools() && time.Since(lastUpdateAt) < o.turnSilentCap() {
+				// A running tool call is in flight, but a wedged one must not
+				// hold the parent turn forever: cap the silent wait.
 				idle.Reset(o.cfg.TurnIdleTimeout)
 				continue
 			}
@@ -685,6 +706,7 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 			return sessionID, turn.text(), turn.summaries,
 				fmt.Errorf("acp: turn idle for %s with no updates", o.cfg.TurnIdleTimeout)
 		case env := <-updates:
+			lastUpdateAt = time.Now()
 			idle.Reset(o.cfg.TurnIdleTimeout)
 			turn.applyEnvelope(env)
 		case resp := <-responses:

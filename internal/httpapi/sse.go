@@ -16,7 +16,7 @@ import (
 const (
 	sseHeartbeat       = 15 * time.Second
 	sseReplayBytes     = 1 << 20 // replay ring budget per thread
-	sseSubscriberQueue = 256
+	sseSubscriberQueue = 1024
 	// maxSSEClients caps concurrent SSE subscribers across the whole server.
 	maxSSEClients = 64
 	// sseRingCompactMin is the minimum number of evicted head slots before the
@@ -26,7 +26,7 @@ const (
 
 var (
 	sseConnectedFrame = []byte(": connected\n\n")
-	sseHeartbeatFrame = []byte(": heartbeat\n\n")
+	sseHeartbeatFrame = []byte("event: ping\ndata: {}\n\n")
 )
 
 // --- hub ----------------------------------------------------------------
@@ -315,6 +315,25 @@ func (s *Server) releaseSSEClient() {
 	s.mu.Unlock()
 }
 
+// writeSSEFrame writes one live frame, framing it on the defensive slow path
+// when hub.publish did not prebuild its wire bytes.
+func writeSSEFrame(w http.ResponseWriter, frame hubEvent, threadID string) error {
+	wire := frame.wire
+	if len(wire) == 0 {
+		event := frame.StreamEvent
+		if event.ThreadID == "" {
+			event.ThreadID = threadID
+		}
+		var err error
+		wire, _, err = encodeSSEFrame(frame.Seq, event)
+		if err != nil {
+			return err
+		}
+	}
+	_, err := w.Write(wire)
+	return err
+}
+
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if s.isClosed() {
 		writeError(w, http.StatusServiceUnavailable, errServerClosed.Error())
@@ -404,21 +423,25 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			if !open {
 				return
 			}
-			wire := frame.wire
-			if len(wire) == 0 {
-				// Defensive slow path for frames not built by hub.publish.
-				event := frame.StreamEvent
-				if event.ThreadID == "" {
-					event.ThreadID = id
-				}
-				var err error
-				wire, _, err = encodeSSEFrame(frame.Seq, event)
-				if err != nil {
-					continue
-				}
-			}
-			if _, err := w.Write(wire); err != nil {
+			if err := writeSSEFrame(w, frame, id); err != nil {
 				return
+			}
+			// Coalesce a burst: drain up to 31 more immediately available
+			// frames and flush them together instead of one syscall per event.
+		drain:
+			for i := 0; i < 31; i++ {
+				select {
+				case next, open := <-sub.events:
+					if !open {
+						flusher.Flush()
+						return
+					}
+					if err := writeSSEFrame(w, next, id); err != nil {
+						return
+					}
+				default:
+					break drain
+				}
 			}
 			flusher.Flush()
 		case <-ticker.C:

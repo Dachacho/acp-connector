@@ -21,7 +21,7 @@ func (b *sessionBroker[T]) subscribe(sessionID string) (<-chan T, func()) {
 	}
 	b.nextID++
 	id := b.nextID
-	ch := make(chan T, 256)
+	ch := make(chan T, 1024)
 	if b.subs[sessionID] == nil {
 		b.subs[sessionID] = make(map[uint64]chan T)
 	}

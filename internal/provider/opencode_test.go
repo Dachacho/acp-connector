@@ -1122,7 +1122,7 @@ func TestOpenCodeDispatchKeepsTerminalEventOnFullQueue(t *testing.T) {
 	defer unsubscribe()
 
 	data, _ := json.Marshal(map[string]any{"sessionID": "ses_full"})
-	for i := 0; i < 256; i++ {
+	for i := 0; i < 1024; i++ {
 		p.dispatch(openCodeEvent{Type: "session.text.delta", Data: data})
 	}
 	p.dispatch(openCodeEvent{Type: "session.execution.succeeded", Data: data})
@@ -1134,8 +1134,8 @@ func TestOpenCodeDispatchKeepsTerminalEventOnFullQueue(t *testing.T) {
 		received++
 		last = ev.Type
 	}
-	if received != 256 {
-		t.Fatalf("received %d events, want a bounded queue of 256", received)
+	if received != 1024 {
+		t.Fatalf("received %d events, want a bounded queue of 1024", received)
 	}
 	if last != "session.execution.succeeded" {
 		t.Errorf("last event = %q, want the terminal event", last)
@@ -2005,7 +2005,7 @@ func TestOpenCodeDispatchKeepsFormEventOnFullQueue(t *testing.T) {
 	defer unsubscribe()
 
 	data, _ := json.Marshal(map[string]any{"sessionID": "ses_full_form"})
-	for i := 0; i < 256; i++ {
+	for i := 0; i < 1024; i++ {
 		p.dispatch(openCodeEvent{Type: "session.text.delta", Data: data})
 	}
 	formData, _ := json.Marshal(map[string]any{
@@ -2020,8 +2020,8 @@ func TestOpenCodeDispatchKeepsFormEventOnFullQueue(t *testing.T) {
 		received++
 		last = ev.Type
 	}
-	if received != 256 {
-		t.Fatalf("received %d events, want a bounded queue of 256", received)
+	if received != 1024 {
+		t.Fatalf("received %d events, want a bounded queue of 1024", received)
 	}
 	if last != "form.created" {
 		t.Errorf("last event = %q, want form.created", last)
