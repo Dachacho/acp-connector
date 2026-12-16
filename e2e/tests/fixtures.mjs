@@ -189,6 +189,13 @@ export const test = base.extend({
         return match ? match[0] : '';
       },
       async expectSettled() {
+        // Right after a send, nothing streams yet and Cancel is not shown, so
+        // the checks below would pass before the turn even starts. Wait until
+        // the newest message is no longer the user's own bubble first.
+        await expect.poll(() => page.evaluate(() => {
+          const msgs = document.querySelectorAll('#messagesInner .msg');
+          return msgs.length === 0 || !msgs[msgs.length - 1].classList.contains('msg-user');
+        })).toBe(true);
         await expect(page.locator('.msg-assistant.is-streaming')).toHaveCount(0);
         await expect(page.locator('#cancelBtn')).toBeHidden();
         await expect(page.locator('#promptInput')).toBeEnabled();
