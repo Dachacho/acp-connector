@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ramen: electron ate my 8 gb mac</title>
+<meta name="description" content="one 14 MB go binary, ~15 MB of ram: claude code, codex, gemini and opencode side by side in your browser, on the subs you already pay for.">
+<meta property="og:title" content="ramen: electron ate my 8 gb mac. so i made ramen.">
+<meta property="og:description" content="one 14 MB go binary, ~15 MB of ram: claude code, codex, gemini and opencode side by side in your browser, on the subs you already pay for.">
+<meta property="og:type" content="website">
+<meta name="theme-color" content="#14120f">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<style>
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("jetbrains-mono.woff2") format("woff2");
+  font-weight: 100 800;
+  font-display: swap;
+}
+:root {
+  --bg: #14120f;
+  --panel: #1d1a16;
+  --line: #3a342c;
+  --text: #f3ebdd;
+  --dim: #bdb3a3;
+  --faint: #a39a8b;
+  --chili: #e2502f;
+  --chili-ink: #fff8ee;
+  --amber: #f0b24a;
+  --paper: #f4eee2;
+  --paper-ink: #1a1814;
+  --paper-dim: #5c574d;
+  --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+* { box-sizing: border-box; }
+html { background: var(--bg); color: var(--text); font: 16px/1.6 var(--mono); -webkit-text-size-adjust: 100%; }
+body { margin: 0; }
+a { color: var(--text); text-underline-offset: 3px; }
+a:hover { color: var(--amber); }
+:focus-visible { outline: 2px solid var(--amber); outline-offset: 3px; border-radius: 4px; }
+.wrap { width: min(1120px, 100% - 48px); margin: 0 auto; }
+
+/* header */
+.top { display: flex; align-items: center; justify-content: space-between; padding: 28px 0; }
+.brand { display: flex; align-items: center; gap: 12px; font-size: 24px; font-weight: 800; letter-spacing: -0.02em; text-decoration: none; }
+.brand svg { width: 34px; height: 34px; }
+.top nav { display: flex; gap: 24px; font-size: 15px; }
+.top nav a { text-decoration: none; }
+
+/* hero */
+.hero { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 64px; align-items: center; padding: 48px 0 88px; }
+.prompt { color: var(--faint); font-size: 15px; margin: 0 0 20px; }
+.prompt b { color: var(--amber); font-weight: 400; }
+h1 { margin: 0; font-size: clamp(38px, 6vw, 60px); line-height: 1.06; font-weight: 800; letter-spacing: -0.03em; }
+h1 em { font-style: normal; color: var(--chili); }
+.lede { margin: 24px 0 0; max-width: 34em; font-size: 17px; color: var(--dim); }
+.install { display: flex; align-items: center; gap: 14px; margin-top: 32px; max-width: 620px; padding: 14px 14px 14px 20px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+.install code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; font: 14px/1.5 var(--mono); scrollbar-width: none; }
+.install code::-webkit-scrollbar { display: none; }
+.install code::before { content: "$ "; color: var(--amber); }
+.copy { flex: none; min-height: 36px; padding: 0 14px; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: var(--text); font: 500 13px var(--mono); cursor: pointer; }
+.copy:hover { border-color: var(--faint); }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 24px; margin-top: 28px; }
+.btn { display: inline-flex; align-items: center; min-height: 48px; padding: 0 22px; border-radius: 999px; background: var(--chili); color: var(--chili-ink); font-weight: 700; text-decoration: none; }
+.btn:hover { color: var(--chili-ink); filter: brightness(1.08); }
+.alt { color: var(--faint); font-size: 14px; }
+.alt code { color: var(--dim); overflow-wrap: anywhere; }
+
+/* receipt */
+.receipt { justify-self: end; width: 100%; padding: 30px 32px 28px; background: var(--paper); color: var(--paper-ink); font-size: 15px; transform: rotate(1.8deg); box-shadow: 0 28px 70px rgba(0, 0, 0, 0.55); }
+.receipt header { text-align: center; }
+.receipt .name { display: block; font-size: 24px; font-weight: 800; letter-spacing: 0.14em; }
+.receipt .sub { display: block; font-size: 13px; color: var(--paper-dim); }
+.receipt hr { margin: 14px 0; border: 0; border-top: 2px dashed #8a8478; }
+.receipt dl { display: grid; gap: 8px; margin: 0; }
+.receipt .row { display: flex; gap: 8px; align-items: baseline; }
+.receipt dt, .receipt dd { margin: 0; }
+.receipt .lead { flex: 1; border-bottom: 2px dotted #b3ac9f; }
+.receipt .muted .row { color: #3e3a33; }
+.receipt .total { display: flex; justify-content: space-between; font-size: 19px; font-weight: 800; }
+.receipt .thanks { margin: 10px 0 8px; text-align: center; font-size: 12px; color: var(--paper-dim); }
+.barcode { display: flex; justify-content: center; gap: 3px; height: 30px; }
+.barcode span { background: var(--paper-ink); }
+
+/* sections */
+section { padding: 72px 0; border-top: 1px solid #262119; }
+h2 { margin: 0 0 8px; font-size: 26px; font-weight: 800; letter-spacing: -0.02em; }
+.kicker { margin: 0 0 36px; color: var(--faint); }
+.grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin: 0; padding: 0; list-style: none; }
+.grid li { padding: 22px; background: var(--panel); border: 1px solid #2c2721; border-radius: 12px; }
+.grid h3 { margin: 0 0 8px; font-size: 16px; font-weight: 700; }
+.grid p { margin: 0; color: var(--dim); font-size: 14px; }
+.numbers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin: 0 0 28px; }
+.numbers div { padding: 22px; border: 1px solid #2c2721; border-radius: 12px; }
+.numbers dt { color: var(--faint); font-size: 13px; }
+.numbers dd { margin: 6px 0 0; font-size: 34px; font-weight: 800; letter-spacing: -0.02em; }
+.numbers dd small { font-size: 16px; font-weight: 500; color: var(--dim); }
+.prose { max-width: 44em; color: var(--dim); }
+.prose p { margin: 0 0 14px; }
+.prose strong { color: var(--text); }
+.agents { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; max-width: 52em; }
+.agents li { display: flex; gap: 16px; padding: 14px 18px; background: var(--panel); border-radius: 10px; font-size: 14px; }
+.agents b { flex: 0 0 9.5em; color: var(--text); }
+.agents span { color: var(--dim); overflow-wrap: anywhere; }
+.agents code { color: var(--text); }
+footer { padding: 40px 0 56px; border-top: 1px solid #262119; color: var(--faint); font-size: 14px; display: flex; flex-wrap: wrap; gap: 8px 24px; justify-content: space-between; }
+
+@media (max-width: 880px) {
+  .hero { grid-template-columns: minmax(0, 1fr); gap: 56px; padding-top: 24px; }
+  .receipt { justify-self: center; max-width: 380px; transform: rotate(1.2deg); }
+  .grid, .numbers { grid-template-columns: 1fr; }
+  .top nav a:not(.gh) { display: none; }
+  .agents li { flex-direction: column; gap: 4px; }
+  .agents b { flex: none; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .receipt { transition: transform 240ms ease; }
+  .receipt:hover { transform: rotate(0.6deg) translateY(-4px); }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <a class="brand" href="./" aria-label="ramen home">
+      <svg viewBox="0 0 40 40" fill="none" aria-hidden="true"><path d="M4 18h32c0 9-7 16-16 16S4 27 4 18z" fill="#e2502f"/><path d="M8 18c4-3 8 3 12 0s8 3 12 0" stroke="#14120f" stroke-width="2.2" stroke-linecap="round"/><path d="M26 4l-6 14M31 6l-8 12" stroke="#f3ebdd" stroke-width="2.2" stroke-linecap="round"/></svg>
+      ramen
+    </a>
+    <nav aria-label="Site">
+      <a href="#what">what</a>
+      <a href="#small">how small</a>
+      <a class="gh" href="https://github.com/Dachacho/ramen">github</a>
+    </nav>
+  </header>
+
+  <main>
+    <div class="hero">
+      <div>
+        <p class="prompt"><b>~</b> $ ramen --why</p>
+        <h1>electron ate my<br>8 gb mac.<br>so i made <em>ramen</em>.</h1>
+        <p class="lede">claude code, codex, gemini and opencode side by side in your browser, on the subs you already pay for. one go binary. no electron, no account, no telemetry.</p>
+        <div class="install">
+          <code id="installCmd">curl -fsSL https://raw.githubusercontent.com/Dachacho/ramen/main/install.sh | sh</code>
+          <button class="copy" type="button" data-copy="installCmd">copy</button>
+        </div>
+        <div class="actions">
+          <a class="btn" href="https://github.com/Dachacho/ramen">get it on github</a>
+          <span class="alt">macOS + linux · or <code>go install github.com/Dachacho/ramen/cmd/ramen@latest</code></span>
+        </div>
+      </div>
+
+      <aside class="receipt" aria-label="Receipt: what ramen costs">
+        <header>
+          <span class="name">RAMEN</span>
+          <span class="sub">table 1 · one 8 gb macbook</span>
+        </header>
+        <hr>
+        <dl>
+          <div class="row"><dt>claude code</dt><span class="lead"></span><dd>your sub</dd></div>
+          <div class="row"><dt>codex</dt><span class="lead"></span><dd>your sub</dd></div>
+          <div class="row"><dt>gemini</dt><span class="lead"></span><dd>your sub</dd></div>
+          <div class="row"><dt>opencode</dt><span class="lead"></span><dd>your sub</dd></div>
+        </dl>
+        <hr>
+        <dl class="muted">
+          <div class="row"><dt>electron</dt><span class="lead"></span><dd>0 MB</dd></div>
+          <div class="row"><dt>ram, idle</dt><span class="lead"></span><dd>~15 MB</dd></div>
+          <div class="row"><dt>binary</dt><span class="lead"></span><dd>14 MB</dd></div>
+        </dl>
+        <hr>
+        <div class="total"><span>TOTAL ELECTRON</span><span>0</span></div>
+        <p class="thanks">thank you for not running electron</p>
+        <div class="barcode" aria-hidden="true"><span style="width:3px"></span><span style="width:1px"></span><span style="width:4px"></span><span style="width:2px"></span><span style="width:1px"></span><span style="width:3px"></span><span style="width:1px"></span><span style="width:4px"></span><span style="width:2px"></span><span style="width:1px"></span><span style="width:3px"></span><span style="width:2px"></span><span style="width:1px"></span><span style="width:4px"></span><span style="width:1px"></span><span style="width:2px"></span><span style="width:3px"></span><span style="width:1px"></span></div>
+      </aside>
+    </div>
+
+    <section id="what" aria-labelledby="what-h">
+      <h2 id="what-h">what you get</h2>
+      <p class="kicker">the stuff i used every day, without the browser engine.</p>
+      <ul class="grid">
+        <li><h3>every agent, one window</h3><p>claude code, codex, gemini through antigravity, and opencode. each runs on its own CLI login. your sub, not ours.</p></li>
+        <li><h3>switch mid-thread</h3><p>change agents halfway through, or have one hand a task to another. the conversation comes along.</p></li>
+        <li><h3>checkpoints every turn</h3><p>revert a turn's file changes, then undo the revert. works the same for every agent.</p></li>
+        <li><h3>a worktree per thread</h3><p>if you want one. diff drawer, plus commit, push, PR and merge without leaving the thread.</p></li>
+        <li><h3>prompt queue</h3><p>keep typing while a turn runs. reorder, steer, or send one now.</p></li>
+        <li><h3>your phone</h3><p>pair with a QR code over tailscale (encrypted) or your LAN, and check on agents from the couch.</p></li>
+      </ul>
+    </section>
+
+    <section id="small" aria-labelledby="small-h">
+      <h2 id="small-h">how small</h2>
+      <p class="kicker">measured on my mac with my real threads, ramen's own process.</p>
+      <dl class="numbers">
+        <div><dt>binary</dt><dd>13.9 <small>MB</small></dd></div>
+        <div><dt>memory, idle</dt><dd>~15 <small>MB</small></dd></div>
+        <div><dt>after opening 20 threads ×5</dt><dd>~23 <small>MB</small></dd></div>
+      </dl>
+      <div class="prose">
+        <p>go, a pure-go sqlite, and a vanilla js ui baked into the binary. no node build, no framework, no bundled chromium: the browser you already have open is the ui.</p>
+        <p>the agent CLIs use their own memory either way. ramen just doesn't stack another browser engine on top of them.</p>
+      </div>
+    </section>
+
+    <section id="agents" aria-labelledby="agents-h">
+      <h2 id="agents-h">hook up your agents</h2>
+      <p class="kicker">install what you use, sign in with its own CLI, start ramen.</p>
+      <ul class="agents">
+        <li><b>claude code</b><span><code>npm i -g @agentclientprotocol/claude-agent-acp</code>, then <code>claude-agent-acp --cli auth login --claudeai</code></span></li>
+        <li><b>codex</b><span>the codex CLI and <code>codex login</code>, or the one inside the macOS chatgpt app</span></li>
+        <li><b>gemini</b><span><code>agy</code> (antigravity) on your PATH</span></li>
+        <li><b>opencode</b><span><code>opencode serve</code> on :4096, or ramen starts one for you</span></li>
+      </ul>
+      <div class="prose" style="margin-top: 28px">
+        <p><strong>your logins stay yours.</strong> ramen only starts the official CLIs. it never reads their credential files or tokens.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span>ramen · MIT · made on an 8 gb mac</span>
+    <a href="https://github.com/Dachacho/ramen">github.com/Dachacho/ramen</a>
+  </footer>
+</div>
+<script>
+document.addEventListener('click', async (event) => {
+  const button = event.target.closest('[data-copy]');
+  if (!button) return;
+  const text = document.getElementById(button.dataset.copy).textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+    button.textContent = 'copied';
+  } catch {
+    const range = document.createRange();
+    range.selectNodeContents(document.getElementById(button.dataset.copy));
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+    button.textContent = 'press ⌘C';
+  }
+  setTimeout(() => { button.textContent = 'copy'; }, 1600);
+});
+</script>
+</body>
+</html>
