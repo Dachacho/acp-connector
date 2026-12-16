@@ -612,7 +612,8 @@ export function renderSubagentToolList(card) {
   for (const tool of tools) {
     const row = el('div', 'subagent-tool');
     row.appendChild(el('span', 'subagent-tool-name', tool.name || 'tool'));
-    if (tool.summary) row.appendChild(el('span', 'subagent-tool-summary', tool.summary));
+    const summary = tool.summary || tool.output;
+    if (summary) row.appendChild(el('span', 'subagent-tool-summary', summary));
     frag.appendChild(row);
   }
   list.appendChild(frag);
@@ -805,9 +806,9 @@ function applyLiveToolState(pill, tool) {
   pill.details.classList.remove('is-running', 'is-done', 'is-failed', 'is-cancelled');
   pill.details.classList.add(`is-${cls}`);
   pill.status.textContent = tool.status || cls;
-  pill.output.textContent = tool.summary || '';
+  pill.output.textContent = tool.output || tool.summary || '';
   if (pill.detailEl) {
-    const detail = tool.summary || '';
+    const detail = tool.summary || tool.output || '';
     pill.detailEl.textContent = shortenToolDetail(detail);
     if (detail) pill.detailEl.title = detail;
     else pill.detailEl.removeAttribute?.('title');
@@ -935,7 +936,7 @@ export function renderLiveInline(container, live) {
     tools.forEach((tool, index) => {
       const key = String(tool?.id || `${tool?.name || 'tool'}:${index}`);
       const name = String(tool?.name || 'tool');
-      const detail = tool?.summary || '';
+      const detail = tool?.summary || tool?.output || '';
       let entry = view.toolEntries.get(key) || nextEntries.get(key);
       if (!entry) {
         const pill = createToolPill(name, detail);

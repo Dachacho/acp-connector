@@ -160,6 +160,7 @@ export function normalizeActiveTool(raw) {
     name: String(raw.name || 'tool'),
     status: String(raw.status || 'running'),
     summary: String(raw.summary || ''),
+    output: String(raw.output || ''),
   };
 }
 
@@ -204,6 +205,7 @@ export function mergeActiveTools(previous, ...sources) {
         name: next.name || prev.name,
         status: next.status || prev.status,
         summary: next.summary || prev.summary,
+        output: next.output || prev.output,
       };
     }
   }

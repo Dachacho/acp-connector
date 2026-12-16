@@ -325,6 +325,7 @@ Turn lifecycle invariants:
 - Deleted thread IDs are released on the next cleanup pass with no active writers, stream setup or background jobs. Idle replay rings, finished delegated tasks, and stale live-usage readings are pruned after a grace window to keep the daemon within its memory budget.
 
 Security invariants:
+- `GET /api/image?target=…&cwd=…` streams a local image on click into the shared lightbox. It accepts the same query token as attachment loads. Adding `check=1` validates without sending bytes (204 on success). Local previews are capped at 20 MiB. PNG, JPEG, GIF and WebP headers must match the extension and declare at most 12,582,912 pixels. Only these four raster formats are allowed outside project and thread roots, in the image-only directories described in SECURITY.md. Project BMP files have the same pixel limit. Missing and out-of-scope paths share a 403 response. Invalid dimensions return 415 and oversized images return 413.
 - `GET /api/file` and `POST /api/open` resolve symlinks and confine the result to canonical project roots plus registered thread working directories; devices, FIFOs, sockets, non-local `file://` hosts, and escapes return `403`/`400`.
 - Every route rejects a `Host` that is not `localhost`, an IP literal, the configured base URL host, or the active Tailscale name (`421`), blocking DNS rebinding.
 - State-changing methods (`POST`/`PUT`/`PATCH`/`DELETE`) reject cross-site `Origin`/`Sec-Fetch-Site` values (`403`) and require `Content-Type: application/json`; JSON bodies may not be `null` or carry trailing data.

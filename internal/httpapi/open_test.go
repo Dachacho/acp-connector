@@ -672,3 +672,34 @@ func TestDefaultOpenerRefusesLauncherWithoutEditor(t *testing.T) {
 		}
 	}
 }
+
+func TestImagePreview(t *testing.T) {
+	root := t.TempDir()
+	srv, _ := newOpenTestServer(t, []string{root}, nil)
+	svg := []byte("<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>")
+	for _, path := range []string{"plot.SVG", "notes.txt"} {
+		if err := os.WriteFile(filepath.Join(root, path), svg, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(root, "outside.svg")); err != nil {
+		t.Fatal(err)
+	}
+	for target, status := range map[string]int{
+		"plot.SVG": http.StatusOK, "notes.txt": http.StatusUnsupportedMediaType,
+		"outside.svg": http.StatusForbidden, ".": http.StatusUnsupportedMediaType,
+	} {
+		q := url.Values{"target": {target}, "cwd": {root}}
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7337/api/image?"+q.Encode(), nil)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != status {
+			t.Errorf("%s: got %d, want %d", target, rec.Code, status)
+		}
+		if status == http.StatusOK && (!bytes.Equal(rec.Body.Bytes(), svg) ||
+			rec.Header().Get("Content-Type") != "image/svg+xml" ||
+			!strings.Contains(rec.Header().Get("Content-Security-Policy"), "sandbox")) {
+			t.Errorf("unexpected image response: %v", rec.Header())
+		}
+	}
+}

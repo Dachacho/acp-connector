@@ -43,6 +43,9 @@ export function upsertLiveTool(live, raw) {
     summary: raw.summary !== undefined && raw.summary !== null && raw.summary !== ''
       ? String(raw.summary)
       : (previous?.summary || ''),
+    output: raw.output !== undefined && raw.output !== null && raw.output !== ''
+      ? String(raw.output)
+      : (previous?.output || ''),
   };
   if (at === undefined) {
     live.toolIndex.set(id, live.tools.length);
@@ -105,7 +108,7 @@ export function applyLiveEvent(live, event) {
         id: event.toolId,
         name: event.toolName,
         status: event.status || 'done',
-        summary: event.summary || event.error || event.text || '',
+        output: event.summary || event.error || event.text || '',
       });
       break;
     case 'subagent_update':
@@ -195,6 +198,7 @@ export function mergeLiveTurn(remote, local) {
       remoteTool.status = tool.status;
     }
     if (!remoteTool.summary && tool.summary) remoteTool.summary = tool.summary;
+    if (!remoteTool.output && tool.output) remoteTool.output = tool.output;
   }
   for (const sub of local.subs) {
     const key = sub.taskId || sub.childThreadId;

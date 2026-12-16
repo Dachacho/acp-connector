@@ -147,8 +147,9 @@ export function isBlockStart(lines, index) {
     || LIST_ITEM_RE.test(line) || QUOTE_RE.test(line) || isTableStart(lines, index);
 }
 
-/* Classify a markdown link target as external (new tab), local (open via
-   POST /api/open), hash anchor, or rejected (unsafe protocol). */
+const IMAGE_PATH_RE = /\.(?:a?png|jpe?g|webp|gif|avif|bmp|ico|svg)$/i;
+
+/* Classify before deciding whether a link can be previewed. */
 export function classifyLink(raw) {
   const url = String(raw || '').trim();
   if (!url || url.startsWith('//')) return null;
@@ -158,13 +159,13 @@ export function classifyLink(raw) {
   /* Reject unknown/unsafe schemes like javascript:, data:, vbscript:. */
   if (UNSAFE_SCHEME_RE.test(url) && !WINDOWS_DRIVE_RE.test(url)) return null;
   if (url.startsWith('/') || url.startsWith('./') || url.startsWith('../') || url.startsWith('~/')
-    || LOCAL_PATH_RE.test(url)) {
+    || IMAGE_PATH_RE.test(url) || LOCAL_PATH_RE.test(url)) {
     return { kind: 'local', target: url };
   }
   return null;
 }
 
-export function anchorFor(rawHref, labelText, titleText = '') {
+export function anchorFor(rawHref, labelText, titleText = '', image = false) {
   const info = classifyLink(rawHref);
   if (!info) return null;
   const link = el('a');
@@ -182,7 +183,11 @@ export function anchorFor(rawHref, labelText, titleText = '') {
     link.href = info.href;
     if (titleText) link.title = titleText;
   }
-  link.textContent = labelText;
+  const remote = info.kind === 'external' && /^https?:\/\//i.test(info.href);
+  if ((remote || info.kind === 'local') && (image || IMAGE_PATH_RE.test(rawHref.split(/[?#]/, 1)[0]))) {
+    link.dataset.previewImage = 'true';
+  }
+  link.textContent = labelText || 'View image';
   return link;
 }
 
@@ -447,7 +452,7 @@ export function parseLink(text, start) {
     label += text[i];
     i++;
   }
-  if (text[i] !== ']' || !label) return null;
+  if (text[i] !== ']' || (!label && text[start - 1] !== '!')) return null;
   i++;
   if (text[i] !== '(') return null;
   i++;
@@ -587,14 +592,15 @@ export function renderInline(parent, text) {
       continue;
     }
 
-    if (ch === '[') {
-      const link = parseLink(text, index);
+    const image = ch === '!' && text[index + 1] === '[';
+    if (ch === '[' || image) {
+      const link = parseLink(text, index + Number(image));
       if (link) {
-        const anchor = anchorFor(link.href, link.label, link.title);
+        const anchor = anchorFor(link.href, link.label, link.title, image);
         if (anchor) {
           flush();
           out.appendChild(anchor);
-          index += link.length;
+          index += link.length + Number(image);
           continue;
         }
       }

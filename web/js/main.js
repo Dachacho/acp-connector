@@ -5,7 +5,7 @@ import { closeAllStreams, closeEvents, closeThreadStream, connectEvents, reconne
 import { isStaleTurnEvent, liveTurnFromSnapshot, mergeLiveTurn } from './live.js';
 import { displayThreadTitle, normalizeModels, normalizeThreadDetail, resolveModels } from './normalize.js';
 import { copyText, openExternalTarget } from './markdown.js';
-import { appendTurnText, appendTurnThought, closeLightbox, disposeTurn, ensureTurn, finishTurn, handleToolEnd, handleToolStart, renderMessages, seedLiveTurn, syncMessageEditState, updateJumpButton } from './timeline.js';
+import { appendTurnText, appendTurnThought, attachmentSrc, openLightbox, closeLightbox, disposeTurn, ensureTurn, finishTurn, handleToolEnd, handleToolStart, renderMessages, seedLiveTurn, syncMessageEditState, updateJumpButton } from './timeline.js';
 import { toggleAgentDrawer, closeAgentPane, closeSubagentStreams, handleSubagentUpdate, registerChildren, renderSubagentBar } from './subagents.js';
 import { applySidebarState, applyThreadTitle, closeSidebar, closeThreadMenu, loadHealth, loadProjects, loadThreads, openThreadMenu, projectCard, renameThread, renderThreads, setConn, setThreadQuery, startSidebarRename, toggleResolveThread, toggleSidebar, toggleSidebarCollapsed } from './sidebar.js';
 import { addFilesToComposer, autosize, cancelTurn, clearPendingAttachments, clearPendingUserEchoes, hideHandoffPreview, refreshHandoffPreview, renderContextMeter, sendMessage, toggleHandoffText } from './composer.js';
@@ -1002,11 +1002,27 @@ export function wireEvents() {
   dom.app?.addEventListener('click', (event) => {
     const target = event.target;
     const link = typeof target?.closest === 'function'
-      ? target.closest('a.md-file-link[data-open-target]')
+      ? target.closest('a.md-file-link[data-open-target], a[data-preview-image]')
       : null;
     if (!link) return;
+    const local = link.dataset.openTarget;
+    if (!local && (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)) return;
     event.preventDefault();
-    openCodeTarget(link.dataset.openTarget);
+    if (link.dataset.previewImage) {
+      // Only attach credentials to the daemon URL we construct ourselves.
+      let src = link.href;
+      if (local) {
+        let path = local;
+        if (!/^file:/i.test(local)) {
+          try { path = decodeURIComponent(local); } catch { /* literal percent */ }
+        }
+        const qs = new URLSearchParams({ target: path, cwd: state.currentThread?.cwd || '' });
+        src = attachmentSrc(`/api/image?${qs}`);
+      }
+      openLightbox(src, link.textContent);
+      return;
+    }
+    openCodeTarget(local);
   });
 
   dom.composer.addEventListener('submit', (event) => {
@@ -1055,6 +1071,27 @@ export function wireEvents() {
     });
   }
 
+  dom.lightboxImg?.addEventListener('error', async () => {
+    const src = dom.lightboxImg.getAttribute('src');
+    if (!src) return;
+    closeLightbox();
+    // An <img> error hides HTTP details. Only diagnose our own failed
+    // previews, without transferring the image again or forwarding a token.
+    if (src.startsWith('/api/image?')) {
+      const qs = new URLSearchParams(src.slice('/api/image?'.length));
+      qs.delete('token');
+      qs.set('check', '1');
+      try {
+        await api(`/api/image?${qs}`);
+      } catch (err) {
+        toast(err.message, 'error');
+        return;
+      }
+      toast('The browser could not decode this image.', 'error');
+      return;
+    }
+    toast('Could not load image. Check the link or access permissions.', 'error');
+  });
   dom.lightboxClose?.addEventListener('click', closeLightbox);
   dom.lightbox?.addEventListener('click', (event) => {
     if (event.target === dom.lightbox) closeLightbox();

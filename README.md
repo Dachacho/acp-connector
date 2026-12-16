@@ -40,6 +40,8 @@ Open <http://127.0.0.1:7337>. On loopback, the first run generates a 256-bit API
 | --- | --- | --- | --- |
 | `--addr` | `ACP_CONNECTOR_ADDR` | `127.0.0.1:7337` | Listen address. Non-loopback addresses require an explicit token of at least 16 characters. |
 | `--db` | `ACP_CONNECTOR_DB` | `~/.local/share/acp-connector/state.db` | SQLite database path. |
+| — | `ACP_CONNECTOR_DEFAULT_IMAGE_ROOTS` | `true` | Set to `false` to omit automatic provider and temporary image folders. Project, thread and explicitly configured folders remain available. |
+| — | `ACP_CONNECTOR_IMAGE_ROOTS` | empty | Extra image-only folders. Use existing absolute paths separated by `:`, e.g. `"$HOME/Downloads:$HOME/Pictures/Exports"`. |
 | `--opencode-url` | `OPENCODE_URL` | `http://127.0.0.1:4096` | OpenCode server URL. |
 | `--opencode-password` | `OPENCODE_PASSWORD` | empty | OpenCode Basic Auth password. |
 | `--auto-opencode` | `ACP_CONNECTOR_AUTO_OPENCODE` | `true` | Spawn `opencode serve` when OpenCode is unreachable. |
@@ -51,6 +53,12 @@ Open <http://127.0.0.1:7337>. On loopback, the first run generates a 256-bit API
 | `--mobile` | `ACP_CONNECTOR_MOBILE` | `off` | Mobile access at startup: `off`, `tailscale`, or `lan`. Restores the saved mode when neither flag nor env is set. |
 
 Prefer environment variables for `--token` and `--opencode-password`; command-line secret flags are visible to local users via `ps` and in shell history.
+
+## Linked images
+
+Click a chat image link to preview it. Escape closes the viewer. The daemon streams local files on demand. Remote images load directly in your browser.
+
+Outside projects, preview access includes Codex generated images, Gemini and Antigravity brain folders, the system temporary directory and `/tmp`. You can add folders with `ACP_CONNECTOR_IMAGE_ROOTS` before startup. Paired clients share this access. Only user-owned PNG, JPEG, GIF and WebP files with matching headers and a single hard link qualify outside projects. Local previews have a 20 MiB file limit. These four formats and project BMP files also have a 12,582,912 pixel limit. These checks do not cap total browser memory, especially for animations and remote images.
 
 ## Mobile access
 

@@ -120,6 +120,8 @@ func TestQueryTokenAllowedPaths(t *testing.T) {
 		{http.MethodGet, "/api/threads/../events", false},
 		{http.MethodGet, "/api/threads/t1/attachments/", false},
 		{http.MethodGet, "/api/file", false},
+		{http.MethodGet, "/api/image", true},
+		{http.MethodPost, "/api/image", false},
 	}
 	for _, tc := range cases {
 		req := httptest.NewRequest(tc.method, "http://127.0.0.1:7337/", nil)
