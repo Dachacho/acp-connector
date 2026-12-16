@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1669,5 +1670,69 @@ func TestCodexHandoff(t *testing.T) {
 	full, err := s.BuildDeltaHandoff(th.ID, ProviderOpenCode, 0)
 	if err != nil || !strings.Contains(full, "first answer") {
 		t.Fatalf("handoff %q, error %v", full, err)
+	}
+}
+
+func TestOpenRestrictsDatabaseFileModes(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		existing bool
+	}{
+		{"new database", false},
+		{"existing world-readable database", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "state.db")
+			if tc.existing {
+				if err := os.WriteFile(path, nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(path, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			st, err := Open(path)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			if _, err := st.CreateThread(CreateThreadParams{Title: "x", CWD: t.TempDir()}); err != nil {
+				t.Fatalf("CreateThread: %v", err)
+			}
+
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := info.Mode().Perm(); got != 0o600 {
+				t.Fatalf("database mode = %o, want 600", got)
+			}
+			for _, suffix := range []string{"-wal", "-shm"} {
+				info, err := os.Stat(path + suffix)
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := info.Mode().Perm(); got&0o077 != 0 {
+					t.Fatalf("%s mode = %o, want owner-only", suffix, got)
+				}
+			}
+		})
+	}
+}
+
+func TestIsOnDiskPath(t *testing.T) {
+	for path, want := range map[string]bool{
+		"/tmp/state.db":              true,
+		"state.db":                   true,
+		":memory:":                   false,
+		"file::memory:?cache=shared": false,
+		"file:/tmp/state.db?mode=ro": false,
+	} {
+		if got := isOnDiskPath(path); got != want {
+			t.Errorf("isOnDiskPath(%q) = %v, want %v", path, got, want)
+		}
 	}
 }

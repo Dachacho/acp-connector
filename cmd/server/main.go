@@ -35,6 +35,11 @@ const (
 	defaultOpenCodeURL   = "http://127.0.0.1:4096"
 	openCodeStartTimeout = 12 * time.Second
 	shutdownTimeout      = 5 * time.Second
+
+	// minTokenLength is the shortest bearer token accepted off loopback.
+	minTokenLength = 16
+	// tokenFileName holds the auto-generated loopback token next to the DB.
+	tokenFileName = "token"
 )
 
 type config struct {
@@ -47,8 +52,12 @@ type config struct {
 	ACPIdleTimeout   time.Duration
 	ClaudeBin        string
 	Token            string
+	NoAuth           bool
 	Mobile           string
 	MobileExplicit   bool
+	// SecretFlags lists secret-bearing flags given on argv, which leak to
+	// every local user through `ps` and to shell history.
+	SecretFlags []string
 }
 
 func main() {
@@ -75,13 +84,21 @@ func lockDatabase(path string) (*os.File, error) {
 
 func run() error {
 	cfg := parseConfig()
+	logger := log.New(os.Stderr, "acp-connector: ", log.LstdFlags)
+
+	for _, name := range cfg.SecretFlags {
+		logger.Printf("warning: --%s on the command line is visible to other local users (ps) and shell history; prefer the %s environment variable", name, secretFlagEnv[name])
+	}
+	if err := checkListenAuth(cfg); err != nil {
+		return err
+	}
 
 	// Install the signal handler before the (possibly 12s) OpenCode boot wait
 	// so SIGINT still reaches cleanup and stops a child `opencode serve`.
 	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
 
-	if err := os.MkdirAll(filepath.Dir(cfg.DB), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(cfg.DB), 0o700); err != nil {
 		return fmt.Errorf("create database directory: %w", err)
 	}
 	lock, err := lockDatabase(cfg.DB)
@@ -89,13 +106,14 @@ func run() error {
 		return err
 	}
 	defer lock.Close()
+	if err := ensureLoopbackToken(&cfg, logger); err != nil {
+		return err
+	}
 	st, err := store.Open(cfg.DB)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
-
-	logger := log.New(os.Stderr, "acp-connector: ", log.LstdFlags)
 
 	// A previous daemon may have been killed mid-turn. Those threads must never
 	// stay `running` forever: surface them as errored and let the user retry.
@@ -239,6 +257,7 @@ func parseConfig() config {
 		ACPIdleTimeout:   10 * time.Minute,
 		ClaudeBin:        os.Getenv("CLAUDE_ACP_BIN"),
 		Token:            os.Getenv("ACP_CONNECTOR_TOKEN"),
+		NoAuth:           envBool("ACP_CONNECTOR_NO_AUTH", false),
 		Mobile:           envOr("ACP_CONNECTOR_MOBILE", mobile.ModeOff),
 	}
 
@@ -250,7 +269,8 @@ func parseConfig() config {
 	flag.StringVar(&cfg.ACPBin, "acp-bin", cfg.ACPBin, "antigravity/agy binary (ACP_BIN; auto-detected when empty)")
 	flag.DurationVar(&cfg.ACPIdleTimeout, "acp-idle-timeout", cfg.ACPIdleTimeout, "kill idle ACP child after this long")
 	flag.StringVar(&cfg.ClaudeBin, "claude-bin", cfg.ClaudeBin, "claude-agent-acp binary (CLAUDE_ACP_BIN; auto-detected when empty, \"off\" disables)")
-	flag.StringVar(&cfg.Token, "token", cfg.Token, "optional bearer token for /api/* (ACP_CONNECTOR_TOKEN)")
+	flag.StringVar(&cfg.Token, "token", cfg.Token, "bearer token for /api/* (ACP_CONNECTOR_TOKEN; auto-generated on loopback when empty)")
+	flag.BoolVar(&cfg.NoAuth, "no-auth", cfg.NoAuth, "disable the auto-generated API token; loopback --addr only (ACP_CONNECTOR_NO_AUTH)")
 	flag.StringVar(&cfg.Mobile, "mobile", cfg.Mobile, "mobile access at startup: off, tailscale, or lan (ACP_CONNECTOR_MOBILE)")
 	flag.Parse()
 
@@ -258,12 +278,16 @@ func parseConfig() config {
 		if f.Name == "mobile" {
 			cfg.MobileExplicit = true
 		}
+		if _, secret := secretFlagEnv[f.Name]; secret {
+			cfg.SecretFlags = append(cfg.SecretFlags, f.Name)
+		}
 	})
 	if envMobileSet && strings.TrimSpace(envMobile) != "" {
 		cfg.MobileExplicit = true
 	}
 
 	cfg.Addr = strings.TrimSpace(cfg.Addr)
+	cfg.Token = strings.TrimSpace(cfg.Token)
 	cfg.DB = expandHome(strings.TrimSpace(cfg.DB))
 	cfg.OpenCodeURL = strings.TrimRight(strings.TrimSpace(cfg.OpenCodeURL), "/")
 	cfg.Mobile = strings.ToLower(strings.TrimSpace(cfg.Mobile))
@@ -286,6 +310,149 @@ func parseConfig() config {
 	return cfg
 }
 
+// secretFlagEnv maps each secret-bearing flag to the env var to use instead.
+var secretFlagEnv = map[string]string{
+	"token":             "ACP_CONNECTOR_TOKEN",
+	"opencode-password": "OPENCODE_PASSWORD",
+}
+
+// isLoopbackListenAddr reports whether addr only accepts local connections.
+// An empty host (":7337") and the wildcards bind every interface.
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		host = strings.Trim(strings.TrimSpace(addr), "[]")
+	}
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i]
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// checkListenAuth refuses configurations that would expose the API (which
+// can run agents and shell commands) to the network without a strong token.
+func checkListenAuth(cfg config) error {
+	if isLoopbackListenAddr(cfg.Addr) {
+		return nil
+	}
+	if cfg.NoAuth {
+		return fmt.Errorf("--no-auth is only allowed on a loopback --addr, not %q", cfg.Addr)
+	}
+	if cfg.Token == "" {
+		return fmt.Errorf("refusing to listen on non-loopback address %q without a token: set ACP_CONNECTOR_TOKEN (%d+ chars), or keep --addr on 127.0.0.1 and use --mobile lan / --mobile tailscale for remote access", cfg.Addr, minTokenLength)
+	}
+	if len(cfg.Token) < minTokenLength {
+		return fmt.Errorf("ACP_CONNECTOR_TOKEN is too short for non-loopback address %q: use at least %d characters", cfg.Addr, minTokenLength)
+	}
+	return nil
+}
+
+// ensureLoopbackToken gives a loopback daemon a bearer token unless the user
+// set one or opted out with --no-auth: other local users and any process that
+// can reach 127.0.0.1 must not drive the agents. The token is persisted
+// owner-only next to the database so it survives restarts and the browser's
+// saved copy keeps working.
+func ensureLoopbackToken(cfg *config, logger *log.Logger) error {
+	if !isLoopbackListenAddr(cfg.Addr) {
+		return nil
+	}
+	if cfg.Token != "" {
+		if len(cfg.Token) < minTokenLength {
+			logger.Printf("warning: ACP_CONNECTOR_TOKEN is shorter than %d characters and easy to guess", minTokenLength)
+		}
+		return nil
+	}
+	if cfg.NoAuth {
+		logger.Printf("warning: API authentication disabled (--no-auth); any local process can use the API")
+		return nil
+	}
+	path := filepath.Join(filepath.Dir(cfg.DB), tokenFileName)
+	token, created, err := loadOrCreateToken(path)
+	if err != nil {
+		return fmt.Errorf("api token: %w", err)
+	}
+	cfg.Token = token
+	if created {
+		logger.Printf("api token: generated and stored in %s (paste it into the web UI when prompted)", path)
+	} else {
+		logger.Printf("api token: loaded from %s", path)
+	}
+	return nil
+}
+
+// loadOrCreateToken returns the token stored at path, creating a 256-bit hex
+// token with mode 0600 when the file is missing, empty, or too short.
+func loadOrCreateToken(path string) (string, bool, error) {
+	if info, err := os.Lstat(path); err == nil {
+		if !info.Mode().IsRegular() {
+			return "", false, fmt.Errorf("%s is not a regular file", path)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return "", false, err
+		}
+		if token := strings.TrimSpace(string(data)); len(token) >= minTokenLength {
+			if info.Mode().Perm() != 0o600 {
+				if err := os.Chmod(path, 0o600); err != nil {
+					return "", false, err
+				}
+			}
+			return token, false, nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", false, err
+	}
+
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", false, fmt.Errorf("generate: %w", err)
+	}
+	token := hex.EncodeToString(raw[:])
+
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+tokenFileName+"-*")
+	if err != nil {
+		return "", false, err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return "", false, err
+	}
+	if _, err := tmp.WriteString(token + "\n"); err != nil {
+		tmp.Close()
+		return "", false, err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", false, err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return "", false, err
+	}
+	return token, true, nil
+}
+
+// openCodeChildEnv is the environment for a spawned `opencode serve`: the
+// daemon's own API token never leaks to it, and the password is ours.
+func openCodeChildEnv(environ []string, password string) []string {
+	env := make([]string, 0, len(environ)+1)
+	for _, kv := range environ {
+		key, _, _ := strings.Cut(kv, "=")
+		if key == "ACP_CONNECTOR_TOKEN" || key == "OPENCODE_PASSWORD" {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, "OPENCODE_PASSWORD="+password)
+}
+
 // ensureOpenCode returns the password the OpenCode provider must use and a
 // stop function for a child it launched. When OpenCode already answers, nothing
 // is spawned.
@@ -293,6 +460,9 @@ func ensureOpenCode(ctx context.Context, baseURL, password string, auto bool, lo
 	noop := func() {}
 	switch state, status := probeOpenCode(ctx, baseURL, password); state {
 	case openCodeUp:
+		if password == "" {
+			logger.Printf("warning: opencode at %s accepts requests without a password; any local process can drive it (set OPENCODE_PASSWORD on both sides)", baseURL)
+		}
 		return password, noop
 	case openCodeInvalidURL:
 		logger.Printf("invalid opencode URL %q: expected http(s)://host[:port]; OpenCode requests will fail", baseURL)
@@ -325,7 +495,7 @@ func ensureOpenCode(ctx context.Context, baseURL, password string, auto bool, lo
 	generated := randomToken()
 	cmd := exec.Command(binary, "serve", "--hostname", "127.0.0.1", "--port", strconv.Itoa(port))
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Env = append(os.Environ(), "OPENCODE_PASSWORD="+generated)
+	cmd.Env = openCodeChildEnv(os.Environ(), generated)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {

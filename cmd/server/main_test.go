@@ -1,11 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"flag"
+	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -140,6 +146,239 @@ func TestProbeOpenCode(t *testing.T) {
 			got, status := probeOpenCode(context.Background(), tc.url, tc.password)
 			if got != tc.want || status != tc.wantStatus {
 				t.Fatalf("probeOpenCode = (%v, %d), want (%v, %d)", got, status, tc.want, tc.wantStatus)
+			}
+		})
+	}
+}
+
+func TestIsLoopbackListenAddr(t *testing.T) {
+	cases := map[string]bool{
+		"127.0.0.1:7337":      true,
+		"127.1.2.3:7337":      true,
+		"[::1]:7337":          true,
+		"localhost:7337":      true,
+		"LOCALHOST:7337":      true,
+		"":                    false,
+		":7337":               false,
+		"0.0.0.0:7337":        false,
+		"[::]:7337":           false,
+		"192.168.1.20:7337":   false,
+		"100.64.0.10:7337":    false,
+		"mymac.local:7337":    false,
+		"localhost.evil:7337": false,
+	}
+	for addr, want := range cases {
+		if got := isLoopbackListenAddr(addr); got != want {
+			t.Errorf("isLoopbackListenAddr(%q) = %v, want %v", addr, got, want)
+		}
+	}
+}
+
+func TestCheckListenAuth(t *testing.T) {
+	strong := strings.Repeat("x", minTokenLength)
+	cases := []struct {
+		name    string
+		cfg     config
+		wantErr string
+	}{
+		{"loopback without token", config{Addr: "127.0.0.1:7337"}, ""},
+		{"loopback no-auth", config{Addr: "127.0.0.1:7337", NoAuth: true}, ""},
+		{"loopback short token", config{Addr: "127.0.0.1:7337", Token: "short"}, ""},
+		{"wildcard without token", config{Addr: "0.0.0.0:7337"}, "ACP_CONNECTOR_TOKEN"},
+		{"empty host without token", config{Addr: ":7337"}, "without a token"},
+		{"lan without token", config{Addr: "192.168.1.20:7337"}, "--mobile lan"},
+		{"wildcard short token", config{Addr: "0.0.0.0:7337", Token: "short"}, "too short"},
+		{"wildcard no-auth", config{Addr: "0.0.0.0:7337", NoAuth: true, Token: strong}, "--no-auth"},
+		{"wildcard strong token", config{Addr: "0.0.0.0:7337", Token: strong}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkListenAuth(tc.cfg)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("checkListenAuth = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("checkListenAuth = %v, want error containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestEnsureLoopbackTokenGeneratesPrivateFile(t *testing.T) {
+	dir := t.TempDir()
+	var logs bytes.Buffer
+	logger := log.New(&logs, "", 0)
+	cfg := config{Addr: "127.0.0.1:7337", DB: filepath.Join(dir, "state.db")}
+	if err := ensureLoopbackToken(&cfg, logger); err != nil {
+		t.Fatalf("ensureLoopbackToken: %v", err)
+	}
+	if len(cfg.Token) != 64 {
+		t.Fatalf("generated token length = %d, want 64 hex chars", len(cfg.Token))
+	}
+	path := filepath.Join(dir, tokenFileName)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("token file mode = %o, want 600", got)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(data)) != cfg.Token {
+		t.Fatal("token file does not hold the configured token")
+	}
+	if strings.Contains(logs.String(), cfg.Token) {
+		t.Fatal("token value was logged")
+	}
+	if !strings.Contains(logs.String(), path) {
+		t.Fatalf("log %q does not say where the token is stored", logs.String())
+	}
+
+	// A restart reuses the same token so the browser's saved copy still works.
+	again := config{Addr: "127.0.0.1:7337", DB: cfg.DB}
+	if err := ensureLoopbackToken(&again, log.New(io.Discard, "", 0)); err != nil {
+		t.Fatal(err)
+	}
+	if again.Token != cfg.Token {
+		t.Fatal("restart generated a new token")
+	}
+}
+
+func TestEnsureLoopbackTokenCases(t *testing.T) {
+	discard := log.New(io.Discard, "", 0)
+	t.Run("tightens loose existing file", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, tokenFileName)
+		existing := strings.Repeat("a", 64)
+		if err := os.WriteFile(path, []byte(existing+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg := config{Addr: "localhost:7337", DB: filepath.Join(dir, "state.db")}
+		if err := ensureLoopbackToken(&cfg, discard); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Token != existing {
+			t.Fatalf("token = %q, want existing", cfg.Token)
+		}
+		info, _ := os.Stat(path)
+		if got := info.Mode().Perm(); got != 0o600 {
+			t.Fatalf("mode = %o, want 600", got)
+		}
+	})
+	t.Run("replaces empty file", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, tokenFileName), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg := config{Addr: "127.0.0.1:7337", DB: filepath.Join(dir, "state.db")}
+		if err := ensureLoopbackToken(&cfg, discard); err != nil {
+			t.Fatal(err)
+		}
+		if len(cfg.Token) != 64 {
+			t.Fatalf("token length = %d, want 64", len(cfg.Token))
+		}
+	})
+	t.Run("rejects symlink", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "elsewhere")
+		if err := os.WriteFile(target, []byte(strings.Repeat("b", 64)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(dir, tokenFileName)); err != nil {
+			t.Fatal(err)
+		}
+		cfg := config{Addr: "127.0.0.1:7337", DB: filepath.Join(dir, "state.db")}
+		if err := ensureLoopbackToken(&cfg, discard); err == nil {
+			t.Fatal("symlinked token file accepted")
+		}
+	})
+	t.Run("no-auth opts out", func(t *testing.T) {
+		dir := t.TempDir()
+		cfg := config{Addr: "127.0.0.1:7337", DB: filepath.Join(dir, "state.db"), NoAuth: true}
+		if err := ensureLoopbackToken(&cfg, discard); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Token != "" {
+			t.Fatal("no-auth still set a token")
+		}
+		if _, err := os.Stat(filepath.Join(dir, tokenFileName)); !os.IsNotExist(err) {
+			t.Fatalf("token file created under no-auth: %v", err)
+		}
+	})
+	t.Run("explicit short token kept with warning", func(t *testing.T) {
+		dir := t.TempDir()
+		var logs bytes.Buffer
+		cfg := config{Addr: "127.0.0.1:7337", DB: filepath.Join(dir, "state.db"), Token: "short"}
+		if err := ensureLoopbackToken(&cfg, log.New(&logs, "", 0)); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Token != "short" {
+			t.Fatalf("token = %q, want short", cfg.Token)
+		}
+		if !strings.Contains(logs.String(), "shorter than") {
+			t.Fatalf("missing short-token warning, log = %q", logs.String())
+		}
+		if strings.Contains(logs.String(), "short\n") || strings.Contains(logs.String(), " short ") {
+			t.Fatalf("token value leaked into log %q", logs.String())
+		}
+	})
+}
+
+func TestOpenCodeChildEnvStripsSecrets(t *testing.T) {
+	env := openCodeChildEnv([]string{
+		"PATH=/usr/bin",
+		"ACP_CONNECTOR_TOKEN=daemon-secret",
+		"OPENCODE_PASSWORD=user-password",
+		"HOME=/Users/me",
+	}, "generated")
+	want := []string{"PATH=/usr/bin", "HOME=/Users/me", "OPENCODE_PASSWORD=generated"}
+	if !slices.Equal(env, want) {
+		t.Fatalf("env = %q, want %q", env, want)
+	}
+}
+
+func TestParseConfigSecretFlagsAndNoAuth(t *testing.T) {
+	cases := []struct {
+		name        string
+		args        []string
+		noAuthEnv   string
+		wantSecrets []string
+		wantNoAuth  bool
+	}{
+		{"none", nil, "", nil, false},
+		{"token flag", []string{"--token=abc"}, "", []string{"token"}, false},
+		{"both secret flags", []string{"--token=abc", "--opencode-password=pw"}, "", []string{"opencode-password", "token"}, false},
+		{"no-auth flag", []string{"--no-auth"}, "", nil, true},
+		{"no-auth env", nil, "true", nil, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("ACP_CONNECTOR_NO_AUTH", tc.noAuthEnv)
+			oldFlags := flag.CommandLine
+			oldArgs := os.Args
+			flag.CommandLine = flag.NewFlagSet("test", flag.ContinueOnError)
+			os.Args = append([]string{"acp-connector"}, tc.args...)
+			t.Cleanup(func() {
+				flag.CommandLine = oldFlags
+				os.Args = oldArgs
+			})
+			cfg := parseConfig()
+			got := slices.Clone(cfg.SecretFlags)
+			slices.Sort(got)
+			if !slices.Equal(got, tc.wantSecrets) {
+				t.Fatalf("SecretFlags = %q, want %q", got, tc.wantSecrets)
+			}
+			if cfg.NoAuth != tc.wantNoAuth {
+				t.Fatalf("NoAuth = %v, want %v", cfg.NoAuth, tc.wantNoAuth)
 			}
 		})
 	}

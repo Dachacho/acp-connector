@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 	"unicode"
@@ -209,6 +210,15 @@ func Open(path string) (*Store, error) {
 	// process takes the exclusive lock to switch the journal mode. Retry the
 	// whole open bounded; once WAL + the migrations exist, every retry is a
 	// no-op.
+	onDisk := isOnDiskPath(path)
+	if onDisk {
+		// Create the file private before SQLite touches it, so it is never
+		// briefly world-readable; SQLite then copies this mode to -wal/-shm.
+		if err := createPrivateFile(path); err != nil {
+			return nil, fmt.Errorf("store: create database: %w", err)
+		}
+	}
+
 	dsn := sqliteDSN(path)
 	var lastErr error
 	for attempt := 1; attempt <= openMaxAttempts; attempt++ {
@@ -223,6 +233,9 @@ func Open(path string) (*Store, error) {
 		db.SetMaxIdleConns(1)
 
 		if err := migrate(db); err == nil {
+			if onDisk {
+				restrictDatabaseFiles(path)
+			}
 			return &Store{db: db, path: path}, nil
 		} else {
 			lastErr = err
@@ -238,6 +251,37 @@ func Open(path string) (*Store, error) {
 }
 
 const openMaxAttempts = 10
+
+// databaseFileMode keeps conversation history readable by the owner only.
+const databaseFileMode os.FileMode = 0o600
+
+// isOnDiskPath reports whether path names a plain file (not an in-memory
+// database or a file: URI, whose real path and mode SQLite resolves itself).
+func isOnDiskPath(path string) bool {
+	trimmed := strings.TrimSpace(path)
+	return trimmed != ":memory:" && !strings.HasPrefix(trimmed, "file:")
+}
+
+// createPrivateFile creates path with databaseFileMode when it is missing and
+// tightens the mode of an existing file.
+func createPrivateFile(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, databaseFileMode)
+	if err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Chmod(path, databaseFileMode)
+}
+
+// restrictDatabaseFiles best-effort tightens the database and its WAL
+// sidecars, which a previous (older) daemon may have created 0644.
+func restrictDatabaseFiles(path string) {
+	for _, name := range []string{path, path + "-wal", path + "-shm"} {
+		_ = os.Chmod(name, databaseFileMode)
+	}
+}
 
 // openRetryDelay grows from 25ms to a 1s cap. The total wait is about 6s,
 // comfortably inside a daemon startup budget.
