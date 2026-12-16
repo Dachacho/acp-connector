@@ -628,7 +628,12 @@ test('live subagent drawer matches main-chat markdown and grouped tools', () => 
   const liveRoot = pane.querySelector('.subagent-live-body');
   assert.ok(liveRoot);
   assert.equal(card.summary.hidden, true);
-  assert.match(textOf(liveRoot.querySelector('.thought')), /Planning/);
+  const thoughtEl = liveRoot.querySelector('.thought');
+  assert.ok(thoughtEl);
+  assert.equal(textOf(thoughtEl.querySelector('.thought-body')), '');
+  thoughtEl.open = true;
+  thoughtEl.dispatch('toggle');
+  assert.match(textOf(thoughtEl), /Planning/);
   const md = liveRoot.querySelector('.md');
   const heading = md.querySelector('h1');
   assert.equal(textOf(heading), 'Live Heading');

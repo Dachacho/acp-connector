@@ -3668,11 +3668,12 @@ summary.diff-row:hover, .diff-file[open] summary { background: var(--hover); }
   flex: 1;
   display: flex;
   flex-direction: column;
-  gap: 28px;
-  overflow: auto;
+  gap: 18px;
+  overflow-y: auto;
+  overflow-x: hidden;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
-  padding: 32px 20px 30px;
+  padding: 20px 18px 24px;
   scrollbar-width: thin;
   scrollbar-color: var(--line-strong) transparent;
 }
@@ -3688,7 +3689,9 @@ summary.diff-row:hover, .diff-file[open] summary { background: var(--hover); }
 .agent-pane .subagent-detail { order: 1; }
 .agent-pane .subagent-live { order: 2; }
 .agent-pane .subagent-tool-summary { white-space: normal; overflow-wrap: anywhere; }
-.agent-pane .md table { max-width: 100%; }
+.agent-pane .md { overflow-wrap: anywhere; }
+.agent-pane .md pre { max-width: 100%; overflow-x: auto; }
+.agent-pane .md table { display: block; overflow-x: auto; max-width: 100%; }
 @media (max-width: 768px) {
   .agent-pane:has(.agent-rows) { bottom: 0; max-height: none; }
   .agent-pane { inset: 0; width: 100%; border: 0; border-radius: 0; }

@@ -68,7 +68,8 @@ function syncSubagentSummaryVisibility(card) {
     return;
   }
   const live = card.childId ? state.liveTurns.get(card.childId) : null;
-  card.summary.hidden = Boolean(card.hasTranscript || liveHasContent(live));
+  card.summary.hidden = Boolean(card.hasTranscript || liveHasContent(live)
+    || (card.liveWrap?.childNodes?.length > 0));
 }
 
 function renderSubagentSummary(card, text) {
@@ -320,9 +321,12 @@ export async function ensureSubagentDetail(card) {
   }
 
   if (!card.childId) {
-    card.hasTranscript = false;
-    card.detail.replaceChildren(loadingNote('Loading delegated thread…'));
-    syncSubagentSummaryVisibility(card);
+    const showing = card.hasTranscript || liveHasContent(state.liveTurns.get(card.childId));
+    if (!showing) {
+      card.hasTranscript = false;
+      card.detail.replaceChildren(loadingNote('Loading delegated thread…'));
+      syncSubagentSummaryVisibility(card);
+    }
     const resolved = await resolveChildThreadId(card.title).catch(() => '');
     if (request !== card.request) return;
     card.childId = resolved;
@@ -344,9 +348,13 @@ export async function ensureSubagentDetail(card) {
     return;
   }
 
-  card.hasTranscript = false;
-  card.detail.replaceChildren(loadingNote('Loading delegated thread…'));
-  syncSubagentSummaryVisibility(card);
+  const wasEmpty = !card.hasTranscript && !liveHasContent(state.liveTurns.get(childId));
+  const follow = wasEmpty || (card.body.scrollHeight - card.body.scrollTop - card.body.clientHeight < 80);
+  if (wasEmpty) {
+    card.hasTranscript = false;
+    card.detail.replaceChildren(loadingNote('Loading delegated thread…'));
+    syncSubagentSummaryVisibility(card);
+  }
 
   try {
     const { messages, thread, activeTurn } = await fetchThreadDetail(childId);
@@ -357,6 +365,7 @@ export async function ensureSubagentDetail(card) {
     if (activeTurn) {
       const remote = liveTurnFromSnapshot(activeTurn, thread, childId);
       state.liveTurns.set(childId, mergeLiveTurn(remote, state.liveTurns.get(childId)));
+      if (remote.seq > (state.lastSeq.get(childId) || 0)) state.lastSeq.set(childId, remote.seq);
       markThreadRunning(childId);
     }
     refreshSubagentLive(card);
@@ -378,7 +387,7 @@ export async function ensureSubagentDetail(card) {
     }
     card.detail.replaceChildren(...parts);
     syncSubagentSummaryVisibility(card);
-    if (agentPane?.card === card) card.body.scrollTop = card.body.scrollHeight;
+    if (agentPane?.card === card && follow) card.body.scrollTop = card.body.scrollHeight;
   } catch (err) {
     if (request !== card.request) return;
     card.hasTranscript = false;
@@ -492,6 +501,7 @@ export function createSubagentCard(seed = {}) {
     request: 0,
     loaded: false,
     loadedFor: '',
+    loadingTerminalFor: '',
   };
   summary.hidden = true;
 
@@ -571,7 +581,15 @@ export function applySubagentCardState(card, event = {}) {
        in the pane instead of relying on the (now-cleared) live cache. */
     card.loaded = false;
     card.loadedFor = '';
-    if (agentPane?.card === card && !card.native) ensureSubagentDetail(card);
+    if (agentPane?.card === card && !card.native) {
+      const terminalFor = card.childId;
+      if (!terminalFor || card.loadingTerminalFor !== terminalFor) {
+        if (terminalFor) card.loadingTerminalFor = terminalFor;
+        ensureSubagentDetail(card).finally(() => {
+          if (terminalFor && card.loadingTerminalFor === terminalFor) card.loadingTerminalFor = '';
+        });
+      }
+    }
   }
 }
 
@@ -821,6 +839,7 @@ export function renderLiveInline(container, live) {
       thoughtBody: null,
       thoughtText: '',
       thoughtOpen: thoughtWasOpen,
+      pendingThought: '',
       toolsWrap: null,
       toolEntries: new Map(),
       toolOrder: [],
@@ -838,14 +857,36 @@ export function renderLiveInline(container, live) {
       summary.append(el('span', 'chev'), el('span', 'thought-label', 'Thinking…'));
       const body = el('div', 'thought-body');
       thought.append(summary, body);
+      thought.addEventListener('toggle', () => {
+        if (!thought.open || view.thought !== thought || !view.pendingThought) return;
+        body.appendChild(document.createTextNode(view.pendingThought));
+        view.pendingThought = '';
+      });
       view.wrap.insertBefore(thought, view.wrap.firstChild);
       view.thought = thought;
       view.thoughtBody = body;
       view.thoughtText = '';
+      view.pendingThought = '';
     }
-    if (view.thoughtText !== live.thought) {
-      view.thoughtBody.textContent = live.thought;
-      view.thoughtText = live.thought;
+    const nextThought = String(live.thought);
+    if (view.thoughtText !== nextThought) {
+      if (nextThought.startsWith(view.thoughtText)) {
+        const delta = nextThought.slice(view.thoughtText.length);
+        view.thoughtText = nextThought;
+        if (delta) {
+          if (view.thought.open) {
+            const chunk = view.pendingThought + delta;
+            view.pendingThought = '';
+            view.thoughtBody.appendChild(document.createTextNode(chunk));
+          } else {
+            view.pendingThought += delta;
+          }
+        }
+      } else {
+        view.thoughtText = nextThought;
+        view.pendingThought = '';
+        view.thoughtBody.textContent = nextThought;
+      }
     }
   } else if (view.thought) {
     view.thoughtOpen = Boolean(view.thought.open);
@@ -853,6 +894,7 @@ export function renderLiveInline(container, live) {
     view.thought = null;
     view.thoughtBody = null;
     view.thoughtText = '';
+    view.pendingThought = '';
   }
 
   const tools = Array.isArray(live.tools) ? live.tools : [];

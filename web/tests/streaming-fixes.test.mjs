@@ -278,3 +278,172 @@ test('done event for a delegation-only turn does not wipe the DOM via loadThread
   assert.equal(dom.messagesInner.children.includes(turn.root), true);
   assert.equal(state.turn, null);
 });
+
+const clickNode = (node) => node.dispatch('click', { preventDefault() {}, stopPropagation() {} });
+
+test('terminal subagent refresh keeps existing transcript visible and avoids duplicate fetches', async () => {
+  const app = loadApp();
+  app.dom.app = app.el('div');
+  app.state.currentThreadId = 'parent';
+  const longReply = `# Result\n\n${'A'.repeat(400)}`;
+  let resolveRefresh;
+  let fetches = 0;
+  app.setFetch(() => {
+    fetches += 1;
+    if (fetches === 1) {
+      return Promise.resolve(new Response(JSON.stringify({
+        thread: { id: 'child', provider: 'opencode' },
+        messages: [{ role: 'assistant', content: 'Initial transcript', seq: 1 }],
+      })));
+    }
+    return new Promise((resolve) => { resolveRefresh = resolve; });
+  });
+  const card = app.createSubagentCard({
+    taskId: 'task-flash',
+    childThreadId: 'child',
+    title: 'Worker',
+    status: 'done',
+    summary: 'Initial summary',
+  });
+  clickNode(card.head);
+  await new Promise(setImmediate);
+  const pane = app.dom.app.querySelector('.agent-pane');
+  assert.match(textOf(pane), /Initial transcript/);
+  assert.equal(card.summary.hidden, true);
+  const transcript = card.detail.firstChild;
+
+  app.applySubagentCardState(card, { status: 'done', summary: longReply.slice(-280) });
+  await new Promise(setImmediate);
+  assert.equal(card.detail.firstChild, transcript);
+  assert.match(textOf(pane), /Initial transcript/);
+  assert.doesNotMatch(textOf(pane), /Loading delegated thread/);
+  assert.equal(card.summary.hidden, true);
+
+  app.applySubagentCardState(card, { status: 'done', summary: longReply.slice(-280) });
+  await new Promise(setImmediate);
+  assert.equal(fetches, 2, 'duplicate terminal update restarted the in-flight transcript fetch');
+
+  resolveRefresh(new Response(JSON.stringify({
+    thread: { id: 'child', provider: 'opencode' },
+    messages: [
+      { role: 'assistant', content: 'Initial transcript', seq: 1 },
+      { role: 'assistant', content: 'Final transcript', seq: 2 },
+    ],
+  })));
+  await new Promise(setImmediate);
+  assert.match(textOf(pane), /Final transcript/);
+  assert.equal(card.summary.hidden, true);
+});
+
+test('terminal subagent refresh keeps the summary hidden while live content is still mounted', async () => {
+  const app = loadApp();
+  app.dom.app = app.el('div');
+  app.state.currentThreadId = 'parent';
+  const summary = `# Summary\n\n${'B'.repeat(400)}`;
+  app.setFetch(() => new Promise(() => {}));
+  const card = app.createSubagentCard({
+    taskId: 'task-live-flash',
+    childThreadId: 'child',
+    title: 'Worker',
+    status: 'running',
+    summary,
+  });
+  app.state.liveTurns.set('child', { text: 'Streaming output', thought: '', tools: [], subs: [] });
+  clickNode(card.head);
+  app.refreshOpenSubagentLive('child');
+  app.flushTimers();
+  const pane = app.dom.app.querySelector('.agent-pane');
+  assert.match(textOf(pane), /Streaming output/);
+  assert.equal(card.summary.hidden, true);
+
+  app.state.liveTurns.delete('child');
+  app.applySubagentCardState(card, { status: 'done', summary });
+  assert.equal(card.summary.hidden, true);
+  assert.ok(card.liveWrap.childNodes.length > 0);
+});
+
+test('renderLiveInline appends thought deltas and defers collapsed thought writes until toggled open', () => {
+  const app = loadApp();
+  const container = app.el('div');
+  const live = { text: '', thought: 'Think', tools: [], subs: [] };
+  app.renderLiveInline(container, live);
+  const thought = container.querySelector('.thought');
+  const body = container.querySelector('.thought-body');
+  assert.ok(thought && body);
+  assert.equal(textOf(body), '');
+
+  live.thought = 'Think more';
+  app.renderLiveInline(container, live);
+  assert.equal(textOf(body), '');
+
+  thought.open = true;
+  thought.dispatch('toggle');
+  assert.equal(textOf(body), 'Think more');
+  const first = body.childNodes[0];
+  assert.equal(body.childNodes.length, 1);
+
+  live.thought = 'Think more deeply';
+  app.renderLiveInline(container, live);
+  assert.equal(body.childNodes[0], first);
+  assert.equal(body.childNodes.length, 2);
+  assert.equal(body.childNodes[1].textContent, ' deeply');
+  assert.match(textOf(body), /Think more deeply/);
+
+  live.thought = 'Reset';
+  app.renderLiveInline(container, live);
+  assert.equal(body.textContent, 'Reset');
+  assert.equal(body.childNodes.length, 0);
+});
+
+test('ensureSubagentDetail preserves a scrolled-up pane and follows when near the bottom', async () => {
+  const app = loadApp();
+  app.dom.app = app.el('div');
+  app.state.currentThreadId = 'parent';
+  let first = true;
+  let resolveFetch;
+  app.setFetch(() => {
+    if (first) {
+      first = false;
+      return Promise.resolve(new Response(JSON.stringify({
+        thread: { id: 'child', provider: 'opencode' },
+        messages: [{ role: 'assistant', content: 'First pass', seq: 1 }],
+      })));
+    }
+    return new Promise((resolve) => { resolveFetch = resolve; });
+  });
+  const card = app.createSubagentCard({
+    taskId: 'task-scroll',
+    childThreadId: 'child',
+    title: 'Worker',
+    status: 'done',
+  });
+  clickNode(card.head);
+  await new Promise(setImmediate);
+  assert.match(textOf(card.detail), /First pass/);
+
+  card.body.scrollHeight = 1000;
+  card.body.clientHeight = 300;
+  card.body.scrollTop = 100;
+  app.applySubagentCardState(card, { status: 'done' });
+  await new Promise(setImmediate);
+  resolveFetch(new Response(JSON.stringify({
+    thread: { id: 'child', provider: 'opencode' },
+    messages: [{ role: 'assistant', content: 'Second pass', seq: 2 }],
+  })));
+  await new Promise(setImmediate);
+  assert.equal(card.body.scrollTop, 100);
+  assert.match(textOf(card.detail), /Second pass/);
+
+  card.body.scrollHeight = 1000;
+  card.body.clientHeight = 300;
+  card.body.scrollTop = 700;
+  app.applySubagentCardState(card, { status: 'done' });
+  await new Promise(setImmediate);
+  resolveFetch(new Response(JSON.stringify({
+    thread: { id: 'child', provider: 'opencode' },
+    messages: [{ role: 'assistant', content: 'Third pass', seq: 3 }],
+  })));
+  await new Promise(setImmediate);
+  assert.equal(card.body.scrollTop, 1000);
+  assert.match(textOf(card.detail), /Third pass/);
+});
