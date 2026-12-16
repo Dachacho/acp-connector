@@ -14,6 +14,10 @@ one go binary that runs claude code, codex, gemini and opencode side by side in 
 
 measured on an m-series mac, the ramen process only. the agent CLIs it drives use their own memory either way, ramen just doesn't add a browser engine on top.
 
+## see it move
+
+[![watch the 44s demo](site/ramen-thumb.jpg)](https://dachacho.github.io/ramen/#demo)
+
 ## a quick look
 
 **every agent in one picker.** each model comes from its own CLI login.
