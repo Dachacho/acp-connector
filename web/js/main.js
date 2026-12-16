@@ -1,5 +1,5 @@
 /* acp-connector web UI — main module. Native ES module, zero build step. */
-import { FALLBACK_MODELS, HEALTH_MS, LAST_MODEL_KEY, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, basename, dom, el, firstSelection, flushDrafts, getDraft, loadingNote, modelLabel, modelPick, providerLabel, providerOk, scrollToBottom, setDraft, slashPick, state, threadIdFromHash, toast, friendlyError, writeStored, runtime, svgIcon } from './state.js';
+import { FALLBACK_MODELS, HEALTH_MS, IS_MAC, LAST_MODEL_KEY, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, basename, dom, el, firstSelection, flushDrafts, getDraft, loadingNote, modelLabel, modelPick, providerLabel, providerOk, scrollToBottom, setDraft, slashPick, state, threadIdFromHash, toast, friendlyError, writeStored, runtime, svgIcon } from './state.js';
 import { api } from './api.js';
 import { closeAllStreams, closeEvents, closeThreadStream, connectEvents, reconnectActiveStreams } from './streams.js';
 import { isStaleTurnEvent, liveTurnFromSnapshot, mergeLiveTurn } from './live.js';
@@ -279,7 +279,7 @@ export function renderEmptyState() {
   const hints = el('div', 'empty-hints');
   const hintItems = [
     [NEW_THREAD_HINT, 'new thread'],
-    [NEW_THREAD_HINT.startsWith('Ctrl') ? 'Ctrl+B' : '⌘B', 'sidebar'],
+    [IS_MAC ? '⌘B' : 'Ctrl+B', 'sidebar'],
     ['/', 'commands'],
   ];
   for (const [key, label] of hintItems) {
@@ -827,13 +827,37 @@ export function cacheDom() {
 }
 
 /* Global shortcuts must never fire while the user is typing in a rename field,
-   the model search, a modal input, etc. The main prompt keeps ⌘N on purpose. */
+   the model search, a modal input, etc. The main prompt keeps the new-thread
+   shortcut on purpose. */
 export function isEditableTarget(target) {
   if (!target) return false;
   if (target === dom.prompt) return false;
   const tag = String(target.tagName || '').toLowerCase();
   if (tag === 'input' || tag === 'textarea' || tag === 'select') return true;
   return Boolean(target.isContentEditable);
+}
+
+function isStandaloneDisplay() {
+  try {
+    return Boolean(window.matchMedia?.('(display-mode: standalone)')?.matches);
+  } catch {
+    return false;
+  }
+}
+
+/* Alt/Option+Shift+N works everywhere: browsers reserve Ctrl/Cmd+N and
+   Ctrl/Cmd+Shift+N, while plain Option+N is a macOS dead key used to type ñ.
+   Match event.code so the dead-key character ('Dead' / '˜') still triggers. */
+export function isNewThreadShortcut(event) {
+  if (!event) return false;
+  const keyN = event.code === 'KeyN'
+    || (!event.code && String(event.key || '').toLowerCase() === 'n');
+  if (!keyN) return false;
+  if (event.altKey && event.shiftKey && !event.metaKey && !event.ctrlKey) return true;
+  /* Standalone PWA windows have no browser chrome, so the native chord is safe. */
+  return isStandaloneDisplay()
+    && (event.metaKey || event.ctrlKey)
+    && !event.altKey && !event.shiftKey;
 }
 
 function scheduleMainFrame(fn) {
@@ -1165,8 +1189,7 @@ export function wireEvents() {
       if (event.key === 'Escape') closeUsageDrawer();
       return;
     }
-    if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey
-      && String(event.key).toLowerCase() === 'n') {
+    if (isNewThreadShortcut(event)) {
       if (isEditableTarget(event.target)) return;
       event.preventDefault();
       openDraftThread();

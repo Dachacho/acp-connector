@@ -217,9 +217,9 @@ test('sidebar init fills the new-thread shortcut hint', () => {
   app.dom.newThreadKbd = kbd;
   /* renderThreads drives the same sidebar sync used at init (applySidebarState
      in boot). In the harness navigator is empty, so NEW_THREAD_HINT from
-     state.js evaluates to 'Ctrl+N'. */
+     state.js evaluates to the non-mac binding. */
   app.renderThreads();
-  assert.equal(kbd.textContent, 'Ctrl+N');
+  assert.equal(kbd.textContent, 'Alt+Shift+N');
   delete app.dom.newThreadKbd;
 });
 

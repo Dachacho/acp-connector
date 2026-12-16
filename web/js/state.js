@@ -57,7 +57,11 @@ export const PROVIDER_SECTIONS = { acp: 'Antigravity (ACP)', claude: 'Claude Cod
 
 export const IS_MAC = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
 
-export const NEW_THREAD_HINT = IS_MAC ? '⌘N' : 'Ctrl+N';
+/* Ctrl/Cmd+N is reserved by every browser for a new window (only free in a
+   standalone PWA), and Ctrl/Cmd+Shift+N opens a private window. Alt/Option+
+   Shift+N is free across Chrome, Safari, Firefox, Edge, and Arc; on macOS
+   Option+Shift+N is a dead-key chord, so handlers must match event.code. */
+export const NEW_THREAD_HINT = IS_MAC ? '⌥⇧N' : 'Alt+Shift+N';
 
 export const FALLBACK_MODELS = [
   { provider: 'acp', id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },

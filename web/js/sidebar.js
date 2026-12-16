@@ -1,5 +1,5 @@
 /* acp-connector web UI — sidebar module. Native ES module, zero build step. */
-import { NEW_THREAD_HINT, PROVIDER_ORDER, SIDEBAR_KEY, basename, dom, el, providerLabel, pruneThreadState, relativeTime, state, svgIcon, toast, truthyStatus, writeStored } from './state.js';
+import { IS_MAC, NEW_THREAD_HINT, PROVIDER_ORDER, SIDEBAR_KEY, basename, dom, el, providerLabel, pruneThreadState, relativeTime, state, svgIcon, toast, truthyStatus, writeStored } from './state.js';
 import { api } from './api.js';
 import { closeThreadStream, openThreadStream } from './streams.js';
 import { normalizeProjects, normalizeThread, normalizeThreads, pick, projectsFromThreads } from './normalize.js';
@@ -23,7 +23,7 @@ let sidebarHintsInitialized = false;
 export function syncSearchHint() {
   const kbd = dom.threadSearchKbd || document.getElementById?.('threadSearchKbd') || null;
   if (!kbd) return null;
-  kbd.textContent = NEW_THREAD_HINT.startsWith('⌘') ? '⌘K' : 'Ctrl+K';
+  kbd.textContent = IS_MAC ? '⌘K' : 'Ctrl+K';
   dom.threadSearchKbd = kbd;
   return kbd;
 }

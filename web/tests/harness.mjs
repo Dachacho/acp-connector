@@ -307,7 +307,7 @@ export function loadApp() {
   sandbox.window.document = document;
 
   const exposure = [
-    'submittedMentions', 'storeMentions', 'mentionGroups', 'cycleEffort', 'loadPrefs', 'handlePromptKey', 'renderMarkdown', 'renderMarkdownInto', 'renderInline', 'renderListBlock',
+    'submittedMentions', 'storeMentions', 'mentionGroups', 'cycleEffort', 'loadPrefs', 'handlePromptKey', 'isNewThreadShortcut', 'isEditableTarget', 'NEW_THREAD_HINT', 'renderMarkdown', 'renderMarkdownInto', 'renderInline', 'renderListBlock',
     'splitTableRow', 'highlightCode', 'codeBlock', 'shouldHighlightLine',
     'splitMarkdownText', 'renderMarkdownIncremental', 'createStreamMarkdownCache',
     'appendTurnText', 'scheduleTurnRender', 'finishTurn', 'disposeTurn', 'flushTurnThought',
