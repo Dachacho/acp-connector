@@ -42,10 +42,6 @@ export function renderDraftState() {
   wrap.appendChild(logoMark(38));
   wrap.appendChild(el('h2', '', 'What are we building?'));
   if (!draftCwd()) wrap.appendChild(el('p', 'draft-hint', 'Choose a project folder to get started.'));
-  if (state.draft?.worktree) {
-    const branch = String(state.draft.branch || '').trim();
-    wrap.appendChild(el('span', 'draft-badge', branch ? `worktree · ${branch}` : 'worktree · new branch'));
-  }
   dom.messagesInner.replaceChildren(wrap);
 }
 
@@ -64,6 +60,7 @@ export function renderDraftBar() {
   if (dom.draftWorktreeBadge) {
     const branch = String(state.draft?.branch || '').trim();
     dom.draftWorktreeBadge.hidden = !worktree;
+    dom.draftWorktreeBadge.title = branch || 'New worktree branch';
     dom.draftWorktreeBadge.textContent = worktree && branch ? branch : 'worktree';
   }
 }

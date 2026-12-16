@@ -17,7 +17,12 @@ test('native slash commands exclude removed /diff command', () => {
     { name: 'plan', description: 'Plan step-by-step', kind: 'acp', source: 'acp' },
   ]);
 
+  assert.deepEqual(app.filterCommands('').map(cmd => cmd.name), ['usage', 'plan']);
+  app.state.currentThreadId = 'active';
+  app.state.commands.get('').push({ name: 'reopen', kind: 'native' });
   const names = app.filterCommands('').map((cmd) => cmd.name);
   assert.deepEqual(names, ['resolve', 'usage', 'plan']);
   assert.deepEqual(app.filterCommands('diff'), []);
+  app.state.currentThread = { id: 'active', resolved: true };
+  assert.deepEqual(app.filterCommands('').map(cmd => cmd.name), ['usage', 'plan', 'reopen']);
 });
