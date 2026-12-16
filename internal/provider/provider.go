@@ -289,6 +289,10 @@ type StreamEvent struct {
 	// on child_session events. It is not a thread id; the orchestrator maps it
 	// to the mirrored thread it creates.
 	ChildSessionID string `json:"childSessionId,omitempty"`
+	// Provider and Model identify a delegated child's target agent on
+	// subagent_update events so the UI can render its icon and model label.
+	Provider string `json:"provider,omitempty"`
+	Model    string `json:"model,omitempty"`
 	// Native marks a subagent_update that describes an ACP-native subagent
 	// (invoke_subagent) rather than an MCP-delegated child thread.
 	Native bool `json:"native,omitempty"`

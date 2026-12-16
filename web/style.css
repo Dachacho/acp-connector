@@ -1553,6 +1553,37 @@ kbd {
   white-space: nowrap;
   min-width: 0;
 }
+.subagent-heading {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  min-width: 0;
+  flex: 1;
+}
+.subagent-model {
+  display: block;
+  min-width: 0;
+  font-size: var(--fs-xs);
+  line-height: var(--lh-tight);
+  color: var(--faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.subagent-model-chip {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 40%;
+  padding: var(--sp-1) var(--sp-3);
+  border-radius: var(--r-pill);
+  background: var(--hover);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-tight);
+  color: var(--faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .subagent-badge { flex: none; font-size: var(--fs-xs); color: var(--dim); }
 .subagent-head .subagent-badge { margin-left: auto; }
 .subagent-card.is-error .subagent-badge { color: var(--danger); }

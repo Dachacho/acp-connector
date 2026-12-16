@@ -1,5 +1,5 @@
 /* acp-connector web UI — subagents module. Native ES module, zero build step. */
-import { dom, el, loadingNote, persistedSubCards, state, svgIcon } from './state.js';
+import { PROVIDER_ORDER, dom, el, loadingNote, modelLabel, persistedSubCards, state, svgIcon } from './state.js';
 import { closeThreadStream, openThreadStream } from './streams.js';
 import { isFinalToolStatus, liveHasContent, liveTurnFromSnapshot, mergeLiveTurn } from './live.js';
 import { mergeActiveTools, pick, toMs } from './normalize.js';
@@ -389,6 +389,50 @@ export async function ensureSubagentDetail(card) {
 
 export const SUB_BADGES = { running: 'running', done: 'done', error: 'failed', cancelled: 'cancelled' };
 
+function subagentModelLabel(provider, model) {
+  if (!model) return '';
+  return modelLabel(provider, model);
+}
+
+function subagentModelTitle(provider, model) {
+  return [provider, model].filter(Boolean).join(' · ');
+}
+
+/* Keep the row's provider icon, model meta, and the open pane's model chip in
+   lockstep. Older cards and native subagents without a provider fall back to
+   the generic branch icon. */
+function syncSubagentIdentity(card) {
+  if (!card?.root) return;
+  const provider = String(card.provider || '');
+  const model = String(card.model || '');
+  const iconName = PROVIDER_ORDER.includes(provider) ? provider : 'branch';
+  if (!card.icon || card.iconName !== iconName) {
+    const nextIcon = svgIcon(iconName, 'ic agent-icon');
+    if (card.icon?.parentNode) {
+      card.icon.parentNode.insertBefore(nextIcon, card.icon);
+      card.icon.remove();
+    } else if (card.head) {
+      card.head.insertBefore(nextIcon, card.head.firstChild);
+    }
+    card.icon = nextIcon;
+    card.iconName = iconName;
+  }
+  const label = subagentModelLabel(provider, model);
+  if (card.modelEl) {
+    card.modelEl.textContent = label;
+    card.modelEl.hidden = !label;
+  }
+  const title = subagentModelTitle(provider, model);
+  if (card.head) {
+    if (title) card.head.setAttribute('title', title);
+    else card.head.removeAttribute?.('title');
+  }
+  if (agentPane?.card === card && agentPane.modelChip) {
+    agentPane.modelChip.textContent = label;
+    agentPane.modelChip.hidden = !label;
+  }
+}
+
 /* Persisted subagent cards and live subagent_update cards share this builder,
    so a delegated task looks identical whether it arrived over SSE or from the
    transcript. `seed.childThreadId` wires Open → without an extra lookup. */
@@ -401,8 +445,12 @@ export function createSubagentCard(seed = {}) {
   const head = el('button', 'subagent-head');
   head.type = 'button';
   head.setAttribute('aria-expanded', 'false');
-  head.appendChild(svgIcon('branch', 'ic agent-icon'));
-  head.appendChild(el('span', 'subagent-name', seed.title || 'subagent'));
+  const icon = svgIcon('branch', 'ic agent-icon');
+  const heading = el('span', 'subagent-heading');
+  const modelEl = el('span', 'subagent-model', '');
+  modelEl.hidden = true;
+  heading.append(el('span', 'subagent-name', seed.title || 'subagent'), modelEl);
+  head.append(icon, heading);
   const badge = el('span', 'subagent-badge', 'running');
   const chevron = svgIcon('chevron', 'ic agent-chevron');
   const duration = el('span', 'run-duration');
@@ -429,6 +477,11 @@ export function createSubagentCard(seed = {}) {
     detail,
     liveWrap,
     head,
+    icon,
+    iconName: 'branch',
+    modelEl,
+    provider: String(seed.provider || ''),
+    model: String(seed.model || ''),
     childId: String(seed.childThreadId || ''),
     lastText: '',
     summaryHasContent: false,
@@ -466,6 +519,9 @@ export function applySubagentCardState(card, event = {}) {
     applySubagentCardState(inspected, event);
   }
   if (event.native) setCardNative(card, true);
+  if (typeof event.provider === 'string' && event.provider) card.provider = event.provider;
+  if (typeof event.model === 'string' && event.model) card.model = event.model;
+  syncSubagentIdentity(card);
 
   const childId = String(event.childThreadId || '');
   if (childId && card.childId !== childId) {
@@ -563,6 +619,8 @@ export function parseSubagentPayload(content) {
     title: String(pick(parsed, 'title', 'toolName') || 'subagent'),
     status: String(pick(parsed, 'status', 'state') || 'done'),
     summary: String(pick(parsed, 'summary', 'text') || ''),
+    provider: String(pick(parsed, 'provider') || ''),
+    model: String(pick(parsed, 'model') || ''),
   };
 }
 
@@ -581,6 +639,8 @@ export function handleSubagentUpdate(event) {
   const seed = {
     ...event, taskId: id, childThreadId: childId, title: event.toolName,
     summary: event.summary || event.text || event.error || '',
+    provider: event.provider || '',
+    model: event.model || '',
   };
   let card = persistedSubCards.get(id) || persistedSubCards.get(childId);
   if (card) applySubagentCardState(card, seed);
@@ -629,6 +689,8 @@ export function openSubagentChat(card) {
     title.addEventListener('click', () => selectThread(card.childId));
   }
   const status = el('span', 'subagent-badge', card.badge.textContent);
+  const modelChip = el('span', 'subagent-model-chip', subagentModelLabel(card.provider, card.model));
+  modelChip.hidden = !modelChip.textContent;
   const close = el('button', 'agent-close', '×');
   close.type = 'button';
   close.setAttribute('aria-label', 'Close subagent view');
@@ -638,9 +700,9 @@ export function openSubagentChat(card) {
   back.setAttribute('aria-label', 'All subagents');
   back.addEventListener('click', showAgentList);
   const duration = el('span', 'run-duration');
-  head.append(back, title, status, duration);
+  head.append(back, title, modelChip, status, duration);
   head.appendChild(close);
-  agentPane = { pane, card, title, status, duration };
+  agentPane = { pane, card, title, status, duration, modelChip };
   card.head.setAttribute('aria-expanded', 'true');
   card.root.title = 'Close subagent view';
   pane.append(head, card.body);

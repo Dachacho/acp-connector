@@ -142,6 +142,8 @@ type subagentCard struct {
 	Title         string `json:"title"`
 	Status        string `json:"status"`
 	Summary       string `json:"summary"`
+	Provider      string `json:"provider,omitempty"`
+	Model         string `json:"model,omitempty"`
 	provider.SubagentTiming
 }
 
@@ -616,7 +618,7 @@ func (s *Server) persistSubagentCard(task *delegateTask) {
 	if task.parentID == "" {
 		return
 	}
-	card := newSubagentCard(task.id, task.childID(), task.title, "running", "", task.timing())
+	card := newSubagentCard(task.id, task.childID(), task.title, task.provider, task.model, "running", "", task.timing())
 	task.setCardID(s.storeSubagentCard("", task.parentID, card))
 	// A terminal transition that ran before the card id existed could not
 	// update the card. finish and setCardID both hold task.mu, so either that
@@ -636,7 +638,7 @@ func (s *Server) updateSubagentCard(task *delegateTask, status, summary string) 
 	if cardID == "" {
 		return
 	}
-	s.storeSubagentCard(cardID, task.parentID, newSubagentCard(task.id, task.childID(), task.title, status, summary, task.timing()))
+	s.storeSubagentCard(cardID, task.parentID, newSubagentCard(task.id, task.childID(), task.title, task.provider, task.model, status, summary, task.timing()))
 }
 
 func (s *Server) publishSubagent(task *delegateTask, status, text string) {
@@ -648,7 +650,7 @@ func (s *Server) publishSubagent(task *delegateTask, status, text string) {
 		// won) and must not flip back to running in the UI.
 		return
 	}
-	s.publishSubagentCard(task.parentID, task.id, task.childID(), task.title, status, text, task.timing())
+	s.publishSubagentCard(task.parentID, task.id, task.childID(), task.title, task.provider, task.model, status, text, task.timing())
 }
 
 // CancelTask implements mcp.Delegator. The first terminal transition wins: a
