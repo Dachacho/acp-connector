@@ -10,6 +10,7 @@
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://dachacho.github.io/ramen/">
 <meta property="og:image" content="https://dachacho.github.io/ramen/ramen-poster.jpg">
+<meta property="og:video" content="https://dachacho.github.io/ramen/ramen.mp4">
 <meta property="og:image:width" content="1280">
 <meta property="og:image:height" content="720">
 <meta property="og:image:alt" content="ramen: so i made ramen.">
@@ -90,6 +91,11 @@ h1 em { font-style: normal; color: var(--chili); }
 .barcode { display: flex; justify-content: center; gap: 3px; height: 30px; }
 .barcode span { background: var(--paper-ink); }
 
+/* demo */
+.demo { padding: 0 0 80px; }
+.demo video { display: block; width: 100%; aspect-ratio: 16 / 9; background: #0f0d0a; border: 1px solid var(--line); border-radius: 14px; }
+.demo p { margin: 12px 0 0; color: var(--faint); font-size: 13px; }
+
 /* tour */
 .tour { display: grid; grid-template-columns: minmax(0, 1fr) 260px; gap: 20px; align-items: start; }
 .tour figure { margin: 0; }
@@ -145,6 +151,7 @@ footer { padding: 40px 0 56px; border-top: 1px solid #262119; color: var(--faint
       ramen
     </a>
     <nav aria-label="Site">
+      <a href="#demo">demo</a>
       <a href="#what">what</a>
       <a href="#small">how small</a>
       <a class="gh" href="https://github.com/Dachacho/ramen">github</a>
@@ -192,6 +199,14 @@ footer { padding: 40px 0 56px; border-top: 1px solid #262119; color: var(--faint
       </aside>
     </div>
 
+
+    <div class="demo" id="demo">
+      <video controls playsinline preload="none" poster="ramen-poster.jpg" aria-label="ramen demo, 44 seconds">
+        <source src="ramen.mp4" type="video/mp4">
+        <a href="ramen.mp4">watch the demo (mp4)</a>
+      </video>
+      <p>44 seconds, real recordings of the app at 1x. sound on.</p>
+    </div>
 
     <section id="look" aria-labelledby="look-h">
       <h2 id="look-h">a quick look</h2>
