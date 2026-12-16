@@ -1,4 +1,4 @@
-# acp-connector
+# ramen
 
 Single-binary, zero-bloat Go daemon with an embedded vanilla web UI for running multiple coding agents side by side on low-RAM machines. It drives OpenCode, Antigravity ACP, Claude Code, and Codex CLI from one workspace, with mid-thread provider switching, parallel subagent delegation, checkpoints, and mobile access.
 
@@ -22,10 +22,14 @@ Single-binary, zero-bloat Go daemon with an embedded vanilla web UI for running 
 
 ```bash
 make build
-./acp-connector
+./ramen
 ```
 
-Open <http://127.0.0.1:7337>. On loopback, the first run generates a 256-bit API token and stores it `0600` beside the database as `token`; the log prints its path. Paste that token into the web UI when prompted. Set `ACP_CONNECTOR_TOKEN` (or `--token`) to use a fixed token, or `--no-auth` to disable auth on loopback only.
+Open <http://127.0.0.1:7337>. On loopback, the first run generates a 256-bit API token and stores it `0600` beside the database as `token`; the log prints its path. Paste that token into the web UI when prompted. Set `RAMEN_TOKEN` (or `--token`) to use a fixed token, or `--no-auth` to disable auth on loopback only.
+
+### Upgrading from acp-connector
+
+ramen was called acp-connector. Upgrading needs nothing: an existing `~/.local/share/acp-connector` data folder and worktree cache keep being used where they are, `ACP_CONNECTOR_*` variables still work when the matching `RAMEN_*` one is unset, and the web UI moves its saved token, drafts and settings over on first load.
 
 ### Provider setup
 
@@ -38,19 +42,19 @@ Open <http://127.0.0.1:7337>. On loopback, the first run generates a 256-bit API
 
 | Flag | Environment | Default | Description |
 | --- | --- | --- | --- |
-| `--addr` | `ACP_CONNECTOR_ADDR` | `127.0.0.1:7337` | Listen address. Non-loopback addresses require an explicit token of at least 16 characters. |
-| `--db` | `ACP_CONNECTOR_DB` | `~/.local/share/acp-connector/state.db` | SQLite database path. |
-| — | `ACP_CONNECTOR_DEFAULT_IMAGE_ROOTS` | `true` | Set to `false` to omit automatic provider and temporary image folders. Project, thread and explicitly configured folders remain available. |
-| — | `ACP_CONNECTOR_IMAGE_ROOTS` | empty | Extra image-only folders. Use existing absolute paths separated by `:`, e.g. `"$HOME/Downloads:$HOME/Pictures/Exports"`. |
+| `--addr` | `RAMEN_ADDR` | `127.0.0.1:7337` | Listen address. Non-loopback addresses require an explicit token of at least 16 characters. |
+| `--db` | `RAMEN_DB` | `~/.local/share/ramen/state.db` | SQLite database path. An existing pre-rename `~/.local/share/acp-connector/state.db` keeps being used. |
+| — | `RAMEN_DEFAULT_IMAGE_ROOTS` | `true` | Set to `false` to omit automatic provider and temporary image folders. Project, thread and explicitly configured folders remain available. |
+| — | `RAMEN_IMAGE_ROOTS` | empty | Extra image-only folders. Use existing absolute paths separated by `:`, e.g. `"$HOME/Downloads:$HOME/Pictures/Exports"`. |
 | `--opencode-url` | `OPENCODE_URL` | `http://127.0.0.1:4096` | OpenCode server URL. |
 | `--opencode-password` | `OPENCODE_PASSWORD` | empty | OpenCode Basic Auth password. |
-| `--auto-opencode` | `ACP_CONNECTOR_AUTO_OPENCODE` | `true` | Spawn `opencode serve` when OpenCode is unreachable. |
+| `--auto-opencode` | `RAMEN_AUTO_OPENCODE` | `true` | Spawn `opencode serve` when OpenCode is unreachable. |
 | `--acp-bin` | `ACP_BIN` | auto-detected | Antigravity/`agy` binary. |
 | `--acp-idle-timeout` | — | `10m` | Kill idle ACP child process; also applies to the Claude adapter. |
 | `--claude-bin` | `CLAUDE_ACP_BIN` | auto-detected | `claude-agent-acp` binary; `off` disables the provider. |
-| `--token` | `ACP_CONNECTOR_TOKEN` | auto-generated on loopback | Bearer token for `/api/*`. |
-| `--no-auth` | `ACP_CONNECTOR_NO_AUTH` | `false` | Disable API authentication on loopback only. |
-| `--mobile` | `ACP_CONNECTOR_MOBILE` | `off` | Mobile access at startup: `off`, `tailscale`, or `lan`. Restores the saved mode when neither flag nor env is set. |
+| `--token` | `RAMEN_TOKEN` | auto-generated on loopback | Bearer token for `/api/*`. |
+| `--no-auth` | `RAMEN_NO_AUTH` | `false` | Disable API authentication on loopback only. |
+| `--mobile` | `RAMEN_MOBILE` | `off` | Mobile access at startup: `off`, `tailscale`, or `lan`. Restores the saved mode when neither flag nor env is set. |
 
 Prefer environment variables for `--token` and `--opencode-password`; command-line secret flags are visible to local users via `ps` and in shell history.
 
@@ -58,11 +62,11 @@ Prefer environment variables for `--token` and `--opencode-password`; command-li
 
 Click a chat image link to preview it. Escape closes the viewer. The daemon streams local files on demand. Remote images load directly in your browser.
 
-Outside projects, preview access includes Codex generated images, Gemini and Antigravity brain folders, the system temporary directory and `/tmp`. You can add folders with `ACP_CONNECTOR_IMAGE_ROOTS` before startup. Paired clients share this access. Only user-owned PNG, JPEG, GIF and WebP files with matching headers and a single hard link qualify outside projects. Local previews have a 20 MiB file limit. These four formats and project BMP files also have a 12,582,912 pixel limit. These checks do not cap total browser memory, especially for animations and remote images.
+Outside projects, preview access includes Codex generated images, Gemini and Antigravity brain folders, the system temporary directory and `/tmp`. You can add folders with `RAMEN_IMAGE_ROOTS` before startup. Paired clients share this access. Only user-owned PNG, JPEG, GIF and WebP files with matching headers and a single hard link qualify outside projects. Local previews have a 20 MiB file limit. These four formats and project BMP files also have a 12,582,912 pixel limit. These checks do not cap total browser memory, especially for animations and remote images.
 
 ## Mobile access
 
-Enable **Mobile access** in the web UI, or start with `--mobile tailscale` / `--mobile lan` (or `ACP_CONNECTOR_MOBILE`). Tailscale mode serves through `tailscale serve` at an HTTPS URL; LAN mode serves HTTP on the private LAN IP. Pair a phone with the QR code or pair code; paired devices get a generated token stored in SQLite, and "Sign out all" rotates it (direct loopback only, and unavailable when a fixed `--token` is configured).
+Enable **Mobile access** in the web UI, or start with `--mobile tailscale` / `--mobile lan` (or `RAMEN_MOBILE`). Tailscale mode serves through `tailscale serve` at an HTTPS URL; LAN mode serves HTTP on the private LAN IP. Pair a phone with the QR code or pair code; paired devices get a generated token stored in SQLite, and "Sign out all" rotates it (direct loopback only, and unavailable when a fixed `--token` is configured).
 
 **LAN mode is unencrypted: use it only on a network you trust. Tailscale mode is encrypted.**
 

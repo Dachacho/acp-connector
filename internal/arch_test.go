@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-const modulePrefix = "github.com/Dachacho/acp-connector/"
+const modulePrefix = "github.com/Dachacho/ramen/"
 
 // repoRoot returns the repository root relative to the package directory
 // (go test runs with the package directory as the working directory).

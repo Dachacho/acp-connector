@@ -170,7 +170,7 @@ func TestOpenCodeSendCreatesSessionStreamsAndCompletes(t *testing.T) {
 	gotSession, gotModel, gotPrompt := sessionBody, modelBody, promptBody
 	mu.Unlock()
 
-	if gotSession["title"] != "acp-connector" {
+	if gotSession["title"] != "ramen" {
 		t.Errorf("session title = %#v", gotSession["title"])
 	}
 	loc, _ := gotSession["location"].(map[string]any)

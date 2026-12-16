@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Dachacho/acp-connector/internal/provider"
+	"github.com/Dachacho/ramen/internal/provider"
 )
 
 const (

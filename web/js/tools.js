@@ -1,4 +1,4 @@
-/* acp-connector web UI — tools module. Native ES module, zero build step. */
+/* ramen web UI — tools module. Native ES module, zero build step. */
 import { el, state, svgIcon } from './state.js';
 
 const LEADING_SLASH_RE = /^\/+/;

@@ -2,7 +2,7 @@
 // LAN pairing modal + #pair=<code> exchange, and the 390px mobile layout.
 import { test, expect } from './fixtures.mjs';
 
-const TOKEN_KEY = 'acp-connector.token';
+const TOKEN_KEY = 'ramen.token';
 
 const PWA_ASSETS = [
   { path: '/manifest.webmanifest', type: 'application/manifest+json' },
@@ -108,7 +108,7 @@ function createMobileMock(daemon) {
             if (authorization !== `Bearer ${token}`) {
               await route.fulfill({
                 status: 401,
-                headers: { 'WWW-Authenticate': 'Bearer realm="acp-connector"' },
+                headers: { 'WWW-Authenticate': 'Bearer realm="ramen"' },
                 json: { error: 'unauthorized' },
               });
               return;

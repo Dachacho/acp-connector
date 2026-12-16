@@ -5,8 +5,8 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/Dachacho/acp-connector/internal/mobile"
-	"github.com/Dachacho/acp-connector/internal/store"
+	"github.com/Dachacho/ramen/internal/mobile"
+	"github.com/Dachacho/ramen/internal/store"
 )
 
 func storedMobileMode(t *testing.T, st *store.Store) (string, bool) {

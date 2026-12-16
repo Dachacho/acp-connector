@@ -12,8 +12,8 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/Dachacho/acp-connector/internal/provider"
-	"github.com/Dachacho/acp-connector/internal/store"
+	"github.com/Dachacho/ramen/internal/provider"
+	"github.com/Dachacho/ramen/internal/store"
 )
 
 // Publish immutable snapshots. A failed probe must never replace real IDs

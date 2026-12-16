@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Dachacho/acp-connector/internal/store"
+	"github.com/Dachacho/ramen/internal/store"
 )
 
 func TestHandoffPreviewEndpoint(t *testing.T) {

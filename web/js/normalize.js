@@ -1,4 +1,4 @@
-/* acp-connector web UI — normalize module. Native ES module, zero build step. */
+/* ramen web UI — normalize module. Native ES module, zero build step. */
 import { LAST_CWD_KEY, PROVIDER_ORDER, basename, readStored, state, runtime } from './state.js';
 
 /* ----------------------------------------------------------- normalizers */

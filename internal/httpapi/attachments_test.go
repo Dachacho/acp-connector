@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Dachacho/acp-connector/internal/provider"
-	"github.com/Dachacho/acp-connector/internal/store"
+	"github.com/Dachacho/ramen/internal/provider"
+	"github.com/Dachacho/ramen/internal/store"
 )
 
 var pngHeader = []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")

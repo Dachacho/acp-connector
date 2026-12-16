@@ -1,4 +1,4 @@
-/* acp-connector web UI — questions module. Native ES module, zero build step. */
+/* ramen web UI — questions module. Native ES module, zero build step. */
 import { dom, el, isNearBottom, scrollToBottom, state, toast, runtime } from './state.js';
 import { api } from './api.js';
 import { normalizePendingQuestion } from './normalize.js';

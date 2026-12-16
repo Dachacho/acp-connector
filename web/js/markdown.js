@@ -1,4 +1,4 @@
-/* acp-connector web UI — markdown module. Native ES module, zero build step. */
+/* ramen web UI — markdown module. Native ES module, zero build step. */
 import { el, state, toast, svgIcon } from './state.js';
 import { api } from './api.js';
 

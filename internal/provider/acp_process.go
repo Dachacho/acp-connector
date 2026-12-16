@@ -315,9 +315,9 @@ func defaultACPWorkDir() string {
 	if err != nil || strings.TrimSpace(base) == "" {
 		// TMPDIR is shared across users, so the fallback name carries the uid
 		// to keep another local user from pre-creating the directory.
-		return filepath.Join(os.TempDir(), fmt.Sprintf("acp-connector-%d", os.Getuid()))
+		return filepath.Join(os.TempDir(), fmt.Sprintf("ramen-%d", os.Getuid()))
 	}
-	return filepath.Join(base, "acp-connector", "acp")
+	return filepath.Join(base, "ramen", "acp")
 }
 
 // acpHomeDir returns the user's home directory, or "" when it is unset.

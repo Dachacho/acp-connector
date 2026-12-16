@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Dachacho/acp-connector/internal/mobile"
-	"github.com/Dachacho/acp-connector/internal/store"
+	"github.com/Dachacho/ramen/internal/mobile"
+	"github.com/Dachacho/ramen/internal/store"
 )
 
 func mobileTestManager(configure func(*mobile.Config)) *mobile.Manager {
@@ -172,7 +172,7 @@ func TestMobileAuthEnforcement(t *testing.T) {
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("remote health without token = %d, want 401", rec.Code)
 	}
-	if got := rec.Header().Get("WWW-Authenticate"); got != `Bearer realm="acp-connector"` {
+	if got := rec.Header().Get("WWW-Authenticate"); got != `Bearer realm="ramen"` {
 		t.Fatalf("WWW-Authenticate = %q", got)
 	}
 

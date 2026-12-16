@@ -1,4 +1,4 @@
-/* acp-connector web UI — models module. Native ES module, zero build step. */
+/* ramen web UI — models module. Native ES module, zero build step. */
 import { EFFORTS, EFFORT_LABELS, EFFORT_ORDER, PROVIDER_ORDER, PROVIDER_SECTIONS, providerAliases, providerLabel, state } from './state.js';
 
 export function prettifyModelId(id) {

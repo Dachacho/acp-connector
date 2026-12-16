@@ -5,6 +5,7 @@
 ._*
 
 # Go
+/ramen
 /acp-connector
 /bin/
 /dist/

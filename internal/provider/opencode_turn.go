@@ -85,7 +85,7 @@ func (o *OpenCodeProvider) createSession(ctx context.Context, cwd string) (strin
 		} `json:"data"`
 	}
 	body := map[string]any{
-		"title":    "acp-connector",
+		"title":    "ramen",
 		"location": map[string]string{"directory": cwd},
 	}
 	if err := o.request(ctx, http.MethodPost, "/api/session", body, &created); err != nil {
@@ -336,7 +336,7 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 // translate folds one OpenCode SSE event into st and emits the normalized
 // provider events. done reports a terminal execution event; err is set for a
 // failed or interrupted one. sessionID is the session this stream belongs to,
-// threadID the acp-connector thread it feeds.
+// threadID the ramen thread it feeds.
 func (o *OpenCodeProvider) translate(ev openCodeEvent, st *openCodeStreamState, sessionID, threadID, model string, activeForms map[string]struct{}, emit func(StreamEvent)) (done bool, err error) {
 	var data openCodeEventData
 	if ev.decoded != nil {

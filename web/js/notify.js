@@ -1,4 +1,4 @@
-/* acp-connector web UI — attention/notification module. Native ES module,
+/* ramen web UI — attention/notification module. Native ES module,
    zero build step. Sounds are synthesized with Web Audio (no assets) and
    desktop notifications are optional, guarded, and only fire while the tab is
    hidden. */
@@ -57,7 +57,7 @@ export function playChime(kind = 'question') {
   } catch { /* audio is best effort */ }
 }
 
-function desktopNotification(title, body, tag = 'acp-connector-question') {
+function desktopNotification(title, body, tag = 'ramen-question') {
   try {
     if (typeof Notification === 'undefined') return;
     if (Notification.permission !== 'granted') return;
@@ -147,7 +147,7 @@ export function notifyTurnFinished(threadId, status = 'done', detail = '') {
     const thread = (state.threads || []).find((item) => item.id === id);
     const body = String(detail || '').trim() || thread?.title
       || (failed ? 'A turn failed.' : 'A turn finished.');
-    desktopNotification(failed ? 'Turn failed' : 'Turn finished', body, 'acp-connector-turn');
+    desktopNotification(failed ? 'Turn failed' : 'Turn finished', body, 'ramen-turn');
     return true;
   } catch { return false; }
 }

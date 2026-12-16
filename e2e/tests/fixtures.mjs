@@ -160,7 +160,7 @@ export const test = base.extend({
      creation never depends on the developer's real folders. */
   app: async ({ page, daemon, errors }, use) => {
     await page.addInitScript((cwd) => {
-      try { localStorage.setItem('acp-connector.cwd', cwd); } catch { /* ignore */ }
+      try { localStorage.setItem('ramen.cwd', cwd); } catch { /* ignore */ }
     }, daemon.workspace);
     const app = {
       async open() {

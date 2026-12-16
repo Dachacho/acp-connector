@@ -1,4 +1,4 @@
-/* acp-connector web UI — model-picker module. Native ES module, zero build step. */
+/* ramen web UI — model-picker module. Native ES module, zero build step. */
 import { EFFORT_LABELS, PINNED_KEY, PROVIDER_SECTIONS, RECENT_KEY, RECENT_LIMIT, dom, el, modelLabel, modelPick, providerLabel, state, toast, writeList, svgIcon } from './state.js';
 import { groupDefaultModel, groupForSelection, modelEffortBadge, modelGroups } from './models.js';
 import { api } from './api.js';

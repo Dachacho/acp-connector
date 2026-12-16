@@ -1,4 +1,4 @@
-# acp-connector v0.1 Specification
+# ramen v0.1 Specification
 
 Goal: Ship a self-hosting, single-binary Go daemon (~20 MB RSS) + embedded vanilla web UI that replaces T3 Code for daily Gemini 4 Neon (`antigravity acp`) + DeepSeek V4.1 Flash (`opencode serve`) development, including inline mid-thread provider switching and Gemini → parallel DeepSeek subagent delegation.
 
@@ -6,20 +6,21 @@ All wire-protocol details are defined in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 ---
 
-## 1. Runtime & CLI (`cmd/server/main.go`)
+## 1. Runtime & CLI (`cmd/ramen/main.go`)
 
 Flags / environment variables (with sensible defaults):
-- `--addr` / `ACP_CONNECTOR_ADDR` (default `127.0.0.1:7337`)
-- `--db` / `ACP_CONNECTOR_DB` (default `~/.local/share/acp-connector/state.db`)
+- Every `RAMEN_*` variable also accepts its pre-rename `ACP_CONNECTOR_*` name when the `RAMEN_*` one is unset.
+- `--addr` / `RAMEN_ADDR` (default `127.0.0.1:7337`)
+- `--db` / `RAMEN_DB` (default `~/.local/share/ramen/state.db`; when only a pre-rename `~/.local/share/acp-connector/state.db` exists, that one is used)
 - `--opencode-url` / `OPENCODE_URL` (default `http://127.0.0.1:4096`)
 - `--opencode-password` / `OPENCODE_PASSWORD`
-- `--auto-opencode` / `ACP_CONNECTOR_AUTO_OPENCODE` (default `true`; if OpenCode is unreachable, spawn `opencode serve --hostname 127.0.0.1 --port <URL port>` with a generated `OPENCODE_PASSWORD`)
+- `--auto-opencode` / `RAMEN_AUTO_OPENCODE` (default `true`; if OpenCode is unreachable, spawn `opencode serve --hostname 127.0.0.1 --port <URL port>` with a generated `OPENCODE_PASSWORD`)
 - `--acp-bin` / `ACP_BIN` (auto-detect `agy` on PATH, else newest `~/.t3/tools/antigravity-acp/darwin-arm64/versions/*/antigravity`)
 - `--acp-idle-timeout` (default `10m`, kills idle ACP child process to reclaim RAM; also applies to the Claude adapter)
 - `--claude-bin` / `CLAUDE_ACP_BIN` (auto-detect `claude-agent-acp`, then `claude-code-acp`, on PATH and in nvm/Homebrew/`~/.npm-global` bin dirs; `off` disables the Claude provider)
-- `--token` / `ACP_CONNECTOR_TOKEN` (bearer token for `/api/*`; an unset loopback token is auto-generated as 256 bits and stored `0600` beside the DB as `token`; non-loopback `--addr` requires an explicit token of at least 16 characters)
-- `--no-auth` / `ACP_CONNECTOR_NO_AUTH` (default `false`; disables API authentication on loopback only)
-- `--mobile` / `ACP_CONNECTOR_MOBILE` (default `off`; `off`, `tailscale` or `lan`; when neither flag nor env is set, a saved mode from the store is restored)
+- `--token` / `RAMEN_TOKEN` (bearer token for `/api/*`; an unset loopback token is auto-generated as 256 bits and stored `0600` beside the DB as `token`; non-loopback `--addr` requires an explicit token of at least 16 characters)
+- `--no-auth` / `RAMEN_NO_AUTH` (default `false`; disables API authentication on loopback only)
+- `--mobile` / `RAMEN_MOBILE` (default `off`; `off`, `tailscale` or `lan`; when neither flag nor env is set, a saved mode from the store is restored)
 
 The daemon holds an exclusive advisory lock on `<db>.lock` before opening SQLite and recovering interrupted turns. The lock file remains after exit.
 
@@ -217,12 +218,12 @@ The `acp_*.go` files separate process lifecycle, RPC handling, turn updates, nat
 - Single persistent NDJSON JSON-RPC 2.0 connection over stdin/stdout with request ID demuxing and mutex-guarded stdin writes.
 - Auto-replies asynchronously (never from the read loop) to server→client `session/request_permission` requests, selecting the first `allow_once`/`allow_always` option with `"allow"` as fallback.
 - `initialize` sends `clientCapabilities: {fs: {readTextFile: false, writeTextFile: false}, terminal: false}`: the client `fs/*` and `terminal/*` methods are not implemented, so every server→client request other than `session/request_permission` is answered with `-32601` and agents use their own built-in file and shell tools.
-- `session/new` passes `cwd` and, when `MCPURL != ""`, `mcpServers: [{"type":"http","name":"acp-connector","url": p.MCPURL, "headers":[]}]`.
+- `session/new` passes `cwd` and, when `MCPURL != ""`, `mcpServers: [{"type":"http","name":"ramen","url": p.MCPURL, "headers":[]}]`.
 - Sets model via `session/set_model` when `Model != ""` and different from current session model.
 - Streams `session/update` (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`) until `session/prompt` returns.
 - **Native subagents:** `invoke_subagent` children have no separate ACP conversation; their tools arrive on the parent session with `<subagent-uuid>:<call-id>` ids. Each is mirrored as a synthetic read-only child thread fed from those updates, so its card opens like a delegated child instead of staying a chip.
 - `Cancel`: sends `session/cancel` notification.
-- **Idle reaper:** background timer kills the ACP process after `IdleTimeout` with no active turns. Reaping (and unexpected child death) invokes `OnReap(sessionIDs)` with only the session ids that dead process served; `cmd/server` passes them to `Store.ClearProviderSessionIDs(store.ProviderACP, sessionIDs)`, so ids from a newer replacement process are never wiped. The next turn re-initializes and triggers delta handoff.
+- **Idle reaper:** background timer kills the ACP process after `IdleTimeout` with no active turns. Reaping (and unexpected child death) invokes `OnReap(sessionIDs)` with only the session ids that dead process served; `cmd/ramen` passes them to `Store.ClearProviderSessionIDs(store.ProviderACP, sessionIDs)`, so ids from a newer replacement process are never wiped. The next turn re-initializes and triggers delta handoff.
 
 ---
 
@@ -239,7 +240,7 @@ workspace write access and cannot request elevated permissions in the UI.
 ### Provider 4: Claude Code (`claude`, generic ACP client)
 
 Claude Code runs through its ACP adapter as a second `ACPProvider` instance
-named `claude` (`cmd/server/claude.go`); there is no Claude-specific Go client.
+named `claude` (`cmd/ramen/claude.go`); there is no Claude-specific Go client.
 Install it with `npm i -g @agentclientprotocol/claude-agent-acp` (Node ≥ 22),
 sign in once with `claude-agent-acp --cli auth login --claudeai` (or
 `--console`), and restart the daemon. The provider is registered only when the
@@ -287,7 +288,7 @@ Exposes 6 tools to ACP agents (so Gemini 4 Neon can spawn parallel DeepSeek V4.1
 
 `server.go` registers routes and manages server lifetime. Start with `threads.go` for thread operations, `orchestrator.go` for turn execution, `turn_state.go` for live snapshots and `sse.go` for event delivery. Delegation lives in `delegation.go`. Provider child sessions and native ACP subagents use `mirrors.go` and `native_mirrors.go` respectively.
 
-Both the main `cmd/server` HTTP server and the mobile LAN listener (`newLANHTTPServer`) set `ReadHeaderTimeout` 10s, `ReadTimeout` 60s, `IdleTimeout` 120s, `MaxHeaderBytes` 1 MiB, and no `WriteTimeout` so SSE streams stay open.
+Both the main `cmd/ramen` HTTP server and the mobile LAN listener (`newLANHTTPServer`) set `ReadHeaderTimeout` 10s, `ReadTimeout` 60s, `IdleTimeout` 120s, `MaxHeaderBytes` 1 MiB, and no `WriteTimeout` so SSE streams stay open.
 
 - `GET /` — serves embedded `web/index.html` (+ `js/*.js` ES modules, `style.css`).
 - `GET /api/health` — `{ ok, rssMB, providers }`. `rssMB` is the peak resident set size since start (`getrusage` max RSS).

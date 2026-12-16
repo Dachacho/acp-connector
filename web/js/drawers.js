@@ -1,4 +1,4 @@
-/* acp-connector web UI — drawers module. Native ES module, zero build step. */
+/* ramen web UI — drawers module. Native ES module, zero build step. */
 import { PROVIDER_ORDER, basename, bucketTotal, clampPercent, dom, el, formatCompact, formatCost, loadingNote, providerLabel, safeHttpUrl, state, toast, runtime } from './state.js';
 import { api } from './api.js';
 import { effectiveQuotaWindow, formatQuotaAge, formatResetCountdown, normalizeUsageBucket, normalizeUsageSummary, quotaMeterState, sumUsageBuckets, usageWarning } from './usage.js';

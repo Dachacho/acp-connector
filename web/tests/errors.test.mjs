@@ -13,7 +13,7 @@ test('friendlyError strips provider prefixes and JSON-RPC codes', () => {
 test('friendlyError maps known low-level failures to sentences', () => {
   assert.equal(app.friendlyError('acp: process exited (code -32000)'), 'The agent stopped unexpectedly. Send your message again to restart it.');
   assert.equal(app.friendlyError('Post "http://127.0.0.1:4096/api/session": dial tcp: connection refused'), 'Could not connect to the agent. Check that it is running.');
-  assert.equal(app.friendlyError('TypeError: Failed to fetch'), 'Could not reach acp-connector. Check that the daemon is running.');
+  assert.equal(app.friendlyError('TypeError: Failed to fetch'), 'Could not reach ramen. Check that the daemon is running.');
   assert.equal(app.friendlyError('context deadline exceeded'), 'The request timed out.');
 });
 

@@ -6,7 +6,8 @@ import "strings"
 // need them, and an agent that can read its environment could otherwise leak
 // the connector's bearer token or the OpenCode basic-auth password.
 var connectorSecretEnv = map[string]struct{}{
-	"ACP_CONNECTOR_TOKEN": {},
+	"RAMEN_TOKEN":         {},
+	"ACP_CONNECTOR_TOKEN": {}, // pre-rename name, still honoured
 	"OPENCODE_PASSWORD":   {},
 }
 

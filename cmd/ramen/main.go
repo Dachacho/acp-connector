@@ -1,4 +1,4 @@
-// Command server runs the acp-connector daemon: SQLite store, OpenCode,
+// Command ramen runs the ramen daemon: SQLite store, OpenCode,
 // Antigravity ACP, Claude Code (ACP) and Codex providers, REST/SSE API,
 // embedded web UI, and delegation MCP.
 package main
@@ -24,10 +24,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Dachacho/acp-connector/internal/httpapi"
-	"github.com/Dachacho/acp-connector/internal/mobile"
-	"github.com/Dachacho/acp-connector/internal/provider"
-	"github.com/Dachacho/acp-connector/internal/store"
+	"github.com/Dachacho/ramen/internal/httpapi"
+	"github.com/Dachacho/ramen/internal/mobile"
+	"github.com/Dachacho/ramen/internal/provider"
+	"github.com/Dachacho/ramen/internal/store"
 )
 
 const (
@@ -62,7 +62,7 @@ type config struct {
 
 func main() {
 	if err := run(); err != nil {
-		log.Fatalf("acp-connector: %v", err)
+		log.Fatalf("ramen: %v", err)
 	}
 }
 
@@ -84,7 +84,7 @@ func lockDatabase(path string) (*os.File, error) {
 
 func run() error {
 	cfg := parseConfig()
-	logger := log.New(os.Stderr, "acp-connector: ", log.LstdFlags)
+	logger := log.New(os.Stderr, "ramen: ", log.LstdFlags)
 
 	for _, name := range cfg.SecretFlags {
 		logger.Printf("warning: --%s on the command line is visible to other local users (ps) and shell history; prefer the %s environment variable", name, secretFlagEnv[name])
@@ -174,8 +174,8 @@ func run() error {
 	}
 	api := httpapi.New(httpapi.Config{
 		Store:                    st,
-		DisableDefaultImageRoots: !envBool("ACP_CONNECTOR_DEFAULT_IMAGE_ROOTS", true),
-		ImageRoots:               filepath.SplitList(os.Getenv("ACP_CONNECTOR_IMAGE_ROOTS")),
+		DisableDefaultImageRoots: !envBool(appEnv("DEFAULT_IMAGE_ROOTS"), true),
+		ImageRoots:               filepath.SplitList(os.Getenv(appEnv("IMAGE_ROOTS"))),
 		Providers:                providers,
 		Token:                    cfg.Token,
 		MCPBaseURL:               mcpBaseURL(cfg.Addr),
@@ -249,32 +249,32 @@ func run() error {
 
 func parseConfig() config {
 	home, _ := os.UserHomeDir()
-	envMobile, envMobileSet := os.LookupEnv("ACP_CONNECTOR_MOBILE")
+	envMobile, envMobileSet := os.LookupEnv(appEnv("MOBILE"))
 	cfg := config{
-		Addr:             envOr("ACP_CONNECTOR_ADDR", defaultAddr),
-		DB:               envOr("ACP_CONNECTOR_DB", filepath.Join(home, ".local", "share", "acp-connector", "state.db")),
+		Addr:             envOr(appEnv("ADDR"), defaultAddr),
+		DB:               envOr(appEnv("DB"), defaultDBPath(home)),
 		OpenCodeURL:      envOr("OPENCODE_URL", defaultOpenCodeURL),
 		OpenCodePassword: os.Getenv("OPENCODE_PASSWORD"),
-		AutoOpenCode:     envBool("ACP_CONNECTOR_AUTO_OPENCODE", true),
+		AutoOpenCode:     envBool(appEnv("AUTO_OPENCODE"), true),
 		ACPBin:           os.Getenv("ACP_BIN"),
 		ACPIdleTimeout:   10 * time.Minute,
 		ClaudeBin:        os.Getenv("CLAUDE_ACP_BIN"),
-		Token:            os.Getenv("ACP_CONNECTOR_TOKEN"),
-		NoAuth:           envBool("ACP_CONNECTOR_NO_AUTH", false),
-		Mobile:           envOr("ACP_CONNECTOR_MOBILE", mobile.ModeOff),
+		Token:            os.Getenv(appEnv("TOKEN")),
+		NoAuth:           envBool(appEnv("NO_AUTH"), false),
+		Mobile:           envOr(appEnv("MOBILE"), mobile.ModeOff),
 	}
 
-	flag.StringVar(&cfg.Addr, "addr", cfg.Addr, "listen address (ACP_CONNECTOR_ADDR)")
-	flag.StringVar(&cfg.DB, "db", cfg.DB, "SQLite database path (ACP_CONNECTOR_DB)")
+	flag.StringVar(&cfg.Addr, "addr", cfg.Addr, "listen address (RAMEN_ADDR)")
+	flag.StringVar(&cfg.DB, "db", cfg.DB, "SQLite database path (RAMEN_DB)")
 	flag.StringVar(&cfg.OpenCodeURL, "opencode-url", cfg.OpenCodeURL, "OpenCode server URL (OPENCODE_URL)")
 	flag.StringVar(&cfg.OpenCodePassword, "opencode-password", cfg.OpenCodePassword, "OpenCode basic-auth password (OPENCODE_PASSWORD)")
 	flag.BoolVar(&cfg.AutoOpenCode, "auto-opencode", cfg.AutoOpenCode, "spawn `opencode serve` when unreachable")
 	flag.StringVar(&cfg.ACPBin, "acp-bin", cfg.ACPBin, "antigravity/agy binary (ACP_BIN; auto-detected when empty)")
 	flag.DurationVar(&cfg.ACPIdleTimeout, "acp-idle-timeout", cfg.ACPIdleTimeout, "kill idle ACP child after this long")
 	flag.StringVar(&cfg.ClaudeBin, "claude-bin", cfg.ClaudeBin, "claude-agent-acp binary (CLAUDE_ACP_BIN; auto-detected when empty, \"off\" disables)")
-	flag.StringVar(&cfg.Token, "token", cfg.Token, "bearer token for /api/* (ACP_CONNECTOR_TOKEN; auto-generated on loopback when empty)")
-	flag.BoolVar(&cfg.NoAuth, "no-auth", cfg.NoAuth, "disable the auto-generated API token; loopback --addr only (ACP_CONNECTOR_NO_AUTH)")
-	flag.StringVar(&cfg.Mobile, "mobile", cfg.Mobile, "mobile access at startup: off, tailscale, or lan (ACP_CONNECTOR_MOBILE)")
+	flag.StringVar(&cfg.Token, "token", cfg.Token, "bearer token for /api/* (RAMEN_TOKEN; auto-generated on loopback when empty)")
+	flag.BoolVar(&cfg.NoAuth, "no-auth", cfg.NoAuth, "disable the auto-generated API token; loopback --addr only (RAMEN_NO_AUTH)")
+	flag.StringVar(&cfg.Mobile, "mobile", cfg.Mobile, "mobile access at startup: off, tailscale, or lan (RAMEN_MOBILE)")
 	flag.Parse()
 
 	flag.Visit(func(f *flag.Flag) {
@@ -315,7 +315,7 @@ func parseConfig() config {
 
 // secretFlagEnv maps each secret-bearing flag to the env var to use instead.
 var secretFlagEnv = map[string]string{
-	"token":             "ACP_CONNECTOR_TOKEN",
+	"token":             "RAMEN_TOKEN",
 	"opencode-password": "OPENCODE_PASSWORD",
 }
 
@@ -349,10 +349,10 @@ func checkListenAuth(cfg config) error {
 		return fmt.Errorf("--no-auth is only allowed on a loopback --addr, not %q", cfg.Addr)
 	}
 	if cfg.Token == "" {
-		return fmt.Errorf("refusing to listen on non-loopback address %q without a token: set ACP_CONNECTOR_TOKEN (%d+ chars), or keep --addr on 127.0.0.1 and use --mobile lan / --mobile tailscale for remote access", cfg.Addr, minTokenLength)
+		return fmt.Errorf("refusing to listen on non-loopback address %q without a token: set RAMEN_TOKEN (%d+ chars), or keep --addr on 127.0.0.1 and use --mobile lan / --mobile tailscale for remote access", cfg.Addr, minTokenLength)
 	}
 	if len(cfg.Token) < minTokenLength {
-		return fmt.Errorf("ACP_CONNECTOR_TOKEN is too short for non-loopback address %q: use at least %d characters", cfg.Addr, minTokenLength)
+		return fmt.Errorf("RAMEN_TOKEN is too short for non-loopback address %q: use at least %d characters", cfg.Addr, minTokenLength)
 	}
 	return nil
 }
@@ -368,7 +368,7 @@ func ensureLoopbackToken(cfg *config, logger *log.Logger) error {
 	}
 	if cfg.Token != "" {
 		if len(cfg.Token) < minTokenLength {
-			logger.Printf("warning: ACP_CONNECTOR_TOKEN is shorter than %d characters and easy to guess", minTokenLength)
+			logger.Printf("warning: RAMEN_TOKEN is shorter than %d characters and easy to guess", minTokenLength)
 		}
 		return nil
 	}
@@ -448,7 +448,7 @@ func openCodeChildEnv(environ []string, password string) []string {
 	env := make([]string, 0, len(environ)+1)
 	for _, kv := range environ {
 		key, _, _ := strings.Cut(kv, "=")
-		if key == "ACP_CONNECTOR_TOKEN" || key == "OPENCODE_PASSWORD" {
+		if key == "RAMEN_TOKEN" || key == "ACP_CONNECTOR_TOKEN" || key == "OPENCODE_PASSWORD" {
 			continue
 		}
 		env = append(env, kv)
@@ -627,6 +627,42 @@ func randomToken() string {
 		return fmt.Sprintf("%d", time.Now().UnixNano())
 	}
 	return hex.EncodeToString(raw[:])
+}
+
+// appEnv returns the environment variable to read for a ramen setting:
+// RAMEN_<suffix>, or the pre-rename ACP_CONNECTOR_<suffix> when only that one
+// is set, so existing shell profiles and scripts keep working.
+func appEnv(suffix string) string {
+	name := "RAMEN_" + suffix
+	if _, ok := os.LookupEnv(name); ok {
+		return name
+	}
+	if legacy := "ACP_CONNECTOR_" + suffix; os.Getenv(legacy) != "" {
+		return legacy
+	}
+	return name
+}
+
+// defaultDBPath is ~/.local/share/ramen/state.db, unless only a pre-rename
+// ~/.local/share/acp-connector/state.db exists: that install keeps its data
+// where it is, since stored worktree, checkpoint and attachment paths point
+// into it.
+func defaultDBPath(home string) string {
+	return preferExisting(
+		filepath.Join(home, ".local", "share", "ramen", "state.db"),
+		filepath.Join(home, ".local", "share", "acp-connector", "state.db"),
+	)
+}
+
+// preferExisting returns current unless it is missing and legacy exists.
+func preferExisting(current, legacy string) string {
+	if _, err := os.Stat(current); err == nil {
+		return current
+	}
+	if _, err := os.Stat(legacy); err == nil {
+		return legacy
+	}
+	return current
 }
 
 func envOr(key, fallback string) string {

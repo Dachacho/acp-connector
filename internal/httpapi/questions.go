@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Dachacho/acp-connector/internal/mcp"
-	"github.com/Dachacho/acp-connector/internal/provider"
+	"github.com/Dachacho/ramen/internal/mcp"
+	"github.com/Dachacho/ramen/internal/provider"
 )
 
 // questionRespondWait bounds delivering an answer to a provider-backed prompt,

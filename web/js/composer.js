@@ -1,5 +1,5 @@
 import { submittedMentions, storeMentions } from './mentions.js';
-/* acp-connector web UI — composer module. Native ES module, zero build step. */
+/* ramen web UI — composer module. Native ES module, zero build step. */
 import { ATTACHMENT_TYPES, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, discardDraft, dom, el, firstSelection, formatCompact, formatCost, providerLabel, setDraft, state, toast, runtime } from './state.js';
 import { api } from './api.js';
 import { groupForSelection, modelGroups } from './models.js';

@@ -1,4 +1,4 @@
-/* acp-connector web UI — streams module. Native ES module, zero build step. */
+/* ramen web UI — streams module. Native ES module, zero build step. */
 import { OFFSET_GAP_RESYNCS, RESYNC_MIN_MS, STREAM_RESUME_STALE_MS, STREAM_RETRY_MAX_MS, STREAM_RETRY_MS, STREAM_STALE_MS, STREAM_TYPES, isNearBottom, state, friendlyError } from './state.js';
 import { disposeTurn, finishTurn, patchLiveTurn, seedLiveTurn } from './timeline.js';
 import { finishAgentPane, refreshOpenSubagentLive, runningSubagentsFor } from './subagents.js';

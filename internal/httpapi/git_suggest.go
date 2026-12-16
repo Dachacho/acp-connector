@@ -12,7 +12,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/Dachacho/acp-connector/internal/provider"
+	"github.com/Dachacho/ramen/internal/provider"
 )
 
 const (

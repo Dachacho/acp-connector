@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Dachacho/acp-connector/internal/store"
+	"github.com/Dachacho/ramen/internal/store"
 )
 
 const gitNetworkTimeout = 30 * time.Second

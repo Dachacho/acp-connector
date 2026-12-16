@@ -1,5 +1,5 @@
-/* acp-connector web UI — main module. Native ES module, zero build step. */
-import { FALLBACK_MODELS, HEALTH_MS, IS_MAC, LAST_MODEL_KEY, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, basename, dismissToasts, dom, el, firstSelection, flushDrafts, getDraft, loadingNote, modelLabel, modelPick, providerLabel, providerOk, scrollToBottom, setDraft, slashPick, state, threadIdFromHash, toast, friendlyError, writeStored, runtime, svgIcon } from './state.js';
+/* ramen web UI — main module. Native ES module, zero build step. */
+import { FALLBACK_MODELS, migrateLegacyStorage, reloadStoredState, HEALTH_MS, IS_MAC, LAST_MODEL_KEY, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, basename, dismissToasts, dom, el, firstSelection, flushDrafts, getDraft, loadingNote, modelLabel, modelPick, providerLabel, providerOk, scrollToBottom, setDraft, slashPick, state, threadIdFromHash, toast, friendlyError, writeStored, runtime, svgIcon } from './state.js';
 import { api } from './api.js';
 import { closeAllStreams, closeEvents, closeThreadStream, connectEvents, reconnectActiveStreams } from './streams.js';
 import { isStaleTurnEvent, liveTurnFromSnapshot, mergeLiveTurn } from './live.js';
@@ -1407,6 +1407,7 @@ export function startHealthTimer() {
 /* ------------------------------------------------------------------- boot */
 
 export async function boot() {
+  if (migrateLegacyStorage()) reloadStoredState();
   cacheDom();
   /* Consume #pair=<code> before any authenticated API call runs. */
   const pairing = await handleInitialPairing();
@@ -1445,7 +1446,7 @@ export async function boot() {
 }
 
 boot().catch((err) => {
-  console.error('acp-connector UI failed to start', err);
+  console.error('ramen UI failed to start', err);
   const box = el('div', 'error-note');
   box.textContent = `UI failed to start: ${err?.message || err}`;
   const target = document.getElementById('messagesInner');

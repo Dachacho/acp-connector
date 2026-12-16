@@ -153,7 +153,8 @@ func removeWorktreeFrom(repo, dest, autoBranch string) error {
 		return err
 	}
 	_, _ = runGit(ctx, repo, "worktree", "prune")
-	if strings.HasPrefix(autoBranch, "acp/") {
+	// ramen/ is the auto-named branch prefix; acp/ is its pre-rename form.
+	if strings.HasPrefix(autoBranch, "ramen/") || strings.HasPrefix(autoBranch, "acp/") {
 		_, _ = runGit(ctx, repo, "branch", "-d", "--", autoBranch)
 	}
 	return nil

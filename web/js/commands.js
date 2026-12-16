@@ -1,4 +1,4 @@
-/* acp-connector web UI — commands module. Native ES module, zero build step. */
+/* ramen web UI — commands module. Native ES module, zero build step. */
 import { LAST_CWD_KEY, dom, el, readStored, setDraft, slashPick, state, toast, runtime } from './state.js';
 import { api } from './api.js';
 import { normalizeCommand } from './normalize.js';

@@ -451,7 +451,7 @@ func (r *codexRPC) close() {
 }
 
 func (r *codexRPC) initialize() error {
-	if err := r.call("initialize", codexParams{"clientInfo": codexParams{"name": "acp_connector", "version": "1"}}, nil); err != nil {
+	if err := r.call("initialize", codexParams{"clientInfo": codexParams{"name": "ramen", "version": "1"}}, nil); err != nil {
 		return err
 	}
 	if err := r.send(codexParams{"method": "initialized"}); err != nil {
@@ -1085,7 +1085,7 @@ func (c *Codex) sendOn(ctx context.Context, r *codexRPC, p SendParams, emit func
 	if mcpURL := strings.TrimSpace(p.MCPURL); mcpURL != "" {
 		params["config"] = codexParams{
 			"mcp_servers": codexParams{
-				"acp-connector": codexParams{"url": mcpURL},
+				"ramen": codexParams{"url": mcpURL},
 			},
 		}
 	}

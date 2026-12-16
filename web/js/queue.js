@@ -1,4 +1,4 @@
-/* acp-connector web UI — queue module. Native ES module, zero build step. */
+/* ramen web UI — queue module. Native ES module, zero build step. */
 import { dom, el, svgIcon, state, toast, runtime } from './state.js';
 import { api } from './api.js';
 import { normalizeAttachments, normalizeQueueState, normalizeQueuedItems } from './normalize.js';

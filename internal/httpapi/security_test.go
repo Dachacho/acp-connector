@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Dachacho/acp-connector/internal/provider"
-	"github.com/Dachacho/acp-connector/internal/store"
+	"github.com/Dachacho/ramen/internal/provider"
+	"github.com/Dachacho/ramen/internal/store"
 )
 
 // securityRequest drives ServeHTTP directly with an explicit remote address.

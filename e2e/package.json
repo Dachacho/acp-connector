@@ -1,8 +1,8 @@
 {
-  "name": "acp-connector-e2e",
+  "name": "ramen-e2e",
   "private": true,
   "type": "module",
-  "description": "Dev-only Playwright E2E harness for acp-connector. Never shipped in the binary.",
+  "description": "Dev-only Playwright E2E harness for ramen. Never shipped in the binary.",
   "scripts": {
     "test": "playwright test",
     "typecheck": "tsc -p jsconfig.json --noEmit"

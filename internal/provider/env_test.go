@@ -10,6 +10,7 @@ func TestSanitizedEnvStripsConnectorSecrets(t *testing.T) {
 		"PATH=/usr/bin:/bin",
 		"HOME=/Users/tester",
 		"ACP_CONNECTOR_TOKEN=bearer-secret",
+		"RAMEN_TOKEN=ramen-secret",
 		"OPENCODE_PASSWORD=basic-secret",
 		"OPENCODE_PASSWORD_HINT=keep-me",
 		"ACP_CONNECTOR_TOKEN_FILE=/keep/me",

@@ -76,7 +76,7 @@ test('handleInitialPairing strips the hash, exchanges the code, and persists the
   assert.equal(calls[0].init.method, 'POST');
   assert.equal(calls[0].init.body, JSON.stringify({ code: 'code-123' }));
   assert.equal(app.state.token, 'tok-abc');
-  assert.equal(app.localStorage.getItem('acp-connector.token'), 'tok-abc');
+  assert.equal(app.localStorage.getItem('ramen.token'), 'tok-abc');
   assert.equal(app.location.hash, '');
   assert.equal(app.location.pathname, '/app');
   assert.equal(app.location.search, '?thread=t1');
@@ -242,7 +242,7 @@ test('refreshMobileStatus exchanges a pairing code entered in the 401 prompt', a
 
   assert.equal(result.mode, 'lan');
   assert.equal(app.state.token, 'tok-paired');
-  assert.equal(app.localStorage.getItem('acp-connector.token'), 'tok-paired');
+  assert.equal(app.localStorage.getItem('ramen.token'), 'tok-paired');
   const exchange = calls.find((call) => call.path === '/api/mobile/pair/exchange');
   assert.ok(exchange);
   assert.equal(exchange.init.method, 'POST');
@@ -281,7 +281,7 @@ test('refreshMobileStatus falls back to treating prompt input as a raw token', a
 
   assert.equal(result.mode, 'off');
   assert.equal(app.state.token, 'raw-api-token');
-  assert.equal(app.localStorage.getItem('acp-connector.token'), 'raw-api-token');
+  assert.equal(app.localStorage.getItem('ramen.token'), 'raw-api-token');
   assert.equal(calls.filter((call) => call.path === '/api/mobile/pair/exchange').length, 1);
   const last = calls[calls.length - 1];
   assert.equal(last.path, '/api/mobile/status');

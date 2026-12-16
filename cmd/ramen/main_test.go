@@ -90,14 +90,15 @@ func TestParseConfigMobilePrecedence(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.envSet {
-				t.Setenv("ACP_CONNECTOR_MOBILE", tc.envValue)
+				t.Setenv("RAMEN_MOBILE", tc.envValue)
 			} else {
+				unsetEnv(t, "RAMEN_MOBILE")
 				unsetEnv(t, "ACP_CONNECTOR_MOBILE")
 			}
 			oldFlags := flag.CommandLine
 			oldArgs := os.Args
 			flag.CommandLine = flag.NewFlagSet("test", flag.ContinueOnError)
-			os.Args = append([]string{"acp-connector"}, tc.args...)
+			os.Args = append([]string{"ramen"}, tc.args...)
 			t.Cleanup(func() {
 				flag.CommandLine = oldFlags
 				os.Args = oldArgs
@@ -184,7 +185,7 @@ func TestCheckListenAuth(t *testing.T) {
 		{"loopback without token", config{Addr: "127.0.0.1:7337"}, ""},
 		{"loopback no-auth", config{Addr: "127.0.0.1:7337", NoAuth: true}, ""},
 		{"loopback short token", config{Addr: "127.0.0.1:7337", Token: "short"}, ""},
-		{"wildcard without token", config{Addr: "0.0.0.0:7337"}, "ACP_CONNECTOR_TOKEN"},
+		{"wildcard without token", config{Addr: "0.0.0.0:7337"}, "RAMEN_TOKEN"},
 		{"empty host without token", config{Addr: ":7337"}, "without a token"},
 		{"lan without token", config{Addr: "192.168.1.20:7337"}, "--mobile lan"},
 		{"wildcard short token", config{Addr: "0.0.0.0:7337", Token: "short"}, "too short"},
@@ -336,7 +337,8 @@ func TestEnsureLoopbackTokenCases(t *testing.T) {
 func TestOpenCodeChildEnvStripsSecrets(t *testing.T) {
 	env := openCodeChildEnv([]string{
 		"PATH=/usr/bin",
-		"ACP_CONNECTOR_TOKEN=daemon-secret",
+		"RAMEN_TOKEN=daemon-secret",
+		"ACP_CONNECTOR_TOKEN=legacy-secret",
 		"OPENCODE_PASSWORD=user-password",
 		"HOME=/Users/me",
 	}, "generated")
@@ -362,11 +364,11 @@ func TestParseConfigSecretFlagsAndNoAuth(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("ACP_CONNECTOR_NO_AUTH", tc.noAuthEnv)
+			t.Setenv("RAMEN_NO_AUTH", tc.noAuthEnv)
 			oldFlags := flag.CommandLine
 			oldArgs := os.Args
 			flag.CommandLine = flag.NewFlagSet("test", flag.ContinueOnError)
-			os.Args = append([]string{"acp-connector"}, tc.args...)
+			os.Args = append([]string{"ramen"}, tc.args...)
 			t.Cleanup(func() {
 				flag.CommandLine = oldFlags
 				os.Args = oldArgs
@@ -381,5 +383,52 @@ func TestParseConfigSecretFlagsAndNoAuth(t *testing.T) {
 				t.Fatalf("NoAuth = %v, want %v", cfg.NoAuth, tc.wantNoAuth)
 			}
 		})
+	}
+}
+
+func TestAppEnvPrefersRamenAndFallsBackToLegacy(t *testing.T) {
+	// t.Setenv registers the restore; Unsetenv then starts from "not set".
+	for _, key := range []string{"RAMEN_ADDR", "ACP_CONNECTOR_ADDR"} {
+		t.Setenv(key, "")
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := appEnv("ADDR"); got != "RAMEN_ADDR" {
+		t.Fatalf("neither set: appEnv = %q, want RAMEN_ADDR", got)
+	}
+	t.Setenv("ACP_CONNECTOR_ADDR", "127.0.0.1:9000")
+	if got := appEnv("ADDR"); got != "ACP_CONNECTOR_ADDR" {
+		t.Fatalf("legacy only: appEnv = %q, want ACP_CONNECTOR_ADDR", got)
+	}
+	t.Setenv("RAMEN_ADDR", "127.0.0.1:9001")
+	if got := appEnv("ADDR"); got != "RAMEN_ADDR" {
+		t.Fatalf("both set: appEnv = %q, want RAMEN_ADDR", got)
+	}
+}
+
+func TestDefaultDBPathKeepsAnExistingLegacyInstall(t *testing.T) {
+	home := t.TempDir()
+	current := filepath.Join(home, ".local", "share", "ramen", "state.db")
+	legacy := filepath.Join(home, ".local", "share", "acp-connector", "state.db")
+	if got := defaultDBPath(home); got != current {
+		t.Fatalf("fresh install: %q, want %q", got, current)
+	}
+	writeFile := func(path string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(legacy)
+	if got := defaultDBPath(home); got != legacy {
+		t.Fatalf("legacy only: %q, want %q", got, legacy)
+	}
+	writeFile(current)
+	if got := defaultDBPath(home); got != current {
+		t.Fatalf("both exist: %q, want %q", got, current)
 	}
 }

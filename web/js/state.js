@@ -1,24 +1,29 @@
-/* acp-connector web UI — state module. Native ES module, zero build step. */
+/* ramen web UI — state module. Native ES module, zero build step. */
 import { api } from './api.js';
 import { closeThreadStream } from './streams.js';
 import { clearPendingUserEchoes } from './composer.js';
 
-export const TOKEN_KEY = 'acp-connector.token';
+/* Every localStorage key starts with this; LEGACY_STORAGE_PREFIX is the
+   pre-rename one, copied over once by migrateLegacyStorage(). */
+export const STORAGE_PREFIX = 'ramen.';
+export const LEGACY_STORAGE_PREFIX = 'acp-connector.';
 
-export const LAST_CWD_KEY = 'acp-connector.cwd';
+export const TOKEN_KEY = 'ramen.token';
 
-export const RECENT_KEY = 'acp-connector.recentModels';
+export const LAST_CWD_KEY = 'ramen.cwd';
 
-export const LAST_MODEL_KEY = 'acp-connector.lastModel';
+export const RECENT_KEY = 'ramen.recentModels';
 
-export const PINNED_KEY = 'acp-connector.pinnedModels';
+export const LAST_MODEL_KEY = 'ramen.lastModel';
 
-export const RESOLVED_OPEN_KEY = 'acp-connector.showResolved';
-export const SIDEBAR_KEY = 'acp-connector.sidebarCollapsed';
-export const NOTIFY_KEY = 'acp-connector.notifications';
-export const REPLY_FONT_KEY = 'acp-connector.replyFont';
+export const PINNED_KEY = 'ramen.pinnedModels';
 
-export const DRAFT_PREFIX = 'acp-connector.draft.';
+export const RESOLVED_OPEN_KEY = 'ramen.showResolved';
+export const SIDEBAR_KEY = 'ramen.sidebarCollapsed';
+export const NOTIFY_KEY = 'ramen.notifications';
+export const REPLY_FONT_KEY = 'ramen.replyFont';
+
+export const DRAFT_PREFIX = 'ramen.draft.';
 
 export const MAX_DRAFT_CHARS = 100000;
 
@@ -255,6 +260,37 @@ export function svgIcon(name, cls = 'ic') {
   return svg;
 }
 
+/* Copy pre-rename "acp-connector.*" keys (API token, drafts, pinned models,
+   settings) to "ramen.*" once, then drop the old ones. A key already set
+   under the new name wins. boot() runs it first, then reloadStoredState(). */
+export function migrateLegacyStorage(store = globalThis.localStorage) {
+  try {
+    if (!store || typeof store.key !== 'function') return 0;
+    const legacy = [];
+    for (let i = 0; i < store.length; i += 1) {
+      const key = store.key(i);
+      if (key && key.startsWith(LEGACY_STORAGE_PREFIX)) legacy.push(key);
+    }
+    for (const key of legacy) {
+      const next = STORAGE_PREFIX + key.slice(LEGACY_STORAGE_PREFIX.length);
+      const value = store.getItem(key);
+      if (store.getItem(next) === null && value !== null) store.setItem(next, value);
+      store.removeItem(key);
+    }
+    return legacy.length;
+  } catch { return 0; }
+}
+
+/* Re-read the state fields seeded from localStorage at import time, after
+   boot's migrateLegacyStorage() may have moved them. */
+export function reloadStoredState() {
+  state.token = readStored(TOKEN_KEY);
+  state.recentModels = readList(RECENT_KEY);
+  state.pinnedModels = readList(PINNED_KEY);
+  state.showResolved = readStored(RESOLVED_OPEN_KEY) === '1';
+  state.sidebarCollapsed = readStored(SIDEBAR_KEY) === '1';
+}
+
 export function readStored(key) {
   try { return localStorage.getItem(key) || ''; } catch { return ''; }
 }
@@ -343,7 +379,7 @@ export function discardDraft(threadId) {
   cancelPendingDraftWrite(threadId);
   state.drafts.delete(threadId);
   writeStored(draftKey(threadId), '');
-  writeStored('acp-connector.mentions.' + threadId, '');
+  writeStored('ramen.mentions.' + threadId, '');
 }
 
 /* ------------------------------------------------------------------ api */
@@ -568,10 +604,10 @@ const FRIENDLY_ERRORS = [
   ['stopped reading its input', 'The agent stopped responding and was restarted. Send your message again.'],
   ['context deadline exceeded', 'The request timed out.'],
   ['connection refused', 'Could not connect to the agent. Check that it is running.'],
-  ['failed to fetch', 'Could not reach acp-connector. Check that the daemon is running.'],
-  ['networkerror', 'Could not reach acp-connector. Check that the daemon is running.'],
-  ['load failed', 'Could not reach acp-connector. Check that the daemon is running.'],
-  ['provider: closed', 'acp-connector is shutting down.'],
+  ['failed to fetch', 'Could not reach ramen. Check that the daemon is running.'],
+  ['networkerror', 'Could not reach ramen. Check that the daemon is running.'],
+  ['load failed', 'Could not reach ramen. Check that the daemon is running.'],
+  ['provider: closed', 'ramen is shutting down.'],
 ];
 const MAX_ERROR_CHARS = 300;
 

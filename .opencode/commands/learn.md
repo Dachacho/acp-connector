@@ -2,7 +2,7 @@
 description: Capture non-obvious session gotchas in the nearest AGENTS.md
 ---
 
-Mine this session for non-obvious, reusable gotchas about acp-connector: wire quirks, test flakiness causes, build/tooling traps, or environment constraints. Skip anything already documented or obvious from the code.
+Mine this session for non-obvious, reusable gotchas about ramen: wire quirks, test flakiness causes, build/tooling traps, or environment constraints. Skip anything already documented or obvious from the code.
 
 1. Find the nearest `AGENTS.md` walking up from the files this session touched; if none exists below the repo root, use the root `AGENTS.md`.
 2. Add 1–3 concise lines (about 15 words each) under the most relevant existing section, or a new `## Gotchas` section if none fits.

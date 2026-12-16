@@ -98,7 +98,7 @@ test.describe('touch picker', () => {
 });
 
 test('draft flags a remembered model missing from the catalog', async ({ page, app }) => {
-  await page.addInitScript(() => localStorage.setItem('acp-connector.lastModel',
+  await page.addInitScript(() => localStorage.setItem('ramen.lastModel',
     JSON.stringify({ provider: 'opencode', model: 'retired-model' })));
   await page.route('**/api/models', route => route.fulfill({ json: {
     models: [{ provider: 'opencode', id: 'available', label: 'Available' }],

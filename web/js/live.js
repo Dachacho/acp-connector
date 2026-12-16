@@ -1,4 +1,4 @@
-/* acp-connector web UI — live module. Native ES module, zero build step. */
+/* ramen web UI — live module. Native ES module, zero build step. */
 import { state } from './state.js';
 import { mergeActiveTools } from './normalize.js';
 

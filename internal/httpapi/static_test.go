@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Dachacho/acp-connector/web"
+	"github.com/Dachacho/ramen/web"
 )
 
 // rawStaticGet calls the static handler directly so transparent client-side
