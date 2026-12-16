@@ -1,5 +1,5 @@
 /* acp-connector web UI — main module. Native ES module, zero build step. */
-import { FALLBACK_MODELS, HEALTH_MS, LAST_MODEL_KEY, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, basename, dom, el, firstSelection, flushDrafts, getDraft, loadingNote, modelLabel, modelPick, providerLabel, providerOk, scrollToBottom, setDraft, slashPick, state, threadIdFromHash, toast, writeStored, runtime, svgIcon } from './state.js';
+import { FALLBACK_MODELS, HEALTH_MS, LAST_MODEL_KEY, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, basename, dom, el, firstSelection, flushDrafts, getDraft, loadingNote, modelLabel, modelPick, providerLabel, providerOk, scrollToBottom, setDraft, slashPick, state, threadIdFromHash, toast, friendlyError, writeStored, runtime, svgIcon } from './state.js';
 import { api } from './api.js';
 import { closeAllStreams, closeEvents, closeThreadStream, connectEvents, reconnectActiveStreams } from './streams.js';
 import { isStaleTurnEvent, liveTurnFromSnapshot, mergeLiveTurn } from './live.js';
@@ -772,13 +772,15 @@ export function handleStreamEvent(event) {
       const isSubagent = isSubagentThread(threadId);
       const wasActive = isThreadRunning(threadId) || Boolean(state.liveTurns.get(threadId)) || Boolean(turn);
       if (turn) {
-        turn.flow.appendChild(el('div', 'error-note', message));
+        const note = el('div', 'error-note', friendlyError(message));
+        note.title = message;
+        turn.flow.appendChild(note);
         finishTurn(turn);
       }
       endRunning(threadId, 'error');
       refreshCheckpoint(threadId);
       refreshDiffBadge();
-      if (!isSubagent && wasActive) notifyTurnFinished(threadId, 'error', message);
+      if (!isSubagent && wasActive) notifyTurnFinished(threadId, 'error', friendlyError(message));
       toast(message, 'error');
       break;
     }

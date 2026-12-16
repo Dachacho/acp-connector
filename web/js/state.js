@@ -538,9 +538,74 @@ export function dismissToast(node) {
   setTimeout(() => node.remove(), 200);
 }
 
+const ERROR_PREFIXES = ['acp: ', 'opencode: ', 'codex: ', 'claude: ', 'provider: ', 'store: ', 'httpapi: ', 'mcp: '];
+const FRIENDLY_ERRORS = [
+  ['process exited', 'The agent stopped unexpectedly. Send your message again to restart it.'],
+  ['stopped reading its input', 'The agent stopped responding and was restarted. Send your message again.'],
+  ['context deadline exceeded', 'The request timed out.'],
+  ['connection refused', 'Could not connect to the agent. Check that it is running.'],
+  ['failed to fetch', 'Could not reach acp-connector. Check that the daemon is running.'],
+  ['networkerror', 'Could not reach acp-connector. Check that the daemon is running.'],
+  ['load failed', 'Could not reach acp-connector. Check that the daemon is running.'],
+  ['provider: closed', 'acp-connector is shutting down.'],
+];
+const MAX_ERROR_CHARS = 300;
+
+/** @param {any} value @returns {string} */
+function jsonErrorText(value) {
+  if (!value || typeof value !== 'object') return typeof value === 'string' ? value : '';
+  const nested = value.error;
+  if (nested && typeof nested === 'object') return jsonErrorText(nested);
+  if (typeof nested === 'string' && nested) return nested;
+  if (typeof value.message === 'string' && value.message) return value.message;
+  if (value.data && typeof value.data === 'object') return jsonErrorText(value.data);
+  return '';
+}
+
+/**
+ * Turns raw Go, JSON-RPC and HTTP error text into a short sentence for
+ * toasts and error notes. Text that is already friendly passes through.
+ * @param {unknown} raw
+ * @returns {string}
+ */
+export function friendlyError(raw) {
+  let text = String(raw ?? '').trim();
+  if (!text) return 'Something went wrong.';
+  const lower = text.toLowerCase();
+  for (const [needle, friendly] of FRIENDLY_ERRORS) {
+    if (lower.includes(needle)) return friendly;
+  }
+  // A JSON body (whole or trailing an HTTP status) collapses to its message.
+  const brace = text.indexOf('{');
+  if (brace !== -1 && text.endsWith('}')) {
+    try {
+      const inner = jsonErrorText(JSON.parse(text.slice(brace)));
+      if (inner) text = (text.slice(0, brace).trim() + ' ' + inner).trim();
+    } catch { /* not JSON: keep the text */ }
+  }
+  let stripped = true;
+  while (stripped) {
+    stripped = false;
+    for (const prefix of ERROR_PREFIXES) {
+      if (text.toLowerCase().startsWith(prefix)) {
+        text = text.slice(prefix.length).trim();
+        stripped = true;
+      }
+    }
+  }
+  // JSON-RPC codes mean nothing to a reader.
+  const code = text.lastIndexOf(' (code ');
+  if (code !== -1 && text.endsWith(')')) text = text.slice(0, code).trim();
+  if (!text) return 'Something went wrong.';
+  if (text.length > MAX_ERROR_CHARS) text = text.slice(0, MAX_ERROR_CHARS - 1).trimEnd() + '…';
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
 export function toast(message, kind = 'info', duration = 4200) {
   const node = el('div', `toast${kind === 'error' ? ' is-error' : ''}`);
-  node.appendChild(el('span', 'toast-msg', message));
+  const shown = kind === 'error' ? friendlyError(message) : message;
+  node.appendChild(el('span', 'toast-msg', shown));
+  if (kind === 'error' && shown !== String(message ?? '')) node.title = String(message ?? '');
   const close = el('button', 'toast-close', '×');
   close.type = 'button';
   close.setAttribute('aria-label', 'Dismiss');

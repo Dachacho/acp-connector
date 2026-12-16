@@ -8,7 +8,7 @@ test('provider error surfaces, settles, and recovers on the next prompt', async 
   await app.newThread('ERROR:simulated boom');
 
   // The scripted ERROR trigger streams "Starting " then fails with the message.
-  await expect(page.locator('.error-note')).toContainText('simulated boom');
+  await expect(page.locator('.error-note')).toContainText(/simulated boom/i);
   await app.expectSettled();
   await expect(page.locator('.msg-assistant.is-streaming')).toHaveCount(0);
   errors.expectNone();
@@ -16,6 +16,19 @@ test('provider error surfaces, settles, and recovers on the next prompt', async 
   // A follow-up turn on the same thread must run cleanly after the error.
   await app.send('recovered');
   await expect(page.locator('.msg-assistant').last()).toContainText('Echo: recovered');
+  await app.expectSettled();
+  errors.expectNone();
+});
+
+test('raw provider errors read as sentences in the note and toast', async ({ page, app, errors }) => {
+  await app.open();
+  await app.newThread('ERROR:acp: Internal error (code -32603)');
+
+  // The provider prefix and JSON-RPC code are dropped; the raw text stays on hover.
+  const note = page.locator('.error-note');
+  await expect(note).toHaveText('Internal error');
+  await expect(note).toHaveAttribute('title', 'acp: Internal error (code -32603)');
+  await expect(page.locator('.toast.is-error .toast-msg').last()).toHaveText('Internal error');
   await app.expectSettled();
   errors.expectNone();
 });
@@ -74,7 +87,7 @@ test('switching to a new thread and deleting a busy background thread leaves the
   errors.expectNone();
 });
 
-for (const [mode, outcome] of [['HOLD', 'released'], ['HOLD_ERROR', 'simulated boom']]) {
+for (const [mode, outcome] of [['HOLD', 'released'], ['HOLD_ERROR', /simulated boom/i]]) {
   test(`a delayed snapshot cannot restart a turn after ${mode === 'HOLD' ? 'success' : 'failure'}`, async ({ page, app, daemon, errors }) => {
     await app.open();
     await app.newThread(`${mode}:snapshot`);

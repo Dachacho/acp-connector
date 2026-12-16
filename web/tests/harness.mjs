@@ -335,7 +335,7 @@ export function loadApp() {
     'draftSelection', 'openDraftThread', 'closeDraft', 'discardDraft', 'renderDraftBar', 'renderDraftState',
     'setDraftCwd', 'setDraftWorktree', 'setDraftBranch', 'openDraftFolderPop', 'closeDraftFolderPop', 'draftFolderOpen',
     'recentFolders', 'renderDraftProjects',
-    'activitySummary', 'foldActivity', 'updateJumpButton', 'el',
+    'activitySummary', 'foldActivity', 'updateJumpButton', 'el', 'friendlyError',
     'providerLabel', 'modelLabel', 'renderMessage', 'renderMessages', 'messageEditingBlocked', 'syncMessageEditState', 'syncGitMenu', 'toggleGitMenu', 'closeGitMenu', 'syncSettingsGitModel', 'handleSettingsGitModelChange', 'refreshDiffBadge', 'renderDiff', 'loadDiff', 'renderWorktreeMissingBanner', 'renderCheckpoint', 'renderTopbarMeta', 'modelRow', 'activeGroupEffort',
     'createAssistantTurn', 'appendTurnThought', 'handleToolStart', 'handleToolEnd', 'summarizeTools', 'renderPersistedToolGroup',
     'NATIVE_COMMANDS', 'isSupportedCommand', 'filterCommands',

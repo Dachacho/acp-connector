@@ -1,5 +1,5 @@
 /* acp-connector web UI — streams module. Native ES module, zero build step. */
-import { OFFSET_GAP_RESYNCS, RESYNC_MIN_MS, STREAM_RETRY_MAX_MS, STREAM_RETRY_MS, STREAM_TYPES, isNearBottom, state } from './state.js';
+import { OFFSET_GAP_RESYNCS, RESYNC_MIN_MS, STREAM_RETRY_MAX_MS, STREAM_RETRY_MS, STREAM_TYPES, isNearBottom, state, friendlyError } from './state.js';
 import { disposeTurn, finishTurn, seedLiveTurn } from './timeline.js';
 import { finishAgentPane, refreshOpenSubagentLive, runningSubagentsFor } from './subagents.js';
 import { renderThreads, setConn } from './sidebar.js';
@@ -454,7 +454,7 @@ export function handleBackgroundStreamEvent(threadId, event, subagentRunningChan
     endRunning(threadId, type === 'error' ? 'error' : 'idle');
     finishAgentPane(threadId, type === 'error' ? 'error' : 'done');
     if (!isSubagent && wasActive) {
-      if (type === 'error') notifyTurnFinished(threadId, 'error', event.error || event.text || '');
+      if (type === 'error') notifyTurnFinished(threadId, 'error', friendlyError(event.error || event.text || ''));
       else notifyTurnFinished(threadId, event.status || 'done');
     }
     return;
