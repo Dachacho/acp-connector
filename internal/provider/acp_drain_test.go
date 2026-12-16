@@ -235,3 +235,51 @@ func TestACPCancelHonorsContext(t *testing.T) {
 	}
 	_ = reader.Close()
 }
+
+// A sign-in failure on session/load is reported, not hidden behind a fresh
+// session; a missing session still falls back to session/new.
+func TestACPSessionLoadErrorHandling(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		code        int
+		message     string
+		wantNew     bool
+		wantErrPart string
+	}{
+		{name: "auth required", code: -32000, message: "Authentication required", wantErrPart: "sign in"},
+		{name: "missing session", code: -32002, message: "Resource not found", wantNew: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newFakeACPConn(t)
+			prov := NewACP(ACPConfig{
+				CommandFactory: func() (*ACPTransport, error) { return conn.transport(), nil },
+				IdleTimeout:    time.Hour,
+				AuthHint:       "Run the agent once to sign in.",
+			})
+			defer func() { _ = prov.Close() }()
+			_, result := startACPSend(prov, SendParams{SessionID: "sess-saved", CWD: "/tmp/load", Prompt: "go"})
+			conn.handleInitializeWithCapabilities(t, map[string]any{"loadSession": true})
+			load := conn.next(t)
+			if load.Method != "session/load" {
+				t.Fatalf("request = %q, want session/load", load.Method)
+			}
+			conn.replyError(load.ID, tc.code, tc.message)
+			if !tc.wantNew {
+				res := waitACPResult(t, result)
+				if res.err == nil || !strings.Contains(res.err.Error(), tc.wantErrPart) {
+					t.Fatalf("Send error = %v, want it to mention %q", res.err, tc.wantErrPart)
+				}
+				return
+			}
+			conn.handleSessionNew(t, "/tmp/load", "")
+			prompt := conn.next(t)
+			if prompt.Method != "session/prompt" {
+				t.Fatalf("request = %q, want session/prompt", prompt.Method)
+			}
+			conn.reply(prompt.ID, map[string]any{"stopReason": "end_turn"})
+			if res := waitACPResult(t, result); res.err != nil {
+				t.Fatalf("fallback turn: %v", res.err)
+			}
+		})
+	}
+}

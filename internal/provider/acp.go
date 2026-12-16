@@ -446,13 +446,23 @@ func (o *ACPProvider) Send(ctx context.Context, p SendParams, emit func(StreamEv
 			// The load response carries the same models/configOptions as
 			// session/new: a fresh process learns how to switch models here.
 			var result acpSessionResult
-			if err := o.call(ctx, "session/load", params, &result); err == nil {
+			err := o.call(ctx, "session/load", params, &result)
+			switch {
+			case err == nil:
 				currentModel, _ = o.applySessionResult(result)
 				o.mu.Lock()
 				o.sessions[sessionID] = currentModel
 				o.mu.Unlock()
 				loaded = true
+			case ctx.Err() != nil:
+				// A cancelled turn must not start a replacement session.
+				return sessionID, "", nil, ctx.Err()
+			case isACPAuthRequired(err):
+				// session/new would fail the same way; say how to sign in.
+				return sessionID, "", nil, o.authHint(err)
 			}
+			// Anything else (typically a session the agent no longer has)
+			// falls back to a fresh session seeded with recovered context.
 		}
 		if !loaded {
 			if p.RecoverContext != nil {
@@ -986,10 +996,16 @@ func (o *ACPProvider) applyConfigModel(ctx context.Context, sessionID, modelID, 
 	return nil
 }
 
+// isACPAuthRequired reports an agent error asking the user to sign in.
+func isACPAuthRequired(err error) bool {
+	var acpErr *ACPError
+	return errors.As(err, &acpErr) && strings.Contains(strings.ToLower(acpErr.Message), "authentication required")
+}
+
 // authHint makes a signed-out agent's prompt error actionable.
 func (o *ACPProvider) authHint(err error) error {
 	var acpErr *ACPError
-	if o.cfg.AuthHint == "" || !errors.As(err, &acpErr) || !strings.Contains(strings.ToLower(acpErr.Message), "authentication required") {
+	if o.cfg.AuthHint == "" || !isACPAuthRequired(err) || !errors.As(err, &acpErr) {
 		return err
 	}
 	return fmt.Errorf("%s: %s. %s", o.cfg.Name, acpErr.Message, o.cfg.AuthHint)
