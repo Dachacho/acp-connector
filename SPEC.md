@@ -325,7 +325,8 @@ Turn lifecycle invariants:
 - Deleted thread IDs are released on the next cleanup pass with no active writers, stream setup or background jobs. Idle replay rings, finished delegated tasks, and stale live-usage readings are pruned after a grace window to keep the daemon within its memory budget.
 
 Security invariants:
-- `GET /api/file` and `POST /api/open` resolve symlinks and confine the result to canonical project roots plus registered thread working directories; devices, FIFOs, sockets, non-local `file://` hosts, and escapes return `403`/`400`.
+- `GET /api/image?target=…&cwd=…` streams a project image on click into the shared lightbox. It accepts the same query token as attachment loads.
+- `GET /api/image`, `GET /api/file` and `POST /api/open` resolve symlinks and confine the result to canonical project roots plus registered thread working directories; devices, FIFOs, sockets, non-local `file://` hosts, and escapes return `403`/`400`.
 - Every route rejects a `Host` that is not `localhost`, an IP literal, the configured base URL host, or the active Tailscale name (`421`), blocking DNS rebinding.
 - State-changing methods (`POST`/`PUT`/`PATCH`/`DELETE`) reject cross-site `Origin`/`Sec-Fetch-Site` values (`403`) and require `Content-Type: application/json`; JSON bodies may not be `null` or carry trailing data.
 - `POST /api/threads` (and `delegate_task`) requires an absolute existing cwd that is not `/`, the home directory or its ancestors, a hidden folder directly under home, or a credentials folder (`~/.ssh`, `~/.aws`, …); `/api/file` and `/api/open` ignore stored thread cwds that fail this check. An optional `parentThreadId` must name an existing thread, and a created worktree is rolled back if the insert fails.

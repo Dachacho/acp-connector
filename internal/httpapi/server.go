@@ -282,6 +282,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/pick-folder", s.handlePickFolder)
 	s.mux.HandleFunc("POST /api/open", s.handleOpen)
 	s.mux.HandleFunc("GET /api/file", s.handleReadFile)
+	s.mux.HandleFunc("GET /api/image", s.handleReadFile)
 	s.mux.HandleFunc("GET /api/threads", s.handleListThreads)
 	s.mux.HandleFunc("POST /api/threads", s.handleCreateThread)
 	s.mux.HandleFunc("GET /api/threads/{id}", s.handleGetThread)
@@ -942,11 +943,13 @@ func presentedToken(r *http.Request) string {
 	return ""
 }
 
-// queryTokenAllowed reports whether r is a GET for a thread SSE stream
-// (/api/threads/{id}/events) or an attachment (/api/threads/{id}/attachments/{aid}).
+// queryTokenAllowed restricts URL credentials to EventSource and image loads.
 func queryTokenAllowed(r *http.Request) bool {
 	if r.Method != http.MethodGet {
 		return false
+	}
+	if r.URL.Path == "/api/image" {
+		return true
 	}
 	rest, ok := strings.CutPrefix(r.URL.Path, "/api/threads/")
 	if !ok {
