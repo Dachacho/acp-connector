@@ -1067,10 +1067,26 @@ export function wireEvents() {
     });
   }
 
-  dom.lightboxImg?.addEventListener('error', () => {
-    if (!dom.lightboxImg.hasAttribute('src')) return;
+  dom.lightboxImg?.addEventListener('error', async () => {
+    const src = dom.lightboxImg.getAttribute('src');
+    if (!src) return;
     closeLightbox();
-    toast('Could not load image. Check the link or project folder.', 'error');
+    // An <img> error hides HTTP details. Only diagnose our own failed
+    // previews, without transferring the image again or forwarding a token.
+    if (src.startsWith('/api/image?')) {
+      const qs = new URLSearchParams(src.slice('/api/image?'.length));
+      qs.delete('token');
+      qs.set('check', '1');
+      try {
+        await api(`/api/image?${qs}`);
+      } catch (err) {
+        toast(err.message, 'error');
+        return;
+      }
+      toast('The browser could not decode this image.', 'error');
+      return;
+    }
+    toast('Could not load image. Check the link or access permissions.', 'error');
   });
   dom.lightboxClose?.addEventListener('click', closeLightbox);
   dom.lightbox?.addEventListener('click', (event) => {

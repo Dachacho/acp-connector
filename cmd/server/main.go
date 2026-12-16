@@ -173,11 +173,13 @@ func run() error {
 		}
 	}
 	api := httpapi.New(httpapi.Config{
-		Store:      st,
-		Providers:  providers,
-		Token:      cfg.Token,
-		MCPBaseURL: mcpBaseURL(cfg.Addr),
-		ListenAddr: cfg.Addr,
+		Store:                    st,
+		DisableDefaultImageRoots: !envBool("ACP_CONNECTOR_DEFAULT_IMAGE_ROOTS", true),
+		ImageRoots:               filepath.SplitList(os.Getenv("ACP_CONNECTOR_IMAGE_ROOTS")),
+		Providers:                providers,
+		Token:                    cfg.Token,
+		MCPBaseURL:               mcpBaseURL(cfg.Addr),
+		ListenAddr:               cfg.Addr,
 		// Image bytes live next to the SQLite database so a single data
 		// directory backup captures the whole conversation state.
 		AttachmentsDir: filepath.Join(filepath.Dir(cfg.DB), "attachments"),

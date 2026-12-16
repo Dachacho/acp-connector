@@ -28,3 +28,27 @@ test('assistant image links load only on click and release the shared preview', 
   await reply.getByRole('link', { name: 'Source' }).click();
   await expect(page.locator('#codeBody')).toContainText('e2e workspace');
 });
+
+test('a temporary screenshot outside the project opens and invalid files explain the failure', async ({ page, daemon, app, errors }) => {
+  const screenshot = join(daemon.dir, 'outside.png');
+  const invalid = join(daemon.dir, 'invalid.png');
+  await app.open();
+  await page.screenshot({ path: screenshot, clip: { x: 0, y: 0, width: 64, height: 32 } });
+  writeFileSync(invalid, 'not an image');
+  await app.newThread(`[Screenshot](<${screenshot}>) [Invalid](<${invalid}>)`);
+  await app.expectSettled();
+  const reply = page.locator('.msg-assistant').last();
+  await reply.getByRole('link', { name: 'Screenshot' }).click();
+  await expect(page.locator('#lightboxImg')).toHaveJSProperty('naturalWidth', 64);
+  await page.keyboard.press('Escape');
+  errors.expectNone();
+  await reply.getByRole('link', { name: 'Invalid' }).click();
+  await expect(page.locator('.toast-msg')).toContainText('Expected a valid PNG');
+  await expect(page.locator('#lightbox')).toBeHidden();
+  // Both the image load and the diagnostic request intentionally return 415.
+  expect(errors.list.filter(line => line.startsWith('http 415:'))).toHaveLength(2);
+  for (const line of errors.list) {
+    expect(line).toMatch(/^(http 415: GET .*\/api\/image\?|console.error: Failed to load resource: .*415)/);
+  }
+  errors.list.length = 0;
+});

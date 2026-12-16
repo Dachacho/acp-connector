@@ -70,12 +70,6 @@ var (
 	colonLineRe = regexp.MustCompile(`:(\d+)(?::\d+)?$`)
 )
 
-var previewImageTypes = map[string]string{
-	".png": "image/png", ".apng": "image/apng", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-	".webp": "image/webp", ".gif": "image/gif", ".avif": "image/avif", ".bmp": "image/bmp",
-	".ico": "image/x-icon", ".svg": "image/svg+xml",
-}
-
 func (s *Server) handleReadFile(w http.ResponseWriter, r *http.Request) {
 	target := strings.TrimSpace(r.URL.Query().Get("target"))
 	cwd := strings.TrimSpace(r.URL.Query().Get("cwd"))
@@ -90,15 +84,6 @@ func (s *Server) handleReadFile(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeOpenTargetError(w, err)
 		return
-	}
-
-	imageType := ""
-	if r.URL.Path == "/api/image" {
-		imageType = previewImageTypes[strings.ToLower(filepath.Ext(path))]
-		if info.IsDir() || imageType == "" {
-			writeError(w, http.StatusUnsupportedMediaType, "expected an image file")
-			return
-		}
 	}
 
 	if info.IsDir() {
@@ -141,15 +126,6 @@ func (s *Server) handleReadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
-
-	if imageType != "" {
-		// Even when navigated to directly, project SVGs must never run scripts.
-		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
-		w.Header().Set("Content-Type", imageType)
-		w.Header().Set("Cache-Control", "private, no-store")
-		http.ServeContent(w, r, path, info.ModTime(), f)
-		return
-	}
 
 	data, err := io.ReadAll(io.LimitReader(f, maxFilePreviewBytes+1))
 	if err != nil {

@@ -67,6 +67,10 @@ type Config struct {
 	// ProjectRoots overrides the directories scanned by GET /api/projects.
 	// Defaults to ~/Desktop, ~/Projects, ~/Developer, ~/code, ~/src, ~/workspace.
 	ProjectRoots []string
+	// ImageRoots adds read-only raster preview directories.
+	ImageRoots []string
+	// DisableDefaultImageRoots omits provider and temp directories, keeping explicit roots.
+	DisableDefaultImageRoots bool
 	// PickFolder overrides the native folder picker used by
 	// POST /api/pick-folder. Tests inject a stub so no GUI dialog opens.
 	PickFolder FolderPicker
@@ -116,6 +120,7 @@ type Server struct {
 	mux            *http.ServeMux
 
 	projectRoots []string
+	imageRoots   []string
 	pickFolder   FolderPicker
 	openTarget   TargetOpener
 
@@ -225,6 +230,7 @@ func New(cfg Config) *Server {
 		})
 	}
 	s.projectRoots = projectRoots(cfg.ProjectRoots)
+	s.imageRoots = previewRoots(cfg.ImageRoots, !cfg.DisableDefaultImageRoots)
 	switch {
 	case cfg.PickFolder != nil:
 		s.pickFolder = cfg.PickFolder
@@ -282,7 +288,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/pick-folder", s.handlePickFolder)
 	s.mux.HandleFunc("POST /api/open", s.handleOpen)
 	s.mux.HandleFunc("GET /api/file", s.handleReadFile)
-	s.mux.HandleFunc("GET /api/image", s.handleReadFile)
+	s.mux.HandleFunc("GET /api/image", s.handleImage)
 	s.mux.HandleFunc("GET /api/threads", s.handleListThreads)
 	s.mux.HandleFunc("POST /api/threads", s.handleCreateThread)
 	s.mux.HandleFunc("GET /api/threads/{id}", s.handleGetThread)
