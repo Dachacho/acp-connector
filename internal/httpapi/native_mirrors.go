@@ -180,7 +180,7 @@ func (s *Server) mirrorNativeSubagent(parent *store.Thread, providerName string,
 			ToolName: tool.Name,
 			Summary:  tool.Summary,
 		}, m.threadID)
-		if tool.Status == "completed" || tool.Status == "failed" {
+		if nativeMirrorTerminal(tool.Status) {
 			if m.markToolSeen(tool.ID) {
 				line := strings.TrimSpace(tool.Name + ": " + tool.Summary)
 				if line == "" {

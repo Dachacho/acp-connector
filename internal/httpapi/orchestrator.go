@@ -17,7 +17,7 @@ import (
 
 const (
 	subagentLimit = 280
-	summaryLimit  = 2000
+	summaryLimit  = 4000
 	// cancelReleaseWait must outlast every provider's own cancel bound (ACP
 	// waits 10s for the agent, OpenCode 3s cancel + 3s drain) so Stop
 	// normally returns with the slot already free.
