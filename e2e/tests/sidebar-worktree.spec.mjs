@@ -56,3 +56,14 @@ test('worktree branch pill stays visible while hovering and clicking its thread'
   await expectPillStable();
   errors.expectNone();
 });
+
+test('draft shows worktree state only in the folder control', async ({ page, app }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await app.open();
+  await page.locator('#menuBtn').click();
+  await page.locator('#newThreadBtn').click();
+  await page.locator('#draftCwdBtn').click();
+  await page.locator('#draftWorktree').check();
+  await expect(page.locator('#draftCwdBtn #draftWorktreeBadge')).toBeVisible();
+  await expect(page.locator('.draft-state')).not.toContainText('worktree');
+});
