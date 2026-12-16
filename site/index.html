@@ -8,6 +8,14 @@
 <meta property="og:title" content="ramen: electron ate my 8 gb mac. so i made ramen.">
 <meta property="og:description" content="one 14 MB go binary, ~15 MB of ram: claude code, codex, gemini and opencode side by side in your browser, on the subs you already pay for.">
 <meta property="og:type" content="website">
+<meta property="og:url" content="https://dachacho.github.io/ramen/">
+<meta property="og:image" content="https://dachacho.github.io/ramen/ramen-poster.jpg">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="720">
+<meta property="og:image:alt" content="ramen: so i made ramen.">
+<meta property="og:video" content="https://dachacho.github.io/ramen/ramen.mp4">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://dachacho.github.io/ramen/ramen-poster.jpg">
 <meta name="theme-color" content="#14120f">
 <meta name="color-scheme" content="dark">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
@@ -83,6 +91,12 @@ h1 em { font-style: normal; color: var(--chili); }
 .barcode { display: flex; justify-content: center; gap: 3px; height: 30px; }
 .barcode span { background: var(--paper-ink); }
 
+/* demo */
+.demo { padding: 0 0 80px; }
+.demo video { display: block; width: 100%; aspect-ratio: 16 / 9; background: #0f0d0a; border: 1px solid var(--line); border-radius: 14px; }
+.demo p { margin: 12px 0 0; color: var(--faint); font-size: 13px; }
+.demo p a { color: var(--faint); }
+
 /* sections */
 section { padding: 72px 0; border-top: 1px solid #262119; }
 h2 { margin: 0 0 8px; font-size: 26px; font-weight: 800; letter-spacing: -0.02em; }
@@ -128,6 +142,7 @@ footer { padding: 40px 0 56px; border-top: 1px solid #262119; color: var(--faint
       ramen
     </a>
     <nav aria-label="Site">
+      <a href="#demo">demo</a>
       <a href="#what">what</a>
       <a href="#small">how small</a>
       <a class="gh" href="https://github.com/Dachacho/ramen">github</a>
@@ -173,6 +188,14 @@ footer { padding: 40px 0 56px; border-top: 1px solid #262119; color: var(--faint
         <p class="thanks">thank you for not running electron</p>
         <div class="barcode" aria-hidden="true"><span style="width:3px"></span><span style="width:1px"></span><span style="width:4px"></span><span style="width:2px"></span><span style="width:1px"></span><span style="width:3px"></span><span style="width:1px"></span><span style="width:4px"></span><span style="width:2px"></span><span style="width:1px"></span><span style="width:3px"></span><span style="width:2px"></span><span style="width:1px"></span><span style="width:4px"></span><span style="width:1px"></span><span style="width:2px"></span><span style="width:3px"></span><span style="width:1px"></span></div>
       </aside>
+    </div>
+
+    <div class="demo" id="demo">
+      <video controls playsinline preload="none" poster="ramen-poster.jpg" aria-label="ramen demo, 58 seconds">
+        <source src="ramen.mp4" type="video/mp4">
+        <a href="ramen.mp4">watch the demo (mp4)</a>
+      </video>
+      <p>58 seconds, real recordings of the app. music: <a href="https://holiznacc0.bandcamp.com/track/first-snow">"First Snow" by HoliznaCC0</a> (<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>)</p>
     </div>
 
     <section id="what" aria-labelledby="what-h">
