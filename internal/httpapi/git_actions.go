@@ -90,6 +90,14 @@ func (s *Server) gitStatus(w http.ResponseWriter, r *http.Request, t *store.Thre
 	ahead, _ := strconv.Atoi(count)
 	status := map[string]any{"isGit": true, "branch": branch, "baseBranch": base, "isWorktree": t.WorktreeBranch != nil, "dirty": dirty, "ahead": ahead, "hasRemote": remote != "", "hasGH": ghErr == nil}
 	if dirty {
+		if files, cut, err := gitDiffFiles(ctx, t.CWD, false); err == nil && !cut {
+			var added, deleted int
+			for _, file := range files {
+				added += file.Added
+				deleted += file.Deleted
+			}
+			status["scope"] = map[string]int{"files": len(files), "added": added, "deleted": deleted}
+		}
 		status["suggestedMessage"] = suggestCommitDeterministic(ctx, t.CWD, base)
 	}
 	if ghErr == nil && remote != "" && branch != "" && branch != base {
