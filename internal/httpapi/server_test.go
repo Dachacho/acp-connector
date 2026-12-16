@@ -1919,8 +1919,9 @@ func TestDeriveTitle(t *testing.T) {
 		message string
 		want    string
 	}{
-		{name: "collapses whitespace", message: "  fix   the\n\n\tlogin  ", want: "fix the login"},
-		{name: "strips leading markdown", message: "## **Heads up**\nbody follows", want: "Heads up** body follows"},
+		{name: "collapses whitespace", message: "  fix   the\tlogin  ", want: "fix the login"},
+		{name: "strips leading markdown", message: "## **Heads up**\nbody follows", want: "Heads up"},
+		{name: "first meaningful line", message: "\n##\n1. Fix `foo` and **bar**\nbody", want: "Fix foo and bar"},
 		{name: "strips bullets", message: "- first task", want: "first task"},
 		{name: "empty", message: "   \n\t ", want: ""},
 		{
@@ -2227,7 +2228,7 @@ func TestAutoThreadTitleOnFirstMessage(t *testing.T) {
 		Message store.Message `json:"message"`
 		Title   string        `json:"title"`
 	}](t, resp)
-	const wantTitle = "Fix the login bug"
+	const wantTitle = "Fix the"
 	if sent.Title != wantTitle {
 		t.Fatalf("response title = %q, want %q", sent.Title, wantTitle)
 	}

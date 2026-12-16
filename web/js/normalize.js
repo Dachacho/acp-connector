@@ -459,3 +459,15 @@ export function resolveModels(current, incoming, fallback) {
   if (fallback && current.length > incoming.length) return current;
   return incoming;
 }
+
+// Keep the original title for editing and persistence.
+export function displayThreadTitle(title) {
+  for (const line of String(title || '').split(/\r?\n/)) {
+    const text = line.trim()
+      .replace(/^(?:(?:#{1,6}|[-*+>]|\d+[.)])(?:\s+|$))+/, '')
+      .replace(/\*\*|`+/g, '')
+      .trim();
+    if (text) return text;
+  }
+  return 'Untitled thread';
+}

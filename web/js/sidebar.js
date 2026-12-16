@@ -2,7 +2,7 @@
 import { IS_MAC, NEW_THREAD_HINT, PROVIDER_ORDER, SIDEBAR_KEY, basename, dismissToasts, dom, el, providerLabel, pruneThreadState, relativeTime, state, svgIcon, toast, truthyStatus, writeStored } from './state.js';
 import { api } from './api.js';
 import { closeThreadStream, openThreadStream } from './streams.js';
-import { normalizeProjects, normalizeThread, normalizeThreads, pick, projectsFromThreads } from './normalize.js';
+import { displayThreadTitle, normalizeProjects, normalizeThread, normalizeThreads, pick, projectsFromThreads } from './normalize.js';
 import { runningSubagentsFor } from './subagents.js';
 import { refreshAttention, renderStatusTrigger } from './notify.js';
 import { clearThread, isThreadRunning, loadModels, modelsWantedByHealth, renderEmptyState, renderThreadMeta, resetModelsRetry, setRunningUI } from './main.js';
@@ -43,7 +43,7 @@ export function filterThreads(list, query) {
   const matches = (value) => String(value ?? '').toLowerCase().includes(needle);
   return list.filter((thread) => {
     if (!thread) return false;
-    return matches(thread.title)
+    return matches(displayThreadTitle(thread.title))
       || matches(thread.cwd)
       || matches(thread.worktreeRepo)
       || matches(thread.worktreeBranch)
@@ -215,8 +215,9 @@ export function threadRow(thread) {
       top.appendChild(state);
     }
   }
-  const titleLabel = el('span', 'thread-title', thread.title);
-  titleLabel.title = thread.title;
+  const displayTitle = displayThreadTitle(thread.title);
+  const titleLabel = el('span', 'thread-title', displayTitle);
+  titleLabel.title = displayTitle;
   top.appendChild(titleLabel);
   /* Time + worktree badge share one tail overlaying the title's right edge
      (see .thread-tail in style.css): hidden at rest on hover-capable screens
@@ -242,7 +243,7 @@ export function threadRow(thread) {
     const resolveBtn = el('button', `thread-action-btn thread-resolve-btn${resolved ? ' is-resolved' : ''}`);
     resolveBtn.type = 'button';
     resolveBtn.dataset.resolveId = thread.id;
-    resolveBtn.title = resolved ? `Reopen ${thread.title}` : `Mark ${thread.title} resolved`;
+    resolveBtn.title = resolved ? `Reopen ${displayTitle}` : `Mark ${displayTitle} resolved`;
     resolveBtn.setAttribute('aria-label', resolveBtn.title);
     resolveBtn.appendChild(svgIcon(resolved ? 'reopen' : 'check', 'ic'));
     actions.appendChild(resolveBtn);
@@ -251,8 +252,8 @@ export function threadRow(thread) {
   const menuBtn = el('button', 'thread-action-btn thread-menu-btn', '⋯');
   menuBtn.type = 'button';
   menuBtn.dataset.menuId = thread.id;
-  menuBtn.title = `Actions for ${thread.title}`;
-  menuBtn.setAttribute('aria-label', `Actions for ${thread.title}`);
+  menuBtn.title = `Actions for ${displayTitle}`;
+  menuBtn.setAttribute('aria-label', menuBtn.title);
   menuBtn.setAttribute('aria-haspopup', 'menu');
   actions.appendChild(menuBtn);
   row.appendChild(actions);
@@ -273,9 +274,6 @@ export function closeThreadMenu() {
   }
 }
 
-/* One small row menu keeps single-line thread rows free of action clutter.
-   Rename/delete stay keyboard reachable from the ⋯ button; resolve has its
-   own row action next to the thread. */
 export function openThreadMenu(id, anchor) {
   const thread = state.threads.find((item) => item.id === id);
   if (!thread) return;
@@ -283,7 +281,7 @@ export function openThreadMenu(id, anchor) {
 
   const menu = el('div', 'thread-menu');
   menu.setAttribute('role', 'menu');
-  menu.setAttribute('aria-label', `Actions for ${thread.title}`);
+  menu.setAttribute('aria-label', `Actions for ${displayThreadTitle(thread.title)}`);
 
   const addItem = (label, kind, handler) => {
     const item = el('button', `thread-menu-item${kind ? ` ${kind}` : ''}`, label);
@@ -300,13 +298,14 @@ export function openThreadMenu(id, anchor) {
   };
 
   addItem('Rename', '', () => startSidebarRename(id));
+  if (!thread.parentId) addItem(thread.resolved ? 'Reopen' : 'Resolve', '', () => toggleResolveThread(id));
   addItem('Delete', 'is-danger', () => deleteThread(id));
   document.body.appendChild(menu);
 
   try {
     const rect = anchor?.getBoundingClientRect?.();
     const width = 168;
-    const height = 82;
+    const height = menu.offsetHeight;
     const left = Math.max(8, Math.min((rect?.right || 220) - width, (window.innerWidth || 1000) - width - 8));
     const top = Math.max(8, Math.min((rect?.top || 40) + 4, (window.innerHeight || 800) - height - 8));
     menu.style.left = `${left}px`;
@@ -348,11 +347,6 @@ export function renderThreads() {
   }
   dom.threadList.appendChild(activeFragment);
 
-  /* Expanded resolved rows pop up in their own scroll area directly above
-     the Resolved toggle, capped at half the sidebar height (see
-     .thread-resolved-list): the toggle stays pinned at the bottom of the
-     sidebar whether it is collapsed or popped up, and the active list stays
-     visible above. */
   const expanded = state.showResolved;
   if (expanded) {
     const resolvedTarget = dom.resolvedList || dom.threadList;
@@ -366,17 +360,24 @@ export function renderThreads() {
   }
 
   const trimmedQuery = threadQuery.trim();
+  if (dom.recentsLabel) dom.recentsLabel.hidden = Boolean(trimmedQuery) && !activeThreads.length;
   if (trimmedQuery) {
     const matchCount = activeThreads.length + resolvedThreads.length;
     dom.threadEmpty.hidden = matchCount > 0;
-    if (matchCount === 0) dom.threadEmpty.textContent = `No threads match "${trimmedQuery}".`;
+    if (matchCount === 0) {
+      dom.threadEmpty.replaceChildren(el('span', '', `No threads match "${trimmedQuery}".`));
+      const clear = el('button', 'clear-search', 'Clear search');
+      clear.type = 'button';
+      clear.addEventListener('click', () => {
+        setThreadQuery('');
+        dom.threadSearch?.focus();
+      });
+      dom.threadEmpty.appendChild(clear);
+    }
   } else {
     dom.threadEmpty.hidden = state.threads.length > 0;
     dom.threadEmpty.textContent = 'No threads yet. Create one to start.';
   }
-  /* The one resolved counter: plain text inside the Resolved toggle pinned
-     to the bottom of the sidebar, outside the active scroll area. No
-     pill/badge, and no second tally in the Recents label. */
   if (dom.resolvedFoot || dom.resolvedPop) {
     const count = resolvedThreads.length;
     if (dom.resolvedPop) dom.resolvedPop.hidden = !(expanded && count > 0);

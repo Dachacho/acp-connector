@@ -464,14 +464,8 @@ input::placeholder, textarea::placeholder { color: var(--placeholder); opacity: 
 .thread-row.is-resolved.is-active .thread-title { color: var(--text); }
 .resolved-mark { width: 11px; height: 11px; flex: none; color: rgba(255, 255, 255, 0.45); }
 
-/* Pinned to the bottom of the sidebar: the thread list above stretches
-   (see .thread-list), so this stays at the bottom whether collapsed or
-   popped up (expanded rows sit just above it). */
 .thread-resolved-foot { flex: none; border-top: 1px solid var(--line); padding-top: var(--sp-2); }
-/* Popped-up Resolved rows: own scroll area directly above the Resolved
-   toggle, capped at half the sidebar height so the active list stays
-   visible above it instead of the section running to the full top. */
-.thread-resolved-pop { flex: none; border-top: 1px solid var(--line); padding-top: var(--sp-2); }
+.thread-resolved-pop { flex: none; }
 .thread-resolved-list { flex: none; max-height: 50vh; max-height: 50dvh; }
 .resolved-toggle {
   width: 100%;
@@ -529,7 +523,8 @@ input::placeholder, textarea::placeholder { color: var(--placeholder); opacity: 
 .usage-warning:not([hidden]) + .usage-btn-chev { margin-left: 0; }
 .usage-btn .usage-btn-chev { width: 11px; height: 11px; flex: none; margin-left: auto; color: var(--faint); }
 
-.empty-note { padding: var(--sp-7) var(--sp-5); font-size: var(--fs-sm); line-height: var(--lh-base); color: var(--faint); text-align: center; }
+.clear-search { display: block; margin: 6px auto 0; padding: 6px; color: var(--text); text-decoration: underline; background: none; border: none; }
+.empty-note { overflow-wrap: anywhere; padding: var(--sp-3) var(--sp-5); font-size: var(--fs-sm); line-height: var(--lh-base); color: var(--faint); text-align: center; }
 
 .rss-badge {
   display: inline-flex;
@@ -614,7 +609,6 @@ input::placeholder, textarea::placeholder { color: var(--placeholder); opacity: 
 .crumbs h1 {
   flex: 0 1 auto;
   min-width: 0;
-  max-width: 64%;
   font-size: var(--fs-base);
   font-weight: 500;
   letter-spacing: var(--ls-tight);
@@ -1693,9 +1687,9 @@ input::placeholder, textarea::placeholder { color: var(--placeholder); opacity: 
   white-space: nowrap;
 }
 .project-card .pc-time { font-size: 12px; line-height: 1.35; color: var(--faint); font-variant-numeric: tabular-nums; flex: none; }
-.quick-actions { display: flex; align-items: center; }
-.empty-new-kbd { margin-left: 10px; font-family: var(--font); font-size: 11px; font-weight: 500; line-height: 1.4; opacity: 0.7; }
-.empty-hints { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; font-size: 12px; color: var(--faint); }
+.quick-actions { display: flex; justify-content: center; align-items: center; }
+.empty-new-kbd { margin-left: 10px; font: 600 11px/1.4 var(--font); color: #222; background: #eee; border: 1px solid #ccc; }
+.empty-hints { display: flex; justify-content: center; flex-wrap: wrap; align-items: center; gap: 8px 16px; font-size: 12px; color: var(--faint); }
 .empty-hint { display: inline-flex; align-items: center; gap: 6px; }
 .empty-hints kbd {
   font-family: var(--font);
@@ -3474,13 +3468,13 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
   .thread-row.is-active .thread-worktree { max-width: 72px; }
 }
 
+@media (hover: none), (pointer: coarse) {
+  .thread-resolve-btn { display: none; }
+  .thread-actions { opacity: 1; pointer-events: auto; }
+  .thread-menu-btn { width: 36px; height: 36px; }
+  .thread-row .thread-open { padding-right: 44px; }
+}
 @media (hover: none) {
-  /* Touch has no hover to reveal resolve/⋯, but showing them at rest puts
-     them on top of the always-visible time. Keep the resting row clean and
-     surface the actions for the active/focused row instead. */
-  .thread-actions { opacity: 0; pointer-events: none; }
-  .thread-row.is-active .thread-actions,
-  .thread-row:focus-within .thread-actions { opacity: 1; pointer-events: auto; }
   /* No hover on touch: time/badge stay visible in flow instead of
      overlaying (and masking) the end of the title. */
   .thread-tail,
@@ -3497,8 +3491,6 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
   .chip-icon, .btn-send { width: 38px; height: 38px; }
   .msg-copy-btn { opacity: 1; min-height: 28px; }
   .msg-edit-btn { position: static; align-self: flex-end; opacity: 1; min-height: 28px; }
-  .thread-row:not(.is-active):not(:focus-within) .thread-open { padding-right: 10px; }
-  .thread-row:is(.is-active,:focus-within) .thread-tail { display: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {
