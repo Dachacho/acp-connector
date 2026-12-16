@@ -28,3 +28,28 @@ test('narrow draft keeps command descriptions and separates image controls', asy
   await chip.getByRole('button', { name: 'Remove ' + name }).click();
   await expect(chip).toHaveCount(0);
 });
+
+for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
+  test(`jump-to-latest button clears a tall composer at ${viewport.width}px`, async ({ page, app }) => {
+    await page.setViewportSize(viewport);
+    await app.open();
+    if (viewport.width < 700) await page.locator('#menuBtn').click();
+    await app.newThread('hello');
+    await app.expectSettled();
+    // Make the transcript scrollable, then scroll away from the bottom.
+    await page.evaluate(() => {
+      const spacer = document.createElement('div');
+      spacer.style.height = '3000px';
+      document.getElementById('messagesInner').prepend(spacer);
+      const box = document.getElementById('messages');
+      box.scrollTop = 0;
+      box.dispatchEvent(new Event('scroll'));
+    });
+    await page.locator('#promptInput').fill('long prompt line\n'.repeat(12));
+    const jump = page.locator('#jumpBtn');
+    await expect(jump).toBeVisible();
+    const btn = await jump.boundingBox();
+    const shell = await page.locator('#composerShell').boundingBox();
+    expect(btn.y + btn.height).toBeLessThanOrEqual(shell.y);
+  });
+}
