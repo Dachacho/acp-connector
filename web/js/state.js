@@ -624,6 +624,10 @@ export function friendlyError(raw) {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
+export function dismissToasts() {
+  dom.toasts?.replaceChildren();
+}
+
 export function toast(message, kind = 'info', duration = 4200) {
   const node = el('div', `toast${kind === 'error' ? ' is-error' : ''}`);
   const shown = kind === 'error' ? friendlyError(message) : message;

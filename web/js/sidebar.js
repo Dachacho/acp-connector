@@ -1,5 +1,5 @@
 /* acp-connector web UI — sidebar module. Native ES module, zero build step. */
-import { IS_MAC, NEW_THREAD_HINT, PROVIDER_ORDER, SIDEBAR_KEY, basename, dom, el, providerLabel, pruneThreadState, relativeTime, state, svgIcon, toast, truthyStatus, writeStored } from './state.js';
+import { IS_MAC, NEW_THREAD_HINT, PROVIDER_ORDER, SIDEBAR_KEY, basename, dismissToasts, dom, el, providerLabel, pruneThreadState, relativeTime, state, svgIcon, toast, truthyStatus, writeStored } from './state.js';
 import { api } from './api.js';
 import { closeThreadStream, openThreadStream } from './streams.js';
 import { normalizeProjects, normalizeThread, normalizeThreads, pick, projectsFromThreads } from './normalize.js';
@@ -673,6 +673,7 @@ export async function pickFolder(input, button) {
 }
 
 export function openSidebar() {
+  dismissToasts();
   dom.sidebar.classList.add('is-open');
   dom.sidebar.inert = false;
   dom.sidebar.setAttribute('aria-hidden', 'false');

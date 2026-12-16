@@ -1,5 +1,5 @@
 /* acp-connector web UI — main module. Native ES module, zero build step. */
-import { FALLBACK_MODELS, HEALTH_MS, IS_MAC, LAST_MODEL_KEY, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, basename, dom, el, firstSelection, flushDrafts, getDraft, loadingNote, modelLabel, modelPick, providerLabel, providerOk, scrollToBottom, setDraft, slashPick, state, threadIdFromHash, toast, friendlyError, writeStored, runtime, svgIcon } from './state.js';
+import { FALLBACK_MODELS, HEALTH_MS, IS_MAC, LAST_MODEL_KEY, MODELS_RETRY_MAX, MODELS_RETRY_MS, NEW_THREAD_HINT, RESOLVED_OPEN_KEY, STREAM_TYPES, basename, dismissToasts, dom, el, firstSelection, flushDrafts, getDraft, loadingNote, modelLabel, modelPick, providerLabel, providerOk, scrollToBottom, setDraft, slashPick, state, threadIdFromHash, toast, friendlyError, writeStored, runtime, svgIcon } from './state.js';
 import { api } from './api.js';
 import { closeAllStreams, closeEvents, closeThreadStream, connectEvents, reconnectActiveStreams } from './streams.js';
 import { isStaleTurnEvent, liveTurnFromSnapshot, mergeLiveTurn } from './live.js';
@@ -398,6 +398,7 @@ export function clearThread() {
   }
   flushDrafts();
   state.checkpoint = null;
+  dismissToasts();
   state.currentThreadId = null;
   state.currentThread = null;
   state.worktreeMissing = false;
@@ -450,7 +451,10 @@ export async function selectThread(id) {
 
   /* Switching threads (or projects, via a draft send) scopes the
      code viewer: stale tabs and their large DOM must not leak across contexts. */
-  if (id !== state.currentThreadId) resetCodeViewer();
+  if (id !== state.currentThreadId) {
+    dismissToasts();
+    resetCodeViewer();
+  }
 
   const listThread = state.threads.find((thread) => thread.id === id);
   /* Keep streaming threads connected in the background; drop idle ones. */
@@ -774,6 +778,7 @@ export function handleStreamEvent(event) {
       const isSubagent = isSubagentThread(threadId);
       const wasActive = isThreadRunning(threadId) || Boolean(state.liveTurns.get(threadId)) || Boolean(turn);
       if (turn) {
+        if (/^starting(?:\.\.\.|…)?$/i.test(turn.textRaw?.trim())) turn.textRaw = '';
         const note = el('div', 'error-note', friendlyError(message));
         note.title = message;
         turn.flow.appendChild(note);

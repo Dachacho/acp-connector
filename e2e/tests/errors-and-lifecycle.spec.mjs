@@ -10,6 +10,7 @@ test('provider error surfaces, settles, and recovers on the next prompt', async 
   // The scripted ERROR trigger streams "Starting " then fails with the message.
   await expect(page.locator('.error-note')).toContainText(/simulated boom/i);
   await app.expectSettled();
+  await expect(page.locator('.msg-assistant')).not.toContainText('Starting');
   await expect(page.locator('.msg-assistant.is-streaming')).toHaveCount(0);
   errors.expectNone();
 
@@ -28,7 +29,16 @@ test('raw provider errors read as sentences in the note and toast', async ({ pag
   const note = page.locator('.error-note');
   await expect(note).toHaveText('Internal error');
   await expect(note).toHaveAttribute('title', 'acp: Internal error (code -32603)');
-  await expect(page.locator('.toast.is-error .toast-msg').last()).toHaveText('Internal error');
+  const toast = page.locator('.toast.is-error');
+  await expect(toast.locator('.toast-msg')).toHaveText('Internal error');
+  for (const width of [820, 390]) {
+    await page.setViewportSize({ width, height: 700 });
+    const box = await toast.boundingBox();
+    expect(box.width).toBeLessThanOrEqual(Math.min(380, width - 24));
+    expect(box.y + box.height).toBeLessThan((await page.locator('#composer').boundingBox()).y);
+  }
+  await page.locator('#menuBtn').click();
+  await expect(toast).toHaveCount(0);
   await app.expectSettled();
   errors.expectNone();
 });
