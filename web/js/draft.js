@@ -2,7 +2,7 @@ import { submittedMentions, storeMentions } from './mentions.js';
 /* acp-connector web UI — draft module. Native ES module, zero build step. */
 import { closeSubagentStreams } from './subagents.js';
 import { logoMark } from './logo.js';
-import { LAST_CWD_KEY, LAST_MODEL_KEY, basename, dom, el, firstSelection, readStored, setDraft, state, toast, writeStored } from './state.js';
+import { LAST_CWD_KEY, LAST_MODEL_KEY, basename, dismissToasts, dom, el, firstSelection, readStored, setDraft, state, toast, writeStored } from './state.js';
 import { api } from './api.js';
 import { closeSidebar, loadThreads, pickFolder, renderThreads, threadIdFromResponse } from './sidebar.js';
 import { renderEmptyState, renderTopbarMeta, selectThread, setRunningUI } from './main.js';
@@ -42,10 +42,6 @@ export function renderDraftState() {
   wrap.appendChild(logoMark(38));
   wrap.appendChild(el('h2', '', 'What are we building?'));
   if (!draftCwd()) wrap.appendChild(el('p', 'draft-hint', 'Choose a project folder to get started.'));
-  if (state.draft?.worktree) {
-    const branch = String(state.draft.branch || '').trim();
-    wrap.appendChild(el('span', 'draft-badge', branch ? `worktree · ${branch}` : 'worktree · new branch'));
-  }
   dom.messagesInner.replaceChildren(wrap);
 }
 
@@ -64,6 +60,7 @@ export function renderDraftBar() {
   if (dom.draftWorktreeBadge) {
     const branch = String(state.draft?.branch || '').trim();
     dom.draftWorktreeBadge.hidden = !worktree;
+    dom.draftWorktreeBadge.title = branch || 'New worktree branch';
     dom.draftWorktreeBadge.textContent = worktree && branch ? branch : 'worktree';
   }
 }
@@ -84,6 +81,7 @@ export function openDraftThread(prefill) {
     state.draftReturnId = null;
   }
   closeSubagentStreams();
+  dismissToasts();
   state.drafting = true;
   state.draft = { cwd, worktree: false, branch: '' };
   state.checkpoint = null;

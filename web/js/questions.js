@@ -12,6 +12,13 @@ export function currentPendingQuestion() {
   return state.pendingQuestions.get(state.currentThreadId) || null;
 }
 
+function updateSubmitButton() {
+  if (!dom.submitQuestionBtn) return;
+  const blocks = [...dom.questionBody.querySelectorAll('.question-block')];
+  dom.submitQuestionBtn.disabled = runtime.questionSubmitting || !blocks.length ||
+    blocks.some((block) => !block.querySelector('.is-selected') && !block.querySelector('.question-other').value.trim());
+}
+
 export function renderQuestionModal() {
   if (!dom.questionOverlay || !dom.questionBody) return;
   const pending = currentPendingQuestion();
@@ -46,6 +53,7 @@ export function renderQuestionModal() {
         }
         const other = block.querySelector('.question-other');
         if (other && optionsWrap.querySelector('.is-selected')) other.value = '';
+        updateSubmitButton();
       });
       optionsWrap.appendChild(btn);
     }
@@ -55,13 +63,16 @@ export function renderQuestionModal() {
     other.type = 'text';
     other.placeholder = 'Or type a custom answer…';
     other.addEventListener('input', () => {
-      if (!other.value.trim()) return;
-      for (const child of optionsWrap.children) child.classList.remove('is-selected');
+      if (other.value.trim()) {
+        for (const child of optionsWrap.children) child.classList.remove('is-selected');
+      }
+      updateSubmitButton();
     });
     block.appendChild(other);
     dom.questionBody.appendChild(block);
   }
 
+  updateSubmitButton();
   dom.questionOverlay.hidden = false;
 }
 
@@ -80,7 +91,6 @@ export async function submitQuestion() {
     const otherInput = block.querySelector('.question-other');
     const other = otherInput ? otherInput.value.trim() : '';
     if (!selected.length && !other) {
-      toast('Choose an option or type an answer first.', 'error');
       return;
     }
     answers.push({ question: item.question || '', selected, other });
@@ -145,12 +155,12 @@ export async function answerQuestion(threadId, qid, payload) {
     refreshAttention();
     renderThreads();
     renderQuestionModal();
-    toast(payload.cancelled ? 'Question dismissed.' : 'Answer sent.', 'info', 2200);
+    if (payload.cancelled) toast('Question dismissed.', 'info', 2200);
   } catch (err) {
     toast(err.message || 'Could not submit the answer.', 'error');
   } finally {
     runtime.questionSubmitting = false;
-    if (dom.submitQuestionBtn) dom.submitQuestionBtn.disabled = false;
+    updateSubmitButton();
     if (dom.cancelQuestionBtn) dom.cancelQuestionBtn.disabled = false;
     if (dom.closeQuestionBtn) dom.closeQuestionBtn.disabled = false;
   }

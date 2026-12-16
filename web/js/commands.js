@@ -60,7 +60,14 @@ export function syncCommandsForThread(thread) {
 
 export function filterCommands(query) {
   const needle = String(query || '').trim().toLowerCase();
-  const commands = currentCommands().filter(isSupportedCommand);
+  const resolved = activeThreadResolved();
+  const commands = currentCommands().filter(cmd => {
+    if (!isSupportedCommand(cmd)) return false;
+    if (cmd.name === 'resolve' || cmd.name === 'reopen') {
+      return Boolean(state.currentThreadId) && !state.drafting && (cmd.name === 'reopen') === resolved;
+    }
+    return true;
+  });
   if (!needle) return commands;
   return commands.filter((cmd) => cmd.name.toLowerCase().includes(needle)
     || cmd.description.toLowerCase().includes(needle));

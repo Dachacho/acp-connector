@@ -24,13 +24,25 @@ test('interactive question: pick an option, submit, and the turn resumes with th
 
   // Select Beta (single-select) and submit through the UI.
   const beta = options.filter({ hasText: 'Beta' });
+  const submit = page.locator('#submitQuestionBtn');
+  const custom = body.locator('.question-other');
+  await expect(submit).toBeDisabled();
+  await custom.fill('custom');
+  await expect(submit).toBeEnabled();
+  await custom.fill('  ');
+  await expect(submit).toBeDisabled();
+  await beta.click();
+  await expect(submit).toBeEnabled();
+  await beta.click();
+  await expect(submit).toBeDisabled();
   await beta.click();
   await expect(beta).toHaveClass(/is-selected/);
   await expect(options.filter({ hasText: 'Alpha' })).not.toHaveClass(/is-selected/);
-  await page.locator('#submitQuestionBtn').click();
+  await submit.click();
 
   // The prompt closes and the turn resumes with the chosen answer.
   await expect(overlay).toBeHidden();
+  await expect(page.locator('.toast')).toHaveCount(0);
   await expect(body.locator('.question-block')).toHaveCount(0);
   await expect(page.locator('.msg-assistant').last()).toContainText('Answered: Beta');
   await app.expectSettled();
@@ -67,6 +79,7 @@ test('queued prompt auto-drains after the running turn finishes', async ({ page,
   await expect(queueBar.locator('.queue-item')).toHaveCount(1);
   await expect(queueBar.locator('.queue-text')).toHaveText('after hold');
   await expect(queueBar.locator('.queue-count')).toHaveText('1');
+  await expect(page.locator('.toast')).toHaveCount(0);
   // Still holding: the queued prompt must not have started or cancelled the turn.
   await expect(streaming).toHaveCount(1);
   await expect(streaming).not.toContainText('released');

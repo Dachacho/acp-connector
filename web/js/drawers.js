@@ -179,15 +179,26 @@ function splitHighlightedCodeLines(fragment, lineCount) {
   return lines;
 }
 
+function viewerPath(path, cwd = '') {
+  // macOS resolves /var and /tmp through /private in file responses.
+  const normalize = value => value.replace(/^\/private(?=\/(?:var|tmp)\/)/, '');
+  const root = normalize(cwd || '').replace(/\/+$/, '');
+  const file = normalize(path);
+  if (root && file.startsWith(root + '/')) return file.slice(root.length + 1);
+  const parts = path.split('/');
+  return path.startsWith('/') && parts.length > 4 ? '…/' + parts.slice(-3).join('/') : path;
+}
+
 export function renderCodeViewer() {
   renderCodeTabs();
   const tab = activeCodeTab();
   if (!tab) return;
 
   dom.codeFileName.textContent = tab.name || 'File';
+  const displayPath = viewerPath(tab.path, state.currentThread?.cwd);
   dom.codeFilePath.textContent = tab.line > 0
-    ? `${tab.path}:${tab.line}${tab.endLine > tab.line ? `-${tab.endLine}` : ''}`
-    : tab.path;
+    ? `${displayPath}:${tab.line}${tab.endLine > tab.line ? `-${tab.endLine}` : ''}`
+    : displayPath;
   dom.codeFilePath.title = tab.path;
   const hideTextActions = Boolean(tab.isDir || tab.binary || !tab.content);
   dom.copyCodeBtn.hidden = hideTextActions;
@@ -734,6 +745,7 @@ export function renderDiff({ files, truncated }) {
     row.append(header);
     if (expandable) {
       row.name = 'git-patches';
+      row.open = files.length === 1 && !truncated && file.patch.length <= 16384 && file.added + file.deleted <= 100;
       row.addEventListener('toggle', () => {
         row.children[1]?.remove();
         if (row.open) row.append(diffPatch(file.patch));

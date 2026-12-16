@@ -73,3 +73,40 @@ test('mention selection follows hover, survives filtering and cycles effort', as
   await prompt.press('Escape');
   await expect(pop).toBeHidden();
 });
+
+test.describe('touch picker', () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
+  test('draft shows four full models with evenly spaced efforts', async ({ page, app }) => {
+    const models = Array.from({ length: 10 }, (_, i) => ({
+      provider: 'opencode', id: 'mock-' + i, label: 'Mock ' + i,
+      defaultEffort: 'low', reasoningEfforts: ['low', 'medium', 'high'],
+    }));
+    await page.route('**/api/models', route => route.fulfill({ json: { models } }));
+    await app.open();
+    await page.locator('#menuBtn').click();
+    await page.locator('#newThreadBtn').click();
+    await page.locator('#modelPillLabel').click();
+    const rows = page.locator('#modelList .model-row');
+    await expect(rows.nth(3)).toBeInViewport({ ratio: 1 });
+    await expect(page.locator('.model-keys')).toBeHidden();
+    const pills = rows.first().locator('.effort-pill');
+    await expect(pills).toHaveCount(3);
+    const widths = await pills.evaluateAll(nodes => nodes.map(n => n.clientWidth));
+    expect(Math.min(...widths)).toBeGreaterThan(80);
+    expect(Math.max(...widths) - Math.min(...widths)).toBeLessThan(2);
+  });
+});
+
+test('draft flags a remembered model missing from the catalog', async ({ page, app }) => {
+  await page.addInitScript(() => localStorage.setItem('acp-connector.lastModel',
+    JSON.stringify({ provider: 'opencode', model: 'retired-model' })));
+  await page.route('**/api/models', route => route.fulfill({ json: {
+    models: [{ provider: 'opencode', id: 'available', label: 'Available' }],
+  } }));
+  await app.open();
+  await page.locator('#newThreadBtn').click();
+  await expect(page.locator('#modelPillBtn')).toHaveAttribute('title', /retired-model.*Unavailable/);
+  await page.locator('#modelPillBtn').click();
+  await page.locator('#modelList .model-row-name').first().click();
+  await expect(page.locator('#modelPillBtn')).not.toHaveClass(/is-unavailable/);
+});

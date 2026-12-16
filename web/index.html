@@ -48,13 +48,13 @@
       </div>
 
       <div class="thread-list-wrap">
-        <div class="list-label"><span>Recents</span></div>
-        <ul class="thread-list" id="threadList" role="list"></ul>
+        <div class="list-label" id="recentsLabel"><span>Recents</span></div>
         <p class="empty-note" id="threadEmpty" hidden>No threads yet. Create one to start.</p>
+        <ul class="thread-list" id="threadList" role="list"></ul>
+        <div class="thread-resolved-foot" id="resolvedFoot" hidden></div>
         <div class="thread-resolved-pop" id="resolvedPop" hidden>
           <ul class="thread-resolved-list" id="resolvedList" role="list"></ul>
         </div>
-        <div class="thread-resolved-foot" id="resolvedFoot" hidden></div>
       </div>
       <div class="sidebar-foot" id="sidebarFoot">
         <button class="usage-btn" id="usageBtn" type="button" title="Usage, limits, and tokens" aria-haspopup="dialog" aria-controls="usageDrawer">
@@ -104,10 +104,10 @@
           </div>
           <div class="settings-wrap">
             <button class="icon-btn settings-trigger" id="settingsBtn" type="button" title="Settings" aria-label="Settings" aria-haspopup="dialog" aria-expanded="false" aria-controls="settingsPop">
-              <svg class="ic" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <circle cx="5" cy="12" r="1.75"/>
-                <circle cx="12" cy="12" r="1.75"/>
-                <circle cx="19" cy="12" r="1.75"/>
+              <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                <path d="M3 7h3m6 0h9M3 17h9m6 0h3"/>
+                <circle cx="9" cy="7" r="3"/>
+                <circle cx="15" cy="17" r="3"/>
               </svg>
             </button>
             <div class="settings-pop" id="settingsPop" role="dialog" aria-label="Settings" hidden>
@@ -146,10 +146,12 @@
 
       <div class="child-banner" id="childBanner" hidden aria-label="Child thread navigation"></div>
 
-      <section class="messages" id="messages" aria-live="polite" aria-label="Conversation">
-        <div class="messages-inner" id="messagesInner"></div>
-      </section>
-
+      <div class="conversation">
+        <section class="messages" id="messages" aria-live="polite" aria-label="Conversation">
+          <div class="messages-inner" id="messagesInner"></div>
+        </section>
+        <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
+      </div>
 
       <button class="jump-bottom" id="jumpBtn" type="button" hidden aria-label="Jump to latest message" title="Jump to latest">↓</button>
 
@@ -320,7 +322,7 @@
       <div class="question-body" id="questionBody"></div>
       <footer class="question-foot">
         <button class="btn btn-ghost" id="cancelQuestionBtn" type="button">Cancel</button>
-        <button class="btn btn-primary" id="submitQuestionBtn" type="button">Submit</button>
+        <button class="btn btn-primary" id="submitQuestionBtn" disabled type="button">Submit</button>
       </footer>
     </div>
   </div>
@@ -374,8 +376,6 @@
       </div>
     </div>
   </div>
-
-  <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
 
   <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Image preview" hidden>
     <button class="lightbox-close" id="lightboxClose" type="button" aria-label="Close image preview">

@@ -270,7 +270,12 @@ function renderGitMenu(menu, status) {
     actions.append(commit);
     if (hasRemote) actions.append(button('Commit & Push', 'commit', () => ({ message: message.value, push: true }), 'push'));
     const composer = el('div', 'git-composer');
-    composer.append(msgWrap, actions);
+    composer.append(msgWrap);
+    if (status.scope) {
+      const { files, added, deleted } = status.scope;
+      composer.append(el('div', 'git-scope', `${files} ${files === 1 ? 'file' : 'files'} · +${added} -${deleted}`));
+    }
+    composer.append(actions);
     pop.append(composer);
 
     if (currentGitModelKey() && !menu.draftDirty && !state.runningThreads.has(menu.id)) {

@@ -12,6 +12,7 @@ export function renderModelPill() {
   dom.modelPillBtn.disabled = !canPick;
   dom.modelPillBtn.dataset.provider = provider;
 
+  dom.modelPillBtn.classList.remove('is-unavailable');
   if (!canPick) {
     dom.modelPillLabel.textContent = 'No thread';
     dom.modelPillEffort.hidden = true;
@@ -30,7 +31,9 @@ export function renderModelPill() {
     || (group?.efforts.filter(key => key !== 'default').length > 1 ? 'Default' : '');
   dom.modelPillEffort.textContent = badge;
   dom.modelPillEffort.hidden = !badge;
-  dom.modelPillBtn.title = `${providerLabel(provider)} · ${model}`;
+  const missing = !group && state.models.length > 0 && !state.modelsFallbackProviders.includes(provider);
+  dom.modelPillBtn.classList.toggle('is-unavailable', missing);
+  dom.modelPillBtn.title = `${providerLabel(provider)} · ${model}${missing ? ' · Unavailable in current catalog' : ''}`;
 }
 
 export function rememberRecent(group) {
@@ -191,7 +194,7 @@ export function modelRow(group, index, onMention = null, mentionEffort = null, m
   row.setAttribute('tabindex', '-1');
   row.setAttribute('aria-selected', selectedGroup ? 'true' : 'false');
 
-  const glyph = svgIcon(group.provider, 'ic model-glyph');
+  const glyph = selectedGroup ? svgIcon('check', 'ic model-check') : svgIcon(group.provider, 'ic model-glyph');
   row.appendChild(glyph);
   const main = el('span', 'model-row-main');
   const name = el('span', 'model-row-name');
@@ -201,7 +204,6 @@ export function modelRow(group, index, onMention = null, mentionEffort = null, m
   main.appendChild(name);
   main.title = group.baseId;
   row.appendChild(main);
-  if (selectedGroup) row.appendChild(svgIcon('check', 'ic model-check'));
 
   if (group.efforts.filter((key) => key !== 'default').length > 1) {
     const strip = el('span', 'model-efforts');

@@ -301,7 +301,6 @@ export async function sendMessage({ redirect = false } = {}) {
       }
       revokeAttachmentUrls(pendingAttachments);
       updateQueueFromResponse(threadId, raw);
-      toast('Added to queue', 'info', 1800);
       return;
     }
     const persisted = normalizeAttachments(raw?.message?.attachments);
