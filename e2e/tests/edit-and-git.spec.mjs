@@ -2,6 +2,34 @@ import { appendFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, expect } from './fixtures.mjs';
 
+test('a small single change opens inline and reports commit scope', async ({ app, daemon, page }) => {
+  await app.open();
+  await app.newThread('single change');
+  await app.expectSettled();
+  appendFileSync(join(daemon.workspace, 'README.md'), 'One line\n');
+  await page.locator('#diffBtn').click();
+  await expect(page.locator('.diff-patch .diff-add')).toHaveText('+One line');
+  await page.locator('#closeDiffBtn').click();
+  await page.locator('#gitMenuBtn').click();
+  await expect(page.locator('.git-scope')).toHaveText('1 file · +1 -0');
+});
+
+test('viewer keeps the full path and frees phone header space', async ({ app, page }) => {
+  await app.open();
+  await app.newThread('inspect file');
+  await app.expectSettled();
+  await page.evaluate(async () => {
+    const { openCodeTarget } = await import('/js/drawers.js');
+    await openCodeTarget('README.md');
+  });
+  await expect(page.locator('#codeFilePath')).toHaveText('README.md');
+  await expect(page.locator('#codeFilePath')).toHaveAttribute('title', /\/workspace\/README\.md$/);
+  await expect(page.locator('#openExternalBtn')).toBeVisible();
+  await page.setViewportSize({ width: 375, height: 812 });
+  await expect(page.locator('#openExternalBtn')).toBeHidden();
+  await expect(page.locator('#copyCodeBtn')).toBeVisible();
+});
+
 test('Git drawer lists modified and untracked files and shows the README patch', async ({ app, daemon, page }) => {
   await app.open();
   await app.newThread('git check');
@@ -16,6 +44,7 @@ test('Git drawer lists modified and untracked files and shows the README patch',
   const readme = drawer.getByText('README.md', { exact: true });
   await expect(readme).toBeVisible();
   await expect(drawer.locator('.diff-file').filter({ hasText: 'notes.txt' })).toContainText('Untracked');
+  await expect(drawer.locator('.diff-patch')).toHaveCount(0);
   await readme.click();
   await expect(drawer.locator('.diff-patch .diff-add')).toHaveText('+Added in the workspace');
   await drawer.locator('#closeDiffBtn').click();
@@ -157,7 +186,7 @@ test('Git actions support keyboard commit, model auto-naming, worktree options a
   await expect(pop.getByRole('link')).toHaveAttribute('href', status.prUrl);
   await page.keyboard.press('Escape');
   await expect(trigger).toBeFocused();
-  // Settings dropdown (three dots) also exposes the same Git auto-naming model selector.
+  // Settings dropdown also exposes the same Git auto-naming model selector.
   await page.locator('#settingsBtn').click();
   const settingsSelect = page.locator('#settingsGitModel');
   await expect(settingsSelect).toBeVisible();
