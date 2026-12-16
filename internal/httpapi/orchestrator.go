@@ -665,6 +665,9 @@ func (s *Server) handleCancelTurn(w http.ResponseWriter, r *http.Request) {
 	s.cancelPendingQuestion(id)
 	// Stop means the user took over: finished children must not restart it.
 	s.suppressWakes(id)
+	// ...and delegated work it started must not keep running (and spending)
+	// behind the user's back.
+	s.cancelDelegatedTasks(id)
 
 	if turn != nil {
 		turn.cancel()
@@ -692,6 +695,39 @@ func (s *Server) handleCancelTurn(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true})
+}
+
+// cancelDelegatedTasks cancels every running delegated task under parentID,
+// including tasks those children delegated in turn, so a Stop on the parent
+// halts the whole tree.
+func (s *Server) cancelDelegatedTasks(parentID string) {
+	visited := map[string]struct{}{parentID: {}}
+	pending := []string{parentID}
+	for len(pending) > 0 {
+		threadID := pending[0]
+		pending = pending[1:]
+
+		s.mu.Lock()
+		var running []*delegateTask
+		for _, task := range s.tasks {
+			if task.parentID == threadID && task.active() {
+				running = append(running, task)
+			}
+		}
+		s.mu.Unlock()
+
+		for _, task := range running {
+			if childID := task.childID(); childID != "" {
+				if _, seen := visited[childID]; !seen {
+					visited[childID] = struct{}{}
+					pending = append(pending, childID)
+				}
+			}
+			if _, err := s.CancelTask(context.Background(), task.id); err != nil {
+				s.logger.Printf("cancel %s: delegated task %s: %v", parentID, task.id, err)
+			}
+		}
+	}
 }
 
 // --- diff ---------------------------------------------------------------

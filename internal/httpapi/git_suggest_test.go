@@ -176,3 +176,51 @@ esac
 		t.Fatalf("fallback suggest: %v", fb)
 	}
 }
+
+// F10 regression: commit/PR suggestions must not run diff.external or
+// textconv programs from the repository's config.
+func TestGitSuggestSkipsExternalDiffAndTextconv(t *testing.T) {
+	repo := newTestGitRepo(t)
+	ctx := t.Context()
+	scripts := t.TempDir()
+	marker := scripts + "/marker"
+	ext := writeMarkerScript(t, scripts, "extdiff.sh", marker, "exit 0")
+	conv := writeMarkerScript(t, scripts, "textconv.sh", marker, `cat "$1"`)
+
+	writeGitFile(t, repo, ".gitattributes", "*.txt diff=conv\n")
+	writeGitFile(t, repo, "a.txt", "one\n")
+	gitInDir(t, repo, "add", ".gitattributes", "a.txt")
+	gitInDir(t, repo, "commit", "-m", "attrs")
+	gitInDir(t, repo, "checkout", "-b", "feature")
+	writeGitFile(t, repo, "a.txt", "two\n")
+	gitInDir(t, repo, "commit", "-am", "change a")
+	writeGitFile(t, repo, "a.txt", "three\n")
+
+	gitInDir(t, repo, "config", "diff.conv.textconv", conv)
+	gitInDir(t, repo, "config", "diff.external", ext)
+
+	// Control: plain git diff runs the external driver.
+	gitInDir(t, repo, "diff", "HEAD")
+	requireMarker(t, marker, true, "control diff.external")
+	gitInDir(t, repo, "diff", "--no-ext-diff", "HEAD")
+	requireMarker(t, marker, true, "control textconv")
+
+	// Dirty tree: status + diff HEAD.
+	if text := collectCommitContext(ctx, repo, "main"); !strings.Contains(text, "+three") {
+		t.Fatalf("collectCommitContext dirty = %q", text)
+	}
+	requireMarker(t, marker, false, "collectCommitContext dirty")
+	_ = suggestCommitDeterministic(ctx, repo, "main")
+	requireMarker(t, marker, false, "suggestCommitDeterministic dirty")
+
+	// Clean tree: log/diff over the branch range.
+	gitInDir(t, repo, "checkout", "--", "a.txt")
+	if text := collectPRContext(ctx, repo, "main"); !strings.Contains(text, "+two") {
+		t.Fatalf("collectPRContext = %q", text)
+	}
+	requireMarker(t, marker, false, "collectPRContext")
+	_ = suggestCommitDeterministic(ctx, repo, "main")
+	requireMarker(t, marker, false, "suggestCommitDeterministic clean")
+	_, _ = suggestPRDeterministic(ctx, repo, "main")
+	requireMarker(t, marker, false, "suggestPRDeterministic")
+}

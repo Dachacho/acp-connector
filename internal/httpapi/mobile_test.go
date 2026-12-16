@@ -204,8 +204,13 @@ func TestMobileAuthEnforcement(t *testing.T) {
 	}
 	rec = mobileDirectRequest(env.server, http.MethodGet, "/api/health?token="+exchanged.Token,
 		"192.168.1.20:7337", "100.64.0.10:41234", nil, "")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("remote health with query token = %d, want 200", rec.Code)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("remote health with query token = %d, want 401", rec.Code)
+	}
+	rec = mobileDirectRequest(env.server, http.MethodGet, "/api/threads/missing/attachments/a1?token="+exchanged.Token,
+		"192.168.1.20:7337", "100.64.0.10:41234", nil, "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("remote attachment with query token = %d, want 404 (auth accepted)", rec.Code)
 	}
 
 	// Loopback with forwarding headers is treated as proxied and requires a token.

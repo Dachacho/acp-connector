@@ -151,11 +151,11 @@ func collectCommitContext(ctx context.Context, dir, base string) string {
 		b.WriteString("Status:\n")
 		b.WriteString(truncateUTF8(status, 2048))
 		b.WriteString("\n\n")
-		diff, err := runGit(ctx, dir, "diff", "HEAD", "--")
+		diff, err := runGit(ctx, dir, "diff", "--no-ext-diff", "--no-textconv", "HEAD", "--")
 		if err != nil {
 			// Repo may have no commits yet; combine staged and unstaged diffs.
-			staged, _ := runGit(ctx, dir, "diff", "--cached", "--")
-			unstaged, _ := runGit(ctx, dir, "diff", "--")
+			staged, _ := runGit(ctx, dir, "diff", "--no-ext-diff", "--no-textconv", "--cached", "--")
+			unstaged, _ := runGit(ctx, dir, "diff", "--no-ext-diff", "--no-textconv", "--")
 			diff = strings.TrimSpace(staged + "\n" + unstaged)
 		}
 		if diff != "" {
@@ -186,12 +186,12 @@ func collectPRContext(ctx context.Context, dir, base string) string {
 			b.WriteString(truncateUTF8(commits, 2048))
 			b.WriteString("\n")
 		}
-		if stat, err := runGit(ctx, dir, "diff", "--stat", diffRange(base)); err == nil && stat != "" {
+		if stat, err := runGit(ctx, dir, "diff", "--no-ext-diff", "--no-textconv", "--stat", diffRange(base)); err == nil && stat != "" {
 			b.WriteString("\nDiff stat:\n")
 			b.WriteString(truncateUTF8(stat, 2048))
 			b.WriteString("\n")
 		}
-		if diff, err := runGit(ctx, dir, "diff", diffRange(base)); err == nil && diff != "" {
+		if diff, err := runGit(ctx, dir, "diff", "--no-ext-diff", "--no-textconv", diffRange(base)); err == nil && diff != "" {
 			b.WriteString("\nDiff:\n")
 			b.WriteString(truncateUTF8(diff, maxGitSuggestDiffBytes-b.Len()))
 			b.WriteString("\n")
@@ -273,7 +273,7 @@ func suggestCommitDeterministic(ctx context.Context, dir, base string) string {
 				return truncateRunes(lines[0], maxCommitSubjectRunes)
 			}
 		}
-		if ns, err := runGit(ctx, dir, "diff", "--name-status", diffRange(base)); err == nil && ns != "" {
+		if ns, err := runGit(ctx, dir, "diff", "--no-ext-diff", "--no-textconv", "--name-status", diffRange(base)); err == nil && ns != "" {
 			if msg := formatCommitFromFiles(parseNameStatusFiles(ns)); msg != "" {
 				return msg
 			}
@@ -296,7 +296,7 @@ func suggestPRDeterministic(ctx context.Context, dir, base string) (string, stri
 	if len(commits) == 1 {
 		title = truncateRunes(commits[0], maxCommitSubjectRunes)
 	} else if base != "" && validateGitSuggestBase(base) == nil {
-		if ns, err := runGit(ctx, dir, "diff", "--name-status", diffRange(base)); err == nil && ns != "" {
+		if ns, err := runGit(ctx, dir, "diff", "--no-ext-diff", "--no-textconv", "--name-status", diffRange(base)); err == nil && ns != "" {
 			title = formatCommitFromFiles(parseNameStatusFiles(ns))
 		}
 	}

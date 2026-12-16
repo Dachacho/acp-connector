@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -490,5 +492,183 @@ func TestHandleReadFileThreadCWD(t *testing.T) {
 				t.Fatalf("unexpected response: %+v", resp)
 			}
 		})
+	}
+}
+
+// TestOpenRefusesExecutableAndBundleTargets covers F04: POST /api/open must not
+// hand launchers, bundles, or executables to the OS opener, including through a
+// symlink, while plain documents and folders still open. GET /api/file keeps
+// reading the same launcher text for the in-app viewer.
+func TestOpenRefusesExecutableAndBundleTargets(t *testing.T) {
+	dir := t.TempDir()
+	writeMode := func(name string, mode os.FileMode) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\necho hi\n"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatalf("chmod %s: %v", name, err)
+		}
+		return p
+	}
+
+	commandFile := writeMode("run.command", 0o644)
+	desktopFile := writeMode("launch.desktop", 0o644)
+	execNoExt := writeMode("deploy", 0o755)
+	shFile := writeMode("setup.sh", 0o755)
+	appBundle := filepath.Join(dir, "Tool.app")
+	if err := os.Mkdir(appBundle, 0o755); err != nil {
+		t.Fatalf("mkdir app bundle: %v", err)
+	}
+	aliasLink := filepath.Join(dir, "alias.txt")
+	if err := os.Symlink(commandFile, aliasLink); err != nil {
+		t.Fatalf("create launcher symlink: %v", err)
+	}
+	notesFile := writeMode("notes.md", 0o644)
+	textFile := writeMode("readme.txt", 0o644)
+	goFile := writeMode("main.go", 0o644)
+
+	var opened []string
+	srv, _ := newOpenTestServer(t, []string{dir}, func(_ context.Context, path string, _ int) error {
+		opened = append(opened, path)
+		return nil
+	})
+
+	refused := []struct {
+		name   string
+		target string
+	}{
+		{name: ".command file", target: commandFile},
+		{name: ".desktop file", target: desktopFile},
+		{name: "0755 executable without extension", target: execNoExt},
+		{name: "0755 shell script", target: shFile},
+		{name: ".app bundle directory", target: appBundle},
+		{name: "symlink to .command", target: aliasLink},
+	}
+	for _, tc := range refused {
+		t.Run("refuses "+tc.name, func(t *testing.T) {
+			rec := postOpen(t, srv, tc.target, dir)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), "refusing to open executable or application bundle externally") {
+				t.Errorf("body = %s, want refusal message", rec.Body.String())
+			}
+		})
+	}
+
+	allowed := []struct {
+		name   string
+		target string
+	}{
+		{name: "markdown document", target: notesFile},
+		{name: "text document", target: textFile},
+		{name: "go source", target: goFile},
+		{name: "plain folder", target: dir},
+	}
+	for _, tc := range allowed {
+		t.Run("opens "+tc.name, func(t *testing.T) {
+			rec := postOpen(t, srv, tc.target, dir)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	if len(opened) != len(allowed) {
+		t.Fatalf("opener calls = %d (%v), want %d; refused targets must never reach the opener", len(opened), opened, len(allowed))
+	}
+	for _, path := range opened {
+		if strings.HasSuffix(path, ".command") || strings.HasSuffix(path, ".app") || path == execNoExt || path == shFile {
+			t.Errorf("opener received refused target %q", path)
+		}
+	}
+
+	t.Run("in-app viewer still reads launcher text", func(t *testing.T) {
+		rec := getFile(t, srv, commandFile, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "echo hi") {
+			t.Errorf("viewer body missing script content: %s", rec.Body.String())
+		}
+	})
+}
+
+// TestReadFileAllowsLauncherText confirms the viewer path is not narrowed by
+// the open-externally policy: a 0755 shell script reads as normal text.
+func TestReadFileAllowsLauncherText(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "tool.sh")
+	if err := os.WriteFile(script, []byte("echo ok\n"), 0o755); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+	if err := os.Chmod(script, 0o755); err != nil {
+		t.Fatalf("chmod script: %v", err)
+	}
+	srv, _ := newOpenTestServer(t, []string{dir}, nil)
+
+	rec := getFile(t, srv, script, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Content string `json:"content"`
+		Binary  bool   `json:"binary"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode json: %v", err)
+	}
+	if resp.Binary || resp.Content != "echo ok\n" {
+		t.Fatalf("unexpected viewer response: %+v", resp)
+	}
+}
+
+// TestOpenEditorLineRequestsReachOpener checks that a line-numbered request for
+// a regular file is still handed to the opener, so an editor can open it. The
+// strict check then runs only on the OS fallback (see the test below).
+func TestOpenEditorLineRequestsReachOpener(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "setup.sh")
+	if err := os.WriteFile(script, []byte("echo hi\n"), 0o755); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+	if err := os.Chmod(script, 0o755); err != nil {
+		t.Fatalf("chmod script: %v", err)
+	}
+
+	var gotLine int
+	var gotPath string
+	srv, _ := newOpenTestServer(t, []string{dir}, func(_ context.Context, path string, line int) error {
+		gotPath, gotLine = path, line
+		return nil
+	})
+
+	rec := postOpen(t, srv, script+":2", dir)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if gotPath != canonicalPath(t, script) || gotLine != 2 {
+		t.Fatalf("opener got (%q, %d), want (%q, 2)", gotPath, gotLine, canonicalPath(t, script))
+	}
+}
+
+// TestDefaultOpenerRefusesLauncherWithoutEditor checks the OS fallback guard.
+// With PATH emptied no editor resolves, so a launcher must be refused before
+// `open` or `xdg-open` is started.
+func TestDefaultOpenerRefusesLauncherWithoutEditor(t *testing.T) {
+	dir := t.TempDir()
+	command := filepath.Join(dir, "run.command")
+	if err := os.WriteFile(command, []byte("#!/bin/sh\necho pwned\n"), 0o644); err != nil {
+		t.Fatalf("write command: %v", err)
+	}
+	t.Setenv("PATH", "")
+
+	for _, line := range []int{0, 7} {
+		err := defaultTargetOpener(context.Background(), command, line)
+		if !errors.Is(err, errOpenExternalRefused) {
+			t.Fatalf("line %d: err = %v, want errOpenExternalRefused", line, err)
+		}
 	}
 }

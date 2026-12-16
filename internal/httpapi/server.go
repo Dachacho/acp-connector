@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
@@ -23,6 +24,7 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -94,6 +96,9 @@ type Server struct {
 
 	mobileTokenMu sync.Mutex
 	mobileToken   string
+
+	// authFailures throttles bearer-token guessing on /api/*.
+	authFailures *authLimiter
 
 	pairingMu                 sync.Mutex
 	pairingCodes              []pairingCode
@@ -180,6 +185,7 @@ func New(cfg Config) *Server {
 		store:              cfg.Store,
 		providers:          cfg.Providers,
 		token:              strings.TrimSpace(cfg.Token),
+		authFailures:       newAuthLimiter(),
 		mcpBase:            strings.TrimRight(strings.TrimSpace(cfg.MCPBaseURL), "/"),
 		mcpKey:             newMCPKey(),
 		worktrees:          worktreeRoot,
@@ -307,6 +313,14 @@ func (s *Server) routes() {
 // ServeHTTP applies cross-site protection, the internal MCP secret, and the
 // optional bearer token to /api/*. Static assets stay public.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Set before any early return so error responses are covered too: the UI
+	// must never render inside a foreign frame (clickjacking), and no response
+	// may be content-sniffed into something executable.
+	header := w.Header()
+	header.Set("X-Frame-Options", "DENY")
+	header.Set("Content-Security-Policy", "frame-ancestors 'none'")
+	header.Set("X-Content-Type-Options", "nosniff")
+
 	if !s.allowedHost(r.Host) {
 		writeError(w, http.StatusMisdirectedRequest, "host not allowed")
 		return
@@ -322,16 +336,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/api/") && !isMobilePairExchange(r) {
-		authorized := true
+		result, retryAfter := bearerOK, 0
 		switch {
 		case s.token != "":
-			authorized = s.authorizedWithToken(r, s.token)
+			result, retryAfter = s.checkBearer(r, s.token)
 		case s.mobile != nil && s.mobile.Enabled():
-			authorized = s.directLoopbackRequest(r) ||
-				s.tailscaleUserRequest(r) ||
-				s.authorizedWithToken(r, s.effectiveMobileToken())
+			if !s.directLoopbackRequest(r) && !s.tailscaleUserRequest(r) {
+				result, retryAfter = s.checkBearer(r, s.effectiveMobileToken())
+			}
 		}
-		if !authorized {
+		if result == bearerThrottled {
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+			writeError(w, http.StatusTooManyRequests, "too many failed authentication attempts")
+			return
+		}
+		if result != bearerOK {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="acp-connector"`)
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
@@ -855,15 +874,199 @@ func (s *Server) prune(now time.Time) {
 	s.mu.Unlock()
 }
 
-func (s *Server) authorizedWithToken(r *http.Request, expected string) bool {
-	token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
-	if token == "" {
-		token = strings.TrimSpace(r.URL.Query().Get("token"))
+type bearerResult int
+
+const (
+	bearerOK bearerResult = iota
+	bearerDenied
+	bearerThrottled
+)
+
+// checkBearer verifies the request credential against expected, applying the
+// per-client failure throttle. For bearerThrottled it also returns the
+// Retry-After seconds. A throttled client is refused even with the right
+// token, so guessing cannot continue through the block.
+func (s *Server) checkBearer(r *http.Request, expected string) (bearerResult, int) {
+	client := authClientKey(r.RemoteAddr)
+	if wait, blocked := s.authFailures.blocked(client); blocked {
+		return bearerThrottled, wait
 	}
-	if token == "" || expected == "" {
+	token := presentedToken(r)
+	if token == "" {
+		// No credential at all is a plain 401 (a fresh browser before it is
+		// paired), not a guess, so it does not count toward the throttle.
+		return bearerDenied, 0
+	}
+	if expected != "" && subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1 {
+		return bearerOK, 0
+	}
+	s.authFailures.fail(client, token)
+	return bearerDenied, 0
+}
+
+// presentedToken returns the bearer credential on r. The Authorization header
+// is accepted everywhere; the ?token= query parameter only on the GET routes
+// a browser cannot attach headers to (EventSource streams and <img> loads),
+// so the secret does not end up in URLs, logs, or history for anything else.
+func presentedToken(r *http.Request) string {
+	if header := strings.TrimSpace(r.Header.Get("Authorization")); header != "" {
+		const prefix = "Bearer "
+		if len(header) > len(prefix) && strings.EqualFold(header[:len(prefix)], prefix) {
+			return strings.TrimSpace(header[len(prefix):])
+		}
+		return ""
+	}
+	if queryTokenAllowed(r) {
+		return strings.TrimSpace(r.URL.Query().Get("token"))
+	}
+	return ""
+}
+
+// queryTokenAllowed reports whether r is a GET for a thread SSE stream
+// (/api/threads/{id}/events) or an attachment (/api/threads/{id}/attachments/{aid}).
+func queryTokenAllowed(r *http.Request) bool {
+	if r.Method != http.MethodGet {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1
+	rest, ok := strings.CutPrefix(r.URL.Path, "/api/threads/")
+	if !ok {
+		return false
+	}
+	parts := strings.Split(rest, "/")
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	switch {
+	case len(parts) == 2 && parts[1] == "events":
+		return true
+	case len(parts) == 3 && parts[1] == "attachments":
+		return true
+	}
+	return false
+}
+
+// --- bearer brute-force throttle -----------------------------------------
+
+const (
+	authFailureLimit   = 10
+	authFailureWindow  = time.Minute
+	authBlockDuration  = time.Minute
+	authMaxClients     = 1024
+	authOverflowClient = "*overflow*"
+)
+
+// authLimiter counts failed bearer attempts per client in a fixed window.
+// It is bounded: at most authMaxClients entries are kept, and once full every
+// further client shares one overflow bucket rather than going untracked.
+type authLimiter struct {
+	mu      sync.Mutex
+	now     func() time.Time
+	clients map[string]*authFailureEntry
+}
+
+type authFailureEntry struct {
+	windowStart  time.Time
+	failures     int
+	blockedUntil time.Time
+	// last is a digest of the previous wrong token. Repeating the same stale
+	// token (a browser with an old saved token firing its boot requests) is
+	// one guess, not many, so it cannot lock the user out on its own.
+	last [8]byte
+}
+
+func newAuthLimiter() *authLimiter {
+	return &authLimiter{now: time.Now, clients: make(map[string]*authFailureEntry)}
+}
+
+// blocked reports whether client is throttled and the whole seconds left.
+func (l *authLimiter) blocked(client string) (int, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry := l.clients[client]
+	if entry == nil {
+		if len(l.clients) >= authMaxClients {
+			entry = l.clients[authOverflowClient]
+		}
+		if entry == nil {
+			return 0, false
+		}
+	}
+	now := l.now()
+	if !now.Before(entry.blockedUntil) {
+		return 0, false
+	}
+	remaining := entry.blockedUntil.Sub(now)
+	secs := int((remaining + time.Second - 1) / time.Second)
+	return max(secs, 1), true
+}
+
+// fail records one wrong token from client.
+func (l *authLimiter) fail(client, token string) {
+	sum := sha256.Sum256([]byte(token))
+	var digest [8]byte
+	copy(digest[:], sum[:8])
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	entry := l.clients[client]
+	if entry == nil {
+		if len(l.clients) >= authMaxClients {
+			l.pruneLocked(now)
+		}
+		if len(l.clients) >= authMaxClients {
+			client = authOverflowClient
+			entry = l.clients[client]
+		}
+		if entry == nil {
+			entry = &authFailureEntry{windowStart: now}
+			l.clients[client] = entry
+		}
+	}
+	if now.Sub(entry.windowStart) >= authFailureWindow {
+		entry.windowStart = now
+		entry.failures = 0
+		entry.last = [8]byte{}
+	}
+	if entry.failures > 0 && entry.last == digest {
+		return
+	}
+	entry.last = digest
+	entry.failures++
+	if entry.failures >= authFailureLimit {
+		entry.blockedUntil = now.Add(authBlockDuration)
+		entry.windowStart = now
+		entry.failures = 0
+		entry.last = [8]byte{}
+	}
+}
+
+// pruneLocked drops entries whose window and block have both lapsed.
+func (l *authLimiter) pruneLocked(now time.Time) {
+	for client, entry := range l.clients {
+		if now.Sub(entry.windowStart) >= authFailureWindow && !now.Before(entry.blockedUntil) {
+			delete(l.clients, client)
+		}
+	}
+}
+
+// authClientKey identifies the client for throttling: the remote IP, with
+// IPv6 collapsed to its /64 so one host cannot rotate through its prefix.
+func authClientKey(remoteAddr string) string {
+	host := hostPart(strings.TrimSpace(remoteAddr))
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i]
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return host
+	}
+	if ip.To4() == nil {
+		return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
+	}
+	return ip.String()
 }
 
 // --- health & models ----------------------------------------------------

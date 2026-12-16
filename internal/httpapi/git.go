@@ -63,11 +63,17 @@ func gitWorktreeAdd(ctx context.Context, repo, branch, dest string) error {
 }
 
 // copyIgnoredEnvFiles best-effort copies top-level, regular, gitignored .env*
-// files from repo into a freshly created worktree. Tracked or unignored files
-// are skipped so secrets can never be staged accidentally, and existing
-// destination files are never overwritten.
+// files from repo's top-level checkout into a freshly created worktree.
+// Tracked or unignored files are skipped, existing destination files are never
+// overwritten, and a copy that is not also ignored in dest (the checked-out
+// branch may lack the ignore rule) is deleted at once so `git add -A` can
+// never stage, commit or push it.
 func copyIgnoredEnvFiles(ctx context.Context, repo, dest string) {
-	entries, err := os.ReadDir(repo)
+	top, err := runGit(ctx, repo, "rev-parse", "--show-toplevel")
+	if err != nil || top == "" {
+		return
+	}
+	entries, err := os.ReadDir(top)
 	if err != nil {
 		return
 	}
@@ -76,12 +82,12 @@ func copyIgnoredEnvFiles(ctx context.Context, repo, dest string) {
 		if !strings.HasPrefix(name, ".env") {
 			continue
 		}
-		src := filepath.Join(repo, name)
+		src := filepath.Join(top, name)
 		info, err := os.Lstat(src)
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		if _, err := runGit(ctx, repo, "check-ignore", "-q", "--", name); err != nil {
+		if _, err := runGit(ctx, top, "check-ignore", "-q", "--", name); err != nil {
 			continue
 		}
 		in, err := os.Open(src)
@@ -100,6 +106,12 @@ func copyIgnoredEnvFiles(ctx context.Context, repo, dest string) {
 			err = closeErr
 		}
 		if err != nil {
+			_ = os.Remove(dst)
+			continue
+		}
+		// The rule lives in the source branch's .gitignore; dest may be on
+		// a branch without it. Any check-ignore failure counts as unignored.
+		if _, err := runGit(ctx, dest, "check-ignore", "-q", "--", name); err != nil {
 			_ = os.Remove(dst)
 		}
 	}
@@ -229,10 +241,22 @@ func runGit(ctx context.Context, cwd string, args ...string) (string, error) {
 // runGitBounded runs git with stdout capped at maxBytes. Bytes past the limit
 // are discarded instead of failing the command; the boolean reports whether
 // that happened. stderr is capped separately for error messages.
+//
+// Every call neutralizes repository-configured programs that git would
+// otherwise run on the daemon's behalf (see gitSafetyArgs).
 func runGitBounded(ctx context.Context, cwd string, maxBytes int, args ...string) (string, bool, error) {
-	full := make([]string, len(args)+2)
-	full[0], full[1] = "-C", cwd
-	copy(full[2:], args)
+	safety, err := gitSafetyArgs(ctx, cwd, args)
+	if err != nil {
+		return "", false, fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+	}
+	full := make([]string, 0, len(safety)+len(args)+2)
+	full = append(full, "-C", cwd)
+	full = append(full, safety...)
+	full = append(full, args...)
+	return execGit(ctx, full, maxBytes, args)
+}
+
+func execGit(ctx context.Context, full []string, maxBytes int, args []string) (string, bool, error) {
 	cmd := exec.CommandContext(ctx, "git", full...)
 	stdout := &boundedBuffer{max: maxBytes}
 	stderr := &boundedBuffer{max: maxGitAuxBytes}
@@ -246,6 +270,127 @@ func runGitBounded(ctx context.Context, cwd string, maxBytes int, args ...string
 		return "", stdout.truncated, fmt.Errorf("git %s: %s", strings.Join(args, " "), message)
 	}
 	return strings.TrimRight(stdout.String(), "\n"), stdout.truncated, nil
+}
+
+// gitBaseSafetyArgs apply to every daemon-initiated git call. A repository's
+// own config (an extracted archive's .git/config, or a bare repository
+// committed inside a clone) must not make the daemon run its programs.
+var gitBaseSafetyArgs = []string{
+	"-c", "core.fsmonitor=false",
+	"-c", "safe.bareRepository=explicit",
+}
+
+// gitUserActionCommands are run only when the owner explicitly clicks Commit,
+// Push or Merge. They keep the owner's hooks, filters (e.g. git-lfs) and
+// core.sshCommand, because breaking pre-commit hooks, LFS or per-repo deploy
+// keys would break legitimate workflows; fsmonitor and implicit bare
+// repositories stay disabled.
+var gitUserActionCommands = map[string]bool{
+	"add":    true,
+	"commit": true,
+	"push":   true,
+	"merge":  true,
+}
+
+// gitTrustedFilterCommands are the stock git-lfs filter commands. They name a
+// program resolved from PATH, not from the repository, so they are left
+// enabled to keep LFS-tracked files from showing up as modified.
+var gitTrustedFilterCommands = map[string]bool{
+	"git-lfs clean -- %f":    true,
+	"git-lfs smudge -- %f":   true,
+	"git-lfs filter-process": true,
+}
+
+// gitSafetyArgs returns the -c overrides for a git invocation. Inspection and
+// daemon-initiated calls (status, diff, ls-files, rev-parse, log, worktree
+// add/remove, ...) additionally disable hooks — so `worktree add` cannot run
+// post-checkout — and every clean/smudge/process filter that is not stock
+// git-lfs.
+func gitSafetyArgs(ctx context.Context, cwd string, args []string) ([]string, error) {
+	if len(args) > 0 && gitUserActionCommands[args[0]] {
+		return gitBaseSafetyArgs, nil
+	}
+	safety := make([]string, 0, len(gitBaseSafetyArgs)+2)
+	safety = append(safety, gitBaseSafetyArgs...)
+	safety = append(safety, "-c", "core.hooksPath=/dev/null")
+	if len(args) > 0 && gitNoFilterCommands[args[0]] {
+		return safety, nil
+	}
+	filters, err := gitUntrustedFilters(ctx, cwd)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range filters {
+		safety = append(safety,
+			"-c", "filter."+name+".clean=",
+			"-c", "filter."+name+".smudge=",
+			"-c", "filter."+name+".process=",
+			"-c", "filter."+name+".required=false",
+		)
+	}
+	return safety, nil
+}
+
+// gitNoFilterCommands never read work-tree file content through filters, so
+// they skip the extra `git config` spawn.
+var gitNoFilterCommands = map[string]bool{
+	"check-ref-format": true,
+	"config":           true,
+	"for-each-ref":     true,
+	"merge-base":       true,
+	"remote":           true,
+	"rev-list":         true,
+	"rev-parse":        true,
+	"show-ref":         true,
+	"symbolic-ref":     true,
+	"branch":           true,
+	"log":              true,
+}
+
+// gitUntrustedFilters lists filter drivers configured for cwd (any scope,
+// includes followed) whose clean, smudge or process command is not stock
+// git-lfs. `git config` itself never runs fsmonitor, hooks or filters.
+func gitUntrustedFilters(ctx context.Context, cwd string) ([]string, error) {
+	full := []string{"-C", cwd}
+	full = append(full, gitBaseSafetyArgs...)
+	full = append(full, "config", "--null", "--get-regexp", `^filter\.`)
+	out, _, err := execGit(ctx, full, maxGitAuxBytes, full[len(full)-4:])
+	if err != nil {
+		// Exit 1 means no filter.* keys. Anything else (not a repository,
+		// unreadable config) makes the real command fail or skip filters the
+		// same way, so let that command report its own error.
+		return nil, nil
+	}
+	var names []string
+	seen := make(map[string]bool)
+	for entry := range strings.SplitSeq(out, "\x00") {
+		key, value, _ := strings.Cut(entry, "\n")
+		rest, ok := strings.CutPrefix(key, "filter.")
+		if !ok {
+			continue
+		}
+		dot := strings.LastIndexByte(rest, '.')
+		if dot <= 0 {
+			continue
+		}
+		name, variable := rest[:dot], rest[dot+1:]
+		switch variable {
+		case "clean", "smudge", "process":
+		default:
+			continue
+		}
+		if value == "" || gitTrustedFilterCommands[strings.TrimSpace(value)] || seen[name] {
+			continue
+		}
+		if strings.ContainsAny(name, "=\x00\n") {
+			// `-c` splits on the first '=', so this driver cannot be
+			// overridden on the command line. Refuse rather than run it.
+			return nil, fmt.Errorf("refusing repository filter driver %q", name)
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	return names, nil
 }
 
 // boundedBuffer is an io.Writer that keeps at most max bytes and records when

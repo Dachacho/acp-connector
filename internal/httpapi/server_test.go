@@ -1012,9 +1012,11 @@ func TestAuthMiddleware(t *testing.T) {
 	}
 	resp.Body.Close()
 
+	// ?token= is reserved for SSE streams and attachments; other routes need
+	// the Authorization header so the secret stays out of URLs and logs.
 	resp = env.do(t, http.MethodGet, "/api/health?token=supersecret", nil, "")
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("query token health = %d, want 200", resp.StatusCode)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("query token health = %d, want 401", resp.StatusCode)
 	}
 	resp.Body.Close()
 

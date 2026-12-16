@@ -536,3 +536,211 @@ func TestGitDiffFilesAgainstUnrelatedHistory(t *testing.T) {
 		t.Fatalf("direct base fallback: %+v %v %v", files, cut, err)
 	}
 }
+
+// F09: a .env ignored on the source branch must not land unignored in a
+// worktree whose branch lacks the rule, where `git add -A` would commit it.
+func TestGitWorktreeAddDropsEnvUnignoredOnTargetBranch(t *testing.T) {
+	repo := newTestGitRepo(t)
+	ctx := t.Context()
+	// Branch B ("feature") forks before main gains the .env ignore rule.
+	gitInDir(t, repo, "branch", "feature")
+	writeGitFile(t, repo, ".gitignore", ".env\n")
+	gitInDir(t, repo, "add", ".gitignore")
+	gitInDir(t, repo, "commit", "-m", "ignore env")
+	if err := os.WriteFile(filepath.Join(repo, ".env"), []byte("DUMMY_SECRET=x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(repo, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	destB := filepath.Join(t.TempDir(), "wt-feature")
+	if err := gitWorktreeAdd(ctx, repo, "feature", destB); err != nil {
+		t.Fatalf("gitWorktreeAdd(feature): %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(destB, ".env")); !os.IsNotExist(err) {
+		t.Fatalf("unignored .env left in feature worktree (err=%v)", err)
+	}
+	if status := gitInDir(t, destB, "status", "--porcelain", "--untracked-files=all"); status != "" {
+		t.Fatalf("feature worktree status = %q, want clean", status)
+	}
+
+	// Branch A (from main, which ignores .env) still gets it, even when the
+	// thread cwd is a subdirectory of the source checkout.
+	for i, cwd := range []string{repo, filepath.Join(repo, "sub")} {
+		destA := filepath.Join(t.TempDir(), "wt-a")
+		if err := gitWorktreeAdd(ctx, cwd, fmt.Sprintf("acp/env-%d", i), destA); err != nil {
+			t.Fatalf("gitWorktreeAdd(%s): %v", cwd, err)
+		}
+		if data, err := os.ReadFile(filepath.Join(destA, ".env")); err != nil || string(data) != "DUMMY_SECRET=x\n" {
+			t.Fatalf("cwd %s: .env in ignoring worktree = %q, %v", cwd, data, err)
+		}
+		if status := gitInDir(t, destA, "status", "--porcelain"); status != "" {
+			t.Fatalf("cwd %s: worktree status = %q, want clean", cwd, status)
+		}
+	}
+}
+
+// writeMarkerScript writes an executable shell script that appends its name to
+// marker and then runs body. It returns the script path.
+func writeMarkerScript(t *testing.T, dir, name, marker, body string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	script := fmt.Sprintf("#!/bin/sh\necho %s >> '%s'\n%s\n", name, marker, body)
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatalf("write %s: %v", name, err)
+	}
+	return path
+}
+
+func requireMarker(t *testing.T, marker string, want bool, context string) {
+	t.Helper()
+	data, err := os.ReadFile(marker)
+	ran := err == nil && len(data) > 0
+	if ran != want {
+		t.Fatalf("%s: repo-configured program ran=%v, want %v (marker %q)", context, ran, want, data)
+	}
+	_ = os.Remove(marker)
+}
+
+// F10: fsmonitor and clean filters from the repository's own config must not
+// run during status, the diff drawer, or commit suggestions.
+func TestGitRepoConfigFsmonitorAndFiltersDoNotRun(t *testing.T) {
+	repo := newTestGitRepo(t)
+	ctx := t.Context()
+	scripts := t.TempDir()
+	marker := filepath.Join(scripts, "marker")
+	fsmon := writeMarkerScript(t, scripts, "fsmon.sh", marker, "exit 1")
+	filter := writeMarkerScript(t, scripts, "filter.sh", marker, "cat")
+
+	writeGitFile(t, repo, ".gitattributes", "*.txt filter=evil\n")
+	writeGitFile(t, repo, "a.txt", "one\n")
+	gitInDir(t, repo, "add", ".gitattributes", "a.txt")
+	gitInDir(t, repo, "commit", "-m", "attrs")
+	gitInDir(t, repo, "config", "core.fsmonitor", fsmon)
+	gitInDir(t, repo, "config", "filter.evil.clean", filter)
+	gitInDir(t, repo, "config", "filter.evil.smudge", filter)
+	gitInDir(t, repo, "config", "filter.evil.required", "true")
+	writeGitFile(t, repo, "a.txt", "two\n")
+	writeGitFile(t, repo, "new.txt", "new\n")
+
+	// Control: plain git does run them, so the assertions below mean something.
+	gitInDir(t, repo, "diff", "--stat", "HEAD")
+	requireMarker(t, marker, true, "control git diff")
+
+	if dirty, err := gitDirty(ctx, repo); err != nil || !dirty {
+		t.Fatalf("gitDirty = %v, %v", dirty, err)
+	}
+	requireMarker(t, marker, false, "gitDirty (status)")
+
+	files, _, err := gitDiffFiles(ctx, repo, true)
+	if err != nil || len(files) != 2 {
+		t.Fatalf("gitDiffFiles = %+v, %v", files, err)
+	}
+	requireMarker(t, marker, false, "gitDiffFiles")
+
+	if ctxText := collectCommitContext(ctx, repo, ""); !strings.Contains(ctxText, "+two") {
+		t.Fatalf("collectCommitContext = %q", ctxText)
+	}
+	requireMarker(t, marker, false, "collectCommitContext")
+	_ = suggestCommitDeterministic(ctx, repo, "")
+	requireMarker(t, marker, false, "suggestCommitDeterministic")
+}
+
+// F10: an explicitly-clicked commit keeps the owner's hooks and LFS-style
+// filters, but stock git-lfs filter commands are never neutralized anyway.
+func TestGitSafetyArgs(t *testing.T) {
+	repo := newTestGitRepo(t)
+	ctx := t.Context()
+	gitInDir(t, repo, "config", "filter.lfs.clean", "git-lfs clean -- %f")
+	gitInDir(t, repo, "config", "filter.lfs.process", "git-lfs filter-process")
+	gitInDir(t, repo, "config", "filter.my.drv.clean", "./x.sh")
+
+	got, err := gitSafetyArgs(ctx, repo, []string{"status"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(got, " ")
+	for _, want := range []string{"core.fsmonitor=false", "safe.bareRepository=explicit", "core.hooksPath=/dev/null", "filter.my.drv.clean=", "filter.my.drv.required=false"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("status safety args %q missing %q", joined, want)
+		}
+	}
+	if strings.Contains(joined, "filter.lfs") {
+		t.Errorf("stock git-lfs filter neutralized: %q", joined)
+	}
+
+	got, err = gitSafetyArgs(ctx, repo, []string{"commit", "-m", "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined = strings.Join(got, " ")
+	if joined != "-c core.fsmonitor=false -c safe.bareRepository=explicit" {
+		t.Errorf("commit safety args = %q", joined)
+	}
+
+	gitInDir(t, repo, "config", "filter.a=b.clean", "./x.sh")
+	if _, err := gitSafetyArgs(ctx, repo, []string{"status"}); err == nil {
+		t.Error("filter name with '=' was not refused")
+	}
+}
+
+// F10: a bare repository committed inside a clone must not be discovered
+// implicitly when a thread's cwd is that subdirectory.
+func TestGitRejectsEmbeddedBareRepository(t *testing.T) {
+	repo := newTestGitRepo(t)
+	ctx := t.Context()
+	scripts := t.TempDir()
+	marker := filepath.Join(scripts, "marker")
+	fsmon := writeMarkerScript(t, scripts, "fsmon.sh", marker, "exit 1")
+
+	embedded := filepath.Join(repo, "embedded")
+	gitInDir(t, repo, "init", "--bare", "embedded")
+	gitInDir(t, embedded, "config", "core.bare", "false")
+	gitInDir(t, embedded, "config", "core.worktree", ".")
+	gitInDir(t, embedded, "config", "core.fsmonitor", fsmon)
+
+	// Control: default git discovers the embedded repository.
+	if gitDir := gitInDir(t, embedded, "rev-parse", "--git-dir"); gitDir != "." {
+		t.Fatalf("control rev-parse --git-dir = %q", gitDir)
+	}
+
+	_, err := runGit(ctx, embedded, "status", "--porcelain")
+	if err == nil || !strings.Contains(err.Error(), "bare repository") {
+		t.Fatalf("status in embedded bare repo: err = %v, want bare repository refusal", err)
+	}
+	if _, _, err := gitDiffFiles(ctx, embedded, false); err == nil {
+		t.Fatal("gitDiffFiles in embedded bare repo succeeded")
+	}
+	requireMarker(t, marker, false, "embedded bare repo")
+}
+
+// F10: creating a worktree thread must not run the repository's
+// post-checkout hook.
+func TestGitWorktreeAddSkipsRepoHooks(t *testing.T) {
+	repo := newTestGitRepo(t)
+	ctx := t.Context()
+	hooks := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "marker")
+	writeMarkerScript(t, hooks, "post-checkout", marker, "exit 0")
+	gitInDir(t, repo, "config", "core.hooksPath", hooks)
+
+	for _, branch := range []string{"acp/new-branch", "main-copy"} {
+		if branch == "main-copy" {
+			gitInDir(t, repo, "branch", branch)
+		}
+		dest := filepath.Join(t.TempDir(), "wt")
+		if err := gitWorktreeAdd(ctx, repo, branch, dest); err != nil {
+			t.Fatalf("gitWorktreeAdd(%s): %v", branch, err)
+		}
+		requireMarker(t, marker, false, "gitWorktreeAdd "+branch)
+		if err := removeWorktreeFrom(repo, dest, branch); err != nil {
+			t.Fatalf("removeWorktreeFrom(%s): %v", branch, err)
+		}
+		requireMarker(t, marker, false, "removeWorktreeFrom "+branch)
+	}
+
+	// Control: plain git runs the hook.
+	gitInDir(t, repo, "worktree", "add", filepath.Join(t.TempDir(), "plain"), "-b", "plain")
+	requireMarker(t, marker, true, "control worktree add")
+}

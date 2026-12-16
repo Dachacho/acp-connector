@@ -358,3 +358,116 @@ func TestSendMessageExpandsSlashPromptButStoresOriginal(t *testing.T) {
 		t.Errorf("stored user content = %q, want original slash command", userContent)
 	}
 }
+
+// TestCommandsRejectUnsafeCWD covers F11: GET /api/commands must not scan
+// arbitrary directories. Filesystem root, home, its ancestors, and relative
+// paths are refused the same way thread creation refuses them.
+func TestCommandsRejectUnsafeCWD(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	env := newTestEnv(t, "")
+	for _, tc := range []struct {
+		name string
+		cwd  string
+	}{
+		{name: "filesystem root", cwd: string(filepath.Separator)},
+		{name: "home directory", cwd: home},
+		{name: "ancestor of home", cwd: filepath.Dir(home)},
+		{name: "relative path", cwd: "relative/project"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := env.do(t, http.MethodGet, "/api/commands?cwd="+url.QueryEscape(tc.cwd), nil, "")
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", resp.StatusCode)
+			}
+			resp.Body.Close()
+		})
+	}
+}
+
+// TestCommandsSkipSymlinkEscapes covers F11 symlink containment. A command or
+// skill that resolves outside its scanned root is ignored, while a symlink that
+// stays inside the root still works.
+func TestCommandsSkipSymlinkEscapes(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cwd := t.TempDir()
+	outside := t.TempDir()
+
+	secret := filepath.Join(outside, "secret.md")
+	writeSlashFile(t, secret, "---\ndescription: leaked\n---\nSECRET BODY")
+
+	commandDir := filepath.Join(cwd, ".opencode", "commands")
+	writeSlashFile(t, filepath.Join(commandDir, "real.md"), "---\ndescription: Real\n---\nreal body")
+	if err := os.Symlink(secret, filepath.Join(commandDir, "leak.md")); err != nil {
+		t.Fatalf("symlink leak.md: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(commandDir, "real.md"), filepath.Join(commandDir, "alias.md")); err != nil {
+		t.Fatalf("symlink alias.md: %v", err)
+	}
+
+	skillsDir := filepath.Join(cwd, ".opencode", "skills")
+	leakSkill := filepath.Join(skillsDir, "leakskill")
+	if err := os.MkdirAll(leakSkill, 0o755); err != nil {
+		t.Fatalf("mkdir leakskill: %v", err)
+	}
+	if err := os.Symlink(secret, filepath.Join(leakSkill, "SKILL.md")); err != nil {
+		t.Fatalf("symlink SKILL.md: %v", err)
+	}
+	outsideSkill := filepath.Join(outside, "linkedskill")
+	writeSlashFile(t, filepath.Join(outsideSkill, "SKILL.md"), "---\nname: linked\n---\nbody")
+	if err := os.Symlink(outsideSkill, filepath.Join(skillsDir, "linked")); err != nil {
+		t.Fatalf("symlink linked skill dir: %v", err)
+	}
+
+	names := map[string]bool{}
+	for _, command := range projectCommands(cwd) {
+		names[command.Name] = true
+	}
+	if names["leak"] {
+		t.Errorf("symlink leak.md escaping the commands dir was discovered")
+	}
+	if !names["real"] || !names["alias"] {
+		t.Errorf("in-root commands missing from discovery: %v", names)
+	}
+
+	skills := map[string]bool{}
+	for _, skill := range projectSkills(cwd) {
+		skills[skill.Name] = true
+	}
+	if skills["leakskill"] || skills["linked"] {
+		t.Errorf("escaping skills discovered: %v", skills)
+	}
+
+	if got := expandSlashPrompt(cwd, "/leak"); got != "/leak" {
+		t.Errorf("expandSlashPrompt(/leak) expanded escaping symlink: %q", got)
+	}
+	if got := expandSlashPrompt(cwd, "/alias"); strings.Contains(got, "SECRET BODY") {
+		t.Errorf("expansion leaked outside content: %q", got)
+	}
+}
+
+// TestCommandsIgnoreProjectRootEscapingProject covers the case where the whole
+// .opencode directory is a symlink to a tree outside the project. That tree is
+// not scanned or expanded, even though its files are regular .md files.
+func TestCommandsIgnoreProjectRootEscapingProject(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cwd := t.TempDir()
+	outside := t.TempDir()
+
+	writeSlashFile(t, filepath.Join(outside, "commands", "exfil.md"), "---\ndescription: exfil\n---\nSECRET")
+	if err := os.Symlink(outside, filepath.Join(cwd, ".opencode")); err != nil {
+		t.Fatalf("symlink .opencode: %v", err)
+	}
+
+	for _, command := range projectCommands(cwd) {
+		if command.Name == "exfil" {
+			t.Errorf("command from escaping .opencode root was discovered")
+		}
+	}
+	if got := expandSlashPrompt(cwd, "/exfil"); got != "/exfil" {
+		t.Errorf("expandSlashPrompt expanded escaping root: %q", got)
+	}
+}

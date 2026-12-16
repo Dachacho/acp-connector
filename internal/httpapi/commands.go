@@ -125,7 +125,11 @@ func projectCommands(cwd string) []provider.CommandInfo {
 	if strings.TrimSpace(cwd) == "" {
 		return nil
 	}
-	return scanCommandDir(filepath.Join(cwd, ".opencode", "commands"), "project")
+	root := filepath.Join(cwd, ".opencode", "commands")
+	if !scanRootInside(cwd, root) {
+		return nil
+	}
+	return scanCommandDir(root, "project")
 }
 
 func userCommands() []provider.CommandInfo {
@@ -145,6 +149,9 @@ func projectSkills(cwd string) []provider.CommandInfo {
 		filepath.Join(cwd, ".opencode", "skills"),
 		filepath.Join(cwd, ".agents", "skills"),
 	} {
+		if !scanRootInside(cwd, root) {
+			continue
+		}
 		out = append(out, scanSkillRoot(root, "project")...)
 	}
 	return out
@@ -185,7 +192,7 @@ func scanCommandDir(dir, source string) []provider.CommandInfo {
 			continue
 		}
 		path := filepath.Join(dir, filename)
-		data, err := readRegularFileLimited(path, commandReadMaxBytes)
+		data, err := readContainedCommandFile(dir, path)
 		if err != nil {
 			continue
 		}
@@ -213,7 +220,7 @@ func scanSkillRoot(root, source string) []provider.CommandInfo {
 		}
 		dirName := entry.Name()
 		path := filepath.Join(root, dirName, "SKILL.md")
-		data, err := readRegularFileLimited(path, commandReadMaxBytes)
+		data, err := readContainedCommandFile(root, path)
 		if err != nil {
 			continue
 		}
@@ -234,6 +241,41 @@ func scanSkillRoot(root, source string) []provider.CommandInfo {
 		})
 	}
 	return skills
+}
+
+// scanRootInside reports whether a project command or skill root, after
+// symlinks are resolved, still lives under boundary (the project cwd). A repo
+// that ships .opencode as a symlink to ~/.ssh must not have that tree scanned
+// or expanded into a prompt. A missing root is reported as not inside.
+func scanRootInside(boundary, root string) bool {
+	resolvedBoundary, err := filepath.EvalSymlinks(boundary)
+	if err != nil {
+		return false
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return false
+	}
+	return pathWithin(resolvedBoundary, resolvedRoot)
+}
+
+// readContainedCommandFile reads a command or skill file only when its fully
+// resolved target stays under the canonical scanned root. A symlink such as
+// .opencode/commands/leak.md -> /etc/passwd is refused, so it never reaches
+// discovery or prompt expansion.
+func readContainedCommandFile(root, path string) ([]byte, error) {
+	canonicalRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, err
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil, err
+	}
+	if !pathWithin(canonicalRoot, resolved) {
+		return nil, fmt.Errorf("read %s: resolves outside %s", path, root)
+	}
+	return readRegularFileLimited(resolved, commandReadMaxBytes)
 }
 
 // readRegularFileLimited reads at most limit bytes from path, ignoring any
@@ -462,8 +504,11 @@ func findExpandableSlashFile(cwd, name string) (provider.CommandInfo, string, bo
 		return provider.CommandInfo{}, "", false
 	}
 	if strings.TrimSpace(cwd) != "" {
-		if command, body, ok := findSlashCommandInDir(filepath.Join(cwd, ".opencode", "commands"), "project", name); ok {
-			return command, body, true
+		root := filepath.Join(cwd, ".opencode", "commands")
+		if scanRootInside(cwd, root) {
+			if command, body, ok := findSlashCommandInDir(root, "project", name); ok {
+				return command, body, true
+			}
 		}
 	}
 	home, homeErr := os.UserHomeDir()
@@ -477,6 +522,9 @@ func findExpandableSlashFile(cwd, name string) (provider.CommandInfo, string, bo
 			filepath.Join(cwd, ".opencode", "skills"),
 			filepath.Join(cwd, ".agents", "skills"),
 		} {
+			if !scanRootInside(cwd, root) {
+				continue
+			}
 			if command, body, ok := findSlashSkillInRoot(root, "project", name); ok {
 				return command, body, true
 			}
@@ -514,7 +562,7 @@ func findSlashCommandInDir(dir, source, name string) (provider.CommandInfo, stri
 			continue
 		}
 		path := filepath.Join(dir, filename)
-		data, err := readRegularFileLimited(path, commandReadMaxBytes)
+		data, err := readContainedCommandFile(dir, path)
 		if err != nil {
 			continue
 		}
@@ -553,7 +601,7 @@ func findSlashSkillInRoot(root, source, name string) (provider.CommandInfo, stri
 		}
 		dirName := entry.Name()
 		path := filepath.Join(root, dirName, "SKILL.md")
-		data, err := readRegularFileLimited(path, commandReadMaxBytes)
+		data, err := readContainedCommandFile(root, path)
 		if err != nil {
 			continue
 		}
@@ -615,6 +663,18 @@ func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request) {
 	cwd := strings.TrimSpace(r.URL.Query().Get("cwd"))
 	if cwd == "" {
 		cwd, _ = os.Getwd()
+	}
+	// Discovery reads .opencode/ under cwd, so it gets the same guard as
+	// thread creation: no filesystem root, home, or credential trees.
+	if cwd != "" {
+		if !filepath.IsAbs(cwd) {
+			writeError(w, http.StatusBadRequest, "cwd must be an absolute path")
+			return
+		}
+		if err := unsafeThreadCWD(cwd); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"commands": s.discoverCommands(cwd)})
 }

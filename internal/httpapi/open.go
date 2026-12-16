@@ -32,7 +32,38 @@ var (
 	errOpenUnsupported  = errors.New("opening local paths is not supported on this platform")
 	errPathOutsideRoots = errors.New("target is outside the allowed project roots")
 	errTargetNotRegular = errors.New("target is not a regular file or directory")
+	// errOpenExternalRefused marks a target the OS opener would run rather
+	// than display. Handlers map it to 403.
+	errOpenExternalRefused = errors.New("refusing to open executable or application bundle externally")
 )
+
+// openExternalBlockedExts lists extensions the macOS and Linux openers may
+// execute, install, or hand to a scripting host. Matching is case-insensitive
+// and applies to files and directories alike (for example Foo.app bundles).
+var openExternalBlockedExts = map[string]struct{}{
+	".app": {}, ".command": {}, ".tool": {}, ".action": {}, ".workflow": {},
+	".pkg": {}, ".mpkg": {}, ".dmg": {}, ".scpt": {}, ".applescript": {},
+	".terminal": {}, ".inetloc": {}, ".webloc": {}, ".url": {}, ".desktop": {},
+	".sh": {}, ".zsh": {}, ".bash": {}, ".csh": {}, ".ksh": {}, ".fish": {},
+	".py": {}, ".rb": {}, ".pl": {}, ".jar": {}, ".jnlp": {},
+	".exe": {}, ".bat": {}, ".cmd": {}, ".msi": {}, ".ps1": {}, ".lnk": {},
+	".vbs": {}, ".hta": {}, ".scr": {}, ".appimage": {}, ".run": {},
+}
+
+// validateOpenExternalTarget refuses paths that POST /api/open must not hand
+// to the OS opener: launchable or bundle extensions, and regular files with any
+// execute bit set. Folders are never refused on mode, because directories
+// always carry the search bit. The in-app viewer (GET /api/file) does not call
+// this, so launcher scripts stay readable there. path must already be resolved.
+func validateOpenExternalTarget(path string, info os.FileInfo) error {
+	if _, blocked := openExternalBlockedExts[strings.ToLower(filepath.Ext(path))]; blocked {
+		return fmt.Errorf("%w: %s", errOpenExternalRefused, filepath.Base(path))
+	}
+	if info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
+		return fmt.Errorf("%w: %s", errOpenExternalRefused, filepath.Base(path))
+	}
+	return nil
+}
 
 var (
 	hashLineRe  = regexp.MustCompile(`(?i)#L(\d+)(?:-L?(\d+))?$`)
@@ -172,14 +203,29 @@ func (s *Server) handleOpen(w http.ResponseWriter, r *http.Request) {
 		writeOpenTargetError(w, err)
 		return
 	}
-	if _, err := s.authorizeOpenTarget(path); err != nil {
+	info, err := s.authorizeOpenTarget(path)
+	if err != nil {
 		writeOpenTargetError(w, err)
 		return
+	}
+	// A regular file with a line number is an editor request. The opener tries
+	// the editor first and applies validateOpenExternalTarget only before the
+	// OS fallback, so text files keep their line-jump behavior.
+	editorEligible := line > 0 && info.Mode().IsRegular()
+	if !editorEligible {
+		if err := validateOpenExternalTarget(path, info); err != nil {
+			writeOpenTargetError(w, err)
+			return
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), openTargetTimeout)
 	defer cancel()
 	if err := s.openTarget(ctx, path, line); err != nil {
+		if errors.Is(err, errOpenExternalRefused) {
+			writeOpenTargetError(w, err)
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -444,7 +490,7 @@ func writeOpenTargetError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		writeError(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, errPathOutsideRoots):
+	case errors.Is(err, errPathOutsideRoots), errors.Is(err, errOpenExternalRefused):
 		writeError(w, http.StatusForbidden, err.Error())
 	default:
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -461,6 +507,16 @@ func defaultTargetOpener(ctx context.Context, path string, line int) error {
 				}
 			}
 		}
+	}
+	// The OS fallback runs `open`/`xdg-open`, which executes launchers and
+	// bundles. Check here so no path reaches it without validation, whichever
+	// caller invoked the opener.
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if err := validateOpenExternalTarget(path, info); err != nil {
+		return err
 	}
 	switch runtime.GOOS {
 	case "darwin":
