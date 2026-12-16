@@ -15,8 +15,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/Dachacho/acp-connector/internal/provider"
-	"github.com/Dachacho/acp-connector/internal/store"
+	"github.com/Dachacho/ramen/internal/provider"
+	"github.com/Dachacho/ramen/internal/store"
 )
 
 // Image attachment bounds. Keep these in sync with the web composer's

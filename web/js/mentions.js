@@ -43,7 +43,7 @@ function storedMentionRefs() {
   if (state.drafting && state.draft) return Array.isArray(state.draft.mentions) ? state.draft.mentions : [];
   if (!state.currentThreadId) return [];
   try {
-    const parsed = JSON.parse(readStored('acp-connector.mentions.' + state.currentThreadId) || '[]');
+    const parsed = JSON.parse(readStored('ramen.mentions.' + state.currentThreadId) || '[]');
     return Array.isArray(parsed) ? parsed : [];
   } catch {
     return [];
@@ -52,7 +52,7 @@ function storedMentionRefs() {
 
 export function storeMentions(refs) {
   if (state.drafting && state.draft) state.draft.mentions = refs;
-  else if (state.currentThreadId) writeStored('acp-connector.mentions.' + state.currentThreadId, refs.length ? JSON.stringify(refs) : '');
+  else if (state.currentThreadId) writeStored('ramen.mentions.' + state.currentThreadId, refs.length ? JSON.stringify(refs) : '');
 }
 
 const MENTION_TOKEN_RE = /(^|[^\p{L}\p{N}_@])@([A-Za-z0-9][A-Za-z0-9_-]*)/gu;

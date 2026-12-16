@@ -41,3 +41,29 @@ test('ramen look: mono chrome, sans replies, and the mono replies switch persist
   await expect(page.locator('html')).not.toHaveAttribute('data-reply-font', 'mono');
   errors.expectNone();
 });
+
+// Upgrading from acp-connector: saved browser settings move to ramen.* keys
+// on first load, so the user keeps them.
+test('pre-rename acp-connector.* storage carries over on first load', async ({ page, app, errors }) => {
+  await page.addInitScript(() => {
+    if (sessionStorage.getItem('seeded')) return;
+    sessionStorage.setItem('seeded', '1');
+    localStorage.setItem('acp-connector.replyFont', 'mono');
+    localStorage.setItem('acp-connector.notifications', '0');
+  });
+  await app.open();
+  await expect(page.locator('html')).toHaveAttribute('data-reply-font', 'mono');
+  const stored = await page.evaluate(() => {
+    const keys = [];
+    for (let i = 0; i < localStorage.length; i += 1) keys.push(localStorage.key(i));
+    return {
+      font: localStorage.getItem('ramen.replyFont'),
+      notify: localStorage.getItem('ramen.notifications'),
+      legacy: keys.filter((key) => key.startsWith('acp-connector.')),
+    };
+  });
+  expect(stored).toEqual({ font: 'mono', notify: '0', legacy: [] });
+  await page.locator('#settingsBtn').click();
+  await expect(page.locator('#notifySwitch')).toHaveAttribute('aria-checked', 'false');
+  errors.expectNone();
+});

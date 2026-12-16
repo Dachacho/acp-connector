@@ -10,9 +10,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/Dachacho/acp-connector/internal/mcp"
-	"github.com/Dachacho/acp-connector/internal/provider"
-	"github.com/Dachacho/acp-connector/internal/store"
+	"github.com/Dachacho/ramen/internal/mcp"
+	"github.com/Dachacho/ramen/internal/provider"
+	"github.com/Dachacho/ramen/internal/store"
 )
 
 const (

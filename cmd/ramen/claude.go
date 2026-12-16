@@ -3,8 +3,8 @@ package main
 import (
 	"time"
 
-	"github.com/Dachacho/acp-connector/internal/provider"
-	"github.com/Dachacho/acp-connector/internal/store"
+	"github.com/Dachacho/ramen/internal/provider"
+	"github.com/Dachacho/ramen/internal/store"
 )
 
 // newClaudeProvider runs Claude Code through its ACP adapter

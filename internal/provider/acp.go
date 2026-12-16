@@ -781,7 +781,7 @@ func acpMCPServers(mcpURL string) []any {
 	if mcpURL != "" {
 		servers = append(servers, map[string]any{
 			"type":    "http",
-			"name":    "acp-connector",
+			"name":    "ramen",
 			"url":     mcpURL,
 			"headers": []any{},
 		})
@@ -1075,6 +1075,6 @@ func initializeParams() map[string]any {
 			},
 			"terminal": false,
 		},
-		"clientInfo": map[string]any{"name": "acp-connector", "version": "0.1.0"},
+		"clientInfo": map[string]any{"name": "ramen", "version": "0.1.0"},
 	}
 }

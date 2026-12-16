@@ -3,7 +3,7 @@ package httpapi
 import (
 	"net/http"
 
-	"github.com/Dachacho/acp-connector/internal/store"
+	"github.com/Dachacho/ramen/internal/store"
 )
 
 // handleHandoffPreview serves GET /api/threads/{id}/handoff?provider=p: the

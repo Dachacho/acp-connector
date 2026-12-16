@@ -538,7 +538,7 @@ Request:
     "fs":{"readTextFile":false,"writeTextFile":false},
     "terminal":false
   },
-  "clientInfo":{"name":"acp-connector","version":"0.1.0"}
+  "clientInfo":{"name":"ramen","version":"0.1.0"}
 }}
 ```
 
@@ -970,7 +970,7 @@ to inspect the installed protocol.
   sandbox=danger-full-access, approvalPolicy=never and optional model. Resume
   takes threadId and excludeTurns=true. Save the returned thread.id.
 - MCP servers are passed as `config.mcp_servers.<name>.url` on
-  `thread/start` and `thread/resume` (the connector registers `acp-connector`
+  `thread/start` and `thread/resume` (the connector registers `ramen`
   with its local `/mcp` URL); omit `config` entirely when no MCP URL is
   configured.
 - `turn/start` takes threadId and input entries of type text (text) or

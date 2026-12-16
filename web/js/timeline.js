@@ -1,4 +1,4 @@
-/* acp-connector web UI — timeline module. Native ES module, zero build step. */
+/* ramen web UI — timeline module. Native ES module, zero build step. */
 import { PROVIDER_ORDER, dom, el, formatClock, isNearBottom, modelLabel, persistedSubCards, providerLabel, scrollToBottom, state, toast, runtime, svgIcon } from './state.js';
 import { refreshDiffBadge } from './drawers.js';
 import { api } from './api.js';
@@ -197,8 +197,8 @@ function historyButton(id, before) {
 
 // Successful delegation calls already have a dedicated row in the drawer.
 function isAgentTool(name, summary) {
-  const tool = name === 'call_mcp_tool' ? String(summary || '').replace(/^acp[-_]connector\//, '') : name;
-  return /^(?:mcp__acp[-_]connector__)?(?:delegate_task|task_result|wait_tasks|cancel_task|invoke_subagent)$/i.test(tool || '');
+  const tool = name === 'call_mcp_tool' ? String(summary || '').replace(/^(?:ramen|acp[-_]connector)\//, '') : name;
+  return /^(?:mcp__(?:ramen|acp[-_]connector)__)?(?:delegate_task|task_result|wait_tasks|cancel_task|invoke_subagent)$/i.test(tool || '');
 }
 
 function historyFragment(messages, hasMore, allowEdit = true) {

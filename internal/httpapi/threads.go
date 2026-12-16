@@ -10,8 +10,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Dachacho/acp-connector/internal/provider"
-	"github.com/Dachacho/acp-connector/internal/store"
+	"github.com/Dachacho/ramen/internal/provider"
+	"github.com/Dachacho/ramen/internal/store"
 )
 
 // --- threads ------------------------------------------------------------
@@ -146,7 +146,7 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 	if req.CreateWorktree {
 		branch := strings.TrimSpace(req.Branch)
 		if branch == "" {
-			branch = "acp/" + shortID()
+			branch = "ramen/" + shortID()
 		}
 		dest := s.worktreeDestination(cwd, branch)
 		ctx, cancel := context.WithTimeout(r.Context(), defaultGitTimeout)
@@ -508,7 +508,7 @@ func worktreeMissing(thread *store.Thread) bool {
 // recreateThreadWorktree restores the worktree of a resolved thread whose clean
 // worktree was removed on resolve. It is a no-op when the worktree is still on
 // disk or the thread is not a managed worktree thread. A fresh branch (for
-// example a merged auto-named acp/* branch whose tip was deleted) is recreated
+// example a merged auto-named ramen/* branch whose tip was deleted) is recreated
 // from HEAD and its new base commit is returned for the caller to store.
 func (s *Server) recreateThreadWorktree(ctx context.Context, thread *store.Thread) (string, error) {
 	if thread.WorktreeBranch == nil || thread.WorktreeRepo == nil {

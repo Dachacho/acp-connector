@@ -94,13 +94,13 @@ test('attentionTitle counts every thread waiting on the user', () => {
   reset();
   app.state.pendingQuestions.set('t1', { id: 'q1', questions: [] });
   assert.equal(app.pendingAttentionCount(), 1);
-  assert.equal(app.attentionTitle('acp-connector'), '(1) acp-connector');
+  assert.equal(app.attentionTitle('ramen'), '(1) ramen');
 
   app.state.pendingQuestions.set('t2', { id: 'q2', questions: [] });
-  assert.equal(app.attentionTitle('acp-connector'), '(2) acp-connector');
+  assert.equal(app.attentionTitle('ramen'), '(2) ramen');
 
   app.state.pendingQuestions.clear();
-  assert.equal(app.attentionTitle('acp-connector'), 'acp-connector');
+  assert.equal(app.attentionTitle('ramen'), 'ramen');
 });
 
 test('notifications default on and the toggle persists the mute', () => {

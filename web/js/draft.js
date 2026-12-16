@@ -1,5 +1,5 @@
 import { submittedMentions, storeMentions } from './mentions.js';
-/* acp-connector web UI — draft module. Native ES module, zero build step. */
+/* ramen web UI — draft module. Native ES module, zero build step. */
 import { closeSubagentStreams } from './subagents.js';
 import { logoMark } from './logo.js';
 import { LAST_CWD_KEY, LAST_MODEL_KEY, basename, dismissToasts, dom, el, firstSelection, readStored, setDraft, state, toast, writeStored } from './state.js';

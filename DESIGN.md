@@ -42,7 +42,7 @@ Supporting rules:
 - JetBrains Mono and Geist Latin variable fonts ship in `web/fonts/` with their SIL Open Font licenses. System fonts cover other scripts.
 - The app chrome is mono (`--font: var(--mono)`): sidebar, topbar, buttons, pickers, tool rows, metadata and code.
 - Prose is sans (`--prose`, Geist): assistant replies (`.md`), user bubbles and the composer input. Inline code and code blocks inside prose stay mono, so paths and identifiers stand out.
-- The **Mono replies** setting (`localStorage acp-connector.replyFont = "mono"`, applied as `:root[data-reply-font="mono"]`) switches `--prose` to mono for people who want mono everywhere.
+- The **Mono replies** setting (`localStorage ramen.replyFont = "mono"`, applied as `:root[data-reply-font="mono"]`) switches `--prose` to mono for people who want mono everywhere.
 - UI labels use sentence case (no forced uppercase), with one exception: `10px` uppercase micro labels with wide tracking are allowed for the sidebar's section label only.
 - Baseline UI text `12–13px`; timeline prose `15px / 1.65`; code `12.5px / 1.55`. Compact, not cramped.
 - Titles are single-line with ellipsis; never wrap sidebar or topbar titles.
@@ -88,7 +88,7 @@ Supporting rules:
 
 ### Topbar — `56px`, single row
 
-- Left: a **repo / branch / thread breadcrumb** — `acp-connector / ⎇ main / thread title`. Repo and branch are `12px` faint text (branch carries a small git glyph; worktree threads use their worktree branch, normal checkouts ask git once per thread detail), separators are dim, and the title stays `13px` and double-click renamable.
+- Left: a **repo / branch / thread breadcrumb** — `ramen / ⎇ main / thread title`. Repo and branch are `12px` faint text (branch carries a small git glyph; worktree threads use their worktree branch, normal checkouts ask git once per thread detail), separators are dim, and the title stays `13px` and double-click renamable.
 - Right side: a single bell button opens the notification and connection popover. A slash marks muted notifications. No running/model pills in the topbar — live-turn state stays in the sidebar dot and the composer's Stop button, and the active model stays only in the composer picker.
 - Responsive: below `900px` the repo segment drops; at `768px` and below only the title remains (branch hides — the composer's Stop still signals a live turn).
 - The light beside the bell is neutral while connecting, green when live, amber while reconnecting and red and square when offline or authentication is required. The popover names the state and a toast announces a dropped live stream.

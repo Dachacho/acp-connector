@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Dachacho/acp-connector/internal/mcp"
-	"github.com/Dachacho/acp-connector/internal/store"
+	"github.com/Dachacho/ramen/internal/mcp"
+	"github.com/Dachacho/ramen/internal/store"
 )
 
 // Delegated tasks are asynchronous: the parent is told to end its turn, and

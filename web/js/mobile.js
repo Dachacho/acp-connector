@@ -1,4 +1,4 @@
-/* acp-connector web UI — mobile pairing / remote access module.
+/* ramen web UI — mobile pairing / remote access module.
    Native ES module, zero build step. */
 import { api, persistToken, readBody } from './api.js';
 import { dom, toast } from './state.js';

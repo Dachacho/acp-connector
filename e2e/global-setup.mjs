@@ -1,5 +1,5 @@
 // Compiles e2e/server once per run into e2e/.bin (gitignored). The production
-// binary (cmd/server) and embedded web assets are untouched.
+// binary (cmd/ramen) and embedded web assets are untouched.
 import { execFileSync } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { SERVER_BIN, REPO_ROOT, BIN_DIR } from './tests/paths.mjs';

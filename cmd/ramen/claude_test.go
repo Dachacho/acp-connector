@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Dachacho/acp-connector/internal/provider"
+	"github.com/Dachacho/ramen/internal/provider"
 )
 
 // Claude sessions live on disk, so the daemon must not clear saved claude

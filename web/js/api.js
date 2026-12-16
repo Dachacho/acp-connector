@@ -1,4 +1,4 @@
-/* acp-connector web UI — api module. Native ES module, zero build step. */
+/* ramen web UI — api module. Native ES module, zero build step. */
 import { TOKEN_KEY, state, writeStored } from './state.js';
 
 export class ApiError extends Error {

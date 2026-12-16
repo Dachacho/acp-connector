@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Dachacho/acp-connector/internal/provider"
-	"github.com/Dachacho/acp-connector/internal/store"
+	"github.com/Dachacho/ramen/internal/provider"
+	"github.com/Dachacho/ramen/internal/store"
 )
 
 // A provider that ignores Stop must not leave the UI on "Stopping…": the

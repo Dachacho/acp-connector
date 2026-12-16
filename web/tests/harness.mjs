@@ -279,6 +279,8 @@ export function loadApp() {
     getItem: (key) => (storage.has(key) ? storage.get(key) : null),
     setItem: (key, value) => storage.set(key, String(value)),
     removeItem: (key) => storage.delete(key),
+    get length() { return storage.size; },
+    key: (i) => [...storage.keys()][i] ?? null,
   };
   const timers = [];
   const location = { hash: '', pathname: '/', search: '' };
@@ -356,7 +358,7 @@ export function loadApp() {
     'applySubagentCardState', 'renderSubagentToolList', 'finishAgentPane', 'refreshOpenSubagentLive',
     'handleSubagentUpdate', 'handleBackgroundStreamEvent', 'routeStreamEvent',
     'formatToolLabel', 'extractChoiceOptions',
-    'openThreadMenu', 'closeThreadMenu',
+    'openThreadMenu', 'closeThreadMenu', 'migrateLegacyStorage',
     'normalizeUsageSummary', 'normalizeQuotaWindow', 'normalizeQuotaBudget', 'normalizeQuotaInfo',
     'quotaMeterState', 'formatResetCountdown', 'effectiveQuotaWindow', 'formatQuotaAge',
     'safeHttpUrl', 'buildUsageQuotaBlock', 'buildUsageOverviewSection',

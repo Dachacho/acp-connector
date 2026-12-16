@@ -1,4 +1,4 @@
-/* acp-connector web UI — subagents module. Native ES module, zero build step. */
+/* ramen web UI — subagents module. Native ES module, zero build step. */
 import { PROVIDER_ORDER, dom, el, loadingNote, modelLabel, persistedSubCards, state, svgIcon } from './state.js';
 import { closeThreadStream, openThreadStream } from './streams.js';
 import { isFinalToolStatus, liveHasContent, liveTurnFromSnapshot, mergeLiveTurn } from './live.js';

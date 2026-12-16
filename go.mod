@@ -1,4 +1,4 @@
-module github.com/Dachacho/acp-connector
+module github.com/Dachacho/ramen
 
 go 1.27.5
 

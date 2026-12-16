@@ -18,7 +18,7 @@ import (
 // Protocol constants advertised to MCP clients.
 const (
 	protocolVersion = "2025-03-26"
-	serverName      = "acp-connector"
+	serverName      = "ramen"
 	serverVersion   = "0.1.0"
 )
 

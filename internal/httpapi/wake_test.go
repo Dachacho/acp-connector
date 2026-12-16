@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Dachacho/acp-connector/internal/provider"
-	"github.com/Dachacho/acp-connector/internal/store"
+	"github.com/Dachacho/ramen/internal/provider"
+	"github.com/Dachacho/ramen/internal/store"
 )
 
 // wakeHarness routes fake OpenCode sends: delegated child prompts block on a

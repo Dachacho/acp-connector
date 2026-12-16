@@ -38,10 +38,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Dachacho/acp-connector/internal/httpapi"
-	"github.com/Dachacho/acp-connector/internal/mcp"
-	"github.com/Dachacho/acp-connector/internal/provider"
-	"github.com/Dachacho/acp-connector/internal/store"
+	"github.com/Dachacho/ramen/internal/httpapi"
+	"github.com/Dachacho/ramen/internal/mcp"
+	"github.com/Dachacho/ramen/internal/provider"
+	"github.com/Dachacho/ramen/internal/store"
 )
 
 const (
@@ -341,7 +341,7 @@ func run() error {
 		return err
 	}
 	defer st.Close()
-	// Mirror cmd/server: a killed daemon must not leave threads running.
+	// Mirror cmd/ramen: a killed daemon must not leave threads running.
 	if n, err := st.ResetRunningThreads(); err != nil {
 		logger.Printf("reset running threads: %v", err)
 	} else if n > 0 {

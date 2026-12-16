@@ -32,19 +32,22 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Dachacho/acp-connector/internal/mcp"
-	"github.com/Dachacho/acp-connector/internal/mobile"
-	"github.com/Dachacho/acp-connector/internal/provider"
-	"github.com/Dachacho/acp-connector/internal/store"
+	"github.com/Dachacho/ramen/internal/mcp"
+	"github.com/Dachacho/ramen/internal/mobile"
+	"github.com/Dachacho/ramen/internal/provider"
+	"github.com/Dachacho/ramen/internal/store"
 )
 
 const (
 	defaultModelsTimeout   = 5 * time.Second
 	defaultGitTimeout      = 10 * time.Second
-	defaultWorktreeDirName = "acp-connector"
-	maxRequestBody         = 2 << 20 // 2 MiB
-	closeDrainWait         = 5 * time.Second
-	janitorInterval        = time.Minute
+	defaultWorktreeDirName = "ramen"
+	// legacyWorktreeDirName is the pre-rename cache folder. Threads store
+	// absolute worktree paths under it, so an install that has it keeps it.
+	legacyWorktreeDirName = "acp-connector"
+	maxRequestBody        = 2 << 20 // 2 MiB
+	closeDrainWait        = 5 * time.Second
+	janitorInterval       = time.Minute
 )
 
 var (
@@ -183,12 +186,12 @@ func New(cfg Config) *Server {
 		if err != nil {
 			cacheDir = os.TempDir()
 		}
-		worktreeRoot = filepath.Join(cacheDir, defaultWorktreeDirName, "worktrees")
+		worktreeRoot = defaultWorktreeRoot(cacheDir)
 	}
 
 	attachmentsDir := strings.TrimSpace(cfg.AttachmentsDir)
 	if attachmentsDir == "" {
-		attachmentsDir = filepath.Join(os.TempDir(), "acp-connector-attachments")
+		attachmentsDir = filepath.Join(os.TempDir(), "ramen-attachments")
 	}
 	if err := os.MkdirAll(attachmentsDir, 0o700); err != nil {
 		logger.Printf("attachments: cannot create %s: %v (uploads disabled)", attachmentsDir, err)
@@ -369,7 +372,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if result != bearerOK {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="acp-connector"`)
+			w.Header().Set("WWW-Authenticate", `Bearer realm="ramen"`)
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
@@ -1460,4 +1463,19 @@ func writeStoreError(w http.ResponseWriter, err error, notFound string) {
 		return
 	}
 	writeError(w, http.StatusInternalServerError, err.Error())
+}
+
+// defaultWorktreeRoot is <cache>/ramen/worktrees, unless only the pre-rename
+// <cache>/acp-connector/worktrees exists. Moving it would break the absolute
+// paths git and the thread rows record, and resolve/reopen only manage
+// worktrees under the current root.
+func defaultWorktreeRoot(cacheDir string) string {
+	current := filepath.Join(cacheDir, defaultWorktreeDirName, "worktrees")
+	legacy := filepath.Join(cacheDir, legacyWorktreeDirName, "worktrees")
+	if _, err := os.Stat(current); err != nil {
+		if _, err := os.Stat(legacy); err == nil {
+			return legacy
+		}
+	}
+	return current
 }

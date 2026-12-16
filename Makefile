@@ -5,7 +5,7 @@ LDFLAGS := -s -w
 MAX_BINARY_BYTES := 26214400
 
 build:
-	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o acp-connector ./cmd/server
+	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o ramen ./cmd/ramen
 
 check-fast: lint typecheck-web test-go test-web
 
@@ -36,11 +36,11 @@ race:
 	go test -race ./...
 
 check-binary:
-	@tmp=$$(mktemp "$${TMPDIR:-/tmp}/acp-connector.XXXXXX"); \
+	@tmp=$$(mktemp "$${TMPDIR:-/tmp}/ramen.XXXXXX"); \
 	trap 'rm -f "$$tmp"' EXIT; \
-	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o "$$tmp" ./cmd/server && \
+	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o "$$tmp" ./cmd/ramen && \
 	size=$$(wc -c < "$$tmp" | tr -d ' '); \
-	echo "Built acp-connector: $$size bytes (limit $(MAX_BINARY_BYTES))"; \
+	echo "Built ramen: $$size bytes (limit $(MAX_BINARY_BYTES))"; \
 	if [ "$$size" -gt "$(MAX_BINARY_BYTES)" ]; then \
 		echo "Binary size $$size exceeds limit $(MAX_BINARY_BYTES) bytes"; \
 		exit 1; \

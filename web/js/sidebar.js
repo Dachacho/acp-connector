@@ -1,4 +1,4 @@
-/* acp-connector web UI — sidebar module. Native ES module, zero build step. */
+/* ramen web UI — sidebar module. Native ES module, zero build step. */
 import { IS_MAC, NEW_THREAD_HINT, PROVIDER_ORDER, SIDEBAR_KEY, basename, dismissToasts, dom, el, providerLabel, pruneThreadState, relativeTime, state, svgIcon, toast, truthyStatus, writeStored } from './state.js';
 import { api } from './api.js';
 import { closeThreadStream, openThreadStream } from './streams.js';

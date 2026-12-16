@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Dachacho/acp-connector/internal/provider"
+	"github.com/Dachacho/ramen/internal/provider"
 )
 
 func TestFormatCommitFromFiles(t *testing.T) {

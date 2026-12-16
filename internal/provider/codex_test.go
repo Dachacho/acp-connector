@@ -308,9 +308,9 @@ echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","stat
 				if !ok {
 					t.Fatalf("%s mcp_servers = %#v", req.Method, configMap["mcp_servers"])
 				}
-				server, ok := servers["acp-connector"].(map[string]any)
+				server, ok := servers["ramen"].(map[string]any)
 				if !ok {
-					t.Fatalf("%s acp-connector server = %#v", req.Method, servers["acp-connector"])
+					t.Fatalf("%s ramen server = %#v", req.Method, servers["ramen"])
 				}
 				if url, _ := server["url"].(string); url != mcpURL {
 					t.Fatalf("%s mcp url = %q, want %q", req.Method, url, mcpURL)
@@ -345,7 +345,7 @@ func TestCodexInFlightMCPCallSurvivesIdleTimeout(t *testing.T) {
 		})
 		done <- result{text, err}
 	}()
-	if _, err := io.WriteString(pw, `{"method":"item/started","params":{"threadId":"s","turnId":"t","item":{"type":"mcpToolCall","id":"mcp1","server":"acp-connector","tool":"wait_tasks"}}}`+"\n"); err != nil {
+	if _, err := io.WriteString(pw, `{"method":"item/started","params":{"threadId":"s","turnId":"t","item":{"type":"mcpToolCall","id":"mcp1","server":"ramen","tool":"wait_tasks"}}}`+"\n"); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -360,7 +360,7 @@ func TestCodexInFlightMCPCallSurvivesIdleTimeout(t *testing.T) {
 		t.Fatalf("turn ended while mcpToolCall was in flight: text=%q err=%v", res.text, res.err)
 	case <-timer.C:
 	}
-	if _, err := io.WriteString(pw, `{"method":"item/completed","params":{"threadId":"s","turnId":"t","item":{"type":"mcpToolCall","id":"mcp1","server":"acp-connector","tool":"wait_tasks","status":"completed"}}}`+"\n"); err != nil {
+	if _, err := io.WriteString(pw, `{"method":"item/completed","params":{"threadId":"s","turnId":"t","item":{"type":"mcpToolCall","id":"mcp1","server":"ramen","tool":"wait_tasks","status":"completed"}}}`+"\n"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := io.WriteString(pw, `{"method":"item/agentMessage/delta","params":{"threadId":"s","turnId":"t","itemId":"a","delta":"ok"}}`+"\n"); err != nil {

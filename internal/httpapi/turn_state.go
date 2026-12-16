@@ -7,7 +7,7 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"github.com/Dachacho/acp-connector/internal/provider"
+	"github.com/Dachacho/ramen/internal/provider"
 )
 
 // maxActiveTools bounds the in-flight snapshot's tool list so a long turn

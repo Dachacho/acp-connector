@@ -63,7 +63,7 @@ test('preference boot migrates local pins once and adopts the saved worker', asy
   await app.loadPrefs();
   assert.deepEqual(patches, [{ pinnedModels: ['acp::alpha'] }]);
   assert.equal(app.state.defaultDelegateModel, 'alpha-medium');
-  assert.equal(app.localStorage.getItem('acp-connector.pinnedModels'), '[]');
+  assert.equal(app.localStorage.getItem('ramen.pinnedModels'), '[]');
 });
 
 test('Shift+Tab cycles the effective default effort and wraps', () => {

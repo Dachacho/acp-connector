@@ -824,6 +824,12 @@ test('Codex delegation tools do not break a paragraph or hide other MCP calls', 
   app.appendTurnText(turn, ' after');
   assert.equal(turn.textEl, first);
   assert.equal(turn.tools.size, 0);
+  // The current MCP server name is hidden the same way as the pre-rename one.
+  app.handleToolStart(turn, { toolName: 'call_mcp_tool', summary: 'ramen/delegate_task', toolId: 'r' });
+  app.handleToolEnd(turn, { toolId: 'r', status: 'completed' });
+  app.handleToolStart(turn, { toolName: 'mcp__ramen__wait_tasks', toolId: 'w' });
+  app.handleToolEnd(turn, { toolId: 'w', status: 'completed' });
+  assert.equal(turn.tools.size, 0);
   app.handleToolStart(turn, { toolName: 'call_mcp_tool', summary: 'other/read', toolId: 'b' });
   assert.equal(turn.tools.size, 1);
 });

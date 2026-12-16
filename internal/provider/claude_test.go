@@ -331,7 +331,7 @@ func TestACPTurnClaudeToolLabels(t *testing.T) {
 	applyTurnUpdate(t, turn, "tool_call_update", map[string]any{"toolCallId": "b1", "title": "Terminal"})
 	applyTurnUpdate(t, turn, "tool_call_update", map[string]any{"toolCallId": "b1", "rawInput": map[string]any{"command": "cat hello.txt", "description": "Show file"}})
 	applyTurnUpdate(t, turn, "tool_call_update", map[string]any{"toolCallId": "b1", "status": "completed"})
-	applyTurnUpdate(t, turn, "tool_call", map[string]any{"toolCallId": "m1", "name": "mcp__acp-connector__delegate_task", "title": "acp-connector: delegate_task", "status": "pending", "rawInput": map[string]any{"title": "x"}})
+	applyTurnUpdate(t, turn, "tool_call", map[string]any{"toolCallId": "m1", "name": "mcp__ramen__delegate_task", "title": "ramen: delegate_task", "status": "pending", "rawInput": map[string]any{"title": "x"}})
 
 	var starts []string
 	for _, ev := range collector.snapshot() {
@@ -339,7 +339,7 @@ func TestACPTurnClaudeToolLabels(t *testing.T) {
 			starts = append(starts, ev.ToolName+"|"+ev.Summary)
 		}
 	}
-	want := []string{"Bash|Terminal", "Bash|cat hello.txt", "delegate_task|acp-connector: delegate_task"}
+	want := []string{"Bash|Terminal", "Bash|cat hello.txt", "delegate_task|ramen: delegate_task"}
 	if !slices.Equal(starts, want) {
 		t.Fatalf("tool_start events = %q, want %q", starts, want)
 	}

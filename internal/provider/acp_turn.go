@@ -353,7 +353,7 @@ func isPlaceholderTitle(title string) bool {
 	return title == "Terminal" || strings.HasSuffix(title, "…") || strings.HasSuffix(title, "...")
 }
 
-// acpToolName shortens Claude's MCP tool names ("mcp__acp-connector__
+// acpToolName shortens Claude's MCP tool names ("mcp__ramen__
 // delegate_task") to the tool itself, matching how Antigravity names them.
 func acpToolName(name string) string {
 	name = strings.TrimSpace(name)

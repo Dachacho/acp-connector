@@ -1,6 +1,6 @@
 ---
 name: Go Testing
-description: Use when writing or debugging Go tests in acp-connector; Not for frontend JS or protocol probing.
+description: Use when writing or debugging Go tests in ramen; Not for frontend JS or protocol probing.
 ---
 
 # Go Testing

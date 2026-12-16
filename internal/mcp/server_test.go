@@ -246,8 +246,8 @@ func TestHandshake(t *testing.T) {
 				if !ok {
 					t.Fatalf("serverInfo = %v, want object", result["serverInfo"])
 				}
-				if got, _ := serverInfo["name"].(string); got != "acp-connector" {
-					t.Errorf("serverInfo.name = %q, want %q", got, "acp-connector")
+				if got, _ := serverInfo["name"].(string); got != "ramen" {
+					t.Errorf("serverInfo.name = %q, want %q", got, "ramen")
 				}
 				if got, _ := serverInfo["version"].(string); got != "0.1.0" {
 					t.Errorf("serverInfo.version = %q, want %q", got, "0.1.0")

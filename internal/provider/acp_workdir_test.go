@@ -10,7 +10,7 @@ import (
 )
 
 func TestEnsurePrivateWorkDirCreatesAndRestrictsDirectory(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "cache", "acp-connector", "acp")
+	dir := filepath.Join(t.TempDir(), "cache", "ramen", "acp")
 	if err := ensurePrivateWorkDir(dir); err != nil {
 		t.Fatalf("ensurePrivateWorkDir: %v", err)
 	}
@@ -40,7 +40,7 @@ func TestEnsurePrivateWorkDirRefusesSymlink(t *testing.T) {
 	if err := os.Mkdir(target, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	link := filepath.Join(root, "acp-connector-link")
+	link := filepath.Join(root, "ramen-link")
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
@@ -70,11 +70,11 @@ func TestDefaultACPWorkDirTempFallbackIsPerUser(t *testing.T) {
 	t.Setenv("TMPDIR", tmp)
 
 	got := defaultACPWorkDir()
-	want := filepath.Join(tmp, fmt.Sprintf("acp-connector-%d", os.Getuid()))
+	want := filepath.Join(tmp, fmt.Sprintf("ramen-%d", os.Getuid()))
 	if got != want {
 		t.Fatalf("defaultACPWorkDir = %q, want %q", got, want)
 	}
-	if strings.Contains(got, filepath.Join("acp-connector", "acp")) {
+	if strings.Contains(got, filepath.Join("ramen", "acp")) {
 		t.Fatalf("defaultACPWorkDir = %q uses the shared predictable path", got)
 	}
 	if err := ensurePrivateWorkDir(got); err != nil {

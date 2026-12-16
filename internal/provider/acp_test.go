@@ -162,7 +162,7 @@ func (f *fakeACPConn) handleInitialize(t *testing.T) {
 	if params.ProtocolVersion != 1 {
 		t.Errorf("protocolVersion = %d, want 1", params.ProtocolVersion)
 	}
-	if params.ClientInfo.Name != "acp-connector" || params.ClientInfo.Version != "0.1.0" {
+	if params.ClientInfo.Name != "ramen" || params.ClientInfo.Version != "0.1.0" {
 		t.Errorf("clientInfo = %#v", params.ClientInfo)
 	}
 	f.reply(msg.ID, map[string]any{
@@ -203,7 +203,7 @@ func (f *fakeACPConn) handleSessionNew(t *testing.T, wantCWD, wantMCPURL string)
 			t.Fatalf("mcpServers = %#v, want one HTTP server", params.MCPServers)
 		}
 		srv := params.MCPServers[0]
-		if srv.Type != "http" || srv.Name != "acp-connector" || srv.URL != wantMCPURL {
+		if srv.Type != "http" || srv.Name != "ramen" || srv.URL != wantMCPURL {
 			t.Errorf("mcpServers[0] = %#v", srv)
 		}
 		var raw map[string]any

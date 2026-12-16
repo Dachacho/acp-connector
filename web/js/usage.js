@@ -1,4 +1,4 @@
-/* acp-connector web UI — usage module. Native ES module, zero build step. */
+/* ramen web UI — usage module. Native ES module, zero build step. */
 import { PROVIDER_ORDER, bucketTotal, clampPercent } from './state.js';
 import { pick, toCount } from './normalize.js';
 

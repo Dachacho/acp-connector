@@ -2,7 +2,7 @@ Always verify changes with `make check-fast` while iterating and `make check` be
 
 ## Project
 
-`acp-connector` is a single-binary, zero-bloat Go daemon + embedded web UI (~20 MB RSS) for running OpenCode (`opencode serve`) and Antigravity ACP (`antigravity acp` / `agy acp`) side by side on low-RAM machines (8 GB Apple Silicon).
+`ramen` is a single-binary, zero-bloat Go daemon + embedded web UI (~20 MB RSS) for running OpenCode (`opencode serve`) and Antigravity ACP (`antigravity acp` / `agy acp`) side by side on low-RAM machines (8 GB Apple Silicon).
 
 - **Go:** 1.27+ (`darwin/arm64`)
 - **Database:** Pure-Go SQLite (`modernc.org/sqlite`) in WAL mode (`busy_timeout=5000`). Do not introduce CGO.
@@ -14,7 +14,7 @@ Always verify changes with `make check-fast` while iterating and `make check` be
 ```bash
 make check-fast                          # fast loop: lint, staticcheck, JS typecheck, go test, web tests
 make check                               # full gate: check-fast + -race + Playwright E2E + binary size check
-go build -o acp-connector ./cmd/server   # build single binary with embedded web/
+go build -o ramen ./cmd/ramen   # build single binary with embedded web/
 go test ./...                            # run all Go unit + architecture tests
 go test -race ./...                      # run race detector on concurrency changes
 node --test web/tests/*.test.mjs         # web UI smoke tests (zero deps)
@@ -22,7 +22,7 @@ node --test web/tests/*.test.mjs         # web UI smoke tests (zero deps)
 
 ## Layout
 
-- `cmd/server/` — CLI flags, config/env loading, graceful shutdown, signal handling.
+- `cmd/ramen/` — CLI flags, config/env loading, graceful shutdown, signal handling.
 - `internal/store/` — SQLite schema, migrations, threads/messages CRUD, `synced_seq` delta handoff queries.
 - `internal/provider/` — `Provider` interface, normalized `StreamEvent`, `opencode` HTTP/SSE client, generic `acp` stdio JSON-RPC client + idle reaper.
 - `internal/mcp/` — Minimal HTTP MCP server (`/mcp`) exposing `delegate_task`, `cancel_task`, `task_result`, `wait_tasks`, `ask_question`, and `list_models` so ACP agents (Gemini) can fan out async OpenCode (DeepSeek) workers.
@@ -31,7 +31,7 @@ node --test web/tests/*.test.mjs         # web UI smoke tests (zero deps)
 - `internal/checkpoint/` — per-worktree file snapshots, revert and undo storage.
 - `web/` — Vanilla HTML/CSS/JS embedded via `//go:embed`. Zero Node, zero Vite, zero bundlers.
 - `web/tests/` — Node smoke tests only; `harness.mjs` loads `web/js/*.js` in topological order in a VM with a DOM shim, no build step.
-- `e2e/` — Dev-only Playwright real-browser E2E harness + scripted mock Go server (`e2e/server/`) + JSDoc `jsconfig.json`. Never imported by `cmd/server` or embedded into the binary.
+- `e2e/` — Dev-only Playwright real-browser E2E harness + scripted mock Go server (`e2e/server/`) + JSDoc `jsconfig.json`. Never imported by `cmd/ramen` or embedded into the binary.
 
 ## Skills
 

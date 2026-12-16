@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Dachacho/acp-connector/internal/mobile"
-	"github.com/Dachacho/acp-connector/internal/store"
+	"github.com/Dachacho/ramen/internal/mobile"
+	"github.com/Dachacho/ramen/internal/store"
 )
 
 const (
@@ -44,7 +44,7 @@ type mobileStatusResponse struct {
 }
 
 // EnableMobile switches mobile access to mode and rotates the pairing code on
-// success. It is exported so cmd/server can apply --mobile at startup.
+// success. It is exported so cmd/ramen can apply --mobile at startup.
 func (s *Server) EnableMobile(ctx context.Context, mode string) (mobile.Status, error) {
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	switch mode {
