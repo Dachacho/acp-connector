@@ -1220,45 +1220,22 @@ The first `quota/status_update` (before any turn) omits `usedPercent`. The
 connector keeps only the plan label and the meters; the `account` object
 (email, organization) is ignored.
 
-#### Out-of-band usage probe (verified 2026-12-15)
+#### No out-of-band usage probe
 
 `claude-agent-acp` advertises `quota: {}` in `initialize` and serves the
 `quota/status` JSON-RPC request, but its `QuotaStatusReporter` reads percentages
 through a live session query (`usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET`).
 With no session it has no query, so it cannot answer with percentages before a
-turn; spawning a Claude session just to probe also costs ~150 MB. The connector
-therefore probes Anthropic's OAuth usage endpoint out of band.
+turn.
 
-- **Credentials:** Claude Code stores its login as a generic password in the
-  macOS login keychain, service `Claude Code-credentials` (JSON:
-  `claudeAiOauth.accessToken`, `subscriptionType`, `rateLimitTier`; refresh
-  tokens and account identity are ignored). On disk the same JSON lives at
-  `$CLAUDE_CONFIG_DIR/.credentials.json` or `~/.claude/.credentials.json`.
-  Read it only in-process; never log or return the token. `security
-  find-generic-password -s "Claude Code-credentials" -w` reads the keychain
-  without CGO; bound it with a short timeout and fall back to the file.
-- **Request:** `GET https://api.anthropic.com/api/oauth/usage?skip_spend=1`
-  with headers `Authorization: Bearer <accessToken>`,
-  `anthropic-beta: oauth-2025-04-20`, `anthropic-version: 2023-06-01`,
-  `Accept: application/json`. Timeout 5s, response body capped at 1 MiB.
-- **Response:** percentages are `usedPercent` (0–100), not remaining.
-  `five_hour` and `seven_day` carry `utilization`,
-  `utilization_precise` (prefer when present), `resets_at` (RFC 3339 with
-  offset), and optional `locked_reason`. Optional model windows are
-  `seven_day_opus` / `seven_day_sonnet`. When both top-level windows are null,
-  fall back to `limits[]` entries `kind: "session"` (5-hour) and
-  `kind: "weekly_all"` (weekly), using `percent_precise ?? percent`.
-  `usedPercent >= 100` or a non-empty `locked_reason` marks the window limited.
-- **Plan label:** derive from `subscriptionType` (with `rateLimitTier ==
-  "max_20x"` naming Max as Ultra), matching the adapter's `planLabel`:
-  title-case each word, prefix `Claude` once. The usage link is
-  `https://claude.ai/settings/usage`.
-- **Caching and degradation:** cache the probe (including failures/signed-out
-  results) for 30s per provider instance so `/api/usage` polls do not hit the
-  keychain or upstream repeatedly. Signed out, missing credentials, non-200,
-  malformed JSON, or network failure return no quota (`nil`) without failing
-  `/api/usage`. The live snapshot supplies plan + windows to both `Quota()` and
-  `Tier()`; no turn or ACP child is started.
+The connector does not work around this. It never reads Claude Code's stored
+login (the `Claude Code-credentials` keychain item or `.credentials.json`) and
+never calls Anthropic's OAuth endpoints itself: Anthropic's terms forbid third
+parties from collecting or intermediating Claude.ai tokens. Claude's plan label
+and meters therefore come only from `_auth/status_update` and
+`quota/status_update` above, and appear after the first Claude turn of a daemon
+run. The Claude provider sets `NoUsageProbe`, so the generic `agy usage --json`
+probe is not run against the adapter binary either.
 
 ### 4.7 Cancel
 

@@ -187,6 +187,9 @@ func (o *ACPProvider) cachedLiveQuota() *QuotaInfo {
 // Failures are cached too: a signed-out account must not spawn a probe on every
 // /api/usage poll, and the last good snapshot is kept as a fallback.
 func (o *ACPProvider) liveQuota(ctx context.Context) *QuotaInfo {
+	if o.cfg.QuotaProbe == nil && o.cfg.UsageProbe == nil {
+		return nil
+	}
 	if err := ctx.Err(); err != nil {
 		return o.cachedLiveQuota()
 	}

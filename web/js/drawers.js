@@ -1,7 +1,7 @@
 /* acp-connector web UI — drawers module. Native ES module, zero build step. */
 import { PROVIDER_ORDER, basename, bucketTotal, clampPercent, dom, el, formatCompact, formatCost, loadingNote, providerLabel, safeHttpUrl, state, toast, runtime } from './state.js';
 import { api } from './api.js';
-import { formatResetCountdown, normalizeUsageBucket, normalizeUsageSummary, quotaMeterState, sumUsageBuckets, usageWarning } from './usage.js';
+import { effectiveQuotaWindow, formatQuotaAge, formatResetCountdown, normalizeUsageBucket, normalizeUsageSummary, quotaMeterState, sumUsageBuckets, usageWarning } from './usage.js';
 import { highlightCode } from './markdown.js';
 import { closeSidebar } from './sidebar.js';
 import { closeModelPicker } from './model-picker.js';
@@ -447,6 +447,14 @@ function appendReset(parent, resetsAt) {
   parent.appendChild(reset);
 }
 
+function appendQuotaAge(parent, fetchedAt) {
+  const age = el('span', 'usage-quota-age', formatQuotaAge(fetchedAt));
+  age.dataset.fetched = String(Number(fetchedAt) || 0);
+  age.hidden = !age.textContent;
+  if (fetchedAt) age.title = `Last fetched ${new Date(fetchedAt).toLocaleString()}`;
+  parent.appendChild(age);
+}
+
 export function buildUsageQuotaBlock(quota, name, tier) {
   const wrap = el('section', 'usage-quota');
   const head = el('div', 'usage-quota-head');
@@ -456,16 +464,20 @@ export function buildUsageQuotaBlock(quota, name, tier) {
   for (const plan of plans) {
     if (plan && plan !== title) head.appendChild(el('span', 'usage-quota-plan', plan));
   }
+  appendQuotaAge(head, quota.fetchedAt);
   wrap.appendChild(head);
 
   if (quota.windows?.length) {
     const list = el('div', 'usage-quota-windows');
-    for (const window of quota.windows) {
+    for (const raw of quota.windows) {
+      const window = effectiveQuotaWindow(raw);
       const row = el('div', 'usage-quota-window');
+      if (window.rolledOver) row.classList.add('is-rolled-over');
       const top = el('div', 'usage-goal-head');
       const label = el('span', 'usage-goal-label');
       label.appendChild(document.createTextNode(window.label));
-      appendReset(label, window.resetsAt);
+      if (window.rolledOver) label.appendChild(el('span', 'usage-quota-reset', 'reset since last check'));
+      else appendReset(label, window.resetsAt);
       top.appendChild(label);
       const pct = window.limited ? 0 : Math.round(clampPercent(window.remainingPercent));
       const val = el('span', 'usage-goal-value', window.limited ? 'limit reached' : `${pct}% remaining`);
@@ -580,9 +592,17 @@ function updateUsageClock() {
     const minutes = Math.floor((Date.now() - lastUpdated) / 60000);
     dom.usageUpdated.textContent = minutes ? `Updated ${minutes}m ago` : 'Updated just now';
   }
-  for (const reset of dom.usageBody.querySelectorAll('.usage-quota-reset')) {
+  let rolledOver = false;
+  for (const reset of dom.usageBody.querySelectorAll('.usage-quota-reset[data-reset]')) {
+    if (Number(reset.dataset.reset) <= Date.now()) rolledOver = true;
     reset.textContent = formatResetCountdown(reset.dataset.reset);
   }
+  for (const age of dom.usageBody.querySelectorAll('.usage-quota-age')) {
+    age.textContent = formatQuotaAge(age.dataset.fetched);
+    age.hidden = !age.textContent;
+  }
+  // A window crossed its reset while the drawer was open: redraw its meter.
+  if (rolledOver && dom.usageDrawer.getAttribute('aria-hidden') === 'false') renderUsageDrawer();
 }
 
 export function loadUsage({ refresh = false } = {}) {

@@ -111,8 +111,12 @@ type ACPConfig struct {
 	// primarily for tests. It must not spawn an ACP session.
 	UsageProbe func(context.Context) ([]QuotaWindow, error)
 	// QuotaProbe, when set, overrides UsageProbe with a full out-of-band quota
-	// snapshot (plan plus windows), e.g. Claude's OAuth usage endpoint.
+	// snapshot (plan plus windows).
 	QuotaProbe func(context.Context) (*QuotaInfo, error)
+	// NoUsageProbe disables out-of-band quota probing entirely. Quota then
+	// comes only from what the adapter pushes over the wire
+	// (`quota/status_update`, `_auth/status_update`).
+	NoUsageProbe bool
 }
 
 // ACPTransport abstracts the child process pipes so tests can use io.Pipe.
@@ -267,7 +271,7 @@ func NewACP(cfg ACPConfig) *ACPProvider {
 	if cfg.CommandFactory == nil {
 		cfg.CommandFactory = defaultACPCommandFactory(cfg)
 	}
-	if cfg.UsageProbe == nil && cfg.QuotaProbe == nil {
+	if cfg.UsageProbe == nil && cfg.QuotaProbe == nil && !cfg.NoUsageProbe {
 		cfg.UsageProbe = defaultACPUsageProbe(cfg)
 	}
 	return &ACPProvider{

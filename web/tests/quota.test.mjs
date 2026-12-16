@@ -284,3 +284,57 @@ test('usage requests share work and update only the sidebar while closed', async
   assert.match(dom.usageUpdated.textContent, /Refresh failed/);
   assert.ok(dom.usageBody.querySelector('.usage-today'));
 });
+
+test('effectiveQuotaWindow treats a passed reset as a fresh window', () => {
+  const app = loadApp();
+  const live = { label: '5-hour limit', usedPercent: 90, remainingPercent: 10, limited: false, resetsAt: NOW + 60_000 };
+  assert.equal(app.effectiveQuotaWindow(live, NOW), live);
+  const spent = { label: '5-hour limit', usedPercent: 100, remainingPercent: 0, limited: true, resetsAt: NOW - 60_000 };
+  const fresh = app.effectiveQuotaWindow(spent, NOW);
+  assert.equal(fresh.remainingPercent, 100);
+  assert.equal(fresh.limited, false);
+  assert.equal(fresh.rolledOver, true);
+  assert.equal(spent.limited, true, 'original window is not mutated');
+  const noReset = { label: 'Monthly', remainingPercent: 40, resetsAt: 0 };
+  assert.equal(app.effectiveQuotaWindow(noReset, NOW), noReset);
+});
+
+test('formatQuotaAge labels only snapshots older than ten minutes', () => {
+  const app = loadApp();
+  assert.equal(app.formatQuotaAge(0, NOW), '');
+  assert.equal(app.formatQuotaAge(NOW - 5 * 60_000, NOW), '');
+  assert.equal(app.formatQuotaAge(NOW - 12 * 60_000, NOW), 'as of 12m ago');
+  assert.equal(app.formatQuotaAge(NOW - 3 * 3_600_000, NOW), 'as of 3h ago');
+  assert.equal(app.formatQuotaAge(NOW - 2 * 86_400_000, NOW), 'as of 2d ago');
+});
+
+test('saved quota shows its age and passed windows as reset', () => {
+  const app = loadApp();
+  const now = Date.now();
+  const block = app.buildUsageQuotaBlock({
+    plan: 'Claude Pro',
+    source: 'live',
+    fetchedAt: now - 3 * 3_600_000,
+    windows: [
+      { label: '5-hour limit', usedPercent: 100, remainingPercent: 0, limited: true, resetsAt: now - 60_000 },
+      { label: 'Weekly limit', usedPercent: 40, remainingPercent: 60, resetsAt: now + 86_400_000 },
+    ],
+  }, 'claude');
+  const text = block.textContent;
+  assert.match(text, /as of 3h ago/);
+  assert.doesNotMatch(text, /limit reached/);
+  assert.match(text, /reset since last check/);
+  assert.match(text, /100% remaining/);
+  assert.match(text, /60% remaining/);
+  assert.equal(block.querySelectorAll('.usage-quota-window.is-rolled-over').length, 1);
+});
+
+test('fresh quota has no age label', () => {
+  const app = loadApp();
+  const block = app.buildUsageQuotaBlock({
+    plan: 'Claude Pro', source: 'live', fetchedAt: Date.now() - 60_000,
+    windows: [{ label: '5-hour limit', remainingPercent: 80, resetsAt: Date.now() + 3_600_000 }],
+  }, 'claude');
+  assert.doesNotMatch(block.textContent, /as of/);
+  assert.equal(block.querySelector('.usage-quota-age').hidden, true);
+});
