@@ -51,3 +51,10 @@ tmp/
 
 # Local private security audit
 /acp-connector-security-audit/
+
+# Local launch work: video sources, renders, research notes
+/.footage/
+/launch/
+/.tmp/
+/reports/
+/research_notes/
