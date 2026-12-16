@@ -135,8 +135,8 @@ func run() error {
 	acp := provider.NewACP(provider.ACPConfig{
 		Binary:      cfg.ACPBin,
 		IdleTimeout: cfg.ACPIdleTimeout,
-		OnReap: func() {
-			if err := st.ClearACPSessions(); err != nil {
+		OnReap: func(sessionIDs []string) {
+			if err := st.ClearProviderSessionIDs(store.ProviderACP, sessionIDs); err != nil {
 				logger.Printf("clear acp sessions after reap: %v", err)
 			}
 		},

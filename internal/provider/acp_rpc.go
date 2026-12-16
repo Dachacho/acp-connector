@@ -104,6 +104,7 @@ func (o *ACPProvider) transportExited(done chan struct{}, gen uint64) {
 	o.mu.Lock()
 	current := o.procDone == done && o.transportGen == gen
 	var pending map[string]chan acpResponse
+	var dead []string
 	if current {
 		o.procDone = nil
 		o.transport = nil
@@ -112,6 +113,7 @@ func (o *ACPProvider) transportExited(done chan struct{}, gen uint64) {
 		// The child process died: every session id handed out by it is dead too.
 		// Dropping them makes the next turn cleanly call session/new, and the
 		// model cache is invalidated with the process that produced it.
+		dead = sessionKeys(o.sessions)
 		o.sessions = make(map[string]string)
 		o.sessionCost = make(map[string]float64)
 		o.stopSessionTimersLocked()
@@ -129,7 +131,7 @@ func (o *ACPProvider) transportExited(done chan struct{}, gen uint64) {
 			}
 		}
 		if o.cfg.OnReap != nil {
-			o.cfg.OnReap()
+			o.cfg.OnReap(dead)
 		}
 	}
 	close(done)

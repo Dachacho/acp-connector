@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -279,6 +280,49 @@ func TestACPSessionLoadErrorHandling(t *testing.T) {
 			conn.reply(prompt.ID, map[string]any{"stopReason": "end_turn"})
 			if res := waitACPResult(t, result); res.err != nil {
 				t.Fatalf("fallback turn: %v", res.err)
+			}
+		})
+	}
+}
+
+// OnReap must name only the sessions the dead process served, on both the
+// idle-reap and the unexpected-exit path, so the caller never clears a
+// session id that a newer process handed out in the meantime.
+func TestACPOnReapNamesOnlyDeadProcessSessions(t *testing.T) {
+	for _, path := range []string{"reap", "exit"} {
+		t.Run(path, func(t *testing.T) {
+			conn := newFakeACPConn(t)
+			got := make(chan []string, 1)
+			prov := NewACP(ACPConfig{
+				CommandFactory: func() (*ACPTransport, error) { return conn.transport(), nil },
+				IdleTimeout:    time.Hour,
+				OnReap:         func(ids []string) { got <- ids },
+			})
+			defer prov.Close()
+
+			done := make(chan struct{})
+			prov.mu.Lock()
+			prov.transport = conn.transport()
+			prov.sessions = map[string]string{"old-a": "", "old-b": ""}
+			prov.procDone = done
+			gen := prov.transportGen
+			prov.mu.Unlock()
+
+			if path == "reap" {
+				prov.reap()
+			} else {
+				prov.transportExited(done, gen)
+			}
+
+			var ids []string
+			select {
+			case ids = <-got:
+			case <-time.After(5 * time.Second):
+				t.Fatal("OnReap not called")
+			}
+			sort.Strings(ids)
+			if strings.Join(ids, ",") != "old-a,old-b" {
+				t.Fatalf("OnReap ids = %v, want [old-a old-b]", ids)
 			}
 		})
 	}

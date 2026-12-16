@@ -90,9 +90,11 @@ type ACPConfig struct {
 	// short values.
 	WriteTimeout time.Duration
 	DrainWait    time.Duration
-	// OnReap is invoked after an idle child process has been killed so the
-	// caller can mark cached session IDs stale.
-	OnReap func()
+	// OnReap is invoked after a child process was reaped or died with the
+	// session ids that process served, so the caller can mark exactly those
+	// stale. Ids handed out by a newer process are never included, so a late
+	// callback cannot wipe a session that is still alive.
+	OnReap func(sessionIDs []string)
 	// WorkDir is the child process working directory (--app-data-dir is
 	// resolved relative to it). Defaults to a stable per-user state directory
 	// so a launchd/daemon start does not pollute the CWD.

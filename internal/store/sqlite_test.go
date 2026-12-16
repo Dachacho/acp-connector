@@ -1736,3 +1736,44 @@ func TestIsOnDiskPath(t *testing.T) {
 		}
 	}
 }
+
+func TestClearProviderSessionIDsLeavesNewerSessions(t *testing.T) {
+	s := newTestStore(t)
+
+	dead := mustCreateThread(t, s, CreateThreadParams{CWD: "/work"})
+	if err := s.SetProviderSession(dead.ID, ProviderACP, "acp-dead"); err != nil {
+		t.Fatalf("SetProviderSession() error = %v", err)
+	}
+	if err := s.SetSyncedSeq(dead.ID, ProviderACP, 3); err != nil {
+		t.Fatalf("SetSyncedSeq() error = %v", err)
+	}
+	fresh := mustCreateThread(t, s, CreateThreadParams{CWD: "/work"})
+	if err := s.SetProviderSession(fresh.ID, ProviderACP, "acp-fresh"); err != nil {
+		t.Fatalf("SetProviderSession() error = %v", err)
+	}
+
+	if err := s.ClearProviderSessionIDs(ProviderACP, nil); err != nil {
+		t.Fatalf("ClearProviderSessionIDs(nil) error = %v", err)
+	}
+	if err := s.ClearProviderSessionIDs(ProviderACP, []string{"acp-dead", "acp-gone"}); err != nil {
+		t.Fatalf("ClearProviderSessionIDs() error = %v", err)
+	}
+
+	d, err := s.GetThread(dead.ID)
+	if err != nil {
+		t.Fatalf("GetThread(dead) error = %v", err)
+	}
+	if d.ACPSessionID != nil {
+		t.Errorf("dead ACPSessionID = %v, want nil", *d.ACPSessionID)
+	}
+	if d.ACPSyncedSeq != 3 {
+		t.Errorf("dead ACPSyncedSeq = %d, want 3 (cursor kept)", d.ACPSyncedSeq)
+	}
+	f, err := s.GetThread(fresh.ID)
+	if err != nil {
+		t.Fatalf("GetThread(fresh) error = %v", err)
+	}
+	if f.ACPSessionID == nil || *f.ACPSessionID != "acp-fresh" {
+		t.Errorf("fresh ACPSessionID = %v, want acp-fresh", f.ACPSessionID)
+	}
+}

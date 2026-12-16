@@ -586,6 +586,46 @@ func (s *Store) ClearProviderSessions(provider string) error {
 	return nil
 }
 
+// ClearProviderSessionIDs drops provider's cached session ids that are in
+// ids, keeping synced_seq like ClearProviderSessions. Threads already bound to
+// a different (newer) session are left alone.
+func (s *Store) ClearProviderSessionIDs(provider string, ids []string) error {
+	if !validProvider(provider) {
+		return fmt.Errorf("store: unknown provider %q", provider)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: clear %s sessions: %w", provider, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := nowMillis()
+	args := make([]any, 0, len(ids)+2)
+	args = append(args, now, provider)
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	if _, err := tx.Exec(`UPDATE thread_sessions SET session_id = NULL, updated_at = ?
+		WHERE provider = ? AND session_id IN (`+placeholders+`)`, args...); err != nil {
+		return fmt.Errorf("store: clear %s sessions: %w", provider, err)
+	}
+	if sessionCol, _, ok := legacyProviderColumns(provider); ok {
+		legacy := append([]any{now}, args[2:]...)
+		if _, err := tx.Exec(`UPDATE threads SET `+sessionCol+` = NULL, updated_at = ?
+			WHERE `+sessionCol+` IN (`+placeholders+`)`, legacy...); err != nil {
+			return fmt.Errorf("store: clear %s sessions: %w", provider, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: clear %s sessions: %w", provider, err)
+	}
+	return nil
+}
+
 // ClearACPSessions drops every cached ACP session id (used by the idle reaper).
 // Synced seq values are kept: BuildDeltaHandoff treats an empty session as
 // synced_seq 0, so the next ACP turn re-handoffs the transcript.

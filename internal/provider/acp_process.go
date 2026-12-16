@@ -133,6 +133,7 @@ func (o *ACPProvider) reap() {
 	o.transport = nil
 	o.initialized = false
 	o.caps = o.baseCaps()
+	dead := sessionKeys(o.sessions)
 	o.sessions = make(map[string]string)
 	o.sessionCost = make(map[string]float64)
 	o.stopSessionTimersLocked()
@@ -148,8 +149,16 @@ func (o *ACPProvider) reap() {
 	killTransport(transport)
 	o.startMu.Unlock()
 	if onReap != nil {
-		onReap()
+		onReap(dead)
 	}
+}
+
+func sessionKeys(sessions map[string]string) []string {
+	ids := make([]string, 0, len(sessions))
+	for id := range sessions {
+		ids = append(ids, id)
+	}
+	return ids
 }
 
 func (o *ACPProvider) ensureStarted(ctx context.Context) error {

@@ -1240,7 +1240,7 @@ func TestACPIdleReaperKillsAndRestarts(t *testing.T) {
 	prov := NewACP(ACPConfig{
 		CommandFactory: factory,
 		IdleTimeout:    30 * time.Millisecond,
-		OnReap: func() {
+		OnReap: func([]string) {
 			select {
 			case reaped <- struct{}{}:
 			default:
@@ -1358,7 +1358,7 @@ func TestACPModelsCachesForProcessLifetime(t *testing.T) {
 			return conn.transport(), nil
 		},
 		IdleTimeout: time.Hour,
-		OnReap: func() {
+		OnReap: func([]string) {
 			select {
 			case reaped <- struct{}{}:
 			default:
@@ -1446,7 +1446,7 @@ func TestACPTransportExitClearsSessions(t *testing.T) {
 			return conn.transport(), nil
 		},
 		IdleTimeout: time.Hour,
-		OnReap: func() {
+		OnReap: func([]string) {
 			select {
 			case reaped <- struct{}{}:
 			default:
