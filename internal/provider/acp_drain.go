@@ -110,6 +110,15 @@ func (o *ACPProvider) killWedged() {
 // waiting when ctx ends; writeMu stays held until the write really returns
 // so records never interleave.
 func (o *ACPProvider) writeMessageCtx(ctx context.Context, value any) error {
+	return o.writeTransport(ctx, nil, value)
+}
+
+// errStaleTransport drops a write meant for an agent process that is gone.
+var errStaleTransport = errors.New("acp: agent process was restarted; dropping stale reply")
+
+// writeTransport is writeMessageCtx pinned to want: when want is not nil and
+// no longer the current process, nothing is written.
+func (o *ACPProvider) writeTransport(ctx context.Context, want *ACPTransport, value any) error {
 	data, err := json.Marshal(value)
 	if err != nil {
 		return err
@@ -119,6 +128,9 @@ func (o *ACPProvider) writeMessageCtx(ctx context.Context, value any) error {
 	o.mu.Lock()
 	transport := o.transport
 	o.mu.Unlock()
+	if want != nil && transport != want {
+		return errStaleTransport
+	}
 	if transport == nil || transport.Stdin == nil {
 		return errNoProcess
 	}

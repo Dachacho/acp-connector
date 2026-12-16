@@ -913,7 +913,7 @@ func TestACPPermissionChoosesAgentAllowOption(t *testing.T) {
 	prov.transport = conn.transport()
 	prov.mu.Unlock()
 
-	prov.handleServerRequest(rpcMessage{
+	prov.handleServerRequest(nil, rpcMessage{
 		ID:     json.RawMessage(`"perm-9"`),
 		Method: "session/request_permission",
 		Params: json.RawMessage(`{

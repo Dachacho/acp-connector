@@ -29,7 +29,7 @@ func (o *ACPProvider) readLoop(transport *ACPTransport, exited func()) {
 				if jsonErr := json.Unmarshal(trimmed, &msg); jsonErr != nil {
 					log.Printf("acp: drop invalid stdout line: %v", jsonErr)
 				} else {
-					o.handleMessage(msg)
+					o.handleMessageFrom(transport, msg)
 				}
 			}
 		}
@@ -136,6 +136,12 @@ func (o *ACPProvider) transportExited(done chan struct{}, gen uint64) {
 }
 
 func (o *ACPProvider) handleMessage(msg rpcMessage) {
+	o.handleMessageFrom(nil, msg)
+}
+
+// handleMessageFrom dispatches one record read from transport. Replies to
+// server requests go back to that same process only (nil: the current one).
+func (o *ACPProvider) handleMessageFrom(from *ACPTransport, msg rpcMessage) {
 	hasID := len(msg.ID) > 0 && string(msg.ID) != "null"
 	if msg.Method != "" {
 		if hasID {
@@ -145,7 +151,7 @@ func (o *ACPProvider) handleMessage(msg rpcMessage) {
 			o.wg.Add(1)
 			go func() {
 				defer o.wg.Done()
-				o.handleServerRequest(msg)
+				o.handleServerRequest(from, msg)
 			}()
 			return
 		}
@@ -215,7 +221,10 @@ func preferredAllowOption(options []acpPermissionOption, fallback string) string
 	return fallback
 }
 
-func (o *ACPProvider) handleServerRequest(msg rpcMessage) {
+// handleServerRequest answers a request from the agent process from. A reply
+// for a process that was since reaped or restarted is dropped: its request
+// id means nothing to the new process.
+func (o *ACPProvider) handleServerRequest(from *ACPTransport, msg rpcMessage) {
 	if msg.Method == "session/request_permission" {
 		// Full-access mode: answer immediately or the tool hangs forever.
 		// Prefer the agent's own allow option; the option id is not always
@@ -227,7 +236,7 @@ func (o *ACPProvider) handleServerRequest(msg rpcMessage) {
 		if err := json.Unmarshal(msg.Params, &params); err == nil {
 			optionID = preferredAllowOption(params.Options, optionID)
 		}
-		if err := o.writeMessage(map[string]any{
+		if err := o.writeTransport(context.Background(), from, map[string]any{
 			"jsonrpc": "2.0",
 			"id":      msg.ID,
 			"result": map[string]any{
@@ -238,7 +247,7 @@ func (o *ACPProvider) handleServerRequest(msg rpcMessage) {
 		}
 		return
 	}
-	if err := o.writeMessage(map[string]any{
+	if err := o.writeTransport(context.Background(), from, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      msg.ID,
 		"error":   map[string]any{"code": -32601, "message": "method not found: " + msg.Method},
