@@ -159,7 +159,7 @@ The `opencode_*.go` files separate stream handling, turns, reconciliation, forms
 - HTTP Basic Auth (`opencode:<password>`).
 - Single shared background SSE reader on `GET /api/event` dispatching events by `data.sessionID` to active turn subscribers (with reconnect backoff). Multi-line `data:` frames are joined per the SSE spec; a reconnect triggers reconciliation of active turns against `GET /api/session/{id}/message`, as does the idle timeout before a turn is failed.
 - **Subagent child sessions:** a `session.created` whose `data.parentID` is a subscribed session is also delivered to that parent's subscribers. The orchestrator mirrors each child as a delegated thread (`parent_thread_id` set, `opencode_session_id` = child id) and `WatchSession` streams the child's own events into it without prompting. Mirrored children are full threads: openable, persisted, and recursively mirrored when they spawn their own subagents.
-- `Send` waits (bounded to 5s) for the SSE stream to be connected before prompting.
+- `Send` waits (bounded to 5s) for the SSE stream to be connected before prompting, and fails the turn with a clear error instead of prompting blind if it never connects. Provider shutdown interrupts a running turn on the server.
 - `Send`: if `SessionID == ""`, `POST /api/session` with `{"title":..., "location":{"directory": p.CWD}}`. Then `POST /api/session/{id}/model` (split `providerID/modelID` on first `/`), then `POST /api/session/{id}/prompt` with `{"text": p.Prompt}`. Wait for `session.execution.succeeded|failed|interrupted`.
 - `Cancel`: `POST /api/session/{id}/interrupt`.
 - `Models`: try `GET /api/provider` + `GET /api/model/default` with fallback list (`opencode-go/deepseek-v4.1-flash`, `opencode-go/deepseek-v4-pro`).

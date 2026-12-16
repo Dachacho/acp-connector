@@ -18,6 +18,10 @@ import (
 // errProviderClosed is returned when work is attempted on a closed provider.
 var errProviderClosed = errors.New("provider: closed")
 
+// errOpenCodeStreamDown means the shared /api/event stream could not connect,
+// so a prompt would run with no visible output.
+var errOpenCodeStreamDown = errors.New("opencode: event stream is not connected; check that opencode serve is running and reachable")
+
 // ErrNoModels reports that the OpenCode server exposed no chat models. It is
 // returned while the server is still booting or signed out, so callers can
 // serve their own fallback list and keep the UI retrying instead of treating
@@ -48,6 +52,9 @@ type OpenCodeConfig struct {
 	// TurnIdleTimeout aborts a turn that receives no events for this long.
 	// Defaults to 4m; tests inject short values.
 	TurnIdleTimeout time.Duration
+	// ConnectWait bounds how long a turn waits for the shared event stream
+	// before failing. Defaults to openCodeConnectWait; tests inject short values.
+	ConnectWait time.Duration
 	// QuotaTTL bounds how long a successful quota snapshot is reused. Negative
 	// or error results use QuotaErrorTTL. Both default to 60s/30s.
 	QuotaTTL      time.Duration
@@ -63,10 +70,11 @@ type OpenCodeConfig struct {
 // HTTP API (see docs/PROTOCOL.md). A single shared SSE subscriber on
 // GET /api/event fans events out to active turns by data.sessionID.
 type OpenCodeProvider struct {
-	baseURL  string
-	password string
-	client   *http.Client
-	turnIdle time.Duration
+	baseURL        string
+	password       string
+	client         *http.Client
+	turnIdle       time.Duration
+	connectTimeout time.Duration
 	// cancelDrain bounds the wait for an aborted run's terminal event.
 	cancelDrain time.Duration
 
@@ -177,19 +185,20 @@ func NewOpenCode(cfg OpenCodeConfig) *OpenCodeProvider {
 		now = time.Now
 	}
 	return &OpenCodeProvider{
-		baseURL:       base,
-		password:      cfg.Password,
-		client:        client,
-		turnIdle:      turnIdle,
-		cancelDrain:   openCodeCancelDrain,
-		broker:        newSessionBroker[openCodeEvent](),
-		closedCh:      make(chan struct{}),
-		connectWait:   make(chan struct{}),
-		pendingForms:  make(map[string]openCodePendingForm),
-		quotaTTL:      quotaTTL,
-		quotaErrorTTL: quotaErrorTTL,
-		quotaTimeout:  quotaTimeout,
-		now:           now,
+		baseURL:        base,
+		password:       cfg.Password,
+		client:         client,
+		turnIdle:       turnIdle,
+		connectTimeout: cfg.ConnectWait,
+		cancelDrain:    openCodeCancelDrain,
+		broker:         newSessionBroker[openCodeEvent](),
+		closedCh:       make(chan struct{}),
+		connectWait:    make(chan struct{}),
+		pendingForms:   make(map[string]openCodePendingForm),
+		quotaTTL:       quotaTTL,
+		quotaErrorTTL:  quotaErrorTTL,
+		quotaTimeout:   quotaTimeout,
+		now:            now,
 	}
 }
 

@@ -198,7 +198,14 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 	// are forgotten (and dismissed in the UI) when the turn ends for any reason.
 	activeForms := make(map[string]struct{})
 	defer o.cleanupActiveForms(p.ThreadID, activeForms, emit)
-	o.waitForConnect(ctx, openCodeConnectWait)
+	if !o.waitForConnect(ctx, o.connectBound()) {
+		// Prompting blind would lose every delta and the terminal event, and
+		// the turn would sit until the idle reconcile minutes later.
+		if err := ctx.Err(); err != nil {
+			return sessionID, "", nil, err
+		}
+		return sessionID, "", nil, errOpenCodeStreamDown
+	}
 
 	prompt := map[string]any{"text": promptText}
 	if len(p.Attachments) > 0 {
@@ -269,6 +276,8 @@ func (o *OpenCodeProvider) Send(ctx context.Context, p SendParams, emit func(Str
 			o.drainUntilTerminal(events, o.cancelDrain)
 			return sessionID, st.joinParts(), st.summaries, ctx.Err()
 		case <-o.closedCh:
+			// Shutdown: do not leave the run executing on the OpenCode server.
+			o.cancelBounded(sessionID)
 			return sessionID, st.joinParts(), st.summaries, errProviderClosed
 		case <-idle.C:
 			// The terminal execution event was lost (or the server died
@@ -590,8 +599,15 @@ func (o *OpenCodeProvider) Cancel(ctx context.Context, sessionID string) error {
 }
 
 // openCodeConnectWait bounds how long a turn waits for the shared SSE stream
-// before prompting anyway.
+// before failing with errOpenCodeStreamDown.
 const openCodeConnectWait = 5 * time.Second
+
+func (o *OpenCodeProvider) connectBound() time.Duration {
+	if o.connectTimeout > 0 {
+		return o.connectTimeout
+	}
+	return openCodeConnectWait
+}
 
 // maxSSEEventBytes caps one multi-line SSE payload so a broken server cannot
 // grow the frame builder without bound.
