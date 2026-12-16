@@ -148,3 +148,34 @@ test('mergeLiveTurn: local terminal subagent status wins over remote running', (
   assert.equal(merged.subs[0].status, 'done');
   assert.equal(merged.subs[0].summary, 'all set');
 });
+
+test('applyLiveEvent and snapshot hydration keep tool_start detail distinct from tool_end output', () => {
+  const app = loadApp();
+  app.dom.messagesInner = app.document.createElement('div');
+  const live = app.newLiveTurn('t1');
+  app.applyLiveEvent(live, {
+    type: 'tool_start',
+    toolId: 'call-fail',
+    toolName: 'bash',
+    summary: 'rg missing',
+  });
+  app.applyLiveEvent(live, {
+    type: 'tool_end',
+    toolId: 'call-fail',
+    toolName: 'bash',
+    status: 'failed',
+    summary: 'exit status 1',
+  });
+
+  assert.equal(live.tools.length, 1);
+  assert.equal(live.tools[0].summary, 'rg missing');
+  assert.equal(live.tools[0].output, 'exit status 1');
+
+  const turn = app.seedLiveTurn(live, false);
+  assert.equal(turn.toolsWrap.label.textContent, 'Ran rg missing · 1 failed');
+  assert.equal(turn.tools.get('call-fail').output.textContent, 'exit status 1');
+
+  app.patchLiveTurn(turn, live, false);
+  assert.equal(turn.toolsWrap.label.textContent, 'Ran rg missing · 1 failed');
+  assert.equal(turn.tools.get('call-fail').output.textContent, 'exit status 1');
+});

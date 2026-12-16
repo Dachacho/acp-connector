@@ -569,6 +569,36 @@ func TestUpdateActiveToolIgnoresFinishedNameMatch(t *testing.T) {
 	}
 }
 
+func TestTurnStatePreservesToolStartSummaryOnEnd(t *testing.T) {
+	turn := &turnState{
+		turnID: "turn-1",
+		snap:   ActiveTurnSnapshot{StartedAt: 1},
+	}
+	turn.observe(&provider.StreamEvent{
+		Type:     provider.EventToolStart,
+		ToolID:   "call-fail",
+		ToolName: "bash",
+		Status:   "running",
+		Summary:  "rg missing",
+	})
+	turn.observe(&provider.StreamEvent{
+		Type:     provider.EventToolEnd,
+		ToolID:   "call-fail",
+		ToolName: "bash",
+		Status:   "failed",
+		Summary:  "exit status 1",
+	})
+
+	snap := turn.snapshot()
+	if snap == nil || len(snap.Tools) != 1 {
+		t.Fatalf("snapshot tools = %+v, want 1 tool", snap)
+	}
+	got := snap.Tools[0]
+	if got.Summary != "rg missing" || got.Output != "exit status 1" || got.Status != "failed" {
+		t.Fatalf("tool = %+v, want summary=%q output=%q status=%q", got, "rg missing", "exit status 1", "failed")
+	}
+}
+
 func TestTurnPanicIsRecovered(t *testing.T) {
 	env := newTestEnv(t, "")
 	env.opencode.setSend(func(context.Context, provider.SendParams, func(provider.StreamEvent)) (string, string, []string, error) {
