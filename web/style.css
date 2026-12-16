@@ -3238,7 +3238,9 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
   position: absolute;
   left: auto;
   right: max(18px, calc(50% - 340px));
-  bottom: 142px;
+  /* Anchored inside .conversation, so it always clears the composer
+     however tall the prompt grows. */
+  bottom: 12px;
   z-index: 15;
   display: grid;
   place-items: center;
@@ -3337,7 +3339,6 @@ input.quick-reply-other:focus { border-color: var(--accent-line); }
   .topbar-controls { gap: var(--sp-1); }
 
   .messages-inner { padding: var(--sp-8) var(--sp-7) var(--sp-8); gap: var(--sp-6); }
-  .jump-bottom { bottom: 118px; }
   .msg-meta { gap: var(--sp-3); }
 
   /* Horizontal padding matches .messages-inner (var(--sp-7)) so the shell's
