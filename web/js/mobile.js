@@ -335,6 +335,9 @@ export function renderMobileModal(status) {
     hint.classList?.toggle('is-error', isError);
   }
 
+  const signOutRow = mobileById('mobileSignOutRow');
+  if (signOutRow) signOutRow.hidden = !s.enabled;
+
   const lanWarning = ensureMobileLanWarning();
   if (lanWarning) {
     lanWarning.hidden = mode !== 'lan';
@@ -443,6 +446,20 @@ export async function disableMobileMode() {
   }
 }
 
+export async function signOutMobileDevices() {
+  if (typeof window !== 'undefined' && typeof window.confirm === 'function'
+    && !window.confirm('Sign out every paired phone? They will need a new pair code.')) return false;
+  try {
+    await api('/api/mobile/token/rotate', { method: 'POST', body: {} });
+    toast('Signed out all paired devices.');
+    await refreshMobileStatus();
+    return true;
+  } catch (error) {
+    mobileShowError(error);
+    return false;
+  }
+}
+
 export async function refreshPairingCode() {
   try {
     const pairing = await api('/api/mobile/pair', {
@@ -513,6 +530,9 @@ export function bindMobileModal() {
     const pairBtn = mobileById(id);
     if (pairBtn) mobileOn(pairBtn, 'click', () => refreshPairingCode());
   }
+
+  const signOutBtn = mobileById('mobileSignOutBtn');
+  if (signOutBtn) mobileOn(signOutBtn, 'click', () => signOutMobileDevices());
 
   const retryBtn = mobileById('mobileRetryBtn');
   if (retryBtn) mobileOn(retryBtn, 'click', () => refreshMobileStatus());

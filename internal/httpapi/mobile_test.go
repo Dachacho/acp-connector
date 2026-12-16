@@ -678,3 +678,81 @@ func TestMobileTailscaleUnknownOwnerFallsBackToToken(t *testing.T) {
 		t.Fatalf("bearer fallback health = %d, want 200: %s", rec.Code, rec.Body.String())
 	}
 }
+
+// Rotating the mobile token signs out every paired phone: the old token stops
+// working, a stream opened with it closes, and only the desktop may rotate.
+func TestMobileTokenRotateSignsOutDevices(t *testing.T) {
+	env := newMobileTestEnv(t, "", nil)
+	resp := env.do(t, http.MethodPost, "/api/mobile/enable", map[string]any{"mode": "lan"}, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("enable status = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	thread := env.createThread(t, map[string]any{"cwd": t.TempDir(), "provider": store.ProviderOpenCode, "model": store.DefaultOpenCodeModel})
+
+	const lanHost, phone = "192.168.1.20:7337", "100.64.0.10:41234"
+	oldToken := env.server.effectiveMobileToken()
+	bearer := map[string]string{"Authorization": "Bearer " + oldToken}
+
+	// A phone cannot rotate, even holding a valid token.
+	rec := mobileDirectRequest(env.server, http.MethodPost, "/api/mobile/token/rotate", lanHost, phone, bearer, "")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("phone rotate = %d, want 403", rec.Code)
+	}
+
+	// The phone holds a live stream opened with the old token.
+	streamDone := make(chan int, 1)
+	go func() {
+		rec := mobileDirectRequest(env.server, http.MethodGet, "/api/threads/"+thread.ID+"/events?token="+oldToken, lanHost, phone, nil, "")
+		streamDone <- rec.Code
+	}()
+	deadline := time.After(5 * time.Second)
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for subscribed := false; !subscribed; {
+		select {
+		case <-deadline:
+			t.Fatal("phone stream never subscribed")
+		case code := <-streamDone:
+			t.Fatalf("phone stream ended early with %d", code)
+		case <-tick.C:
+			env.server.mu.Lock()
+			subscribed = env.server.sseClients > 0
+			env.server.mu.Unlock()
+		}
+	}
+
+	resp = env.do(t, http.MethodPost, "/api/mobile/token/rotate", nil, "")
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("desktop rotate = %d, want 204", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	select {
+	case <-streamDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stream opened with the old token stayed open after rotation")
+	}
+	rec = mobileDirectRequest(env.server, http.MethodGet, "/api/health", lanHost, phone, bearer, "")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("old token after rotate = %d, want 401", rec.Code)
+	}
+	newToken := env.server.effectiveMobileToken()
+	if newToken == oldToken {
+		t.Fatal("token did not change")
+	}
+	rec = mobileDirectRequest(env.server, http.MethodGet, "/api/health", lanHost, phone,
+		map[string]string{"Authorization": "Bearer " + newToken}, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("new token after rotate = %d, want 200", rec.Code)
+	}
+}
+
+func TestMobileTokenRotateRefusedWithFixedToken(t *testing.T) {
+	env := newMobileTestEnv(t, "fixed-secret", nil)
+	resp := env.do(t, http.MethodPost, "/api/mobile/token/rotate", nil, "fixed-secret")
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("rotate with fixed token = %d, want 409", resp.StatusCode)
+	}
+	resp.Body.Close()
+}

@@ -241,6 +241,64 @@ func (s *Server) recordExchangeFailure(now time.Time) {
 	s.mobileExchangeFailures++
 }
 
+// handleMobileTokenRotate signs out every paired phone: it issues a fresh
+// mobile token (never returned; phones re-pair with a new code), voids
+// outstanding pairing codes and ends streams opened with the old token. Only
+// the desktop itself (a direct loopback request) may do this, so a leaked
+// token can neither rotate nor learn the replacement.
+func (s *Server) handleMobileTokenRotate(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !s.directLoopbackRequest(r) {
+		writeError(w, http.StatusForbidden, "signing out devices is only allowed from this computer")
+		return
+	}
+	if s.token != "" {
+		writeError(w, http.StatusConflict, "a fixed --token is configured; change it to sign out devices")
+		return
+	}
+	if err := s.rotateMobileToken(); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.clearPairingCodes()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) rotateMobileToken() error {
+	token := newMobileToken()
+	if s.store != nil {
+		if err := s.store.SetPref(store.PrefMobileToken, token); err != nil {
+			return fmt.Errorf("persist mobile token: %w", err)
+		}
+	}
+	s.mobileTokenMu.Lock()
+	s.mobileToken = token
+	revoked := s.mobileRevoked
+	s.mobileRevoked = nil
+	s.mobileTokenMu.Unlock()
+	if revoked != nil {
+		close(revoked)
+	}
+	return nil
+}
+
+// mobileRevokedCh returns a channel closed at the next token rotation.
+func (s *Server) mobileRevokedCh() <-chan struct{} {
+	s.mobileTokenMu.Lock()
+	defer s.mobileTokenMu.Unlock()
+	if s.mobileRevoked == nil {
+		s.mobileRevoked = make(chan struct{})
+	}
+	return s.mobileRevoked
+}
+
+// mobileTokenRequest reports whether r was authenticated by the mobile token
+// (rather than loopback, Tailscale identity or a fixed --token).
+func (s *Server) mobileTokenRequest(r *http.Request) bool {
+	return s.token == "" && s.mobile != nil && s.mobile.Enabled() &&
+		!s.directLoopbackRequest(r) && !s.tailscaleUserRequest(r)
+}
+
 func (s *Server) effectiveMobileToken() string {
 	if s.token != "" {
 		return s.token

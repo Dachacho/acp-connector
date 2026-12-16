@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"crypto/subtle"
 	"encoding/json"
 	"net/http"
 	"strconv"
@@ -340,6 +341,17 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.releaseSSEClient()
+	// A stream opened with the mobile token ends when that token rotates.
+	// Subscribing first and then rechecking the token closes the window
+	// where a rotation lands between the auth check and this point.
+	var revoked <-chan struct{}
+	if s.mobileTokenRequest(r) {
+		revoked = s.mobileRevokedCh()
+		if subtle.ConstantTimeCompare([]byte(presentedToken(r)), []byte(s.effectiveMobileToken())) != 1 {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -385,6 +397,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-revoked:
 			return
 		case frame, open := <-sub.events:
 			if !open {

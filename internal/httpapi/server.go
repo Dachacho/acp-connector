@@ -98,6 +98,9 @@ type Server struct {
 
 	mobileTokenMu sync.Mutex
 	mobileToken   string
+	// mobileRevoked is closed (and replaced) when the mobile token rotates,
+	// ending SSE streams that were opened with the old token.
+	mobileRevoked chan struct{}
 
 	// authFailures throttles bearer-token guessing on /api/*.
 	authFailures *authLimiter
@@ -314,6 +317,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/mobile/disable", s.handleMobileDisable)
 	s.mux.HandleFunc("POST /api/mobile/pair", s.handleMobilePair)
 	s.mux.HandleFunc("POST /api/mobile/pair/exchange", s.handleMobilePairExchange)
+	s.mux.HandleFunc("POST /api/mobile/token/rotate", s.handleMobileTokenRotate)
 	s.mux.Handle("POST /mcp", s.trackMCP(mcp.NewServer(s)))
 }
 

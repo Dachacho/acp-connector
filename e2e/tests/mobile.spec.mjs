@@ -372,3 +372,29 @@ test.describe('mobile viewport (390x844)', () => {
     errors.expectNone();
   });
 });
+
+test('sign out all paired devices rotates the mobile token from the desktop', async ({ page, context, app, daemon, errors }) => {
+  const realStatus = await daemon.api('/api/mobile/status');
+  if (!realStatus.lan?.available) installMobileMock(context, daemon);
+
+  await app.open();
+  await page.locator('#settingsBtn').click();
+  await page.locator('#mobileAccessBtn').click();
+  await expect(page.locator('#mobileModal')).toBeVisible();
+  const signOutRow = page.locator('#mobileSignOutRow');
+  await expect(signOutRow).toBeHidden();
+
+  await page.locator('#mobileModeLan').click();
+  await expect(page.locator('#mobileEnableSwitch')).toHaveAttribute('aria-checked', 'true');
+  await expect(signOutRow).toBeVisible();
+
+  page.once('dialog', (dialog) => dialog.accept());
+  const rotated = page.waitForResponse((res) => res.url().endsWith('/api/mobile/token/rotate'));
+  await page.locator('#mobileSignOutBtn').click();
+  expect((await rotated).status()).toBe(204);
+  await expect(page.locator('.toast .toast-msg').last()).toHaveText('Signed out all paired devices.');
+
+  await page.locator('#mobileEnableSwitch').click();
+  await expect(signOutRow).toBeHidden();
+  errors.expectNone();
+});
