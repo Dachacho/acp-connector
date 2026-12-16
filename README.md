@@ -6,8 +6,6 @@
 
 one go binary that runs claude code, codex, gemini and opencode side by side in your browser, on the subscriptions you already pay for. no electron, no account, no telemetry.
 
-[![watch the 38s demo](site/ramen-thumb.jpg)](https://dachacho.github.io/ramen/#demo)
-
 | | |
 | --- | --- |
 | binary | 13.9 MB |
@@ -15,6 +13,20 @@ one go binary that runs claude code, codex, gemini and opencode side by side in 
 | memory, after opening 20 threads five times each | ~23 MB |
 
 measured on an m-series mac, the ramen process only. the agent CLIs it drives use their own memory either way, ramen just doesn't add a browser engine on top.
+
+## a quick look
+
+**every agent in one picker.** each model comes from its own CLI login.
+
+<img src="site/shots/agents.jpg" alt="the ramen model picker listing claude, gemini and codex models" width="100%">
+
+**codex hands claude a task.** the subagent's answer opens beside the thread.
+
+<img src="site/shots/delegate.jpg" alt="codex delegates a price check to claude code; the subagent's answer is open beside the thread" width="100%">
+
+**same thread, on your phone.**
+
+<img src="site/shots/phone.jpg" alt="the same thread on a phone" width="300">
 
 ## what you get
 

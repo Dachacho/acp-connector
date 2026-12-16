@@ -13,7 +13,6 @@
 <meta property="og:image:width" content="1280">
 <meta property="og:image:height" content="720">
 <meta property="og:image:alt" content="ramen: so i made ramen.">
-<meta property="og:video" content="https://dachacho.github.io/ramen/ramen.mp4">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:image" content="https://dachacho.github.io/ramen/ramen-poster.jpg">
 <meta name="theme-color" content="#14120f">
@@ -91,11 +90,13 @@ h1 em { font-style: normal; color: var(--chili); }
 .barcode { display: flex; justify-content: center; gap: 3px; height: 30px; }
 .barcode span { background: var(--paper-ink); }
 
-/* demo */
-.demo { padding: 0 0 80px; }
-.demo video { display: block; width: 100%; aspect-ratio: 16 / 9; background: #0f0d0a; border: 1px solid var(--line); border-radius: 14px; }
-.demo p { margin: 12px 0 0; color: var(--faint); font-size: 13px; }
-.demo p a { color: var(--faint); }
+/* tour */
+.tour { display: grid; grid-template-columns: minmax(0, 1fr) 260px; gap: 20px; align-items: start; }
+.tour figure { margin: 0; }
+.tour .stack { display: grid; gap: 20px; }
+.tour img { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: 12px; background: #0f0d0a; }
+.tour figcaption { margin-top: 10px; color: var(--faint); font-size: 14px; }
+.tour figcaption b { color: var(--text); font-weight: 600; }
 
 /* sections */
 section { padding: 72px 0; border-top: 1px solid #262119; }
@@ -121,6 +122,8 @@ h2 { margin: 0 0 8px; font-size: 26px; font-weight: 800; letter-spacing: -0.02em
 footer { padding: 40px 0 56px; border-top: 1px solid #262119; color: var(--faint); font-size: 14px; display: flex; flex-wrap: wrap; gap: 8px 24px; justify-content: space-between; }
 
 @media (max-width: 880px) {
+  .tour { grid-template-columns: minmax(0, 1fr); }
+  .tour .phone { max-width: 300px; }
   .hero { grid-template-columns: minmax(0, 1fr); gap: 56px; padding-top: 24px; }
   .receipt { justify-self: center; max-width: 380px; transform: rotate(1.2deg); }
   .grid, .numbers { grid-template-columns: 1fr; }
@@ -142,7 +145,6 @@ footer { padding: 40px 0 56px; border-top: 1px solid #262119; color: var(--faint
       ramen
     </a>
     <nav aria-label="Site">
-      <a href="#demo">demo</a>
       <a href="#what">what</a>
       <a href="#small">how small</a>
       <a class="gh" href="https://github.com/Dachacho/ramen">github</a>
@@ -190,13 +192,27 @@ footer { padding: 40px 0 56px; border-top: 1px solid #262119; color: var(--faint
       </aside>
     </div>
 
-    <div class="demo" id="demo">
-      <video controls playsinline preload="none" poster="ramen-poster.jpg" aria-label="ramen demo, 38 seconds">
-        <source src="ramen.mp4" type="video/mp4">
-        <a href="ramen.mp4">watch the demo (mp4)</a>
-      </video>
-      <p>38 seconds, real recordings of the app. music: <a href="https://holiznacc0.bandcamp.com/track/first-snow">"First Snow" by HoliznaCC0</a> (<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>)</p>
-    </div>
+
+    <section id="look" aria-labelledby="look-h">
+      <h2 id="look-h">a quick look</h2>
+      <p class="kicker">real screenshots, real agents, one thread.</p>
+      <div class="tour">
+        <div class="stack">
+          <figure>
+            <img src="shots/agents.jpg" width="1740" height="1173" loading="lazy" alt="the ramen model picker listing claude, gemini and codex models from each CLI">
+            <figcaption><b>every agent in one picker.</b> each model comes from its own CLI login.</figcaption>
+          </figure>
+          <figure>
+            <img src="shots/delegate.jpg" width="1740" height="1173" loading="lazy" alt="codex delegates a read-only price check to claude code; the subagent's answer is open beside the thread">
+            <figcaption><b>codex hands claude a task.</b> the subagent's answer opens beside the thread.</figcaption>
+          </figure>
+        </div>
+        <figure class="phone">
+          <img src="shots/phone.jpg" width="603" height="930" loading="lazy" alt="the same thread on a phone, with claude and codex replies">
+          <figcaption><b>same thread, on your phone.</b></figcaption>
+        </figure>
+      </div>
+    </section>
 
     <section id="what" aria-labelledby="what-h">
       <h2 id="what-h">what you get</h2>
