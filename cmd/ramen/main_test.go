@@ -457,3 +457,30 @@ func TestOpenURLCarriesTokenOnlyOnLoopback(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenCodePasswordSurvivesRestart(t *testing.T) {
+	logger := log.New(io.Discard, "", 0)
+	dir := t.TempDir()
+	cfg := config{DB: filepath.Join(dir, "state.db"), AutoOpenCode: true}
+
+	first := openCodePassword(&cfg, logger)
+	if len(first) < minTokenLength {
+		t.Fatalf("generated password too short: %d chars", len(first))
+	}
+	info, err := os.Stat(filepath.Join(dir, openCodePasswordFileName))
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("password file: mode %v, err %v; want 0600", info.Mode().Perm(), err)
+	}
+	if again := openCodePassword(&cfg, logger); again != first {
+		t.Fatal("a restarted daemon must reuse the password its earlier opencode child was started with")
+	}
+
+	cfg.OpenCodePassword = "configured"
+	if got := openCodePassword(&cfg, logger); got != "configured" {
+		t.Fatalf("configured password = %q, want it unchanged", got)
+	}
+	cfg = config{DB: filepath.Join(t.TempDir(), "state.db")}
+	if got := openCodePassword(&cfg, logger); got != "" {
+		t.Fatalf("auto-opencode off: password = %q, want none", got)
+	}
+}
