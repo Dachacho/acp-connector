@@ -104,7 +104,13 @@ func run() error {
 
 	// Install the signal handler before the (possibly 12s) OpenCode boot wait
 	// so SIGINT still reaches cleanup and stops a child `opencode serve`.
-	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	// SIGHUP (the terminal window closing) shuts down cleanly too, unless the
+	// daemon was started under nohup, which asks to keep running.
+	sigs := []os.Signal{syscall.SIGINT, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) {
+		sigs = append(sigs, syscall.SIGHUP)
+	}
+	ctx, stopSignals := signal.NotifyContext(context.Background(), sigs...)
 	defer stopSignals()
 
 	if err := os.MkdirAll(filepath.Dir(cfg.DB), 0o700); err != nil {
@@ -132,7 +138,7 @@ func run() error {
 		logger.Printf("reset %d thread(s) left running by a previous session", reset)
 	}
 
-	password, stopOpenCode := ensureOpenCode(ctx, cfg.OpenCodeURL, cfg.OpenCodePassword, cfg.AutoOpenCode, logger)
+	password, stopOpenCode := ensureOpenCode(ctx, cfg.OpenCodeURL, openCodePassword(&cfg, logger), cfg.AutoOpenCode, logger)
 	defer stopOpenCode()
 
 	opencode := provider.NewOpenCode(provider.OpenCodeConfig{
@@ -231,11 +237,21 @@ func run() error {
 		WriteTimeout:      0,       // SSE streams stay open indefinitely
 	}
 
+	// Bind before printing the sign-in link: if the port is taken (often by a
+	// ramen that is already running), a printed link would open that other
+	// daemon with this one's token.
+	ln, err := net.Listen("tcp", cfg.Addr)
+	if err != nil {
+		if errors.Is(err, syscall.EADDRINUSE) {
+			return fmt.Errorf("%s is already in use (is ramen already running? open http://%s/ or pick another port with --addr): %w", cfg.Addr, cfg.Addr, err)
+		}
+		return err
+	}
+	logger.Printf("listening on http://%s (db %s)", cfg.Addr, cfg.DB)
+	logger.Printf("open %s", openURL(&cfg))
 	serveErr := make(chan error, 1)
 	go func() {
-		logger.Printf("listening on http://%s (db %s)", cfg.Addr, cfg.DB)
-		logger.Printf("open %s", openURL(&cfg))
-		serveErr <- server.ListenAndServe()
+		serveErr <- server.Serve(ln)
 	}()
 
 	select {
@@ -479,6 +495,24 @@ func openCodeChildEnv(environ []string, password string) []string {
 	return append(env, "OPENCODE_PASSWORD="+password)
 }
 
+const openCodePasswordFileName = "opencode-password"
+
+// openCodePassword is the password for OpenCode. Unless one is configured, a
+// daemon that may start `opencode serve` keeps a generated one next to the
+// database, so if it dies without stopping its child the next daemon can still
+// use that child instead of being locked out of the port.
+func openCodePassword(cfg *config, logger *log.Logger) string {
+	if cfg.OpenCodePassword != "" || !cfg.AutoOpenCode {
+		return cfg.OpenCodePassword
+	}
+	password, _, err := loadOrCreateToken(filepath.Join(filepath.Dir(cfg.DB), openCodePasswordFileName))
+	if err != nil {
+		logger.Printf("auto-opencode: keep password: %v", err)
+		return ""
+	}
+	return password
+}
+
 // ensureOpenCode returns the password the OpenCode provider must use and a
 // stop function for a child it launched. When OpenCode already answers, nothing
 // is spawned.
@@ -497,7 +531,7 @@ func ensureOpenCode(ctx context.Context, baseURL, password string, auto bool, lo
 		// The port is taken by a server we cannot use; spawning another one
 		// would only fail to bind. Surface the misconfiguration instead.
 		if status == http.StatusUnauthorized {
-			logger.Printf("opencode at %s rejected credentials (HTTP 401): check OPENCODE_PASSWORD; OpenCode requests will fail", baseURL)
+			logger.Printf("opencode at %s rejected credentials (HTTP 401): check OPENCODE_PASSWORD, or stop the `opencode serve` another ramen started and restart this one; OpenCode requests will fail", baseURL)
 		} else {
 			logger.Printf("opencode at %s returned HTTP %d: check OPENCODE_URL or what owns the port; OpenCode requests will fail", baseURL, status)
 		}
@@ -518,7 +552,10 @@ func ensureOpenCode(ctx context.Context, baseURL, password string, auto bool, lo
 	}
 
 	port := portOf(baseURL)
-	generated := randomToken()
+	generated := password
+	if generated == "" {
+		generated = randomToken()
+	}
 	cmd := exec.Command(binary, "serve", "--hostname", "127.0.0.1", "--port", strconv.Itoa(port))
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Env = openCodeChildEnv(os.Environ(), generated)
