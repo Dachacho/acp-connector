@@ -398,3 +398,15 @@ test('sign out all paired devices rotates the mobile token from the desktop', as
   await expect(signOutRow).toBeHidden();
   errors.expectNone();
 });
+
+test('the startup #token= link signs the browser in and leaves no token in the address bar', async ({ page, daemon }) => {
+  const dialogs = [];
+  page.on('dialog', (dialog) => { dialogs.push(dialog.message()); void dialog.dismiss(); });
+  const token = 'b'.repeat(64);
+  await page.goto(`${daemon.url}/#token=${token}`);
+  await expect.poll(() => page.evaluate((key) => localStorage.getItem(key), TOKEN_KEY)).toBe(token);
+  await expect.poll(() => new URL(page.url()).hash).toBe('');
+  await page.reload();
+  await expect(page.locator('#newThreadBtn')).toBeVisible();
+  expect(dialogs).toEqual([]);
+});

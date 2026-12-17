@@ -598,11 +598,13 @@ export function dismissToast(node) {
   setTimeout(() => node.remove(), 200);
 }
 
-const ERROR_PREFIXES = ['acp: ', 'opencode: ', 'codex: ', 'claude: ', 'provider: ', 'store: ', 'httpapi: ', 'mcp: '];
+const ERROR_PREFIXES = ['acp: ', 'opencode: ', 'codex: ', 'claude: ', 'provider: ', 'store: ', 'httpapi: ', 'mcp: ', 'start process: '];
 const FRIENDLY_ERRORS = [
   ['process exited', 'The agent stopped unexpectedly. Send your message again to restart it.'],
   ['stopped reading its input', 'The agent stopped responding and was restarted. Send your message again.'],
   ['context deadline exceeded', 'The request timed out.'],
+  // Nothing on OpenCode's default port: almost always opencode isn't installed.
+  ['127.0.0.1:4096: connect: connection refused', "opencode isn't running. install opencode and ramen starts it for you, or run `opencode serve`."],
   ['connection refused', 'Could not connect to the agent. Check that it is running.'],
   ['failed to fetch', 'Could not reach ramen. Check that the daemon is running.'],
   ['networkerror', 'Could not reach ramen. Check that the daemon is running.'],

@@ -621,3 +621,22 @@ func TestACPPersistentSessionsCapability(t *testing.T) {
 		t.Fatal("antigravity default must stay ephemeral")
 	}
 }
+
+func TestACPMissingBinaryShowsInstallHint(t *testing.T) {
+	hint := "gemini isn't installed here. install it, then try again."
+	for _, tc := range []struct {
+		name, hint, want string
+	}{
+		{"with hint", hint, hint},
+		{"without hint", "", "acp: no agent binary found (set ACPConfig.Binary)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			factory := defaultACPCommandFactory(ACPConfig{
+				Name: "acp", InstallHint: tc.hint, DetectBinary: func() string { return "" },
+			})
+			if _, err := factory(); err == nil || err.Error() != tc.want {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}

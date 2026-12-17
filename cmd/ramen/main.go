@@ -143,6 +143,7 @@ func run() error {
 
 	acp := provider.NewACP(provider.ACPConfig{
 		Binary:      cfg.ACPBin,
+		InstallHint: "gemini isn't installed here. install antigravity so `agy` is on your PATH, sign in once, then try again.",
 		IdleTimeout: cfg.ACPIdleTimeout,
 		OnReap: func(sessionIDs []string) {
 			if err := st.ClearProviderSessionIDs(store.ProviderACP, sessionIDs); err != nil {
@@ -233,6 +234,7 @@ func run() error {
 	serveErr := make(chan error, 1)
 	go func() {
 		logger.Printf("listening on http://%s (db %s)", cfg.Addr, cfg.DB)
+		logger.Printf("open %s", openURL(&cfg))
 		serveErr <- server.ListenAndServe()
 	}()
 
@@ -393,11 +395,22 @@ func ensureLoopbackToken(cfg *config, logger *log.Logger) error {
 	}
 	cfg.Token = token
 	if created {
-		logger.Printf("api token: generated and stored in %s (paste it into the web UI when prompted)", path)
+		logger.Printf("api token: generated and stored in %s", path)
 	} else {
 		logger.Printf("api token: loaded from %s", path)
 	}
 	return nil
+}
+
+// openURL is the link to print on startup. On loopback it carries the API
+// token in the fragment, which the browser never sends to the server; the web
+// UI saves it and strips it from the address bar.
+func openURL(cfg *config) string {
+	u := "http://" + cfg.Addr + "/"
+	if cfg.Token != "" && isLoopbackListenAddr(cfg.Addr) {
+		u += "#token=" + url.QueryEscape(cfg.Token)
+	}
+	return u
 }
 
 // loadOrCreateToken returns the token stored at path, creating a 256-bit hex

@@ -75,6 +75,8 @@ install whichever you use, sign in with its own CLI, and ramen finds it on the n
 
 **your logins stay yours.** ramen only starts the official CLIs. it never reads their credential files or tokens.
 
+**agents run with full access.** they edit files and run commands in the folder you point a thread at, without asking first. that's how i use them, so it's the default. point threads at repos you'd let an agent touch, use a worktree per thread if you want a sandbox, and lean on the per-turn checkpoints to revert. claude's mode can be turned down with `CLAUDE_ACP_MODE` (for example `acceptEdits` or `default`); codex and gemini always run with full access in v0.1.
+
 ## configuration
 
 | Flag | Environment | Default | Description |

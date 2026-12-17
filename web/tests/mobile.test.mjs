@@ -82,6 +82,27 @@ test('handleInitialPairing strips the hash, exchanges the code, and persists the
   assert.equal(app.location.search, '?thread=t1');
 });
 
+test('handleInitialPairing takes a #token= link without a network call and strips it', async () => {
+  resetLocation();
+  app.location.hash = '#token=tok-from-startup-link';
+  app.location.pathname = '/';
+  let called = false;
+  app.setFetch(async () => {
+    called = true;
+    return new Response('{}', { status: 200 });
+  });
+
+  const result = await app.handleInitialPairing();
+
+  assert.equal(result.paired, true);
+  assert.equal(called, false);
+  assert.equal(app.state.token, 'tok-from-startup-link');
+  assert.equal(app.localStorage.getItem('ramen.token'), 'tok-from-startup-link');
+  assert.equal(app.location.hash, '');
+  assert.equal(app.parseTokenHash('#pair=abc'), '');
+  assert.equal(app.parseTokenHash('#token=a%2Fb&t=1'), 'a/b');
+});
+
 test('handleInitialPairing does nothing without a pair hash', async () => {
   resetLocation();
   app.location.hash = '#t=thread-1';

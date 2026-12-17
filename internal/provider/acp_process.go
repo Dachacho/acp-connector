@@ -385,6 +385,9 @@ func defaultACPCommandFactory(cfg ACPConfig) func() (*ACPTransport, error) {
 			binaryMu.Unlock()
 		}
 		if binary == "" {
+			if cfg.InstallHint != "" {
+				return nil, errors.New(cfg.InstallHint)
+			}
 			return nil, fmt.Errorf("%s: no agent binary found (set ACPConfig.Binary)", cfg.Name)
 		}
 		appData := cfg.AppDataDir

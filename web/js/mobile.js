@@ -85,14 +85,14 @@ function mobileShowError(error) {
   } catch { /* toast is best effort */ }
 }
 
-/* Parse #pair=<code> (or any hash with an &pair=<code> fragment). */
-export function parsePairHash(hash) {
+/* Read one key from a #a=1&b=2 style hash. */
+function parseHashParam(hash, key) {
   const raw = String(hash || '').replace(/^#/, '');
   if (!raw) return '';
   for (const part of raw.split('&')) {
     const eq = part.indexOf('=');
     if (eq <= 0) continue;
-    if (part.slice(0, eq) !== 'pair') continue;
+    if (part.slice(0, eq) !== key) continue;
     const value = part.slice(eq + 1).trim();
     if (!value) return '';
     try { return decodeURIComponent(value).trim(); } catch { return value; }
@@ -100,19 +100,35 @@ export function parsePairHash(hash) {
   return '';
 }
 
-/* Consume a #pair=<code> link before the app boots and exchange it for a
+/* Parse #pair=<code> (or any hash with an &pair=<code> fragment). */
+export function parsePairHash(hash) {
+  return parseHashParam(hash, 'pair');
+}
+
+/* Parse #token=<api token>: the link the daemon prints on startup. */
+export function parseTokenHash(hash) {
+  return parseHashParam(hash, 'token');
+}
+
+/* Consume a #token=<token> or #pair=<code> link before the app boots and exchange it for a
    bearer token. The hash is removed immediately so a refresh/reload cannot
    replay the single-use code. */
 export async function handleInitialPairing() {
   const loc = typeof window !== 'undefined' ? window.location : null;
-  const code = parsePairHash(loc?.hash || '');
-  if (!code) return { paired: false, error: '' };
+  const token = parseTokenHash(loc?.hash || '');
+  const code = token ? '' : parsePairHash(loc?.hash || '');
+  if (!token && !code) return { paired: false, error: '' };
 
   try {
     const target = (loc?.pathname || '') + (loc?.search || '');
     const repo = typeof history !== 'undefined' ? history : window.history;
     repo.replaceState(null, '', target);
   } catch { /* history is best effort */ }
+
+  if (token) {
+    persistToken(token);
+    return { paired: true };
+  }
 
   try {
     const res = await fetch('/api/mobile/pair/exchange', {

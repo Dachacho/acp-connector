@@ -50,6 +50,8 @@ const (
 type ACPConfig struct {
 	// Name identifies this provider instance. Defaults to "acp".
 	Name string
+	// InstallHint is shown to the user when no agent binary can be found.
+	InstallHint string
 	// Binary is the agent executable. When empty, DetectBinary (default
 	// DetectACPBinary) resolves it at spawn time.
 	Binary string

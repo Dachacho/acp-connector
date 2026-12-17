@@ -32,3 +32,15 @@ test('friendlyError keeps friendly text and bounds long text', () => {
   assert.equal(long.length, 300);
   assert.ok(long.endsWith('…'));
 });
+
+test('friendlyError explains an agent that is not installed', () => {
+  assert.equal(
+    app.friendlyError("acp: start process: gemini isn't installed here. install antigravity so `agy` is on your PATH, sign in once, then try again."),
+    "Gemini isn't installed here. install antigravity so `agy` is on your PATH, sign in once, then try again.",
+  );
+  assert.match(
+    app.friendlyError('Post "http://127.0.0.1:4096/api/session": dial tcp 127.0.0.1:4096: connect: connection refused'),
+    /^opencode isn't running/,
+  );
+  assert.equal(app.friendlyError('dial tcp 10.0.0.2:9000: connect: connection refused'), 'Could not connect to the agent. Check that it is running.');
+});
