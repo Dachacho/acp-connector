@@ -10,7 +10,6 @@
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://dachacho.github.io/ramen/">
 <meta property="og:image" content="https://dachacho.github.io/ramen/ramen-poster.jpg">
-<meta property="og:video" content="https://dachacho.github.io/ramen/ramen.mp4">
 <meta property="og:image:width" content="1280">
 <meta property="og:image:height" content="720">
 <meta property="og:image:alt" content="ramen: so i made ramen.">
@@ -91,18 +90,17 @@ h1 em { font-style: normal; color: var(--chili); }
 .barcode { display: flex; justify-content: center; gap: 3px; height: 30px; }
 .barcode span { background: var(--paper-ink); }
 
-/* demo */
-.demo { padding: 0 0 80px; }
-.demo video { display: block; width: 100%; aspect-ratio: 16 / 9; background: #0f0d0a; border: 1px solid var(--line); border-radius: 14px; }
-.demo p { margin: 12px 0 0; color: var(--faint); font-size: 13px; }
+/* hero shot */
+.shot { margin: 0 0 88px; }
+.shot img { display: block; width: 100%; height: auto; }
 
-/* tour */
-.tour { display: grid; grid-template-columns: minmax(0, 1fr) 260px; gap: 20px; align-items: start; }
-.tour figure { margin: 0; }
-.tour .stack { display: grid; gap: 20px; }
-.tour img { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: 12px; background: #0f0d0a; }
-.tour figcaption { margin-top: 10px; color: var(--faint); font-size: 14px; }
-.tour figcaption b { color: var(--text); font-weight: 600; }
+/* feature loops */
+.feats { display: grid; gap: 48px; }
+.feat { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 40px; align-items: center; }
+.feat.phone { grid-template-columns: 300px minmax(0, 1fr); }
+.feat video { display: block; width: 100%; height: auto; background: var(--bg); }
+.feat p { margin: 0; color: var(--faint); font-size: 15px; line-height: 1.6; }
+.feat p b { display: block; margin-bottom: 6px; color: var(--text); font-size: 18px; font-weight: 600; }
 
 /* sections */
 section { padding: 72px 0; border-top: 1px solid #262119; }
@@ -128,8 +126,8 @@ h2 { margin: 0 0 8px; font-size: 26px; font-weight: 800; letter-spacing: -0.02em
 footer { padding: 40px 0 56px; border-top: 1px solid #262119; color: var(--faint); font-size: 14px; display: flex; flex-wrap: wrap; gap: 8px 24px; justify-content: space-between; }
 
 @media (max-width: 880px) {
-  .tour { grid-template-columns: minmax(0, 1fr); }
-  .tour .phone { max-width: 300px; }
+  .feat, .feat.phone { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .feat.phone video { max-width: 300px; }
   .hero { grid-template-columns: minmax(0, 1fr); gap: 56px; padding-top: 24px; }
   .receipt { justify-self: center; max-width: 380px; transform: rotate(1.2deg); }
   .grid, .numbers { grid-template-columns: 1fr; }
@@ -151,7 +149,7 @@ footer { padding: 40px 0 56px; border-top: 1px solid #262119; color: var(--faint
       ramen
     </a>
     <nav aria-label="Site">
-      <a href="#demo">demo</a>
+      <a href="#look">look</a>
       <a href="#what">what</a>
       <a href="#small">how small</a>
       <a class="gh" href="https://github.com/Dachacho/ramen">github</a>
@@ -200,32 +198,29 @@ footer { padding: 40px 0 56px; border-top: 1px solid #262119; color: var(--faint
     </div>
 
 
-    <div class="demo" id="demo">
-      <video controls playsinline preload="none" poster="ramen-poster.jpg" aria-label="ramen demo, 44 seconds">
-        <source src="ramen.mp4" type="video/mp4">
-        <a href="ramen.mp4">watch the demo (mp4)</a>
-      </video>
-      <p>44 seconds, real recordings of the app at 1x. sound on.</p>
-    </div>
+    <figure class="shot" id="demo">
+      <picture>
+        <source srcset="hero.webp" type="image/webp">
+        <img src="hero.jpg" width="1840" height="1340" alt="ramen on a laptop: codex delegated a read-only price check to claude code and the subagent shows done. next to it, the same thread on a phone, with claude's findings and a reply being typed.">
+      </picture>
+    </figure>
 
     <section id="look" aria-labelledby="look-h">
       <h2 id="look-h">a quick look</h2>
-      <p class="kicker">real screenshots, real agents, one thread.</p>
-      <div class="tour">
-        <div class="stack">
-          <figure>
-            <img src="shots/agents.jpg" width="1740" height="1173" loading="lazy" alt="the ramen model picker listing claude, gemini and codex models from each CLI">
-            <figcaption><b>every agent in one picker.</b> each model comes from its own CLI login.</figcaption>
-          </figure>
-          <figure>
-            <img src="shots/delegate.jpg" width="1740" height="1173" loading="lazy" alt="codex delegates a read-only price check to claude code; the subagent's answer is open beside the thread">
-            <figcaption><b>codex hands claude a task.</b> the subagent's answer opens beside the thread.</figcaption>
-          </figure>
+      <p class="kicker">real recordings at 1x.</p>
+      <div class="feats">
+        <div class="feat">
+          <video src="loops/switch.mp4" poster="loops/switch.poster.jpg" width="1112" height="974" autoplay muted loop playsinline preload="metadata" aria-label="opening the agent picker mid-thread, searching codex and picking it; the composer shows the thread handed off to codex"></video>
+          <p><b>switch agents mid-thread.</b> pick any model from any CLI you're logged into. the thread comes along.</p>
         </div>
-        <figure class="phone">
-          <img src="shots/phone.jpg" width="603" height="930" loading="lazy" alt="the same thread on a phone, with claude and codex replies">
-          <figcaption><b>same thread, on your phone.</b></figcaption>
-        </figure>
+        <div class="feat">
+          <video src="loops/delegate.mp4" poster="loops/delegate.poster.jpg" width="1112" height="974" autoplay muted loop playsinline preload="metadata" aria-label="asking codex to delegate a price check to claude code; the subagent runs, finishes, and its findings open beside the thread"></video>
+          <p><b>codex hands claude a task.</b> claude code runs it as a subagent, and the answer lands back in the thread.</p>
+        </div>
+        <div class="feat phone">
+          <video src="loops/phone.mp4" poster="loops/phone.poster.jpg" width="528" height="982" autoplay muted loop playsinline preload="metadata" aria-label="the same thread on a phone, typing a reply"></video>
+          <p><b>same thread, on your phone.</b> over tailscale or your wifi. read it, reply to it, keep it going.</p>
+        </div>
       </div>
     </section>
 
@@ -277,6 +272,9 @@ footer { padding: 40px 0 56px; border-top: 1px solid #262119; color: var(--faint
   </footer>
 </div>
 <script>
+if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
+  for (const v of document.querySelectorAll('video[autoplay]')) { v.removeAttribute('autoplay'); v.pause(); v.controls = true; }
+}
 document.addEventListener('click', async (event) => {
   const button = event.target.closest('[data-copy]');
   if (!button) return;
