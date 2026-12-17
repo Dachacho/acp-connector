@@ -442,3 +442,18 @@ func TestVersionFlag(t *testing.T) {
 		t.Fatal("--version did not set ShowVersion")
 	}
 }
+
+func TestOpenURLCarriesTokenOnlyOnLoopback(t *testing.T) {
+	cases := []struct {
+		addr, token, want string
+	}{
+		{"127.0.0.1:7337", "abc123", "http://127.0.0.1:7337/#token=abc123"},
+		{"127.0.0.1:7337", "", "http://127.0.0.1:7337/"},
+		{"0.0.0.0:7337", "abc123", "http://0.0.0.0:7337/"},
+	}
+	for _, tc := range cases {
+		if got := openURL(&config{Addr: tc.addr, Token: tc.token}); got != tc.want {
+			t.Errorf("openURL(%q, %q) = %q, want %q", tc.addr, tc.token, got, tc.want)
+		}
+	}
+}

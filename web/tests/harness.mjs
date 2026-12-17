@@ -377,7 +377,7 @@ export function loadApp() {
     'handleQuestionEvent', 'playChime', 'notifyQuestion', 'shouldNotifyTurn', 'notifyTurnFinished', 'isSubagentThread', 'hasPendingQueuedWork',
     'logoMark', 'renderEmptyState', 'sortProjectsByActivity', 'tildePath', 'projectCard', 'changeModel', 'refreshHandoffPreview', 'renderHandoffPreview', 'toggleHandoffText', 'handoffSummary',
     'sendMessage',
-    'parsePairHash', 'handleInitialPairing', 'registerServiceWorker', 'initMobileViewport',
+    'parsePairHash', 'parseTokenHash', 'handleInitialPairing', 'registerServiceWorker', 'initMobileViewport',
     'renderMobileModal', 'refreshMobileStatus', 'openMobileModal', 'closeMobileModal', 'getMobileCopyUrl',
     'enableMobileMode', 'disableMobileMode', 'refreshPairingCode', 'bindMobileModal',
   ];

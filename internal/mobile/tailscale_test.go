@@ -55,8 +55,9 @@ func TestMobileHelperProcess(t *testing.T) {
 		fmt.Println("Serving at https://box.tailnet.ts.net")
 		serveWaitForInterrupt()
 	case "serve-consent":
-		fmt.Println("To enable Serve, visit: https://login.tailscale.com/f/serve?node=node123")
-		serveWaitForInterrupt()
+		// The manager interrupts as soon as it reads the link, so the
+		// handler must be installed before the link is printed.
+		serveWaitForInterrupt("To enable Serve, visit: https://login.tailscale.com/f/serve?node=node123")
 	case "serve-ready-then-exit":
 		fmt.Println("Available within your tailnet:")
 		_, _ = io.Copy(io.Discard, os.Stdin)
@@ -69,9 +70,12 @@ func TestMobileHelperProcess(t *testing.T) {
 	os.Exit(2)
 }
 
-func serveWaitForInterrupt() {
+func serveWaitForInterrupt(lines ...string) {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt)
+	for _, line := range lines {
+		fmt.Println(line)
+	}
 	if os.Getenv("MOBILE_HELPER_READY") == "1" {
 		f := os.NewFile(3, "ready")
 		if f != nil {
