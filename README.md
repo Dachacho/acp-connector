@@ -6,6 +6,8 @@
 
 one go binary that runs claude code, codex, gemini and opencode side by side in your browser, on the subscriptions you already pay for. no electron, no account, no telemetry.
 
+<img src="site/hero.jpg" width="100%" alt="ramen on a laptop: codex delegated a read-only price check to claude code and the subagent shows done. next to it, the same thread on a phone, with claude's findings and a reply being typed.">
+
 | | |
 | --- | --- |
 | binary | 13.9 MB |
@@ -14,23 +16,21 @@ one go binary that runs claude code, codex, gemini and opencode side by side in 
 
 measured on an m-series mac, the ramen process only. the agent CLIs it drives use their own memory either way, ramen just doesn't add a browser engine on top.
 
-## see it move
-
-[![watch the 44s demo](site/ramen-thumb.jpg)](https://dachacho.github.io/ramen/#demo)
-
 ## a quick look
 
-**every agent in one picker.** each model comes from its own CLI login.
+real recordings at 1x.
 
-<img src="site/shots/agents.jpg" alt="the ramen model picker listing claude, gemini and codex models" width="100%">
+**switch agents mid-thread.** pick any model from any CLI you're logged into. the thread comes along.
 
-**codex hands claude a task.** the subagent's answer opens beside the thread.
+<img src="site/loops/switch.webp" width="100%" alt="opening the agent picker mid-thread, searching codex and picking it; the composer shows the thread handed off to codex">
 
-<img src="site/shots/delegate.jpg" alt="codex delegates a price check to claude code; the subagent's answer is open beside the thread" width="100%">
+**codex hands claude a task.** claude code runs it as a subagent, and the answer lands back in the thread.
 
-**same thread, on your phone.**
+<img src="site/loops/delegate.webp" width="100%" alt="asking codex to delegate a price check to claude code; the subagent runs, finishes, and its findings open beside the thread">
 
-<img src="site/shots/phone.jpg" alt="the same thread on a phone" width="300">
+**same thread, on your phone.** over tailscale or your wifi.
+
+<img src="site/loops/phone.webp" width="300" alt="the same thread on a phone, typing a reply">
 
 ## what you get
 
