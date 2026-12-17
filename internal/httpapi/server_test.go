@@ -3720,3 +3720,19 @@ func TestGzipResponseWriterConcurrent(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestCreateWorktreeThreadWithoutGitSaysSo(t *testing.T) {
+	env := newTestEnv(t, "")
+	t.Setenv("PATH", t.TempDir())
+	resp := env.do(t, http.MethodPost, "/api/threads", map[string]any{
+		"cwd":            t.TempDir(),
+		"provider":       store.ProviderOpenCode,
+		"model":          store.DefaultOpenCodeModel,
+		"createWorktree": true,
+	}, "")
+	defer resp.Body.Close()
+	payload, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(payload), "git isn't installed") {
+		t.Fatalf("status = %d, body %s; want 400 saying git isn't installed", resp.StatusCode, payload)
+	}
+}
