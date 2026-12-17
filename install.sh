@@ -62,7 +62,7 @@ main() {
     *":$install_dir:"*) ;;
     *) say "add it to your PATH:  export PATH=\"$install_dir:\$PATH\"" ;;
   esac
-  say "run it:  ramen   then open http://127.0.0.1:7337"
+  say "run it:  ramen   then click the link it prints"
   say "it drives the agent CLIs you already have (claude-agent-acp, codex, agy, opencode)"
 }
 
