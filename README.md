@@ -62,7 +62,7 @@ with go 1.27.5+ instead:
 go install github.com/Dachacho/ramen/cmd/ramen@latest
 ```
 
-then run `ramen` and open <http://127.0.0.1:7337>. the first run makes an API token, saves it next to the database and prints where. paste it into the page once.
+then run `ramen` and click the link it prints. that link signs your browser in, so there's nothing to paste. the token lives next to the database, and ramen prints the link again on every start.
 
 ## hook up your agents
 

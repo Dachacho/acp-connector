@@ -5,9 +5,9 @@ on:
     branches: [main]
     paths-ignore:
       - '**/*.md'
+  # No paths-ignore on PRs: main requires these checks, so a docs-only PR
+  # that skipped them could never merge.
   pull_request:
-    paths-ignore:
-      - '**/*.md'
 
 permissions:
   contents: read
