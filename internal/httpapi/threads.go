@@ -144,6 +144,10 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 	worktreeRepo := ""
 	worktreeBase := ""
 	if req.CreateWorktree {
+		if _, err := exec.LookPath("git"); err != nil {
+			writeError(w, http.StatusBadRequest, "worktrees need git, and git isn't installed here. install git, or start the thread without a worktree.")
+			return
+		}
 		branch := strings.TrimSpace(req.Branch)
 		if branch == "" {
 			branch = "ramen/" + shortID()

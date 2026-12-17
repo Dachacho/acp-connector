@@ -36,18 +36,25 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 
     if (viewport.width < 700) await page.locator('#menuBtn').click();
     await app.newThread('hello');
     await app.expectSettled();
-    // Make the transcript scrollable, then scroll away from the bottom.
-    await page.evaluate(() => {
-      const spacer = document.createElement('div');
-      spacer.style.height = '3000px';
-      document.getElementById('messagesInner').prepend(spacer);
-      const box = document.getElementById('messages');
-      box.scrollTop = 0;
-      box.dispatchEvent(new Event('scroll'));
-    });
     await page.locator('#promptInput').fill('long prompt line\n'.repeat(12));
     const jump = page.locator('#jumpBtn');
-    await expect(jump).toBeVisible();
+    // Make the transcript scrollable, then scroll away from the bottom. A late
+    // transcript render can drop the spacer or snap back to the bottom, so
+    // redo it until the button shows.
+    await expect(async () => {
+      await page.evaluate(() => {
+        if (!document.getElementById('testSpacer')) {
+          const spacer = document.createElement('div');
+          spacer.id = 'testSpacer';
+          spacer.style.height = '3000px';
+          document.getElementById('messagesInner').prepend(spacer);
+        }
+        const box = document.getElementById('messages');
+        box.scrollTop = 0;
+        box.dispatchEvent(new Event('scroll'));
+      });
+      await expect(jump).toBeVisible({ timeout: 1000 });
+    }).toPass();
     const btn = await jump.boundingBox();
     const shell = await page.locator('#composerShell').boundingBox();
     expect(btn.y + btn.height).toBeLessThanOrEqual(shell.y);

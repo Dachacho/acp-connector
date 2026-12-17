@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -13,7 +14,13 @@ import (
 const bundledCodex = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
 
 func codexBinary() string {
-	return selectCodex(os.Getenv("CODEX_BIN"), "codex", bundledCodex)
+	// The ChatGPT app's bundled CLI only exists on macOS. Elsewhere (say, a
+	// Linux VM that mounts the Mac's /Applications) it would not run.
+	bundle := ""
+	if runtime.GOOS == "darwin" {
+		bundle = bundledCodex
+	}
+	return selectCodex(os.Getenv("CODEX_BIN"), "codex", bundle)
 }
 
 // The CLI version affects which models the subscription catalog exposes.
