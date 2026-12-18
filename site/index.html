@@ -71,6 +71,8 @@ h1 em { font-style: normal; color: var(--chili); }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 24px; margin-top: 28px; }
 .btn { display: inline-flex; align-items: center; min-height: 48px; padding: 0 22px; border-radius: 999px; background: var(--chili); color: var(--chili-ink); font-weight: 700; text-decoration: none; }
 .btn:hover { color: var(--chili-ink); filter: brightness(1.08); }
+.btn.ghost { background: transparent; color: var(--text); border: 1px solid var(--line); }
+.btn.ghost:hover { color: var(--text); border-color: var(--amber); filter: none; }
 .alt { color: var(--faint); font-size: 14px; }
 .alt code { color: var(--dim); overflow-wrap: anywhere; }
 .heads-up { margin: 12px 0 0; }
@@ -160,6 +162,7 @@ footer { padding: 40px 0 56px; border-top: 1px solid #262119; color: var(--faint
       <a href="#look">look</a>
       <a href="#what">what</a>
       <a href="#small">how small</a>
+      <a href="demo/">demo</a>
       <a class="gh" href="https://github.com/Dachacho/ramen">github</a>
     </nav>
   </header>
@@ -177,6 +180,7 @@ footer { padding: 40px 0 56px; border-top: 1px solid #262119; color: var(--faint
         <p class="alt heads-up">heads up: agents run with full access in the folders you point them at. <a href="#what">more</a></p>
         <div class="actions">
           <a class="btn" href="https://github.com/Dachacho/ramen">get it on github</a>
+          <a class="btn ghost" href="demo/">try the demo</a>
           <span class="alt">macOS + linux · or <code>go install github.com/Dachacho/ramen/cmd/ramen@latest</code></span>
         </div>
       </div>
@@ -216,7 +220,7 @@ footer { padding: 40px 0 56px; border-top: 1px solid #262119; color: var(--faint
 
     <section id="look" aria-labelledby="look-h">
       <h2 id="look-h">a quick look</h2>
-      <p class="kicker">real recordings at 1x.</p>
+      <p class="kicker">real recordings at 1x. or <a href="demo/">click around the real ui yourself</a>, nothing to install.</p>
       <div class="feats">
         <div class="feat">
           <video src="loops/switch.mp4" poster="loops/switch.poster.jpg" width="1112" height="974" autoplay muted loop playsinline preload="metadata" aria-label="opening the agent picker mid-thread, searching codex and picking it; the composer shows the thread handed off to codex"></video>

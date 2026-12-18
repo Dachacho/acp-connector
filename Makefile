@@ -1,4 +1,4 @@
-.PHONY: build dist check check-fast lint typecheck-web test-go test-web test-e2e race check-binary bench bench-history
+.PHONY: build dist demo check check-fast lint typecheck-web test-go test-web test-e2e race check-binary bench bench-history
 
 STATICCHECK := go run honnef.co/go/tools/cmd/staticcheck@v0.8.2
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
@@ -10,6 +10,12 @@ build:
 
 dist:
 	scripts/dist.sh $(VERSION)
+
+# Records the demo and assembles it into .tmp/demo/ramen/demo (serve .tmp/demo).
+demo:
+	go run ./e2e/demo -out site/demo/fixture.json
+	rm -rf .tmp/demo && site/demo/build.sh .tmp/demo/ramen/demo
+	@echo "demo built: serve .tmp/demo and open /ramen/demo/"
 
 check-fast: lint typecheck-web test-go test-web
 

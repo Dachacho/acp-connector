@@ -8,6 +8,8 @@ one go binary that runs claude code, codex, gemini and opencode side by side in 
 
 <img src="site/hero.jpg" width="100%" alt="ramen on a laptop: codex delegated a read-only price check to claude code and the subagent shows done. next to it, the same thread on a phone, with claude's findings and a reply being typed.">
 
+**[try the demo in your browser →](https://dachacho.github.io/ramen/demo/)** the real ui replaying a recording. nothing to install.
+
 | | |
 | --- | --- |
 | binary | 13.9 MB |
