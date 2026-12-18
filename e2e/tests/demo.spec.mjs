@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, existsSync, statSync } from 'node:fs
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { extname, join, normalize } from 'node:path';
-import { REPO_ROOT } from './paths.mjs';
+import { DEMO_BIN, REPO_ROOT } from './paths.mjs';
 
 // The site's clickable demo: the real web UI replaying a recording of the real
 // server (e2e/demo), assembled by site/demo/build.sh and served from a
@@ -19,7 +19,7 @@ let base;
 test.beforeAll(async () => {
   dir = mkdtempSync(join(tmpdir(), 'ramen-demo-'));
   const fixture = join(dir, 'fixture.json');
-  execFileSync('go', ['run', './e2e/demo', '-fast', '-out', fixture], { cwd: REPO_ROOT, stdio: 'pipe' });
+  execFileSync(DEMO_BIN, ['-fast', '-out', fixture], { cwd: REPO_ROOT, stdio: 'pipe' });
   execFileSync('sh', ['site/demo/build.sh', join(dir, 'ramen', 'demo')], {
     cwd: REPO_ROOT,
     stdio: 'pipe',
