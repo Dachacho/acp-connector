@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ramen: electron ate my 8 gb mac</title>
-<meta name="description" content="one 14 MB go binary, ~15 MB of ram: claude code, codex, gemini and opencode side by side in your browser, on the subs you already pay for.">
+<meta name="description" content="one 14 MB go binary: claude code, codex, gemini and opencode side by side in your browser, on the subs you already pay for.">
 <meta property="og:title" content="ramen: electron ate my 8 gb mac. so i made ramen.">
-<meta property="og:description" content="one 14 MB go binary, ~15 MB of ram: claude code, codex, gemini and opencode side by side in your browser, on the subs you already pay for.">
+<meta property="og:description" content="one 14 MB go binary: claude code, codex, gemini and opencode side by side in your browser, on the subs you already pay for.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://dachacho.github.io/ramen/">
 <meta property="og:image" content="https://dachacho.github.io/ramen/ramen-poster.jpg">
@@ -73,6 +73,7 @@ h1 em { font-style: normal; color: var(--chili); }
 .btn:hover { color: var(--chili-ink); filter: brightness(1.08); }
 .alt { color: var(--faint); font-size: 14px; }
 .alt code { color: var(--dim); overflow-wrap: anywhere; }
+.heads-up { margin: 12px 0 0; }
 
 /* receipt */
 .receipt { justify-self: end; width: 100%; padding: 30px 32px 28px; background: var(--paper); color: var(--paper-ink); font-size: 15px; transform: rotate(1.8deg); box-shadow: 0 28px 70px rgba(0, 0, 0, 0.55); }
@@ -166,6 +167,7 @@ footer { padding: 40px 0 56px; border-top: 1px solid #262119; color: var(--faint
           <code id="installCmd">curl -fsSL https://raw.githubusercontent.com/Dachacho/ramen/main/install.sh | sh</code>
           <button class="copy" type="button" data-copy="installCmd">copy</button>
         </div>
+        <p class="alt heads-up">heads up: agents run with full access in the folders you point them at. <a href="#what">more</a></p>
         <div class="actions">
           <a class="btn" href="https://github.com/Dachacho/ramen">get it on github</a>
           <span class="alt">macOS + linux · or <code>go install github.com/Dachacho/ramen/cmd/ramen@latest</code></span>
@@ -187,7 +189,7 @@ footer { padding: 40px 0 56px; border-top: 1px solid #262119; color: var(--faint
         <hr>
         <dl class="muted">
           <div class="row"><dt>electron</dt><span class="lead"></span><dd>0 MB</dd></div>
-          <div class="row"><dt>ram, idle</dt><span class="lead"></span><dd>~15 MB</dd></div>
+          <div class="row"><dt>ramen, idle</dt><span class="lead"></span><dd>~15 MB</dd></div>
           <div class="row"><dt>binary</dt><span class="lead"></span><dd>14 MB</dd></div>
         </dl>
         <hr>
@@ -256,7 +258,7 @@ footer { padding: 40px 0 56px; border-top: 1px solid #262119; color: var(--faint
       <h2 id="agents-h">hook up your agents</h2>
       <p class="kicker">install what you use, sign in with its own CLI, start ramen.</p>
       <ul class="agents">
-        <li><b>claude code</b><span><code>npm i -g @agentclientprotocol/claude-agent-acp</code>, then <code>claude-agent-acp --cli auth login --claudeai</code></span></li>
+        <li><b>claude code</b><span><code>npm i -g @agentclientprotocol/claude-agent-acp</code> (needs node 22+), then <code>claude-agent-acp --cli auth login --claudeai</code></span></li>
         <li><b>codex</b><span>the codex CLI and <code>codex login</code>, or the one inside the macOS chatgpt app</span></li>
         <li><b>gemini</b><span><code>agy</code> (antigravity) on your PATH</span></li>
         <li><b>opencode</b><span><code>opencode serve</code> on :4096, or ramen starts one for you</span></li>
