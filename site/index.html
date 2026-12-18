@@ -116,6 +116,13 @@ h2 { margin: 0 0 8px; font-size: 26px; font-weight: 800; letter-spacing: -0.02em
 .numbers dt { color: var(--faint); font-size: 13px; }
 .numbers dd { margin: 6px 0 0; font-size: 34px; font-weight: 800; letter-spacing: -0.02em; }
 .numbers dd small { font-size: 16px; font-weight: 500; color: var(--dim); }
+.vs { margin: 0 0 28px; padding: 22px; border: 1px solid #2c2721; border-radius: 12px; }
+.vs h3 { margin: 0 0 4px; font-size: 16px; font-weight: 700; }
+.vs > p { margin: 0 0 18px; color: var(--faint); font-size: 13px; }
+.vs .bar { display: grid; grid-template-columns: 13em 1fr; align-items: center; gap: 14px; margin: 0 0 10px; font-size: 14px; color: var(--dim); }
+.vs .bar span { display: block; height: 26px; border-radius: 6px; background: var(--line); color: var(--text); font-size: 13px; line-height: 26px; padding: 0 10px; white-space: nowrap; min-width: max-content; box-sizing: border-box; }
+.vs .bar.ramen span { background: var(--chili); color: var(--chili-ink); }
+@media (max-width: 700px) { .vs .bar { grid-template-columns: 1fr; gap: 4px; } }
 .prose { max-width: 44em; color: var(--dim); }
 .prose p { margin: 0 0 14px; }
 .prose strong { color: var(--text); }
@@ -248,6 +255,12 @@ footer { padding: 40px 0 56px; border-top: 1px solid #262119; color: var(--faint
         <div><dt>memory, idle</dt><dd>~15 <small>MB</small></dd></div>
         <div><dt>after opening 20 threads ×5</dt><dd>~23 <small>MB</small></dd></div>
       </dl>
+      <div class="vs">
+        <h3>next to the electron app i used before</h3>
+        <p>same mac, both idle with my real threads open. ramen counted with its browser tab. agent CLIs left out on both sides.</p>
+        <div class="bar"><b>electron agent app</b><span style="width:100%">~645 MB</span></div>
+        <div class="bar ramen"><b>ramen + its tab</b><span style="width:11%">~71 MB</span></div>
+      </div>
       <div class="prose">
         <p>go, a pure-go sqlite, and a vanilla js ui baked into the binary. no node build, no framework, no bundled chromium: the browser you already have open is the ui.</p>
         <p>the agent CLIs use their own memory either way. ramen just doesn't stack another browser engine on top of them.</p>

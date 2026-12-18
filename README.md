@@ -16,6 +16,8 @@ one go binary that runs claude code, codex, gemini and opencode side by side in 
 
 measured on an m-series mac, the ramen process only. the agent CLIs it drives use their own memory either way, ramen just doesn't add a browser engine on top.
 
+next to the electron agent app i used before, same mac, both idle with my real threads open: about 645 MB for it, about 71 MB for ramen plus its browser tab (agent CLIs left out on both sides).
+
 ## a quick look
 
 real recordings at 1x.
